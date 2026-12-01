@@ -18,13 +18,17 @@ init_error_trap
 
 # Put the published aur/PKGBUILD and .SRCINFO back after mode_golden's children ran.
 _golden_restore_published() {
-    local dir="${_GOLDEN_PUBLISHED:-}" published_file
+    local dir="${_GOLDEN_PUBLISHED:-}" published_file restore_failed=0
     [[ -n "$dir" && -d "$dir" ]] || return 0
     for published_file in PKGBUILD .SRCINFO; do
         if [[ -f "$dir/$published_file" ]]; then
-            mv -f -- "$dir/$published_file" "$AUR_DIR/$published_file"
+            mv -fT -- "$dir/$published_file" "$AUR_DIR/$published_file" || restore_failed=1
         fi
     done
+    if (( restore_failed )); then
+        err "[golden] Restore incomplete. Published files retained in $dir."
+        exit 1
+    fi
     rmdir -- "$dir" 2>/dev/null || true
     _GOLDEN_PUBLISHED=""
 }
@@ -45,14 +49,14 @@ mode_golden() {
     # A mode that fails below keeps its previous golden because nothing removes it.
     # A dry-run aur child would read the published aur/PKGBUILD as the previous version and
     # bump pkgrel, so the published files sit in a temp dir while the children run.
-    _GOLDEN_PUBLISHED="$(mktemp -d)"
+    _GOLDEN_PUBLISHED="$(mktemp -d)" || exit 1
+    trap _golden_restore_published EXIT
     local published_file
     for published_file in PKGBUILD .SRCINFO; do
         if [[ -f "$AUR_DIR/$published_file" ]]; then
-            mv -- "$AUR_DIR/$published_file" "$_GOLDEN_PUBLISHED/$published_file"
+            mv -- "$AUR_DIR/$published_file" "$_GOLDEN_PUBLISHED/$published_file" || exit 1
         fi
     done
-    trap _golden_restore_published EXIT
     # The same offline marker aurgen test sets, so goldens and test agree on pkgdesc and release tag.
     export _AURGEN_OFFLINE_DRY_RUN=1
     for mode in "${GOLDEN_MODES[@]}"; do

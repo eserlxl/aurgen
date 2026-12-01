@@ -108,3 +108,18 @@ fi
 grep -Fxq "Changed $GOLDEN_DIR/PKGBUILD.aur.golden:" "$tmp/golden3.out" || { echo "a changed golden was not reported as Changed"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "+pkgver=2.0.0" "$tmp/golden3.out" || { echo "a changed golden did not show its diff"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "pkgver=2.0.0" "$GOLDEN_DIR/PKGBUILD.aur.golden" || { echo "the changed golden was not written"; exit 1; }
+
+# If moving .SRCINFO fails, restore the PKGBUILD and never start the children.
+marker_before=$(cat "$tmp/marker.log")
+if (
+    mv() {
+        [[ "$1" == -- && "$2" == "$AUR_DIR/.SRCINFO" ]] && return 1
+        command mv "$@"
+    }
+    mode_golden
+); then
+    exit 1
+fi
+[[ "$(cat "$AUR_DIR/PKGBUILD")" == 'published PKGBUILD' ]] || exit 1
+[[ "$(cat "$AUR_DIR/.SRCINFO")" == 'published .SRCINFO' ]] || exit 1
+[[ "$(cat "$tmp/marker.log")" == "$marker_before" ]] || { echo "golden started children after a move failed"; exit 1; }
