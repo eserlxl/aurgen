@@ -318,7 +318,7 @@ flock -n "$cli_lock_fd" || { echo "could not take aur/.aurgen.lock for CLI conte
 # The trap of a run that cleaned up first restores copies, so content alone would match:
 # the same inodes prove nothing was deleted and recreated.
 held_inodes="$(stat -c %i "$rec_repo/aur/PKGBUILD" "$rec_repo/aur/.SRCINFO")"
-for contended_mode in aur local; do
+for contended_mode in aur local golden; do
     contended_rc=0
     (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" "$contended_mode" </dev/null) >|"$tmp/contended-$contended_mode.out" 2>|"$tmp/contended-$contended_mode.err" || contended_rc=$?
     if (( contended_rc != 1 )); then

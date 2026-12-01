@@ -140,7 +140,7 @@ aurgen_init() {
         esac
     fi
     case "${AURGEN_MODE:-}" in
-        local|aur|git)
+        local|aur|git|golden)
             mkdir -p -- "$out_dir" || exit 1
             exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
             if ! flock -n "$_AURGEN_LOCK_FD"; then
