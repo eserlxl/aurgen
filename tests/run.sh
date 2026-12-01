@@ -6,7 +6,7 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 #
-# Run every tests/test-*.sh; exit non-zero if any of them fails.
+# Run each tests/test-*.sh file and fail if none run or any fail.
 
 set -uo pipefail
 
@@ -71,4 +71,4 @@ for t in "$TESTS_DIR"/test-*.sh; do
 done
 
 echo "$ran test file(s), $failed failed"
-(( failed == 0 ))
+(( ran > 0 && failed == 0 ))
