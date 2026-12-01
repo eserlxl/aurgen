@@ -347,3 +347,19 @@ for contended_mode in aur local golden; do
 done
 exec {cli_lock_fd}>&-
 
+# Simulate clean replacing the lock path after the contender opened its fd.
+cat >| "$rec_stub/flock" <<'STUB'
+#!/bin/bash
+mv -- aur/.aurgen.lock aur/.aurgen.lock.old
+: > aur/.aurgen.lock
+exec /usr/bin/flock "$@"
+STUB
+chmod +x "$rec_stub/flock"
+if (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" golden </dev/null) >|"$tmp/rotated.out" 2>|"$tmp/rotated.err"; then
+    echo "golden accepted a detached output lock"
+    exit 1
+fi
+if ! grep -Fq "Another process is already updating PKGBUILD" "$tmp/rotated.err"; then
+    echo "golden did not reject the detached output lock"
+    exit 1
+fi

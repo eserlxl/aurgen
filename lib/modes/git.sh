@@ -416,7 +416,7 @@ mode_git() {
     if [[ -z "$lock_fd" ]]; then
         [[ -d "$out" ]] || mkdir -p "$out" || exit 1
         exec {lock_fd}>>"$out/.aurgen.lock"
-        if ! flock -n "$lock_fd"; then
+        if ! aurgen_lock_output "$lock_fd" "$out/.aurgen.lock"; then
             exec {lock_fd}>&-
             err "[git] Another process is already updating PKGBUILD. Aborting."
             exit 1

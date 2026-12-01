@@ -64,14 +64,14 @@ mode_clean() {
     # taken, and hold it until clean ends so a run that starts meanwhile aborts.
     mkdir -p "$out"
     exec {lock_fd}>>"$out/.aurgen.lock"
-    if ! flock -n "$lock_fd"; then
+    if ! aurgen_lock_output "$lock_fd" "$out/.aurgen.lock"; then
         err "[clean] An aur run holds $out/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi
     local dry="$AUR_DIR/dry-run" dry_lock_fd
     mkdir -p -- "$dry" || exit 1
     exec {dry_lock_fd}>>"$dry/.aurgen.lock" || exit 1
-    if ! flock -n "$dry_lock_fd"; then
+    if ! aurgen_lock_output "$dry_lock_fd" "$dry/.aurgen.lock"; then
         err "[clean] A dry run holds $dry/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi

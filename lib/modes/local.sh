@@ -112,7 +112,7 @@ mode_local() {
     if [[ -z "$lock_fd" ]]; then
         [[ -d "$out" ]] || mkdir -p "$out" || { rm -f -- "$list_file"; exit 1; }
         exec {lock_fd}>>"$out/.aurgen.lock"
-        if ! flock -n "$lock_fd"; then
+        if ! aurgen_lock_output "$lock_fd" "$out/.aurgen.lock"; then
             exec {lock_fd}>&-
             rm -f -- "$list_file"
             err "[local] Another process is already updating PKGBUILD. Aborting."

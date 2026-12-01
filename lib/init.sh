@@ -143,7 +143,7 @@ aurgen_init() {
         local|aur|git|golden)
             mkdir -p -- "$out_dir" || exit 1
             exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
-            if ! flock -n "$_AURGEN_LOCK_FD"; then
+            if ! aurgen_lock_output "$_AURGEN_LOCK_FD" "$out_dir/.aurgen.lock"; then
                 err "Another process is already updating PKGBUILD. Aborting."
                 exit 1
             fi

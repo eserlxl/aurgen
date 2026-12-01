@@ -140,6 +140,12 @@ hint() {
     fi
 }
 
+# Clean can unlink a lock after a contender opens it but before it acquires it.
+aurgen_lock_output() {
+    local fd="$1" path="$2"
+    flock -n "$fd" && [[ "$path" -ef "/proc/self/fd/$fd" ]]
+}
+
 require() {
     local missing=()
     local mode="${AURGEN_MODE:-}"
