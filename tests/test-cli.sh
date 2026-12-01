@@ -780,11 +780,24 @@ for bad_color in yes 2 foo-bar " "; do
     fi
 done
 
-# Non-TTY and CI=1 fallbacks from missing release lib dir must skip the 5s sleep.
+# Point the copied executable at a missing release library on any host.
 fallback_repo="$tmp/fallback-repo"
 mkdir -p "$fallback_repo/bin"
 sed "s|/usr/lib/aurgen|$tmp/missing-usr-lib|g" "$ROOT/bin/aurgen" > "$fallback_repo/bin/aurgen"
 chmod +x "$fallback_repo/bin/aurgen"
+
+# Sourcing the project's helper would make --version exit successfully.
+library_project="$tmp/library-project"
+mkdir -p "$library_project/lib" "$library_project/subdir"
+printf 'exit 0\n' > "$library_project/lib/helpers.sh" || fail "could not prepare the project library"
+for start_dir in "$library_project" "$library_project/subdir"; do
+    if (cd "$start_dir" && "$fallback_repo/bin/aurgen" --version) >|"$tmp/missing-lib.out" 2>|"$tmp/missing-lib.err"; then
+        fail "copied aurgen loaded the project library from $start_dir" "$tmp/missing-lib.out"
+    fi
+    grep -Fq "$fallback_repo/lib/helpers.sh" "$tmp/missing-lib.err" || fail "missing-library error omitted the executable's library path" "$tmp/missing-lib.err"
+done
+
+# Non-TTY and CI=1 fallbacks from missing release lib dir must skip the 5s sleep.
 ln -s "$ROOT/lib" "$fallback_repo/lib"
 ln -s "$ROOT/VERSION" "$fallback_repo/VERSION"
 
