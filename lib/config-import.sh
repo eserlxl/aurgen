@@ -22,13 +22,28 @@ _import_has_package_section() {
     grep -q -E '^package:[[:space:]]*(#.*)?$' "$config_file"
 }
 
-# Source the PKGBUILD the way makepkg does: a clean environment, so aurgen's
-# variables cannot leak into pkgname/source/package().
+# Evaluate top-level metadata with only the system tools and read-only inputs.
 _import_source_pkgbuild() {
-    local pkgbuild="$1"
-    local script
+    local pkgbuild recipe_dir project_root workdir script
+    recipe_dir="$(realpath -e -- "$(dirname -- "$1")")" || return 1
+    project_root="$(realpath -e -- "${PROJECT_ROOT:-$recipe_dir}")" || return 1
+    local -a inputs=(--ro-bind "$project_root" "$project_root")
+    # In-project recipes use the read-only tree. Only an explicitly named
+    # external recipe gets a separate file mount.
+    pkgbuild="$(realpath -s -- "$1")" || return 1
+    if [[ "$pkgbuild" == "$project_root"/* ]]; then
+        pkgbuild="${recipe_dir%/}/${1##*/}"
+    else
+        inputs+=(--ro-bind "$1" "$pkgbuild")
+    fi
+    workdir="$(pwd -P)" || return 1
+    [[ "$workdir" == "$project_root"/* ]] || workdir="$project_root"
+
     script=$(cat <<'EOF'
 set -euo pipefail
+# /tmp is private to this invocation, including when the project lives under /tmp.
+HOME=$(mktemp -d)
+export HOME
 # shellcheck disable=SC1090
 source "$1"
 b64() { printf '%s' "$1" | base64 -w0; }
@@ -76,7 +91,11 @@ fi
 EOF
 )
     # makepkg defines CARCH. A top-level $CARCH must be set under set -u.
-    env -i PATH="$PATH" HOME="${HOME:-/tmp}" CARCH="$(uname -m)" bash --noprofile --norc -c "$script" _ "$pkgbuild"
+    bwrap --unshare-all --new-session --die-with-parent --clearenv \
+        --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
+        --dev /dev --proc /proc --tmpfs /tmp "${inputs[@]}" --chdir "$workdir" \
+        --setenv PATH /usr/bin:/bin --setenv CARCH "$(uname -m)" \
+        -- /bin/bash --noprofile --norc -c "$script" _ "$pkgbuild" </dev/null
 }
 
 # Non-comment body lines of a sourced function. declare -f appends ";" to every
@@ -519,7 +538,7 @@ config_import() {
     fi
 
     output="$(_import_source_pkgbuild "$pkgbuild")" || {
-        echo -e "${RED}[config] Failed to read $pkgbuild${RESET}" >&2
+        echo -e "${RED}[config] Failed to read $pkgbuild in the bubblewrap sandbox${RESET}" >&2
         return 1
     }
     while IFS= read -r line; do

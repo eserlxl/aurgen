@@ -93,6 +93,36 @@ prepare_repo() {
     printf '%s\n' "$repo"
 }
 
+# A recipe can read project inputs and compute metadata in its private home.
+isolated_repo="$tmp/isolated project"
+mkdir -p "$isolated_repo/aur/src" || exit 1
+ln -s aur/src "$isolated_repo/src" || exit 1
+printf '%s\n' 'isolated metadata' > "$isolated_repo/description" || exit 1
+readlink /proc/self/ns/net > "$isolated_repo/caller-netns" || exit 1
+: > "$HOME/maintainer-file" || exit 1
+ln -s "$HOME/maintainer-file" "$isolated_repo/maintainer-file" || exit 1
+cat > "$isolated_repo/aur/PKGBUILD" <<'EOF'
+pkgname=isolated
+cat ../description > "$HOME/import-description"
+pkgdesc=$(<"$HOME/import-description")
+[[ ! -w ../description ]] || { echo "project input is writable" >&2; exit 1; }
+[[ ! -e ../maintainer-file ]] || { echo "caller home file is visible" >&2; exit 1; }
+netns=$(readlink /proc/self/ns/net)
+[[ "$netns" != "$(<../caller-netns)" ]] || { echo "recipe shares the caller's network namespace" >&2; exit 1; }
+EOF
+if ! (
+    export PROJECT_ROOT="$isolated_repo" AUR_DIR="$isolated_repo/aur"
+    cd "$AUR_DIR" || exit 1
+    # The parent of the src symlink's target contains the selected recipe.
+    mode_config import ../src/../PKGBUILD
+) >"$tmp/isolated.out" 2>"$tmp/isolated.err"; then
+    echo "could not import metadata with isolated project, home and network access"
+    cat "$tmp/isolated.err"
+    exit 1
+fi
+[[ ! -e "$HOME/import-description" ]] || { echo "import wrote to the caller's home"; exit 1; }
+grep -Fxq "  description: 'isolated metadata'" "$isolated_repo/aur/aurgen.install.yaml" || { echo "lost metadata computed in the sandbox"; exit 1; }
+
 # A config that already has package: must come back byte for byte.
 refuse_dir="$tmp/refuse/aur"
 mkdir -p "$refuse_dir" || exit 1

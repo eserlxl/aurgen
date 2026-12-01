@@ -61,6 +61,23 @@ export PATH="$stub:$PATH"
 export XDG_STATE_HOME="$tmp/state"
 mkdir -p "$XDG_STATE_HOME" || exit 1
 
+# A sandbox startup error must reach the first-run caller before any recipe code runs.
+mkdir -p "$tmp/unavailable" || exit 1
+printf '#!/bin/bash\necho "bwrap startup failed" >&2\nexit 1\n' > "$tmp/unavailable/bwrap" || exit 1
+chmod +x "$tmp/unavailable/bwrap" || exit 1
+printf '%s\n' 'echo "PKGBUILD was sourced" >&2' >> "$repo/aur/PKGBUILD" || exit 1
+if (
+    cd "$repo" || exit 1
+    PATH="$tmp/unavailable:$PATH" "$ROOT/bin/aurgen" -n --dry-run git
+) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+    fail "automatic import succeeded after bwrap failed"
+fi
+grep -Fq 'bwrap startup failed' "$tmp/git.err" || fail "missing sandbox startup error"
+if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err"; then
+    fail "automatic import sourced the PKGBUILD after bwrap failed"
+fi
+[[ ! -e "$repo/aur/aurgen.install.yaml" && ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "sandbox startup failure created a config"
+
 cat >| "$repo/aur/PKGBUILD" <<'EOF'
 pkgname=hand-written-package
 pkgdesc='A hand-written package with custom install steps'
