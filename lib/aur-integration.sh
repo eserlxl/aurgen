@@ -1440,7 +1440,7 @@ get_aur_status() {
 
 # Safely roll back unpushed local commits and dirty working tree state in the AUR clone.
 # Usage: rollback_aur_repo <pkgname>
-rollback_aur_repo() {
+rollback_aur_repo() (
     local pkgname="$1"
     if [[ -z "$pkgname" || "$pkgname" == */* || "$pkgname" == .* ]]; then
         err "[aur-integration] Invalid AUR package name: '$pkgname'"
@@ -1451,6 +1451,12 @@ rollback_aur_repo() {
         err "[aur-integration] AUR repository does not exist: $aur_repo_path"
         return 1
     fi
+    # git -C still honors repository variables exported by the caller.
+    local git_local_vars git_var
+    git_local_vars=$(git rev-parse --local-env-vars) || return 1
+    while IFS= read -r git_var; do
+        unset -v "$git_var" || return 1
+    done <<< "$git_local_vars"
     aur_clone_unlocked "$aur_repo_path" || return 1
 
     local upstream="" upstream_short=""
@@ -1512,4 +1518,4 @@ rollback_aur_repo() {
 
     log "[aur-integration] Rolled back local AUR clone state: $aur_repo_path"
     return 0
-}
+)

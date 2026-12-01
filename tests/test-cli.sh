@@ -94,6 +94,23 @@ git -C "$repo" add ok.sh
 git -C "$repo" commit -q -m init
 git -C "$repo" remote add origin "https://github.com/example/demo.git"
 
+# Exercise runner startup with a single child and a disposable caller checkout.
+runner_dir="$tmp/runner"
+mkdir -p "$runner_dir"
+cp "$ROOT/tests/run.sh" "$runner_dir/run.sh" || fail "could not copy the test runner"
+cat > "$runner_dir/test-git.sh" <<'EOF'
+set -eu
+git init -q "$TMPDIR/fixture"
+cd -P "$TMPDIR/fixture"
+[[ "$(git rev-parse --show-toplevel)" == "$PWD" ]]
+[[ "$(git rev-parse --path-format=absolute --git-path index)" == "$PWD/.git/index" ]]
+[[ "$(git rev-parse --path-format=absolute --git-path objects)" == "$PWD/.git/objects" ]]
+[[ "$(git config --bool commit.gpgsign)" == false && "$(git config --bool tag.gpgsign)" == false ]]
+EOF
+GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_COMMON_DIR="$repo/.git" \
+    GIT_INDEX_FILE="$repo/.git/index" GIT_OBJECT_DIRECTORY="$repo/.git/objects" \
+    bash "$runner_dir/run.sh" >"$tmp/runner.out" 2>&1 || fail "runner did not isolate its child's Git fixture" "$tmp/runner.out"
+
 stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"

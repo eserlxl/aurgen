@@ -1291,9 +1291,9 @@ EOF
     rbt_proj="$rbt_dir/proj"
     rbt_repo_dir="$rbt_dir/aur-repos"
     rbt_clone="$rbt_repo_dir/rbtpkg"
-    mkdir -p "$rbt_dir" "$rbt_proj/aur" "$rbt_repo_dir"
+    mkdir -p "$rbt_repo_dir"
 
-    "$real_git" init -q --bare "$rbt_remote" || exit 1
+    "$real_git" init -q --bare -b master "$rbt_remote" || exit 1
     "$real_git" init -q -b master "$rbt_seed" || exit 1
     "$real_git" -C "$rbt_seed" config user.name "Tester" || exit 1
     "$real_git" -C "$rbt_seed" config user.email "tester@example.com" || exit 1
@@ -1320,8 +1320,9 @@ EOF
     printf 'dirty\n' >> "$rbt_clone/PKGBUILD"
     printf 'untracked\n' > "$rbt_clone/stray.txt"
 
-    "$real_git" -C "$rbt_proj" init -q -b main || exit 1
-    "$real_git" -C "$rbt_proj" remote add origin "https://github.com/example/rbtpkg.git" || exit 1
+    "$real_git" clone -q "$rbt_remote" "$rbt_proj" || exit 1
+    "$real_git" -C "$rbt_proj" remote set-url origin "https://github.com/example/rbtpkg.git" || exit 1
+    mkdir -p "$rbt_proj/aur"
     cat > "$rbt_proj/aur/aurgen.install.yaml" << EOF
 aur_integration:
   aur_repo_dir: $rbt_repo_dir
@@ -1339,10 +1340,29 @@ EOF
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$unpushed_sha" ]] || { echo "dry-run moved HEAD"; exit 1; }
     [[ -f "$rbt_clone/stray.txt" ]] || { echo "dry-run removed untracked file"; exit 1; }
 
-    # 2. Real --rollback rewinds unpushed commit and cleans dirty/untracked state back to pushed_sha.
-    if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/rb.out" 2>"$rbt_dir/rb.err"; then
+    # 2. Rollback resets only the AUR clone when hook variables point at the source.
+    "$real_git" -C "$rbt_proj" add aur/aurgen.install.yaml || exit 1
+    "$real_git" -C "$rbt_proj" -c user.name=Tester -c user.email=tester@example.com \
+        -c commit.gpgsign=false commit -qm "Source configuration" || exit 1
+    source_sha="$("$real_git" -C "$rbt_proj" rev-parse HEAD)" || exit 1
+    printf 'staged source edit\n' > "$rbt_proj/PKGBUILD"
+    "$real_git" -C "$rbt_proj" add PKGBUILD || exit 1
+    printf 'unstaged source edit\n' > "$rbt_proj/PKGBUILD"
+    printf 'keep\n' > "$rbt_proj/keep.txt"
+    if ! (
+        cd "$rbt_proj" || exit 1
+        export GIT_DIR="$rbt_proj/.git" GIT_WORK_TREE="$rbt_proj" GIT_INDEX_FILE="$rbt_proj/.git/index"
+        export GIT_COMMON_DIR="$rbt_proj/.git" GIT_OBJECT_DIRECTORY="$rbt_proj/.git/objects"
+        PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback
+    ) >"$rbt_dir/rb.out" 2>"$rbt_dir/rb.err"; then
         echo "aurgen aur-deploy --rollback failed"
         cat "$rbt_dir/rb.err"
+        exit 1
+    fi
+    if [[ "$("$real_git" -C "$rbt_proj" rev-parse HEAD)" != "$source_sha" ||
+          "$("$real_git" -C "$rbt_proj" show :PKGBUILD)" != 'staged source edit' ||
+          "$(<"$rbt_proj/PKGBUILD")" != 'unstaged source edit' || ! -f "$rbt_proj/keep.txt" ]]; then
+        echo "rollback changed the source checkout"
         exit 1
     fi
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$pushed_sha" ]] || { echo "rollback did not rewind to pushed upstream commit"; exit 1; }

@@ -30,9 +30,14 @@ export TMPDIR="$state_root/tmp" TMP="$state_root/tmp" TEMP="$state_root/tmp"
 export AURGEN_LOG="$state_root/aurgen.log"
 export AURGEN_ERROR_LOG="$state_root/aurgen-error.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$TMPDIR" "$gnupg_home" || exit 1
+# Child Git commands must discover their fixture's repository and index.
+git_local_vars=$(git rev-parse --local-env-vars) || exit 1
+while IFS= read -r git_var; do
+    unset -v "$git_var" || exit 1
+done <<< "$git_local_vars"
 export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
 : > "$GIT_CONFIG_GLOBAL" || exit 1
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO
+unset SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO
 # aurgen settings from the caller's shell; RELEASE=1 would test the installed lib.
 unset RELEASE AURGEN_LIB_DIR AURGEN_MODE AURGEN_PUSH_TAG AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_CHROOT_DIR \
     AURGEN_RELEASE_NOTES_FILE AURGEN_DOCTOR_ONLINE _AURGEN_OFFLINE_DRY_RUN \
