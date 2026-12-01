@@ -237,7 +237,10 @@ fi
 shopt -s nullglob
 recovery_copies=("$rec_repo"/aur/.aurgen-recovery.*/PKGBUILD)
 shopt -u nullglob
-[[ ${#recovery_copies[@]} == 1 ]] && grep -Fq "${recovery_copies[0]%/*}" "$tmp/restoration.out" || { echo "restore failure did not keep and name the backup"; exit 1; }
+if [[ ${#recovery_copies[@]} != 1 ]] || ! grep -Fq "${recovery_copies[0]%/*}" "$tmp/restoration.out"; then
+    echo "restore failure did not keep and name the backup"
+    exit 1
+fi
 rm "$rec_stub/cp"
 mv "${recovery_copies[0]}" "$rec_repo/aur/PKGBUILD"
 rm -r "${recovery_copies[0]%/*}"
