@@ -95,6 +95,7 @@ aurgen git
 **Use case:** Create git-based AUR packages
 
 `aurgen local`, `aurgen aur`, and `aurgen git` keep the previous `aur/PKGBUILD` and `aur/.SRCINFO` as `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev`. Outside `--dry-run` (and when `AURGEN_KEEP_PREV` is not `1`), if generation fails before `.SRCINFO` is written, `aurgen` restores the pre-run `aur/PKGBUILD` and `aur/.SRCINFO` (or removes partial generated files when none existed beforehand) and deletes the tarball and signature that run created, never one that existed before; the older `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev` and the earlier release tarballs and signatures that startup cleanup set aside (in `aur/.aurgen-recovery.*`) are put back too; once `.SRCINFO` is written, subsequent build, install, or `--deploy` failures leave the newly generated files in place. `aurgen clean` removes those `.prev` files.
+If a restore fails, AURGen reports the recovery directory containing the remaining backups. A release blocked by a missing GitHub CLI can retain a separate archive and signature for manual upload.
 
 ### AUR Integration Modes
 
@@ -229,6 +230,8 @@ aurgen clean
 - Removes `aur/<pkgname>-*` build directories
 - Leaves `PKGBUILD.0`, `PKGBUILD.HEADER`, `aurgen.install.yaml`, and `*.install` in place in `aur/`; under `aur/dry-run/` it removes them too, with `PKGBUILD.0.bak`, `.PKGBUILD.0.stamp` and `aurgen.install.yaml.example`
 - Has no dry run: `aurgen --dry-run clean` (or `DRY_RUN=1`) stops with an error and deletes nothing
+
+If a packaging run or dry run holds its output lock, `clean` exits before deleting generated files. Retry after that run finishes.
 
 **Use case:** Clean up after testing or before a fresh build
 
