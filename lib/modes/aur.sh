@@ -981,7 +981,15 @@ _aur_publish_release_assets() {
             warn "[aur] (dry run) Release asset not found at $TARBALL_URL and GitHub CLI (gh) is not installed. A real run stops here until $TARBALL and $TARBALL$SIGNATURE_EXT are uploaded."
         else
             err "[aur] ERROR: Release asset not found at $TARBALL_URL. GitHub CLI (gh) not available for automatic upload."
-            printf 'Please install GitHub CLI (gh) or manually upload %q and %q to the GitHub release page.\n' "$out/$TARBALL" "$out/$TARBALL$SIGNATURE_EXT"
+            local upload_dir
+            upload_dir=$(mktemp -d "$out/.aurgen-upload.XXXXXX") || exit 1
+            if ! cp -- "$out/$TARBALL" "$out/$TARBALL$SIGNATURE_EXT" "$upload_dir/"; then
+                rm -f -- "$upload_dir/$TARBALL" "$upload_dir/$TARBALL$SIGNATURE_EXT"
+                rmdir -- "$upload_dir"
+                err "[aur] Could not save both files for manual upload."
+                exit 1
+            fi
+            printf 'Please install GitHub CLI (gh) or manually upload %q and %q to the GitHub release page.\n' "$upload_dir/$TARBALL" "$upload_dir/$TARBALL$SIGNATURE_EXT"
             printf 'After uploading both files, re-run aurgen aur\n'
             exit 1
         fi

@@ -606,6 +606,13 @@ fi
 if CURL_STATUS=22 RUN_PATH="$nogh" run_aur; then
     fail "a real run without gh and without the asset should fail" "$tmp/aur.err"
 fi
+manual_archives=("$repo"/aur/.aurgen-upload.*/demo-1.0.0.tar.gz)
+if [[ ! -s "${manual_archives[0]}" || ! -f "${manual_archives[0]}.sig" ]]; then
+    fail "manual upload should retain the generated archive and signature" "$tmp/aur.out"
+fi
+if ! grep -Fq "${manual_archives[0]}" "$tmp/aur.out"; then
+    fail "manual upload should name the retained files" "$tmp/aur.out"
+fi
 if CURL_STATUS=6 RUN_PATH="$nogh" run_aur; then
     fail "a real run without gh should stop when GitHub cannot be reached" "$tmp/aur.err"
 fi
