@@ -145,6 +145,8 @@ fi
 # A dry-run lock some run still holds must stay, or the next dry run flocks a new inode.
 mkdir -p "$AUR_DIR/dry-run"
 : > "$AUR_DIR/dry-run/.aurgen.lock"
+: > "$AUR_DIR/dry-run/PKGBUILD"
+: > "$AUR_DIR/PKGBUILD"
 # Hold the lock on this shell's own open file: mode_clean's flock -n opens the file
 # again and must fail, exactly as with a running dry run, and nothing is left running.
 exec {held_fd}>>"$AUR_DIR/dry-run/.aurgen.lock"
@@ -154,12 +156,12 @@ clean_rc=0
 kept=0
 [[ -e "$AUR_DIR/dry-run/.aurgen.lock" ]] && kept=1
 exec {held_fd}>&-
-if (( clean_rc != 0 )); then
-    echo "mode_clean failed while a dry run held its lock"
+if (( clean_rc == 0 )); then
+    echo "mode_clean succeeded while a dry run held its lock"
     cat "$tmp/clean-held.out"
     exit 1
 fi
-if (( ! kept )) || ! grep -F -q 'leaving it in place' "$tmp/clean-held.out"; then
+if (( ! kept )) || ! [[ -f "$AUR_DIR/dry-run/PKGBUILD" && -f "$AUR_DIR/PKGBUILD" ]] || ! grep -F -q 'A dry run holds' "$tmp/clean-held.out"; then
     echo "mode_clean unlinked a dry-run lock another run holds, or did not say it kept it"
     cat "$tmp/clean-held.out"
     exit 1

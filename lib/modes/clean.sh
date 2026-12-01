@@ -68,35 +68,30 @@ mode_clean() {
         err "[clean] An aur run holds $out/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi
+    local dry="$AUR_DIR/dry-run" dry_lock_fd
+    mkdir -p -- "$dry" || exit 1
+    exec {dry_lock_fd}>>"$dry/.aurgen.lock" || exit 1
+    if ! flock -n "$dry_lock_fd"; then
+        err "[clean] A dry run holds $dry/.aurgen.lock; wait for it to finish, then run aurgen clean again."
+        exit 1
+    fi
     warn "[clean] Removing generated files and directories..."
     cleanup
     rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
     # the directory is removed when nothing else is left in it.
-    local dry="$AUR_DIR/dry-run"
-    if [[ -d "$dry" ]]; then
-        rm -f "$dry/PKGBUILD" "$dry/PKGBUILD.git" "$dry/PKGBUILD.prev" \
-            "$dry/PKGBUILD.0" "$dry/PKGBUILD.0.bak" "$dry/.PKGBUILD.0.stamp" "$dry/PKGBUILD.HEADER" \
-            "$dry/aurgen.install.yaml" "$dry/aurgen.install.yaml.example" \
-            "$dry/.SRCINFO" "$dry/.SRCINFO.prev" \
-            "$dry/${PKGNAME}-"*.tar.gz "$dry/${PKGNAME}-"*.tar.gz.sig \
-            "$dry/${PKGNAME}-"*.tar.gz.asc "$dry"/*.pkg.tar.* "$dry"/*.install
-        # Unlink the dry-run lock only while holding it: removing a lock a running dry
-        # run holds lets the next one flock a new inode and write alongside it.
-        local dry_lock_fd
-        if [[ -e "$dry/.aurgen.lock" ]] && exec {dry_lock_fd}>>"$dry/.aurgen.lock"; then
-            if flock -n "$dry_lock_fd"; then
-                rm -f "$dry/.aurgen.lock"
-            else
-                warn "[clean] A dry run holds $dry/.aurgen.lock; leaving it in place."
-            fi
-            exec {dry_lock_fd}>&-
-        fi
-        rmdir --ignore-fail-on-non-empty "$dry"
-    fi
+    rm -f "$dry/PKGBUILD" "$dry/PKGBUILD.git" "$dry/PKGBUILD.prev" \
+        "$dry/PKGBUILD.0" "$dry/PKGBUILD.0.bak" "$dry/.PKGBUILD.0.stamp" "$dry/PKGBUILD.HEADER" \
+        "$dry/aurgen.install.yaml" "$dry/aurgen.install.yaml.example" \
+        "$dry/.SRCINFO" "$dry/.SRCINFO.prev" \
+        "$dry/${PKGNAME}-"*.tar.gz "$dry/${PKGNAME}-"*.tar.gz.sig \
+        "$dry/${PKGNAME}-"*.tar.gz.asc "$dry"/*.pkg.tar.* "$dry"/*.install
     find "$AUR_DIR" -maxdepth "${MAXDEPTH:-5}" -type d -name "${PKGNAME}-*" -prune -exec rm -r {} +  # -prune: never descend into a removed dir. MAXDEPTH defaults to 5
     rm -f "$GOLDEN_DIR"/PKGBUILD.*.golden
     rm -rf "$AUR_DIR/lint"
+    rm -f -- "$dry/.aurgen.lock"
+    rmdir --ignore-fail-on-non-empty "$dry"
+    exec {dry_lock_fd}>&-
     # The lock goes last: until here a run that starts meanwhile still sees it held.
     rm -f "$out/.aurgen.lock"
     log "${GREEN}[clean] Clean complete.${RESET}"
