@@ -309,6 +309,7 @@ printf '# held lock pkgbuild\n' >| "$rec_repo/aur/PKGBUILD"
 printf '# held lock srcinfo\n' >| "$rec_repo/aur/.SRCINFO"
 printf 'held lock tarball\n' >| "$rec_repo/aur/rec-demo-1.0.0.tar.gz"
 printf 'held lock signature\n' >| "$rec_repo/aur/rec-demo-1.0.0.tar.gz.sig"
+printf 'invalid template\n' >| "$rec_repo/aur/PKGBUILD.0"
 exec {cli_lock_fd}>>"$rec_repo/aur/.aurgen.lock"
 flock -n "$cli_lock_fd" || { echo "could not take aur/.aurgen.lock for CLI contention test"; exit 1; }
 # The trap of a run that cleaned up first restores copies, so content alone would match:
@@ -334,6 +335,7 @@ for contended_mode in aur local; do
     cmp -s "$rec_repo/aur/rec-demo-1.0.0.tar.gz" <(printf 'held lock tarball\n') || { exec {cli_lock_fd}>&-; echo "bin/aurgen $contended_mode touched tarball while lock was held"; exit 1; }
     cmp -s "$rec_repo/aur/rec-demo-1.0.0.tar.gz.sig" <(printf 'held lock signature\n') || { exec {cli_lock_fd}>&-; echo "bin/aurgen $contended_mode touched signature while lock was held"; exit 1; }
     [[ "$(stat -c %i "$rec_repo/aur/PKGBUILD" "$rec_repo/aur/.SRCINFO")" == "$held_inodes" ]] || { exec {cli_lock_fd}>&-; echo "bin/aurgen $contended_mode deleted and recreated aur/PKGBUILD or aur/.SRCINFO while the lock was held"; exit 1; }
+    cmp -s "$rec_repo/aur/PKGBUILD.0" <(printf 'invalid template\n') || { echo "contended run rewrote the template"; exit 1; }
     if compgen -G "$rec_repo/aur/.aurgen-recovery.*" >/dev/null; then
         exec {cli_lock_fd}>&-
         echo "bin/aurgen $contended_mode left an .aurgen-recovery.* directory while lock was held"

@@ -139,6 +139,16 @@ aurgen_init() {
                 ;;
         esac
     fi
+    case "${AURGEN_MODE:-}" in
+        local|aur|git)
+            mkdir -p -- "$out_dir" || exit 1
+            exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
+            if ! flock -n "$_AURGEN_LOCK_FD"; then
+                err "Another process is already updating PKGBUILD. Aborting."
+                exit 1
+            fi
+            ;;
+    esac
     declare -g PKGBUILD0="$AUR_DIR/PKGBUILD.0"
     declare -gr OUT_DIR="$out_dir"
     declare -gr PKGBUILD="$OUT_DIR/PKGBUILD"
