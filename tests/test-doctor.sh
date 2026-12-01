@@ -63,6 +63,12 @@ for fake in curl jq makepkg updpkgsums gh shellcheck namcap bwrap; do
 done
 cat > "$base_bin/gpg" <<'EOF'
 #!/bin/bash
+if [[ "$1" == --detach-sign ]]; then
+    while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+    [[ "$1" == --output ]] || exit 1
+    printf 'signature bytes\n' >| "$2"
+    exit
+fi
 if [[ "$*" == *"--list-secret-keys"* ]]; then
     if [[ -n "${DOCTOR_TEST_GPG_FPR:-}" ]]; then
         printf 'sec:u:4096:1:%s:1700000000:::u:::scESC:\n' "${DOCTOR_TEST_GPG_FPR: -16}"
@@ -790,7 +796,7 @@ if ! (cd "$ready_repo" && GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$next_bin" "$ROO
 fi
 grep -Fxq "Next: aurgen aur" "$tmp/next-aur-dry-cln.out" || fail "--dry-run aur with clone should print Next: aurgen aur" "$tmp/next-aur-dry-cln.out"
 
-if ! (cd "$ready_repo" && GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$next_bin" "$ROOT/bin/aurgen" -n --no-wait aur) >|"$tmp/next-aur-real-cln.out" 2>|"$tmp/next-aur-real-cln.err"; then
+if ! (cd "$ready_repo" && GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$next_bin" "$ROOT/bin/aurgen" -n --no-wait aur) >|"$tmp/next-aur-real-cln.out" 2>|"$tmp/next-aur-real-cln.err"; then
     fail "aur (with clone) failed" "$tmp/next-aur-real-cln.err"
 fi
 grep -Fxq "Next: aurgen aur-deploy" "$tmp/next-aur-real-cln.out" || fail "aur with clone should print Next: aurgen aur-deploy" "$tmp/next-aur-real-cln.out"
@@ -804,7 +810,7 @@ grep -Fxq "Next: aurgen -c $(printf '%q' "$tmp/alt-config.yaml") local" "$tmp/ne
 
 # 11. Next: is the last line of a real aur run, after the PKGBUILD-changed hint.
 printf '# edited by hand\n' >> "$ready_repo/aur/PKGBUILD"
-(cd "$ready_repo" && GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$next_bin" "$ROOT/bin/aurgen" -n --no-wait aur) >|"$tmp/next-aur-last.out" 2>|"$tmp/next-aur-last.err" || fail "aur after a PKGBUILD edit failed" "$tmp/next-aur-last.err"
+(cd "$ready_repo" && GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$next_bin" "$ROOT/bin/aurgen" -n --no-wait aur) >|"$tmp/next-aur-last.out" 2>|"$tmp/next-aur-last.err" || fail "aur after a PKGBUILD edit failed" "$tmp/next-aur-last.err"
 grep -Fq "Changes since the previous PKGBUILD" "$tmp/next-aur-last.out" || fail "aur after a PKGBUILD edit did not print the changes hint" "$tmp/next-aur-last.out"
 [[ "$(grep -v '^[[:space:]]*$' "$tmp/next-aur-last.out" | tail -n 1)" == "Next: aurgen aur-deploy" ]] || fail "Next: should be the last line of an aur run" "$tmp/next-aur-last.out"
 

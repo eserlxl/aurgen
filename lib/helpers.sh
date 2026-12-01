@@ -913,29 +913,29 @@ _gpg_key_uid_label() {
 }
 
 # --- GPG Key Selection Helper ---
+# Pass --release when selecting the key for a detached release signature.
 select_gpg_key() {
     local -a KEYS=()
     local key_uid="" i choice=""
-    # A preset GPG_KEY_ID is never prompted for. validpgpkeys needs the 40-hex
-    # fingerprint, so a key id or shorter suffix is resolved against the keyring below.
-    if [[ -n "${GPG_KEY_ID:-}" ]]; then
-        # Handle test/dry-run case where GPG_KEY_ID is set to a test value
-        if [[ "$GPG_KEY_ID" == "TEST_KEY_FOR_DRY_RUN" ]]; then
-            warn "Test mode detected: using test GPG key for dry-run" >&2
-            return 0
+    # Dry runs and test-mode metadata keep a preset key without consulting the keyring.
+    if [[ "${dry_run:-0}" -eq 1 || ( "${AURGEN_MODE:-}" == "test" && "${1:-}" != --release ) ]]; then
+        if [[ -z "${GPG_KEY_ID:-}" ]]; then
+            warn "Dry-run mode detected: using test GPG key to avoid signing issues" >&2
+            export GPG_KEY_ID="TEST_KEY_FOR_DRY_RUN"
         fi
-        [[ "$GPG_KEY_ID" =~ ^[[:xdigit:]]{40}$ ]] && return 0
-        [[ "${dry_run:-0}" -eq 1 || "${AURGEN_MODE:-}" == "test" ]] && return 0
-    fi
-    
-    # For dry-run or test mode, always use test key to avoid probing or signing with host GPG keys
-    if [[ "${dry_run:-0}" -eq 1 || "${AURGEN_MODE:-}" == "test" ]]; then
-        warn "Dry-run mode detected: using test GPG key to avoid signing issues" >&2
-        GPG_KEY_ID="TEST_KEY_FOR_DRY_RUN"
-        export GPG_KEY_ID
         return 0
     fi
-    
+
+    if [[ "${GPG_KEY_ID:-}" == "TEST_KEY_FOR_DRY_RUN" ]]; then
+        # PKGBUILD.0 generation can carry the placeholder until publication.
+        [[ "${1:-}" == --release ]] || return 0
+        err "GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN cannot sign a release. Stopping before upload and updpkgsums. Set a signing key or use --dry-run."
+        GPG_KEY_ID=""
+        return 1
+    fi
+    # validpgpkeys needs the full fingerprint. Resolve shorter IDs against the keyring below.
+    [[ "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]] && return 0
+
     # makepkg validpgpkeys requires the 40-hex fingerprint. Field 5 of sec is only the 16-character key id.
     mapfile -t KEYS < <(gpg --list-secret-keys --with-colons | LC_ALL=C awk -F: '
         $1 == "sec" { want = ($2 !~ /^[erdi]$/ && $12 ~ /S/); next }

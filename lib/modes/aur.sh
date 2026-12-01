@@ -753,7 +753,8 @@ _aur_resolve_release_tag() {
 # sets RELEASE_COMMIT, RELEASE_TAG and TARBALL_URL in mode_aur.
 _aur_prepare_release_archive() {
     cd "$PROJECT_ROOT" || exit 1
-    local GIT_REF="HEAD" git_ref_label="HEAD" COMMIT_EPOCH="" GPG_KEY=""
+    select_gpg_key --release || exit 1
+    local GIT_REF="HEAD" git_ref_label="HEAD" COMMIT_EPOCH=""
     # shellcheck disable=SC2034 # read by aur_create_tarball via dynamic scope
     local ARCHIVE_MTIME=""
     if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
@@ -794,32 +795,26 @@ _aur_prepare_release_archive() {
     set_signature_ext
     : "${ascii_armor:=0}"
     log "[aur] Using $( [[ $ascii_armor -eq 1 ]] && printf '%s' 'ASCII-armored signatures (.asc)' || printf '%s' 'binary signatures (.sig)' )"
-    local sig_path="$out/$TARBALL$SIGNATURE_EXT" sig_existed=0
-    [[ -e "$sig_path" ]] && sig_existed=1
-
-    # Also for a preset GPG_KEY_ID: a key id is resolved to the fingerprint validpgpkeys needs.
-    select_gpg_key || exit 1
-    GPG_KEY="$GPG_KEY_ID"
-
-    # A dry run never signs. A preset GPG_KEY_ID keeps select_gpg_key from setting its
-    # dry-run test key, so the dry run is checked here; validpgpkeys keeps the key.
-    : "${dry_run:=0}"
-    if [[ "${GPG_KEY_ID:-}" == "TEST_KEY_FOR_DRY_RUN" ]] || (( dry_run )); then
-        touch "$sig_path"
-        log "[aur] Test mode: Created dummy signature file: $sig_path"
-        GPG_KEY=""
-    else
-        local -a gpg_args=(--detach-sign)
-        [[ -n "$GPG_ARMOR_OPT" ]] && gpg_args+=("$GPG_ARMOR_OPT")
-        [[ -n "$GPG_KEY" ]] && gpg_args+=(-u "$GPG_KEY")
-        gpg_args+=(--output "$sig_path" "$tarball_path")
-        gpg "${gpg_args[@]}" || { err "[aur] Failed to create GPG signature: $sig_path"; exit 1; }
-        log "[aur] Created GPG signature: $sig_path"
-    fi
-    if (( ! sig_existed )); then
+    local sig_path="$out/$TARBALL$SIGNATURE_EXT"
+    if [[ ! -e "$sig_path" ]]; then
         # shellcheck disable=SC2034 # Read by _aurgen_on_mode_exit in bin/aurgen
         declare -ga _AURGEN_RUN_ARTIFACTS
         _AURGEN_RUN_ARTIFACTS+=("$sig_path")
+    fi
+
+    : "${dry_run:=0}"
+    if (( dry_run )); then
+        touch "$sig_path"
+        log "[aur] (dry run) Created dummy signature file: $sig_path"
+    else
+        local -a gpg_args=(--detach-sign)
+        [[ -n "$GPG_ARMOR_OPT" ]] && gpg_args+=("$GPG_ARMOR_OPT")
+        gpg_args+=(-u "$GPG_KEY_ID" --output "$sig_path" "$tarball_path")
+        if ! gpg "${gpg_args[@]}" || [[ ! -s "$sig_path" ]]; then
+            err "[aur] Failed to create GPG signature: $sig_path"
+            exit 1
+        fi
+        log "[aur] Created GPG signature: $sig_path"
     fi
 
     set_signature_ext

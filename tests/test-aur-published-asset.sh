@@ -16,7 +16,7 @@ export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
+    AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH UPD_STATUS \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
@@ -63,6 +63,7 @@ printf 'updpkgsums %s\n' "$*" >> "$UPD_LOG"
 for f in ./*.sig ./*.asc; do
     [[ -f "$f" ]] && printf 'hashed-sig %s\n' "$(cat "$f")" >> "$UPD_LOG"
 done
+[[ "${UPD_STATUS:-0}" == 0 ]] || exit 1
 if [[ -f PKGBUILD ]]; then
     sed -i "s/^b2sums=.*/b2sums=('pinned' 'SKIP')/" PKGBUILD
 fi
@@ -72,6 +73,12 @@ EOF
 cat > "$stub/gpg" << 'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$GPG_LOG"
+if [[ "$1" == --detach-sign ]]; then
+    while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+    [[ "$1" == --output ]] || exit 1
+    printf 'local-signature-bytes\n' >| "$2"
+    exit
+fi
 if [[ "$*" == *--verify* && "${GPG_STATUS:-0}" == 0 ]]; then
     printf '[GNUPG:] VALIDSIG AAAA 2026-01-01 0 4 0 1 10 00 %s\n' "${GPG_SIGNER:-$GPG_KEY_ID}"
 fi
@@ -252,7 +259,7 @@ run_aur() {
         export ascii_armor="${RUN_ASCII_ARMOR:-0}"
         export PKGNAME=demo
         export GH_USER=example
-        export GPG_KEY_ID="${RUN_GPG_KEY_ID:-TEST_KEY_FOR_DRY_RUN}"
+        export GPG_KEY_ID="${RUN_GPG_KEY_ID-0123456789ABCDEF0123456789ABCDEF01234567}"
         export LIB_INSTALL_DIR="$tmp/nolib"
         mkdir -p "$LIB_INSTALL_DIR"
         # shellcheck source=../lib/helpers.sh
@@ -264,14 +271,32 @@ run_aur() {
     ) >"$tmp/aur.out" 2>"$tmp/aur.err" < /dev/null
 }
 
-# Build the reference local tarball once by running an initial upload when no release exists.
 reset_pkgbuild
+# A real release must reject the dry-run key before signing or uploading.
+if AURGEN_MODE=test RUN_GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN CURL_HEAD_STATUS=22 run_aur; then
+    fail "a real release accepted the dry-run key" "$tmp/aur.out"
+fi
+grep -Fq 'TEST_KEY_FOR_DRY_RUN' "$tmp/aur.err" || fail "the signing error should name the dry-run key" "$tmp/aur.err"
+[[ ! -s "$GPG_LOG" && ! -s "$GH_LOG.actions" ]] || fail "the dry-run key reached signing or upload"
+[[ ! -s "$UPD_LOG" ]] || fail "the dry-run key reached updpkgsums"
+[[ ! -e "$repo/aur/demo-1.0.0.tar.gz.sig" ]] || fail "a real release created a dummy signature"
+
 # No release yet: the HEAD probe must say the asset is missing, so this run uploads.
 if ! CURL_HEAD_STATUS=22 run_aur; then
     fail "initial aur upload run failed" "$tmp/aur.err"
 fi
 [[ -s "$repo/aur/demo-1.0.0.tar.gz" ]] || fail "initial aur run did not create demo-1.0.0.tar.gz"
+[[ -s "$repo/aur/demo-1.0.0.tar.gz.sig" ]] || fail "initial aur run did not create a nonempty signature"
 cp -f "$repo/aur/demo-1.0.0.tar.gz" "$tmp/exact-local.tar.gz"
+
+# With a signing key, a checksum failure must still stop the release before .SRCINFO.
+rm -f "$repo/aur/.SRCINFO"
+if UPD_STATUS=1 CURL_HEAD_STATUS=22 run_aur; then
+    fail "aur continued after updpkgsums failed" "$tmp/aur.out"
+fi
+grep -Fxq 'hashed-sig local-signature-bytes' "$UPD_LOG" || fail "updpkgsums did not receive the signed asset" "$UPD_LOG"
+grep -Fq 'updpkgsums failed' "$tmp/aur.err" || fail "aur did not report the checksum failure" "$tmp/aur.err"
+[[ ! -e "$repo/aur/.SRCINFO" ]] || fail "aur generated .SRCINFO after updpkgsums failed"
 
 # 1. Published tarball differs from local $out/$TARBALL: exit non-zero before updpkgsums,
 # print "differs from the local ... rerun with --overwrite-assets", and leave PKGBUILD unwritten.
@@ -351,10 +376,11 @@ assert_tmpdir_clean "signature download failure"
 # 5. Dry run and --overwrite-assets skip aur_verify_published_assets.
 printf 'stale-tarball-bytes\n' >| "$PUBLISHED_TARBALL"
 reset_pkgbuild
-if ! RUN_DRY=1 GPG_STATUS=1 run_aur; then
+if ! RUN_DRY=1 RUN_GPG_KEY_ID="" GPG_STATUS=1 run_aur; then
     fail "dry-run should skip published asset download/verification" "$tmp/aur.err"
 fi
 [[ ! -s "$CURL_LOG" ]] || fail "dry-run should not download published assets with curl" "$CURL_LOG"
+[[ ! -s "$GPG_LOG" ]] || fail "dry-run without a signing key called gpg" "$GPG_LOG"
 
 reset_pkgbuild
 if ! AURGEN_OVERWRITE_ASSETS=1 GPG_STATUS=1 run_aur; then

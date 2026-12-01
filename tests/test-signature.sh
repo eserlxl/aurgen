@@ -192,7 +192,7 @@ exit 1
 EOF
 chmod +x "$stub/gpg"
 mkdir -p "$tmp/home" "$tmp/gnupg-stub"
-# select_with_config GPG_KEY [PRESET_GPG_KEY_ID]: stdin is never a terminal.
+# select_with_config GPG_KEY [PRESET_GPG_KEY_ID [--release]]: stdin is never a terminal.
 select_with_config() {
     (
         set +u
@@ -207,7 +207,7 @@ select_with_config() {
         export color_enabled=0
         export AURGEN_ERROR_LOG="$tmp/err.log"
         export PKG_GPG_KEY="$1"
-        select_gpg_key || exit 1
+        select_gpg_key "${@:3}" || exit 1
         printf '%s\n' "$GPG_KEY_ID" >| "$tmp/selkey"
     ) </dev/null 2>"$tmp/select.err"
 }
@@ -225,6 +225,11 @@ rm -f "$tmp/selkey"
 select_with_config "$second" "$first" || fail "GPG_KEY_ID with gpg_key set should succeed" "$tmp/select.err"
 if [[ "$(cat "$tmp/selkey")" != "$first" ]]; then
     fail "GPG_KEY_ID should win over gpg_key, got $(cat "$tmp/selkey")"
+fi
+AURGEN_MODE=aur select_with_config "$second" TEST_KEY_FOR_DRY_RUN || fail "PKGBUILD.0 generation should accept the placeholder" "$tmp/select.err"
+[[ "$(cat "$tmp/selkey")" == TEST_KEY_FOR_DRY_RUN ]] || fail "PKGBUILD.0 generation replaced the placeholder"
+if AURGEN_MODE=aur select_with_config "$second" TEST_KEY_FOR_DRY_RUN --release; then
+    fail "a real release should reject the dry-run key even with a usable package.gpg_key"
 fi
 # A preset GPG_KEY_ID key id becomes the full fingerprint validpgpkeys needs.
 rm -f "$tmp/selkey"
@@ -597,8 +602,8 @@ status=$?
 if (( status != 0 )); then
     fail "dry run with a preset GPG_KEY_ID should succeed, got $status" "$tmp/aur-key.err"
 fi
-if grep -q -- '--detach-sign' "$gpglog"; then
-    fail "dry run with a preset GPG_KEY_ID ran gpg --detach-sign" "$gpglog"
+if [[ -s "$gpglog" ]]; then
+    fail "dry run with a preset GPG_KEY_ID called gpg" "$gpglog"
 fi
 if [[ ! -f "$repo/aur/demo-1.0.0.tar.gz.sig" || -s "$repo/aur/demo-1.0.0.tar.gz.sig" ]]; then
     fail "dry run should leave an empty signature file" "$tmp/aur-key.err"

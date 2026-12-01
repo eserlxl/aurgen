@@ -116,6 +116,14 @@ mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
 printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums"
 printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+signing_key=0123456789ABCDEF0123456789ABCDEF01234567
+cat > "$stub/gpg" <<'EOF'
+#!/bin/bash
+[[ "$1" == --detach-sign ]] || exit 1
+while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+[[ "$1" == --output ]] || exit 1
+printf 'signature bytes\n' >| "$2"
+EOF
 # Logged in; no release exists yet; creating and uploading succeed.
 cat > "$stub/gh" <<'EOF'
 #!/bin/bash
@@ -124,7 +132,7 @@ case "${1:-} ${2:-}" in
 esac
 exit 1
 EOF
-chmod +x "$stub/makepkg" "$stub/updpkgsums" "$stub/curl" "$stub/gh"
+chmod +x "$stub/makepkg" "$stub/updpkgsums" "$stub/curl" "$stub/gpg" "$stub/gh"
 
 run_in_repo() {
     local name="$1"
@@ -210,7 +218,7 @@ if ! grep -F -q 'Dry run: skipping install' "$tmp/local-flag.out"; then
     fail "-d did not override DRY_RUN=0" "$tmp/local-flag.out"
 fi
 
-run_in_repo aur-env env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=1 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$ROOT/bin/aurgen" aur
+run_in_repo aur-env env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=1 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" aur
 if ! grep -F -q 'Asset(s) uploaded.' "$tmp/aur-env.out"; then
     fail "aur-env did not upload missing release assets" "$tmp/aur-env.out"
 fi
@@ -229,19 +237,19 @@ grep -F -q -- '--notes-file is only valid with aur' "$tmp/notes-lint.err" || fai
 if (cd "$repo" && env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --notes-file "" lint) >"$tmp/notes-empty-lint.out" 2>"$tmp/notes-empty-lint.err"; then
     fail "an empty --notes-file was accepted with lint" "$tmp/notes-empty-lint.err"
 fi
-if (cd "$repo" && env PATH="$stub:$PATH" AURGEN_RELEASE_NOTES_FILE=notes.md NO_WAIT=1 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$ROOT/bin/aurgen" --notes-file "" aur) >"$tmp/notes-empty.out" 2>"$tmp/notes-empty.err"; then
+if (cd "$repo" && env PATH="$stub:$PATH" AURGEN_RELEASE_NOTES_FILE=notes.md NO_WAIT=1 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --notes-file "" aur) >"$tmp/notes-empty.out" 2>"$tmp/notes-empty.err"; then
     fail "an empty --notes-file was accepted with aur" "$tmp/notes-empty.err"
 fi
 grep -F -q -- '--notes-file needs a file' "$tmp/notes-empty.err" || fail "an empty --notes-file was not refused clearly" "$tmp/notes-empty.err"
 printf 'old tarball\n' >| "$repo/aur/demo-0.9.0.tar.gz"
-if (cd "$repo" && env PATH="$stub:$PATH" NO_WAIT=1 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$ROOT/bin/aurgen" --notes-file missing-notes.md aur) >"$tmp/notes-missing.out" 2>"$tmp/notes-missing.err"; then
+if (cd "$repo" && env PATH="$stub:$PATH" NO_WAIT=1 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --notes-file missing-notes.md aur) >"$tmp/notes-missing.out" 2>"$tmp/notes-missing.err"; then
     fail "aur with a missing --notes-file succeeded" "$tmp/notes-missing.err"
 fi
 grep -F -q "AURGEN_RELEASE_NOTES_FILE is not a readable file: $(realpath -m "$repo/missing-notes.md")" "$tmp/notes-missing.err" || fail "a missing --notes-file was not named with its resolved path" "$tmp/notes-missing.err"
 [[ -f "$repo/aur/demo-0.9.0.tar.gz" ]] || fail "a missing --notes-file let cleanup delete aur/ artifacts before stopping"
 rm -f "$repo/aur/demo-0.9.0.tar.gz"
 
-run_in_repo aur-flag env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=0 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$ROOT/bin/aurgen" --no-wait aur
+run_in_repo aur-flag env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=0 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --no-wait aur
 if ! grep -F -q 'Skipping post-upload wait' "$tmp/aur-flag.err"; then
     fail "--no-wait did not override NO_WAIT=0" "$tmp/aur-flag.err"
 fi

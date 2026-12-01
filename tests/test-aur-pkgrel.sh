@@ -641,6 +641,13 @@ printf 'keep\n' >| "$art_kept"
 printf 'keep-sig\n' >| "$art_kept_sig"
 printf '#!/bin/bash\nexit 0\n' >| "$art_stub/updpkgsums"
 printf '#!/bin/bash\nexit 22\n' >| "$art_stub/curl"
+cat >| "$art_stub/gpg" <<'EOF'
+#!/bin/bash
+[[ "$1" == --detach-sign ]] || exit 1
+while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+[[ "$1" == --output ]] || exit 1
+printf 'signature bytes\n' >| "$2"
+EOF
 cat >| "$art_stub/gh" <<'EOF'
 #!/bin/bash
 case "${1:-} ${2:-}" in
@@ -655,7 +662,7 @@ if [[ "$*" == *"--printsrcinfo"* ]]; then
 fi
 exit 0
 EOF
-chmod +x "$art_stub/updpkgsums" "$art_stub/curl" "$art_stub/gh" "$art_stub/makepkg"
+chmod +x "$art_stub/updpkgsums" "$art_stub/curl" "$art_stub/gpg" "$art_stub/gh" "$art_stub/makepkg"
 
 run_artifact_aur() {
     local name="$1"
@@ -667,7 +674,7 @@ run_artifact_aur() {
             -u REPO_NAME -u DRY_RUN \
             PATH="$art_stub:$PATH" \
             DRY_RUN=0 \
-            GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN \
+            GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 \
             AURGEN_LOG="$tmp/$name.log" \
             AURGEN_ERROR_LOG="$tmp/$name.errlog" \
             "$@" \
@@ -683,7 +690,7 @@ if ! grep -F -q "Created $art_tarball" "$tmp/artifact-fail.out" "$tmp/artifact-f
     cat "$tmp/artifact-fail.out" "$tmp/artifact-fail.err"
     fail "failed aur run did not reach the archive step"
 fi
-if ! grep -F -q "Created dummy signature file: $art_sig" "$tmp/artifact-fail.out" "$tmp/artifact-fail.err"; then
+if ! grep -F -q "Created GPG signature: $art_sig" "$tmp/artifact-fail.out" "$tmp/artifact-fail.err"; then
     cat "$tmp/artifact-fail.out" "$tmp/artifact-fail.err"
     fail "failed aur run did not create a signature"
 fi
@@ -703,7 +710,7 @@ if ! run_artifact_aur artifact-ok STUB_PRINTSRCINFO_RC=0; then
     cat "$tmp/artifact-ok.out" "$tmp/artifact-ok.err"
     fail "successful aur run failed"
 fi
-if [[ ! -s "$art_tarball" || ! -e "$art_sig" ]]; then
+if [[ ! -s "$art_tarball" || ! -s "$art_sig" ]]; then
     fail "successful aur run did not keep the tarball and signature"
 fi
 cmp -s "$art_kept" <(printf 'keep\n') || fail "successful aur run removed a tarball it did not create"

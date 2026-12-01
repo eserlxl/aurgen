@@ -14,7 +14,10 @@ export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=fal
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
+    GPG_LOG GPG_LIST_FPR GPG_SIGN_RESULT CURL_LOG \
     AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
@@ -32,9 +35,32 @@ stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
 printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums"
-# Signing and key listing fail (the tests below rely on that); verifying a published
-# signature against the local tarball succeeds.
-printf '#!/bin/bash\nif [[ "$*" == *--verify* ]]; then printf "[GNUPG:] VALIDSIG A 2026-01-01 0 4 0 1 10 00 %%s\\n" "$GPG_KEY_ID"; exit 0; fi\nexit 1\n' > "$stub/gpg"
+signing_key=0123456789ABCDEF0123456789ABCDEF01234567
+cat > "$stub/gpg" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${GPG_LOG:-/dev/null}"
+case "$1" in
+    --list-secret-keys)
+        [[ -n "${GPG_LIST_FPR:-}" ]] || exit 1
+        printf 'sec:u:255:22:%s:1700000000:::u:::scSC:::+:::23::0:\n' "${GPG_LIST_FPR: -16}"
+        printf 'fpr:::::::::%s:\n' "$GPG_LIST_FPR"
+        ;;
+    --detach-sign)
+        while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+        [[ "$1" == --output ]] || exit 1
+        case "${GPG_SIGN_RESULT:-ok}" in
+            ok) printf 'signature bytes\n' >| "$2" ;;
+            empty) : >| "$2" ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    --status-fd)
+        [[ "$3" == --verify ]] || exit 1
+        printf '[GNUPG:] VALIDSIG A 2026-01-01 0 4 0 1 10 00 %s\n' "$GPG_KEY_ID"
+        ;;
+    *) exit 1 ;;
+esac
+EOF
 # HEAD probes answer CURL_STATUS. A download (-o FILE) is served from CURL_SERVE_DIR,
 # the run's aur/, so an existing release holds the same bytes as the local build.
 cat > "$stub/curl" << 'EOF'
@@ -263,14 +289,9 @@ run_aur() {
         export no_wait="${RUN_NO_WAIT:-1}"
         export PKGNAME=demo
         export GH_USER=example
-        if [[ -n "${RUN_GPG_KEY_ID+x}" ]]; then
-            if [[ -n "$RUN_GPG_KEY_ID" ]]; then
-                export GPG_KEY_ID="$RUN_GPG_KEY_ID"
-            else
-                unset GPG_KEY_ID PKG_GPG_KEY
-            fi
-        else
-            export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export GPG_KEY_ID="${RUN_GPG_KEY_ID-$signing_key}"
+        if [[ -z "$GPG_KEY_ID" ]]; then
+            unset GPG_KEY_ID PKG_GPG_KEY
         fi
         export LIB_INSTALL_DIR="$tmp/nolib"
         mkdir -p "$LIB_INSTALL_DIR"
@@ -395,38 +416,25 @@ fi
 if [[ -s "$GH_LOG.actions" ]]; then
     fail "missing GPG signing key should stop before gh create/upload" "$GH_LOG.actions"
 fi
-if RUN_GPG_KEY_ID="0123456789ABCDEF0123456789ABCDEF01234567" run_aur; then
-    fail "failed gpg --detach-sign should abort mode_aur" "$tmp/aur.err"
-fi
-grep -F -q 'Failed to create GPG signature' "$tmp/aur.err" || fail "failed gpg --detach-sign should report signing failure" "$tmp/aur.err"
-if [[ -s "$GH_LOG.actions" ]]; then
-    fail "failed gpg --detach-sign should stop before gh create/upload" "$GH_LOG.actions"
-fi
+for sign_result in fail empty; do
+    if GPG_SIGN_RESULT="$sign_result" run_aur; then
+        fail "gpg signing result '$sign_result' should abort mode_aur" "$tmp/aur.err"
+    fi
+    grep -Fq 'Failed to create GPG signature' "$tmp/aur.err" || fail "expected a signing error for '$sign_result'" "$tmp/aur.err"
+    [[ ! -s "$GH_LOG.actions" ]] || fail "signing result '$sign_result' reached gh create/upload" "$GH_LOG.actions"
+done
 
 # A preset GPG_KEY_ID key id signs with, and pins, the full fingerprint.
-cp -f "$stub/gpg" "$tmp/gpg.saved"
-cat >| "$stub/gpg" << 'EOF'
-#!/bin/bash
-printf '%s\n' "$*" >> "${GPG_LOG:-/dev/null}"
-case "$*" in
-    *--list-secret-keys*) printf '%s\n' 'sec:u:255:22:0123456789ABCDEF:1700000000:::u:::scSC:::+:::23::0:' 'fpr:::::::::ABCDEF0123456789ABCDEF0123456789ABCDEF01:' ;;
-    *--verify*) printf '[GNUPG:] VALIDSIG A 2026-01-01 0 4 0 1 10 00 %s\n' "$GPG_KEY_ID" ;;
-    *--detach-sign*) out=""; prev=""; for a in "$@"; do [[ "$prev" == --output ]] && out="$a"; prev="$a"; done; : >| "$out" ;;
-    *) exit 1 ;;
-esac
-EOF
-chmod +x "$stub/gpg"
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
 export GPG_LOG="$tmp/gpg-keyid.log"
 rm -f "$GPG_LOG"
-if ! RUN_GPG_KEY_ID="0x23456789ABCDEF01" CURL_STATUS=22 GH_AUTH_FAIL=0 run_aur; then
+if ! RUN_GPG_KEY_ID="0x23456789ABCDEF01" GPG_LIST_FPR=ABCDEF0123456789ABCDEF0123456789ABCDEF01 CURL_STATUS=22 GH_AUTH_FAIL=0 run_aur; then
     fail "a preset GPG_KEY_ID key id should resolve and sign" "$tmp/aur.err"
 fi
 grep -F -q -- '-u ABCDEF0123456789ABCDEF0123456789ABCDEF01 ' "$GPG_LOG" || fail "the key id was not resolved to the fingerprint for signing" "$GPG_LOG"
 grep -F -q 'ABCDEF0123456789ABCDEF0123456789ABCDEF01' "$repo/aur/PKGBUILD" || fail "validpgpkeys does not pin the full fingerprint" "$repo/aur/PKGBUILD"
 unset GPG_LOG
-cp -f "$tmp/gpg.saved" "$stub/gpg"
 
 # stdin is /dev/null inside run_aur, so the overwrite prompt stays at its default.
 rm -rf "$GH_STATE"
@@ -607,7 +615,7 @@ if CURL_STATUS=22 RUN_PATH="$nogh" run_aur; then
     fail "a real run without gh and without the asset should fail" "$tmp/aur.err"
 fi
 manual_archives=("$repo"/aur/.aurgen-upload.*/demo-1.0.0.tar.gz)
-if [[ ! -s "${manual_archives[0]}" || ! -f "${manual_archives[0]}.sig" ]]; then
+if [[ ! -s "${manual_archives[0]}" || ! -s "${manual_archives[0]}.sig" ]]; then
     fail "manual upload should retain the generated archive and signature" "$tmp/aur.out"
 fi
 if ! grep -Fq "${manual_archives[0]}" "$tmp/aur.out"; then
@@ -698,7 +706,7 @@ if ! (
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
     mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
-    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN AURGEN_OVERWRITE_ASSETS=0
+    export GPG_KEY_ID="$signing_key" AURGEN_OVERWRITE_ASSETS=0
     "$ROOT/bin/aurgen" -n --overwrite-assets --non-interactive --no-wait aur
 ) >"$tmp/cli-ow.out" 2>"$tmp/cli-ow.err" < /dev/null; then
     fail "CLI --overwrite-assets --non-interactive --no-wait aur failed" "$tmp/cli-ow.err"
@@ -756,7 +764,7 @@ if ! (
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
     mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
-    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN CURL_STATUS=22 GH_AUTH_FAIL=0
+    export GPG_KEY_ID="$signing_key" CURL_STATUS=22 GH_AUTH_FAIL=0
     "$ROOT/bin/aurgen" --json --no-wait aur
 ) >"$tmp/json-created.out" 2>"$tmp/json-created.err" < /dev/null; then
     fail "CLI --json --no-wait aur (new release) failed" "$tmp/json-created.err"
@@ -788,7 +796,7 @@ if ! (
     cd "$repo" || exit 1
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
-    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN CURL_SERVE_DIR="$repo/aur"
+    export GPG_KEY_ID="$signing_key" CURL_SERVE_DIR="$repo/aur"
     "$ROOT/bin/aurgen" --json --no-wait aur
 ) >"$tmp/json-existing.out" 2>"$tmp/json-existing.err" < /dev/null; then
     fail "CLI --json --no-wait aur (existing release) failed" "$tmp/json-existing.err"
@@ -841,7 +849,7 @@ if (
     cd "$repo" || exit 1
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
-    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN CURL_STATUS=22 GH_AUTH_FAIL=1
+    export GPG_KEY_ID="$signing_key" CURL_STATUS=22 GH_AUTH_FAIL=1
     "$ROOT/bin/aurgen" --json --no-wait aur
 ) >"$tmp/json-fail.out" 2>"$tmp/json-fail.err" < /dev/null; then
     fail "CLI --json aur with unauthenticated gh unexpectedly succeeded" "$tmp/json-fail.err"
