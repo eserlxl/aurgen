@@ -680,6 +680,7 @@ else
 fi
 
 _AURGEN_RECOVERY_DIR=""
+_AURGEN_CLEANUP_STARTED=0
 _AURGEN_HAD_PKGBUILD=0
 _AURGEN_HAD_SRCINFO=0
 _AURGEN_ARTIFACTS_COMMITTED=0
@@ -691,50 +692,57 @@ _aurgen_on_mode_exit() {
     local rc=$?
     trap '' ERR
     local tmp_dir="${_AURGEN_RECOVERY_DIR:-}"
-    local artifact=""
+    local artifact="" restore_failed=0
     _AURGEN_RECOVERY_DIR=""
     if (( rc != 0 && ! ${_AURGEN_ARTIFACTS_COMMITTED:-0} )); then
         local out_target="${OUT_DIR:-${AUR_DIR:-}}"
-        if [[ -n "$out_target" ]]; then
+        if (( _AURGEN_CLEANUP_STARTED )) && [[ -n "$out_target" ]]; then
             rm -f "${PKGBUILD:-$out_target/PKGBUILD}" "${PKGBUILD:-$out_target/PKGBUILD}.tmp" \
-                "$out_target/PKGBUILD.git" "${SRCINFO:-$out_target/.SRCINFO}" || true
+                "$out_target/PKGBUILD.git" "${SRCINFO:-$out_target/.SRCINFO}" || restore_failed=1
             if (( _AURGEN_HAD_PKGBUILD )) && [[ -n "$tmp_dir" && -f "$tmp_dir/PKGBUILD" ]]; then
-                cp -f -- "$tmp_dir/PKGBUILD" "$PKGBUILD" || true
+                cp -fT -- "$tmp_dir/PKGBUILD" "$PKGBUILD" || restore_failed=1
             fi
             if (( _AURGEN_HAD_SRCINFO )) && [[ -n "$tmp_dir" && -f "$tmp_dir/.SRCINFO" ]]; then
-                cp -f -- "$tmp_dir/.SRCINFO" "$SRCINFO" || true
+                cp -fT -- "$tmp_dir/.SRCINFO" "$SRCINFO" || restore_failed=1
             fi
             # cleanup rotated the .prev copies and moved the earlier release files aside; put them back.
             if [[ -n "$tmp_dir" && -d "$tmp_dir/prev" ]]; then
                 local prev_name=""
                 for prev_name in PKGBUILD.prev .SRCINFO.prev; do
                     if [[ -f "$tmp_dir/prev/$prev_name" ]]; then
-                        cp -f -- "$tmp_dir/prev/$prev_name" "$out_target/$prev_name" || true
+                        cp -fT -- "$tmp_dir/prev/$prev_name" "$out_target/$prev_name" || restore_failed=1
                     else
-                        rm -f -- "$out_target/$prev_name" || true
+                        rm -f -- "$out_target/$prev_name" || restore_failed=1
                     fi
                 done
-            fi
-            if (( _AURGEN_HAD_PKGBUILD || _AURGEN_HAD_SRCINFO )); then
-                warn "[aurgen] Mode '$MODE' failed before finishing packaging files; restored previous PKGBUILD/.SRCINFO state."
-            else
-                warn "[aurgen] Mode '$MODE' failed before finishing packaging files; removed partial generated files."
             fi
         fi
         # Only paths _aur_prepare_release_archive recorded. A file this run did not create stays.
         for artifact in ${_AURGEN_RUN_ARTIFACTS[@]+"${_AURGEN_RUN_ARTIFACTS[@]}"}; do
             [[ -n "$artifact" ]] || continue
-            rm -f -- "$artifact" || true
+            rm -f -- "$artifact" || restore_failed=1
         done
         # After that removal: an earlier tarball of the same version shares this run's path.
         if [[ -n "$tmp_dir" && -d "$tmp_dir/assets" ]]; then
             for artifact in "$tmp_dir/assets/"*; do
-                [[ -f "$artifact" ]] && mv -f -- "$artifact" "${OUT_DIR:-${AUR_DIR:-}}/" || true
+                [[ -f "$artifact" ]] || continue
+                mv -fT -- "$artifact" "$out_target/${artifact##*/}" || restore_failed=1
             done
         fi
     fi
+    if (( rc != 0 && ! _AURGEN_ARTIFACTS_COMMITTED && _AURGEN_CLEANUP_STARTED && ! restore_failed )); then
+        if (( _AURGEN_HAD_PKGBUILD || _AURGEN_HAD_SRCINFO )); then
+            warn "[aurgen] Mode '$MODE' failed before finishing packaging files; restored previous PKGBUILD/.SRCINFO state."
+        else
+            warn "[aurgen] Mode '$MODE' failed before finishing packaging files; removed partial generated files."
+        fi
+    fi
     if [[ -n "$tmp_dir" ]]; then
-        rm -rf -- "$tmp_dir" || true
+        if (( restore_failed )); then
+            warn "[aurgen] Recovery incomplete. Backups retained in $tmp_dir."
+        else
+            rm -rf -- "$tmp_dir" || warn "[aurgen] Could not remove $tmp_dir."
+        fi
     fi
     # Release the startup lock last, so a new run cannot start while files are put back.
     if [[ -n "${_AURGEN_LOCK_FD:-}" ]]; then
@@ -763,13 +771,6 @@ case "$MODE" in
                     cp -p -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/prev/" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
                 fi
             done
-            # cleanup deletes these; a failed run gets them back, a successful one replaces them.
-            for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.sig "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.asc; do
-                if [[ -f "$_aurgen_f" ]]; then
-                    mv -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/assets/" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
-                fi
-            done
-            unset _aurgen_f
             if [[ -f "$PKGBUILD" ]]; then
                 cp -p -- "$PKGBUILD" "$_AURGEN_RECOVERY_DIR/PKGBUILD" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
                 _AURGEN_HAD_PKGBUILD=1
@@ -779,6 +780,14 @@ case "$MODE" in
                 _AURGEN_HAD_SRCINFO=1
             fi
             trap _aurgen_on_mode_exit EXIT
+            # cleanup deletes these; a failed run gets them back, a successful one replaces them.
+            for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.sig "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.asc; do
+                if [[ -f "$_aurgen_f" ]]; then
+                    mv -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/assets/" || exit 1
+                fi
+            done
+            unset _aurgen_f
+            _AURGEN_CLEANUP_STARTED=1
         fi
         cleanup
         ;;

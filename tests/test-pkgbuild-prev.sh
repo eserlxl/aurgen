@@ -210,6 +210,35 @@ printf 'earlier release tarball\n' >| "$rec_repo/aur/rec-demo-0.0.9.tar.gz"
 printf 'earlier release signature\n' >| "$rec_repo/aur/rec-demo-0.0.9.tar.gz.sig"
 # The run builds this same version again, so its own tarball shares this path.
 printf 'earlier same-version tarball\n' >| "$rec_repo/aur/rec-demo-1.0.0.tar.gz"
+cat >| "$rec_stub/mv" <<'EOF'
+#!/bin/bash
+if [[ ${*: -1} == */assets/ && ${*: -2:1} == *.sig ]]; then exit 1; fi
+exec /usr/bin/mv "$@"
+EOF
+chmod +x "$rec_stub/mv"
+if (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/snapshot.out" 2>&1; then
+    echo "snapshot unexpectedly succeeded"
+    exit 1
+fi
+cmp -s "$rec_repo/aur/rec-demo-0.0.9.tar.gz" <(printf 'earlier release tarball\n') || { echo "snapshot failure lost earlier tarball"; exit 1; }
+rm "$rec_stub/mv"
+cat >| "$rec_stub/cp" <<'EOF'
+#!/bin/bash
+if [[ ${*: -2:1} == */.aurgen-recovery.*/PKGBUILD ]]; then exit 1; fi
+exec /usr/bin/cp "$@"
+EOF
+chmod +x "$rec_stub/cp"
+if (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/restoration.out" 2>&1; then
+    echo "generation unexpectedly succeeded"
+    exit 1
+fi
+shopt -s nullglob
+recovery_copies=("$rec_repo"/aur/.aurgen-recovery.*/PKGBUILD)
+shopt -u nullglob
+[[ ${#recovery_copies[@]} == 1 ]] && grep -Fq "${recovery_copies[0]%/*}" "$tmp/restoration.out" || { echo "restore failure did not keep and name the backup"; exit 1; }
+rm "$rec_stub/cp"
+mv "${recovery_copies[0]}" "$rec_repo/aur/PKGBUILD"
+rm -r "${recovery_copies[0]%/*}"
 if (cd "$rec_repo" && STUB_UPDPKGSUMS_RC=1 PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/rec-a.out" 2>|"$tmp/rec-a.err"; then
     echo "local mode unexpectedly succeeded when updpkgsums failed"
     exit 1
