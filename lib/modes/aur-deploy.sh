@@ -24,12 +24,8 @@ mode_aur_deploy() {
     if (( ${AURGEN_ROLLBACK:-0} )); then
         log "${SILVER}[aur-deploy] Rolling back unpushed local AUR clone state.${RESET}"
         load_aur_integration_config || return 1
-        local rollback_name=""
-        rollback_name=$(aur_package_name) || rollback_name=""
-        if [[ -z "$rollback_name" ]]; then
-            err "[aur-deploy] Could not determine package name for AUR rollback"
-            return 1
-        fi
+        local rollback_name
+        rollback_name=$(aur_package_name) || return 1
         rollback_aur_repo "$rollback_name"
         return $?
     fi
@@ -49,6 +45,8 @@ mode_aur_deploy() {
         err "[aur-deploy] .SRCINFO not found. Run 'aurgen aur' first to generate it."
         return 1
     fi
+    local deploy_name deploy_status=0
+    deploy_name=$(aur_package_name) || return 1
 
     # generate_srcinfo cds into the PKGBUILD directory; the subshell keeps that local.
     # A second run after aur or git rewrites the same bytes when the PKGBUILD is unchanged.
@@ -63,8 +61,8 @@ mode_aur_deploy() {
             rm -f "$srcinfo_prev"
             return 1
         fi
-        ( generate_srcinfo ) || {
-            # generate_srcinfo removes .SRCINFO when makepkg fails; put the old one back.
+        if ! ( generate_srcinfo ) || ! deploy_name=$(aur_package_name); then
+            # Restore the previous metadata if makepkg fails or produces an invalid name.
             err "[aur-deploy] Could not regenerate .SRCINFO from $PKGBUILD"
             if cp -f "$srcinfo_prev" "$SRCINFO"; then
                 rm -f "$srcinfo_prev"
@@ -72,7 +70,7 @@ mode_aur_deploy() {
                 err "[aur-deploy] Could not restore .SRCINFO; the previous file is at $srcinfo_prev"
             fi
             return 1
-        }
+        fi
         cmp_status=0
         cmp -s "$srcinfo_prev" "$SRCINFO" || cmp_status=$?
         rm -f "$srcinfo_prev"
@@ -88,6 +86,10 @@ mode_aur_deploy() {
         srcinfo_preview=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
         if (cd "$(dirname "$PKGBUILD")" && makepkg --printsrcinfo) >| "$srcinfo_preview" 2>>"$AURGEN_ERROR_LOG"; then
             if ! cmp -s "$srcinfo_preview" "$SRCINFO"; then
+                if ! deploy_name=$(aur_package_name "$srcinfo_preview"); then
+                    rm -f "$srcinfo_preview"
+                    return 1
+                fi
                 log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
                 # shellcheck disable=SC2034 # read by deploy_to_aur through dynamic scope
                 AUR_PREVIEW_SRCINFO="$srcinfo_preview"
@@ -97,14 +99,6 @@ mode_aur_deploy() {
         fi
     fi
     
-    local deploy_name deploy_status=0
-    deploy_name=$(aur_package_name) || deploy_name=""
-    if [[ -z "$deploy_name" ]]; then
-        err "[aur-deploy] .SRCINFO has no pkgbase or pkgname"
-        [[ -z "$srcinfo_preview" ]] || rm -f "$srcinfo_preview"
-        return 1
-    fi
-
     log "[aur-deploy] Deploying package $deploy_name to AUR"
     
     # Deploy to AUR. The dry-run preview file is no longer needed afterwards.
@@ -142,11 +136,7 @@ mode_aur_push() {
     load_aur_integration_config || return 1
 
     local push_name
-    push_name=$(aur_package_name) || push_name=""
-    if [[ -z "$push_name" ]]; then
-        err "[aur-push] .SRCINFO has no pkgbase or pkgname"
-        return 1
-    fi
+    push_name=$(aur_package_name) || return 1
 
     local aur_repo_path="$AUR_REPO_DIR/$push_name"
     if ! check_aur_repo_exists "$push_name"; then

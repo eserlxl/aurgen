@@ -31,7 +31,7 @@ mode_aur_status() {
     fi
 
     local aur_name
-    aur_name=$(aur_package_name) || aur_name="$PKGNAME"
+    aur_name=$(aur_package_name) || return 1
 
     log "[aur-status] Checking AUR repository status for package: $aur_name"
     

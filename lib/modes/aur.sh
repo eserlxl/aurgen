@@ -831,8 +831,8 @@ _aur_resolve_published_version() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/aur-integration.sh"
         load_aur_integration_config || { exec {lock_fd}>&-; return 1; }
-        # Startup cleanup removed .SRCINFO, so this is normally PKGNAME, the release package.
-        aur_name=$(aur_package_name) || aur_name="$PKGNAME"
+        # A rerun can have an empty .SRCINFO before this run generates package metadata.
+        aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
         aur_clone="$AUR_REPO_DIR/$aur_name"
         if [[ -f "$aur_clone/.SRCINFO" ]]; then
             OLD_PKGVER=$(aur_srcinfo_field pkgver "$aur_clone/.SRCINFO") || OLD_PKGVER=""

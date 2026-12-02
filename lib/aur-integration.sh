@@ -274,7 +274,7 @@ init_aur_repo() {
 }
 
 # First "key = value" in a makepkg .SRCINFO. Leading tabs are normal.
-# Usage: aur_srcinfo_field <key> <file>
+# Usage: aur_srcinfo_field <key> <file> [keep-empty]
 aur_srcinfo_field() {
     local key="$1"
     local file="$2"
@@ -284,7 +284,7 @@ aur_srcinfo_field() {
         value="${BASH_REMATCH[1]}"
         value="${value#"${value%%[![:space:]]*}"}"
         value="${value%"${value##*[![:space:]]}"}"
-        if [[ -n "$value" ]]; then
+        if [[ -n "$value" || "${3:-}" == keep-empty ]]; then
             printf '%s\n' "$value"
             return 0
         fi
@@ -293,23 +293,29 @@ aur_srcinfo_field() {
 }
 
 # AUR clone name. pkgbase wins (git mode stores the -git name there); else pkgname.
-# No .SRCINFO file means PKGNAME. Returns 1 when the file has neither field.
-# Usage: aur_package_name
+# An absent .SRCINFO uses PKGNAME. Preparation can also allow an empty file.
+# Usage: aur_package_name [srcinfo [allow-empty-file]]
 aur_package_name() {
-    local name=""
-    if [[ -f "${SRCINFO:-}" ]]; then
-        name=$(aur_srcinfo_field pkgbase "$SRCINFO") || name=""
-        if [[ -z "$name" ]]; then
-            name=$(aur_srcinfo_field pkgname "$SRCINFO") || name=""
-        fi
-        if [[ -z "$name" ]]; then
+    local LC_ALL=C
+    local srcinfo="${1:-${SRCINFO:-}}" name
+    if [[ ! -e "$srcinfo" && ! -L "$srcinfo" ]]; then
+        name="${PKGNAME:-}"
+    elif [[ ! -f "$srcinfo" || ! -r "$srcinfo" ]]; then
+        err "[aur-integration] Cannot read .SRCINFO: $srcinfo"
+        return 1
+    elif ! name=$(aur_srcinfo_field pkgbase "$srcinfo" keep-empty) \
+        && ! name=$(aur_srcinfo_field pkgname "$srcinfo" keep-empty); then
+        if [[ "${2:-}" != allow-empty-file || -s "$srcinfo" ]]; then
+            err "[aur-integration] .SRCINFO has no pkgbase or pkgname"
             return 1
         fi
-        printf '%s\n' "$name"
-        return 0
+        name="${PKGNAME:-}"
     fi
-    # shellcheck disable=SC2153 # PKGNAME is set by init.sh
-    printf '%s\n' "$PKGNAME"
+    if [[ ! "$name" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
+        err "[aur-integration] Invalid AUR package name: $name"
+        return 1
+    fi
+    printf '%s\n' "$name"
 }
 
 # Deploy PKGBUILD and .SRCINFO to AUR repository

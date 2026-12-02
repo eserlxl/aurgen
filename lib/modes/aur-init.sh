@@ -27,13 +27,7 @@ mode_aur_init() {
     load_aur_integration_config || return 1
 
     local aur_name
-    aur_name=$(aur_package_name) || aur_name="$PKGNAME"
-
-    # Joined onto AUR_REPO_DIR and passed to rm -rf. Only a single path segment.
-    if [[ -z "$aur_name" || "$aur_name" == */* || "$aur_name" == .* ]]; then
-        err "[aur-init] Invalid AUR package name: $aur_name"
-        return 1
-    fi
+    aur_name=$(aur_package_name) || return 1
 
     log "[aur-init] Initializing AUR repository for package: $aur_name"
 
