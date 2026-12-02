@@ -292,11 +292,16 @@ _git_write_pkgbuild() {
             in_func = 1
             nbuf = 0
             delete buf
-            buf[++nbuf] = $0
-            if ($0 ~ /^}[[:space:]]*$/) {
-                flush_func()
+            u = unquoted($0)
+            # Buffer commands after the opening brace just like other body lines.
+            if (match(u, /^[a-z]+\(\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
+                buf[++nbuf] = substr($0, 1, index($0, "{"))
+                buf[++nbuf] = "    " substr($0, RLENGTH + 1)
+                if (u ~ /[;&][[:space:]]*}[[:space:]]*;?[[:space:]]*$/) {
+                    flush_func()
+                }
+                next
             }
-            next
         }
         in_func {
             buf[++nbuf] = $0

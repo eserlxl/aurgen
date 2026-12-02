@@ -11,6 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
@@ -25,7 +26,7 @@ fail() {
 }
 
 stub="$tmp/bin"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME"
 for tool in gh curl gpg updpkgsums; do
     printf '#!/bin/bash\nexit 1\n' > "$stub/$tool"
     chmod +x "$stub/$tool"
@@ -163,6 +164,26 @@ expect=$(git -C "$srcdir/demo" describe --long --tags | sed 's/^v//;s/\([^-]*-g\
 if [[ "$got" != "$expect" ]]; then
     fail "pkgver describe should be ${expect}, got ${got}"
 fi
+
+# Each inline function must enter the checkout when invoked.
+cat >> "$PKGBUILD0" <<'PKG'
+prepare() { pwd; }
+build() { cd "$srcdir/demo-$pkgver" && pwd; }
+check() { pwd; }
+package() { pwd; } # End of the package function.
+sha256sums=('SKIP')
+PKG
+run_git || fail "mode_git failed for inline functions"
+(
+    cd "$srcdir" || exit 1
+    # shellcheck disable=SC1090
+    source "$PKGBUILD" || fail "sourcing the inline functions failed"
+    [[ "$PWD" == "$srcdir" ]] || fail "sourcing the inline functions changed the working directory"
+    for fn in prepare build check package; do
+        [[ "$("$fn")" == "$srcdir/demo" ]] || fail "inline $fn() did not run in the checkout"
+    done
+    [[ ! -v sha256sums ]] || fail "the checksum after inline package() survived conversion"
+) || exit 1
 
 prepare_repo "$tmp/no-origin" devel no
 if ! run_git; then
