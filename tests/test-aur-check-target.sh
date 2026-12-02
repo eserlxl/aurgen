@@ -12,9 +12,10 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-check-target.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-export XDG_STATE_HOME="$tmp/state"
-export XDG_DATA_HOME="$tmp/data"
-mkdir -p "$XDG_STATE_HOME" "$XDG_DATA_HOME"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache"
+export XDG_STATE_HOME="$tmp/state" XDG_DATA_HOME="$tmp/data"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE AURGEN_MAKEPKG_FLAGS AURGEN_NOCHECK AURGEN_JSON AURGEN_STATUS_DIFF \
     GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH nocheck build_only \
@@ -371,7 +372,7 @@ run_check_targets() {
         export AUR_DIR="$repo/aur"
         export PKGBUILD0="$repo/aur/PKGBUILD.0"
         export PKGNAME=demo
-        export PKG_SOURCE=release
+        export PKG_SOURCE="${2:-release}"
         export AURGEN_ERROR_LOG="$tmp/err.log"
         export AURGEN_LOG="$tmp/out.log"
         export AURGEN_MODE=aur
@@ -436,3 +437,61 @@ if ! grep -F -q "$(refuse_msg nonexistent)" "$tmp/run.err"; then
     cat "$tmp/run.err"
     fail "quoted-separator check() missing nonexistent target refusal"
 fi
+
+check_command() {
+    write_pkgbuild0_with_check "$repo" "check() { $1; }" 'package() { :; }'
+    run_check_targets "$repo" "${2:-release}"
+}
+
+repo="$(new_repo check-context)"
+mkdir -p "$repo/tests"
+printf 'unit:\n\t@true\n' > "$repo/tests/Makefile"
+git -C "$repo" add tests/Makefile
+commit_makefile "$repo" $'check root-only:\n\t@true\ncheck-%:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+printf 'unit root-only:\n\t@true\n' > "$repo/tests/Makefile"
+git -C "$repo" add tests/Makefile
+git -C "$repo" commit -q -m 'add root-only to tests after release'
+
+check_command '<input make 2>> "error log" check>output 3<&0 >&3; make &>log check' ||
+    fail "redirections and their operands should leave only the check target"
+[[ ! -s "$tmp/run.out" ]] || fail "redirections on a known target should not produce warnings"
+check_command $'make check <<-\'END\' > >(tee "check log")\n\tmake bogus }\n\tEND\nmake check' ||
+    fail "here-document contents and process substitution operands should stay out of Make arguments"
+if check_command 'make check >| log missing 2>&1'; then
+    fail "a missing target after a redirection should fail"
+fi
+grep -Fq "$(refuse_msg missing)" "$tmp/run.err" || fail "expected the missing target after the redirection"
+if check_command 'make "quoted>target"'; then
+    fail "a quoted redirection character belongs to the target"
+fi
+grep -Fq "$(refuse_msg 'quoted>target')" "$tmp/run.err" || fail "expected the complete quoted target"
+
+check_command 'cd tests && make unit; cd .. && make root-only' || fail "each make should use its shell directory"
+check_command 'make -Ctests unit; make --directory=tests unit; make root-only' || fail "-C should apply to one make only"
+check_command '(cd tests && make unit); make root-only' || fail "a subshell directory should stay local"
+for check_cmd in 'cd tests && make root-only' 'cd tests || return; make root-only' 'probe && cd tests && make root-only' 'make -sC tests root-only'; do
+    if check_command "$check_cmd"; then
+        fail "'$check_cmd' should fail for a target found only at the root or after the tag"
+    fi
+    grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" || fail "expected the tagged subdirectory Makefile"
+done
+if check_command 'cd "${srcdir}/demo-$pkgver" && make -C tests root-only' archive; then
+    fail "the generated archive directory should resolve to the tagged tree"
+fi
+grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" || fail "expected the archive subdirectory Makefile"
+
+check_command 'cd "$build_dir" && make missing' || fail "an unknown working directory should warn"
+grep -Fq 'working directory' "$tmp/run.out" || fail "expected an unknown working directory warning"
+check_command 'probe && cd tests; make root-only' || fail "a directory change that can be skipped should warn"
+grep -Fq 'working directory' "$tmp/run.out" || fail "expected a warning after the conditional directory change"
+check_command 'make check-fast' || fail "a matching pattern rule should warn"
+grep -Fq 'pattern rule' "$tmp/run.out" || fail "expected a pattern rule warning"
+check_command 'make "$goal"' || fail "an expanded goal should warn"
+grep -Fq 'dynamic target' "$tmp/run.out" || fail "expected a dynamic target warning"
+
+repo="$(new_repo dynamic-rule)"
+commit_makefile "$repo" $'CHECKS := integration\n$(CHECKS):\n\t@true\n'
+git -C "$repo" tag v1.0.0
+check_command 'make integration' || fail "a variable-defined Make target should warn"
+grep -Fq 'dynamic target' "$tmp/run.out" || fail "expected a dynamic Makefile target warning"

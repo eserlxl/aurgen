@@ -512,101 +512,65 @@ aur_print_copy_steps() {
     fi
 }
 
-# The unpacked source is the release tag, which can lag a check target added at HEAD.
-_aur_extract_check_body() {
-    local pkgbuild0="$1"
-    [[ -f "$pkgbuild0" ]] || return 0
-    LC_ALL=C awk -v sq="'" '
-        function scan_check_line(s,    i, n, c, out, prev) {
-            out = ""; prev = ""; n = length(s)
-            for (i = 1; i <= n; i++) {
-                c = substr(s, i, 1)
-                if (escaped) {
-                    out = out c; escaped = 0; prev = c; continue
-                }
-                if (in_sq) {
-                    out = out c
-                    if (c == sq) in_sq = 0
-                    prev = c; continue
-                }
-                if (in_dq) {
-                    if (c == "\\") escaped = 1
-                    else if (c == "\"") in_dq = 0
-                    out = out c; prev = c; continue
-                }
-                if (c == "#" && (prev == "" || prev ~ /[[:space:]]/)) {
-                    if (out != "") print out
-                    return
-                }
-                if (c == "\\") {
-                    escaped = 1; out = out c; prev = c; continue
-                }
-                if (c == sq) {
-                    in_sq = 1; out = out c; prev = c; continue
-                }
-                if (c == "\"") {
-                    in_dq = 1; out = out c; prev = c; continue
-                }
-                if (c == "{") {
-                    depth++
-                } else if (c == "}") {
-                    depth--
-                    if (depth == 0) {
-                        if (out != "") print out
-                        done = 1
-                        exit
-                    }
-                }
-                out = out c
-                prev = c
-            }
-            if (out != "") print out
-        }
-        !capture && !await_brace && /^[[:space:]]*check[[:space:]]*\([[:space:]]*\)[[:space:]]*(\{.*)?$/ {
-            pos = index($0, "{")
-            if (pos > 0) {
-                capture = 1; depth = 1
-                scan_check_line(substr($0, pos + 1))
-                if (done) exit
-            } else {
-                await_brace = 1
-            }
-            next
-        }
-        await_brace && /^[[:space:]]*\{/ {
-            await_brace = 0; capture = 1; depth = 1
-            pos = index($0, "{")
-            scan_check_line(substr($0, pos + 1))
-            if (done) exit
-            next
-        }
-        capture {
-            scan_check_line($0)
-            if (done) exit
-        }
-    ' "$pkgbuild0"
-}
-
-_aur_collect_make_cmd_targets() {
-    local -n _cmct_targets="$1"
-    shift
-    local -a args=("$@")
-    local cmd_idx=0 skip=0 end_opts=0 expect_arg="" idx arg
-    while (( cmd_idx < ${#args[@]} )) && [[ "${args[cmd_idx]}" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; do
-        cmd_idx=$((cmd_idx + 1))
-    done
-    (( cmd_idx < ${#args[@]} )) && [[ "${args[cmd_idx]}" == "make" ]] || return 0
-    for (( idx = cmd_idx + 1; idx < ${#args[@]}; idx++ )); do
-        arg="${args[idx]}"
-        [[ "$arg" == "--" ]] && break
-        # -C/-f/--file name some other Makefile, so the tag's file is the wrong one.
-        case "$arg" in
-            -C*|-f*|--directory*|--file*|--makefile*) skip=1; break ;;
+# Print a directory in the selected Git tree, rooted at /. Empty means unknown.
+# source_root is the PKGBUILD expression for the unpacked tree, set by the caller.
+# shellcheck disable=SC2016 # These variables belong to makepkg.
+_aur_make_check_dir() {
+    local dir="$1" path="$2" expands="$3" part
+    local -a parts=()
+    [[ -n "$path" && "$path" != /* && "$path" != *$'\n'* ]] || return 0
+    if (( expands )); then
+        path="${path//'${srcdir}'/'$srcdir'}"
+        path="${path//'${pkgname}'/'$pkgname'}"
+        path="${path//'${pkgver}'/'$pkgver'}"
+        [[ "$path/" == "$source_root/"* ]] || return 0
+        dir=/
+        path="${path#"$source_root"}"
+        case "$path" in *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) return 0 ;; esac
+    fi
+    [[ -n "$dir" ]] || return 0
+    IFS=/ read -ra parts <<< "$path"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ''|.) ;;
+            ..)
+                [[ "$dir" != / ]] || return 0
+                dir="${dir%/}"
+                dir="${dir%/*}/"
+                ;;
+            *)
+                # A missing directory or a symlink cannot establish this cwd.
+                [[ "$(git -C "$PROJECT_ROOT" cat-file -t "${git_ref}:${dir#/}$part" 2>>"$AURGEN_ERROR_LOG")" == tree ]] || return 0
+                dir+="$part/"
+                ;;
         esac
     done
-    ((skip)) && return 0
-    for (( idx = cmd_idx + 1; idx < ${#args[@]}; idx++ )); do
-        arg="${args[idx]}"
+    printf '%s\n' "$dir"
+}
+
+_aur_check_make_command() {
+    local -n _args="$1" _expands="$2" _cwd="$3"
+    local dir="$_cwd" end_opts=0 expect_arg="" idx=0 arg
+    local -a targets=()
+    while [[ "${_args[idx]:-}" =~ ^[A-Za-z_][A-Za-z0-9_]*= || "${_args[idx]:-}" == builtin || "${_args[idx]:-}" == command ]]; do
+        idx=$((idx + 1))
+    done
+    case "${_args[idx]:-}" in
+        cd)
+            idx=$((idx + 1))
+            [[ "${_args[idx]:-}" != -- ]] || idx=$((idx + 1))
+            _cwd=""
+            if (( idx + 1 == ${#_args[@]} )) && [[ "${_args[idx]}" != -* ]]; then
+                _cwd="$(_aur_make_check_dir "$dir" "${_args[idx]}" "${_expands[idx]}")"
+            fi
+            return 0
+            ;;
+        pushd|popd|source|.|eval) _cwd=""; return 0 ;;
+        make) ;;
+        *) return 0 ;;
+    esac
+    for (( idx++; idx < ${#_args[@]}; idx++ )); do
+        arg="${_args[idx]}"
         if [[ -n "$expect_arg" ]]; then
             case "$expect_arg" in
                 req)
@@ -632,8 +596,25 @@ _aur_collect_make_cmd_targets() {
                 end_opts=1
                 continue
             fi
+            # Argument-taking options can follow flag letters, as in -sC tests.
+            if [[ "$arg" =~ ^-[bBdehikLmnpqrRsStvw]+([CEfIjloW].*)$ ]]; then
+                arg="-${BASH_REMATCH[1]}"
+            fi
             case "$arg" in
-                -I|--include-dir|-W|--what-if|--new-file|--assume-new|-o|--old-file|--assume-old|-E|--eval)
+                -C|--directory|-C?*|--directory=*)
+                    case "$arg" in
+                        -C|--directory) idx=$((idx + 1)); arg="${_args[idx]:-}" ;;
+                        -C*) arg="${arg#-C}" ;;
+                        *) arg="${arg#*=}" ;;
+                    esac
+                    dir="$(_aur_make_check_dir "$dir" "$arg" "${_expands[idx]:-0}")"
+                    continue
+                    ;;
+                -f*|--file|--file=*|--makefile|--makefile=*|-E*|--eval|--eval=*)
+                    warn "[aur] Cannot verify check() Make targets at ${ref} with makefiles or rules supplied on the command line."
+                    return 0
+                    ;;
+                -I|--include-dir|-W|--what-if|--new-file|--assume-new|-o|--old-file|--assume-old)
                     expect_arg="req"
                     continue
                     ;;
@@ -650,20 +631,39 @@ _aur_collect_make_cmd_targets() {
                     ;;
             esac
         fi
-        case "$arg" in
-            *=*) ;;
-            *) _cmct_targets+=("$arg") ;;
-        esac
+        [[ "$arg" != *=* ]] || continue
+        if (( _expands[idx] )); then
+            warn "[aur] Cannot verify the dynamic target '$arg' in check() at ${ref}."
+        elif [[ -n "$arg" ]]; then
+            targets+=("$arg")
+        fi
     done
+    (( ${#targets[@]} )) || return 0
+    _aur_check_makefile_targets "$dir" "${targets[@]}"
 }
 
-_aur_collect_check_make_targets() {
-    local LC_ALL=C
-    local -n _ccmt_targets="$1"
-    local body="$2"
-    local -a cmd_args=()
-    local tok="" ch="" next=""
-    local in_tok=0 in_sq=0 in_dq=0 escaped=0 flush=0 i=0 n=${#body}
+# Merge paths through a shell list. An empty directory is unknown and '-' is unreachable.
+_aur_merge_check_dirs() {
+    local -n _dir="$1"
+    if [[ "$_dir" == - ]]; then
+        _dir="$2"
+    elif [[ "$2" != - && "$2" != "$_dir" ]]; then
+        _dir=""
+    fi
+}
+
+# shellcheck disable=SC2016 # Match the source directory as written by write_source_cd.
+_aur_check_make_commands() {
+    local body="$1"$'\n' cwd=/ source_root='$srcdir'
+    # write_source_cd enters these directories in non-flat sources.
+    case "${PKG_SOURCE:-release}" in
+        archive) source_root+="/${GH_REPO:-${REPO_NAME:-${PKGNAME:-}}}"'-$pkgver'; cwd="" ;;
+        signed-tag) source_root+='/$pkgname'; cwd="" ;;
+    esac
+    local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=() subshell_dirs=()
+    local tok="" ch next sep prev_sep="" closer operand="" doc line
+    local success failure skipped=- list_dir="$cwd" pipeline=0
+    local in_tok=0 in_sq=0 in_dq=0 escaped=0 quoted=0 expands=0 braces=1 conditional=0 redir i n=${#body}
     for (( i = 0; i < n; i++ )); do
         ch="${body:i:1}"
         next="${body:i+1:1}"
@@ -685,6 +685,30 @@ _aur_collect_check_make_targets() {
             in_tok=1
             continue
         fi
+        # A substitution is part of one word, even when it contains shell operators.
+        if (( ! in_dq && ${#closers[@]} )) && [[ "$ch" == "${closers[-1]}" ]]; then
+            tok+="$ch"
+            in_dq="${outer_quotes[-1]}"
+            unset 'closers[-1]' 'outer_quotes[-1]'
+            continue
+        fi
+        closer=""
+        case "$ch$next" in
+            '$(') closer=')' ;;
+            '${') closer='}' ;;
+            '<('|'>(') (( in_dq )) || closer=')' ;;
+            '`'*) closer='`' ;;
+            '('*)
+                if (( ! in_dq && ${#closers[@]} )) && [[ "${closers[-1]}" == ')' ]]; then closer=')'; fi
+                ;;
+        esac
+        if [[ -n "$closer" ]]; then
+            closers+=("$closer") outer_quotes+=("$in_dq")
+            in_dq=0 expands=1 in_tok=1
+            tok+="$ch"
+            if [[ "$ch" != '(' && "$ch" != '`' ]]; then tok+="$next"; i=$((i + 1)); fi
+            continue
+        fi
         if (( in_dq )); then
             if [[ "$ch" == "\\" && ( "$next" == '"' || "$next" == "\\" || "$next" == '$' || "$next" == '`' || "$next" == $'\n' ) ]]; then
                 escaped=1
@@ -692,75 +716,148 @@ _aur_collect_check_make_targets() {
                 in_dq=0
             else
                 tok+="$ch"
+                [[ "$ch" != '$' && "$ch" != '`' ]] || expands=1
             fi
             in_tok=1
             continue
         fi
         if [[ "$ch" == "\\" ]]; then
             escaped=1
-            in_tok=1
+            if [[ "$next" != $'\n' ]]; then quoted=1; in_tok=1; fi
             continue
         fi
         if [[ "$ch" == "'" ]]; then
             in_sq=1
+            quoted=1
             in_tok=1
             continue
         fi
         if [[ "$ch" == '"' ]]; then
             in_dq=1
+            quoted=1
             in_tok=1
             continue
         fi
+        if (( ${#closers[@]} )); then tok+="$ch"; continue; fi
         if [[ "$ch" == '#' && $in_tok -eq 0 ]]; then
             while (( i + 1 < n )) && [[ "${body:i+1:1}" != $'\n' ]]; do
                 i=$((i + 1))
             done
             continue
         fi
-        flush=0
-        if [[ "$ch" == $'\n' || "$ch" == ';' || "$ch" == '|' ]]; then
-            flush=1
-        elif [[ ( "$ch" == '&' && "$next" == '&' ) || ( "$ch" == '|' && "$next" == '|' ) ]]; then
-            flush=1
-            i=$((i + 1))
-        fi
-        if (( flush )); then
-            if (( in_tok )); then
-                cmd_args+=("$tok")
-                tok=""
-                in_tok=0
+        # Recognize shell operators before splitting words, including in check>log.
+        redir=0 sep=""
+        case "${body:i:3}" in
+            '<<<'|'<<-'|'&>>') redir=3 ;;
+            '>>'*|'<<'*|'<>'*|'>&'*|'<&'*|'>|'*|'&>'*) redir=2 ;;
+            '>'*|'<'*) redir=1 ;;
+            '&&'*|'||'*|'|&'*) sep="$ch$next" ;;
+            ';'*|'|'*|'&'*|'('*|')'*|$'\n'*) sep="$ch" ;;
+            [[:space:]]*) ;;
+            *)
+                case "$ch" in '$'|'`'|'*'|'?'|'['|'{'|'~') expands=1 ;; esac
+                tok+="$ch"
+                in_tok=1
+                continue
+                ;;
+        esac
+        if (( in_tok )); then
+            if [[ "$operand" == '<<' || "$operand" == '<<-' ]]; then
+                heredocs+=("$operand $tok")
+            elif [[ -z "$operand" ]]; then
+                if (( ! quoted && ! ${#cmd_args[@]} )); then
+                    case "$tok" in
+                        '{') braces=$((braces + 1)); in_tok=0 ;;
+                        '}') braces=$((braces - 1)); (( braces )) || return 0; in_tok=0 ;;
+                        if|while|until) conditional=$((conditional + 1)); in_tok=0 ;;
+                        for|case|select) conditional=$((conditional + 1)) ;;
+                        fi|done|'esac') (( conditional == 0 )) || conditional=$((conditional - 1)) ;;
+                        then|do|else|elif|'!') in_tok=0 ;;
+                    esac
+                fi
+                # Only an adjacent, unquoted descriptor belongs to the redirection.
+                if (( redir && ! quoted )) && [[ "$ch" != '&' && "$tok" =~ ^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\})$ ]]; then
+                    in_tok=0
+                fi
+                if (( in_tok )); then cmd_args+=("$tok"); cmd_expands+=("$expands"); fi
             fi
+            tok="" in_tok=0 quoted=0 expands=0 operand=""
+        fi
+        if (( redir )); then
+            operand="${body:i:redir}"
+            i=$((i + redir - 1))
+        elif [[ -n "$sep" ]]; then
             if (( ${#cmd_args[@]} )); then
-                _aur_collect_make_cmd_targets "${!_ccmt_targets}" "${cmd_args[@]}"
-                cmd_args=()
+                if (( ! pipeline )) && [[ "$prev_sep" != '&&' && "$prev_sep" != '||' ]]; then list_dir="$cwd"; fi
+                success="$cwd" failure="$cwd"
+                if [[ "$cwd" != - ]]; then _aur_check_make_command cmd_args cmd_expands success; fi
+                if [[ "$sep" == '|' || "$sep" == '|&' ]]; then
+                    pipeline=1
+                else
+                    if (( pipeline )); then
+                        success="$cwd" pipeline=0
+                    elif (( conditional )); then
+                        _aur_merge_check_dirs success "$cwd"
+                    elif [[ "${cmd_args[0]}" == return || "${cmd_args[0]}" == exit ]]; then
+                        success=- failure=-
+                    elif [[ -n "$success" && "$success" != "$cwd" && "$sep" != '||' ]]; then
+                        # An unguarded cd to a known tree establishes the new directory.
+                        failure=-
+                    fi
+                    # The other branch of && or || skipped this command entirely.
+                    case "$prev_sep" in
+                        '&&') _aur_merge_check_dirs failure "$skipped" ;;
+                        '||') _aur_merge_check_dirs success "$skipped" ;;
+                    esac
+                    case "$sep" in
+                        '&&') cwd="$success" skipped="$failure" ;;
+                        '||') cwd="$failure" skipped="$success" ;;
+                        '&') cwd="$list_dir" ;;
+                        *) cwd="$success"; _aur_merge_check_dirs cwd "$failure" ;;
+                    esac
+                    prev_sep="$sep"
+                fi
+                cmd_args=() cmd_expands=()
             fi
-            continue
+            case "$sep" in
+                '(')
+                    success="$cwd"
+                    if [[ "$prev_sep" == '&&' || "$prev_sep" == '||' ]]; then _aur_merge_check_dirs success "$skipped"; fi
+                    subshell_dirs+=("$success")
+                    prev_sep=""
+                    ;;
+                ')')
+                    if (( ${#subshell_dirs[@]} )); then
+                        cwd="${subshell_dirs[-1]}"
+                        unset 'subshell_dirs[-1]'
+                    fi
+                    prev_sep=""
+                    ;;
+                $'\n')
+                    for doc in "${heredocs[@]}"; do
+                        while (( i + 1 < n )); do
+                            line="${body:i+1}"
+                            line="${line%%$'\n'*}"
+                            i=$((i + ${#line} + 1))
+                            if [[ "$doc" == '<<- '* ]]; then line="${line#"${line%%[!$'\t']*}"}"; fi
+                            [[ "$line" != "${doc#* }" ]] || break
+                        done
+                    done
+                    heredocs=()
+                    ;;
+            esac
+            operand=""
+            i=$((i + ${#sep} - 1))
         fi
-        if [[ "$ch" == [[:space:]] ]]; then
-            if (( in_tok )); then
-                cmd_args+=("$tok")
-                tok=""
-                in_tok=0
-            fi
-            continue
-        fi
-        tok+="$ch"
-        in_tok=1
     done
-    if (( in_tok )); then
-        cmd_args+=("$tok")
-    fi
-    if (( ${#cmd_args[@]} )); then
-        _aur_collect_make_cmd_targets "${!_ccmt_targets}" "${cmd_args[@]}"
-    fi
 }
 
 _aur_parse_makefile_targets() {
     local makefile="$1"
-    local -n _pmt_defined="$2"
-    local -n _pmt_has_include="$3"
+    local -n _pmt_defined="$2" _pmt_patterns="$3" _pmt_uncertain="$4"
     local line="" lhs="" rest="" word=""
     local -a words=()
+    makefile="${makefile//$'\\\n'/ }"
     while IFS= read -r line || [[ -n "$line" ]]; do
         # A recipe line is not a rule, and a tabbed "include" is a shell command.
         if [[ "$line" == $'\t'* ]]; then
@@ -769,8 +866,11 @@ _aur_parse_makefile_targets() {
         line="${line%%#*}"
         read -ra words <<< "$line"
         case "${words[0]:-}" in
-            include|-include|sinclude) _pmt_has_include=1 ;;
+            include|-include|sinclude) _pmt_uncertain=include; continue ;;
+            '$'*) _pmt_uncertain=dynamic ;;
         esac
+        # eval can install rules even in the value of an assignment.
+        if [[ "$line" =~ \$[\(\{]eval[[:space:]] ]]; then _pmt_uncertain=dynamic; fi
         if [[ "$line" != *:* ]]; then
             continue
         fi
@@ -780,75 +880,98 @@ _aur_parse_makefile_targets() {
             rest="${rest#:}"
         fi
         # := and ::= assign. The character after the colon(s) is "=".
-        if [[ "$rest" == =* ]]; then
+        if [[ "$rest" == =* || "$lhs" == *=* ]]; then
             continue
         fi
         # Words before the colon are the targets. ".PHONY: a" does not define a.
         read -ra words <<< "$lhs"
         for word in "${words[@]}"; do
-            _pmt_defined["$word"]=1
+            word="${word#./}"
+            case "$word" in
+                '') ;;
+                *'$'*|*\\*|*'*'*|*'?'*|*'['*|.DEFAULT) _pmt_uncertain=dynamic ;;
+                *%*) _pmt_patterns+=("$word") ;;
+                *) _pmt_defined["$word"]=1 ;;
+            esac
         done
     done <<< "$makefile"
 }
 
-aur_check_make_targets() {
-    local ref="" git_ref="" found="" name="" makefile="" body="" target="" msg=""
-    local has_include=0
-    local -a targets=()
+_aur_check_makefile_targets() {
+    local dir="$1" prefix="${1#/}" name found="" entry makefile target goal pattern match msg uncertain=""
+    shift
     local -A defined=()
-    # [a-z] in a Turkish locale does not match ASCII i.
-    local LC_ALL=C
-
-    if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
-        ref="v${PKGVER}"
-        git_ref="refs/tags/v${PKGVER}"
-    elif git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${PKGVER}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
-        ref="${PKGVER}"
-        git_ref="refs/tags/${PKGVER}"
-    else
-        ref="HEAD"
-        git_ref="HEAD"
-    fi
-
-    body="$(_aur_extract_check_body "${PKGBUILD0:-}")"
-    [[ -n "$body" ]] || return 0
-
-    _aur_collect_check_make_targets targets "$body"
-    if ((${#targets[@]} == 0)); then
+    local -a patterns=()
+    if [[ -z "$dir" ]]; then
+        warn "[aur] Cannot determine the working directory for 'make $*' in check() at ${ref}."
         return 0
     fi
-
-    found=""
     for name in GNUmakefile makefile Makefile; do
-        if git -C "$PROJECT_ROOT" cat-file -e "${git_ref}:${name}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
-            found="$name"
-            break
+        if ! entry=$(git -C "$PROJECT_ROOT" ls-tree "${git_ref}:${prefix%/}" -- "$name" 2>>"$AURGEN_ERROR_LOG"); then
+            warn "[aur] Cannot read the working directory '${prefix:-.}' for 'make $*' in check() at ${ref}."
+            return 0
         fi
+        [[ -n "$entry" ]] || continue
+        found="$prefix$name"
+        if [[ "$entry" != 100* ]] || ! makefile=$(git -C "$PROJECT_ROOT" cat-file blob "${git_ref}:$found" 2>>"$AURGEN_ERROR_LOG"); then
+            warn "[aur] Cannot read $found as a regular Makefile at ${ref} to verify 'make $*'."
+            return 0
+        fi
+        _aur_parse_makefile_targets "$makefile" defined patterns uncertain
+        break
     done
-    if [[ -z "$found" ]]; then
-        err "[aur] check() runs 'make ${targets[*]}', but ${ref} has no Makefile. Tag a release that contains it, or change package.check."
-        exit 1
-    fi
-    if ! makefile="$(git -C "$PROJECT_ROOT" show "${git_ref}:${found}" 2>>"$AURGEN_ERROR_LOG")"; then
-        err "[aur] check() runs 'make ${targets[*]}', but the Makefile at ${ref} could not be read."
-        exit 1
-    fi
-
-    _aur_parse_makefile_targets "$makefile" defined has_include
-
-    for target in "${targets[@]}"; do
-        if [[ -v defined["$target"] ]]; then
+    for target in "$@"; do
+        goal="${target#./}"
+        if [[ -n "$goal" && -v 'defined[$goal]' ]] || git -C "$PROJECT_ROOT" cat-file -e "${git_ref}:$prefix$goal" 2>/dev/null; then
             continue
         fi
-        msg="[aur] check() runs 'make ${target}', but the Makefile at ${ref} has no '${target}' target. Tag a release that contains it, or change package.check."
-        # An included file is not in this blob; the target may be defined there.
-        if ((has_include)); then
-            warn "${msg} (it may come from an included file)"
-            continue
+        if [[ -z "$found" ]]; then
+            err "[aur] check() runs 'make ${target}', but ${ref}${prefix:+:${prefix%/}} has no Makefile. Tag a release that contains it, or change package.check."
+            exit 1
         fi
+        msg="[aur] check() runs 'make ${target}', but the ${found} at ${ref} has no '${target}' target. Tag a release that contains it, or change package.check."
+        case "$uncertain" in
+            include) warn "${msg} (it may come from an included file)"; continue ;;
+            dynamic) warn "[aur] Cannot verify '$target' in check() because $found at ${ref} can generate dynamic targets."; continue ;;
+        esac
+        for pattern in "${patterns[@]}"; do
+            match="$goal"
+            # Make ignores the directory for a pattern without a slash.
+            [[ "$pattern" == */* ]] || match="${goal##*/}"
+            if [[ "$match" == "${pattern%%\%*}"?*"${pattern#*%}" ]]; then
+                warn "[aur] The pattern rule '$pattern' in $found at ${ref} may supply the check() target '$target'."
+                continue 2
+            fi
+        done
         err "$msg"
         exit 1
     done
+}
+
+aur_check_make_targets() {
+    # The command and Makefile readers share this revision, including for subdirectories.
+    local ref git_ref body
+    # [a-z] in a Turkish locale does not match ASCII i.
+    local LC_ALL=C
+    [[ -f "${PKGBUILD0:-}" ]] || return 0
+    # Let the shell tokenizer find the closing brace outside quotes and heredocs.
+    body=$(awk '
+        found { print; next }
+        /^[[:space:]]*check[[:space:]]*\([[:space:]]*\)[[:space:]]*(\{.*)?$/ {
+            check = 1; sub(/^[^{]*/, "")
+        }
+        check && /^[[:space:]]*\{/ { found = 1; print substr($0, index($0, "{") + 1) }
+    ' "$PKGBUILD0")
+    [[ -n "$body" ]] || return 0
+
+    for ref in "refs/tags/v${PKGVER}" "refs/tags/${PKGVER}" HEAD; do
+        if git_ref=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
+            ref="${ref#refs/tags/}"
+            _aur_check_make_commands "$body"
+            return
+        fi
+    done
+    warn "[aur] Cannot resolve the source revision to verify check() Make targets."
 }
 
 _aur_verify_signed_tag() {
