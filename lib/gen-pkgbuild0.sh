@@ -955,7 +955,7 @@ gen_pkgbuild0() {
     local -x LC_ALL=C
     _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || return 1
     if (( ${dry_run:-0} == 0 )); then
-        generate_gitattributes_from_filter
+        generate_gitattributes_from_filter || return 1
     fi
 
     local template_dir="$AUR_DIR"

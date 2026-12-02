@@ -191,6 +191,35 @@ _gitattr_pattern() {
     fi
 }
 
+# Emit the markers and rules collected by generate_gitattributes_from_filter.
+_gitattr_write_block() {
+    local rule
+    for rule in "$begin_marker" ${block_lines[@]+"${block_lines[@]}"} "$end_marker"; do
+        printf '%s\n' "$rule" || return 1
+    done
+}
+
+_gitattr_write_contents() {
+    local line in_block=0 wrote_block=0
+    # Keep the user's last rule even when it has no trailing newline.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if (( in_block )); then
+            if [[ "$line" == "$end_marker" ]]; then
+                in_block=0
+            fi
+        elif [[ "$line" == "$begin_marker" ]]; then
+            in_block=1
+            _gitattr_write_block || return 1
+            wrote_block=1
+        elif [[ -z "$line" || ( -z "${block_set[$line]+x}" && -z "${legacy_set[$line]+x}" ) ]]; then
+            printf '%s\n' "$line" || return 1
+        fi
+    done
+    if (( ! wrote_block )); then
+        _gitattr_write_block
+    fi
+}
+
 # Generate or merge .gitattributes to mark excluded files as export-ignore
 # Usage: generate_gitattributes_from_filter
 # This ensures that only filtered files are included in source tarballs and VCS-based AUR packages
@@ -202,13 +231,6 @@ generate_gitattributes_from_filter() {
     # an untracked file, and export-ignore lines would strip tests from the GitHub
     # archive an archive-source PKGBUILD builds and checks.
     [[ -f "$GITATTR_FILE" ]] || return 0
-    local TMP_GITATTR
-    # Beside the target, with its mode: a $TMPDIR mktemp is 0600 and mv would carry that over.
-    if ! TMP_GITATTR=$(mktemp "$GITATTR_FILE.XXXXXX" 2>/dev/null); then
-        err "[gen-pkgbuild0] Cannot write $GITATTR_FILE"
-        return 1
-    fi
-    chmod --reference="$GITATTR_FILE" "$TMP_GITATTR" 2>/dev/null || true
     local all_files filtered_files
     mapfile -t all_files < <(aurgen_ls_files "$PROJECT_ROOT")
     mapfile -t filtered_files < <(aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources)
@@ -246,7 +268,6 @@ generate_gitattributes_from_filter() {
 
     local begin_marker="# BEGIN aurgen export-ignore"
     local end_marker="# END aurgen export-ignore"
-    local in_block=0 wrote_block=0
     # A BEGIN without its END would swallow the user's lines after it, so leave such a file alone.
     local n_begin n_end
     n_begin=$(grep -cFx -- "$begin_marker" "$GITATTR_FILE" || true)
@@ -256,44 +277,16 @@ generate_gitattributes_from_filter() {
     first_end=$(grep -nFx -m1 -- "$end_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
     if [[ "$n_begin" != "$n_end" ]] || (( n_begin > 1 )) || (( n_begin == 1 && first_end < first_begin )); then
         echo -e "${YELLOW:-}[gitattributes] Warning: unbalanced '$begin_marker' markers in $GITATTR_FILE; leaving it unchanged.${RESET:-}" >&2
-        rm -f "$TMP_GITATTR"
         return 0
     fi
-    if [[ -f "$GITATTR_FILE" ]]; then
-        # The copy replaces the tracked file, so an unterminated last line must not be lost.
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if (( in_block )); then
-                if [[ "$line" == "$end_marker" ]]; then
-                    in_block=0
-                fi
-                continue
-            fi
-            if [[ "$line" == "$begin_marker" ]]; then
-                in_block=1
-                if (( ! wrote_block )); then
-                    printf '%s\n' "$begin_marker" >> "$TMP_GITATTR"
-                    for f in ${block_lines[@]+"${block_lines[@]}"}; do
-                        printf '%s\n' "$f" >> "$TMP_GITATTR"
-                    done
-                    printf '%s\n' "$end_marker" >> "$TMP_GITATTR"
-                    wrote_block=1
-                fi
-                continue
-            fi
-            if [[ -n "${block_set[$line]+x}" || -n "${legacy_set[$line]+x}" ]]; then
-                continue
-            fi
-            printf '%s\n' "$line" >> "$TMP_GITATTR"
-        done < "$GITATTR_FILE"
+    local TMP_GITATTR
+    if ! TMP_GITATTR=$(mktemp "$GITATTR_FILE.XXXXXX" 2>/dev/null); then
+        err "[gen-pkgbuild0] Cannot write $GITATTR_FILE"
+        return 1
     fi
-    if (( ! wrote_block )); then
-        printf '%s\n' "$begin_marker" >> "$TMP_GITATTR"
-        for f in ${block_lines[@]+"${block_lines[@]}"}; do
-            printf '%s\n' "$f" >> "$TMP_GITATTR"
-        done
-        printf '%s\n' "$end_marker" >> "$TMP_GITATTR"
-    fi
-    if ! mv "$TMP_GITATTR" "$GITATTR_FILE" 2>/dev/null; then
+    if ! chmod --reference="$GITATTR_FILE" "$TMP_GITATTR" 2>/dev/null ||
+        ! _gitattr_write_contents < "$GITATTR_FILE" >| "$TMP_GITATTR" ||
+        ! mv "$TMP_GITATTR" "$GITATTR_FILE" 2>/dev/null; then
         rm -f "$TMP_GITATTR"
         err "[gen-pkgbuild0] Cannot write $GITATTR_FILE"
         return 1

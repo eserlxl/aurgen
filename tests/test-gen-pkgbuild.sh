@@ -12,12 +12,14 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-gen-pkgbuild.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE \
     GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
-mkdir -p "$HOME"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
 repo="$tmp/repo"
 pwned="$tmp/pwned"
@@ -64,6 +66,7 @@ git -C "$repo" commit -q -m init
     printf '*.png binary'
 } >| "$repo/.gitattributes"
 chmod 0644 "$repo/.gitattributes"
+cp "$repo/.gitattributes" "$tmp/gitattributes.original" || exit 1
 
 if ! (
     export PATH="$stub:$PATH"
@@ -86,6 +89,32 @@ if ! (
     # A second run is byte-identical.
     generate_gitattributes_from_filter || exit 1
     cp "$repo/.gitattributes" "$tmp/gitattributes.second"
+    # Fail one rule partway through both a new block and a replacement block.
+    for original in "$tmp/gitattributes.original" "$tmp/gitattributes.second"; do
+        cp "$original" "$repo/.gitattributes" || exit 1
+        if (
+            printf() {
+                if [[ "${2:-}" == '/share/help/** -export-ignore' ]]; then
+                    builtin printf '%s' '/share/help/'
+                    return 1
+                fi
+                # shellcheck disable=SC2059 # Forward the caller's format and arguments.
+                builtin printf "$@"
+            }
+            gen_pkgbuild0
+        ); then
+            echo "gen_pkgbuild0 succeeded after a partial .gitattributes write" >&2
+            exit 1
+        fi
+        if ! cmp -s "$original" "$repo/.gitattributes" || [[ "$(stat -c %a "$repo/.gitattributes")" != 644 ]]; then
+            echo "a failed rewrite changed the contents or mode of .gitattributes" >&2
+            exit 1
+        fi
+        if compgen -G "$repo/.gitattributes.*" >/dev/null; then
+            echo "a failed rewrite left a temporary .gitattributes file" >&2
+            exit 1
+        fi
+    done
     # Removing a path from package.keep drops its override on the next run.
     # shellcheck disable=SC2034 # read by generate_gitattributes_from_filter
     PKG_KEEP=(VERSION share/help/)
