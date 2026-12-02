@@ -451,8 +451,17 @@ _pkgbuild0_emit_depends_and_sources() {
     if [[ -z "$install_file" || ! -f "$AUR_DIR/$install_file" ]]; then
         if (( ${#scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
             install_file="$PKGNAME.install"
-            # Generated next to PKGBUILD.0 and cached with it; a dry run keeps it in aur/dry-run/.
-            generate_install_scriptlet "$template_dir/$install_file" "$PKGNAME" "${scan_lines[@]:1}" || return 1
+            local hook="$template_dir/$install_file"
+            if [[ -n "${_AURGEN_RECOVERY_DIR:-}" ]]; then
+                if [[ -f "$hook" || -L "$hook" ]]; then
+                    mv -- "$hook" "$_AURGEN_RECOVERY_DIR/assets/" || return 1
+                elif [[ -e "$hook" ]]; then
+                    err "[gen-pkgbuild0] Cannot replace install scriptlet at $hook"
+                    return 1
+                fi
+                _AURGEN_RUN_ARTIFACTS+=("$hook")
+            fi
+            generate_install_scriptlet "$hook" "$PKGNAME" "${scan_lines[@]:1}" || return 1
         elif [[ -n "$install_file" ]]; then
             err "[gen-pkgbuild0] install file not found: $AUR_DIR/$install_file"
             rm -f "$PKGBUILD0"

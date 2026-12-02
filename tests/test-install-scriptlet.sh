@@ -11,8 +11,11 @@ set -euo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-install-scriptlet.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache" AURGEN_LOG="$tmp/aurgen.log"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
+    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH AURGEN_KEEP_PREV _AURGEN_RECOVERY_DIR _AURGEN_OFFLINE_DRY_RUN \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 fail() {
@@ -219,8 +222,6 @@ got=$(pkgbuild_install_file "$tmp/PKGBUILD.hash")
 printf 'pkgname=demo\ninstall= # empty\n' >| "$tmp/PKGBUILD.empty-comment"
 [[ -z "$(pkgbuild_install_file "$tmp/PKGBUILD.empty-comment")" ]] || fail 'empty commented install= should print nothing'
 
-echo 'install scriptlet tests passed'
-
 # A generated scriptlet (install_messages) in the dry-run output is never replaced from aur/;
 # a hand-written one (package.install) always is, whatever the mtimes.
 cp_dir="$tmp/cp-install"
@@ -241,3 +242,55 @@ printf 'edited by hand\n' >| "$cp_dir/aur/x.install"
 touch -d '2001-01-01' "$cp_dir/aur/x.install"
 (AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKG_POST_INSTALL=() PKG_POST_UPGRADE=() PKG_PRE_REMOVE=(); copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed"
 grep -Fxq 'edited by hand' "$cp_dir/aur/dry-run/x.install" || fail "an older hand-written aur/ scriptlet did not reach the dry run" "$cp_dir/aur/dry-run/x.install"
+
+# Exercise CLI recovery with a fresh template, then with an already published hook.
+unset -f git
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS STUB_SRCINFO_RC
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+git init -q "$tmp/recovery"
+cd "$tmp/recovery"
+scriptlet="$PWD/aur/demo.install"
+git remote add origin https://github.com/example/demo.git
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+mkdir aur "$tmp/published"
+makepkg() {
+    [[ "$1" == --printsrcinfo ]] || return 1
+    sed -nE "s/^(pkgdesc|install)='(.*)'$/\t\1 = \2/p" PKGBUILD
+    return "${STUB_SRCINFO_RC:-0}"
+}
+export -f gh makepkg
+set_notice() {
+    printf 'package:\n  source: archive\n  description: %s\n  install_messages:\n    post_install:\n      - %s\n' "$1" "$1" >| aur/aurgen.install.yaml
+}
+run_git_mode() {
+    "$ROOT/bin/aurgen" git </dev/null >| "$tmp/recovery.log" 2>&1
+}
+expect_recovery() {
+    local file
+    if run_git_mode || ! grep -Fq "$1" "$tmp/recovery.log"; then
+        cat "$tmp/recovery.log" >&2
+        fail "expected git mode to fail with '$1'"
+    fi
+    for file in PKGBUILD .SRCINFO demo.install; do
+        if [[ -f "$tmp/published/$file" ]]; then
+            cmp -s "$tmp/published/$file" "aur/$file" || fail "failed run changed the published $file"
+        else
+            [[ ! -e "aur/$file" ]] || fail "failed run left a new $file"
+        fi
+    done
+}
+set_notice 'first notice'
+STUB_SRCINFO_RC=1 expect_recovery 'makepkg --printsrcinfo failed'
+run_git_mode || { cat "$tmp/recovery.log" >&2; fail 'first retry failed'; }
+[[ "$(run_hook post_install)" == 'first notice' ]] || fail 'first retry lost the generated hook'
+cp -- aur/{PKGBUILD,.SRCINFO,demo.install} "$tmp/published/"
+set_notice 'second notice'
+GH_USER=bad/owner expect_recovery 'Invalid GitHub owner'
+STUB_SRCINFO_RC=1 expect_recovery 'makepkg --printsrcinfo failed'
+run_git_mode || { cat "$tmp/recovery.log" >&2; fail 'retry with updated messages failed'; }
+grep -Fxq "pkgdesc='second notice'" aur/PKGBUILD || fail 'retry published the old recipe'
+grep -Fxq $'\tpkgdesc = second notice' aur/.SRCINFO || fail 'retry published the old metadata'
+grep -Fxq $'\tinstall = demo.install' aur/.SRCINFO || fail 'retry lost the install reference'
+[[ "$(run_hook post_install)" == 'second notice' ]] || fail 'retry published the wrong install message'
+
+echo 'install scriptlet tests passed'

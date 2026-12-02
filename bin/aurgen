@@ -651,26 +651,13 @@ case "$MODE" in
     # clean and test modes do not require special tools
 esac
 
-# Only now perform side-effectful initialization
 _AURGEN_LOCK_FD=""
-if (( status_json )); then
-    aurgen_init >&2
-else
-    aurgen_init
-fi
-
-# A build or Git helper can outlive the CLI with a copy of this descriptor.
-cli_lock_fd="$_AURGEN_LOCK_FD"
-if [[ -n "$cli_lock_fd" ]]; then
-    trap 'flock -u "$cli_lock_fd"' EXIT
-fi
-
 _AURGEN_RECOVERY_DIR=""
 _AURGEN_CLEANUP_STARTED=0
 _AURGEN_HAD_PKGBUILD=0
 _AURGEN_HAD_SRCINFO=0
 _AURGEN_ARTIFACTS_COMMITTED=0
-# Release tarball and signature paths this run created. Empty when it created none.
+# Generated hook and release asset paths this run created.
 _AURGEN_RUN_ARTIFACTS=()
 
 _aurgen_on_mode_exit() {
@@ -702,15 +689,18 @@ _aurgen_on_mode_exit() {
                 done
             fi
         fi
-        # Only paths _aur_prepare_release_archive recorded. A file this run did not create stays.
         for artifact in ${_AURGEN_RUN_ARTIFACTS[@]+"${_AURGEN_RUN_ARTIFACTS[@]}"}; do
             [[ -n "$artifact" ]] || continue
             rm -f -- "$artifact" || restore_failed=1
+            if [[ "$artifact" == "$out_target/$PKGNAME.install" ]]; then
+                # An empty stamp forces regeneration. A missing stamp denotes a hand-written template.
+                : >| "$out_target/.PKGBUILD.0.stamp" || restore_failed=1
+            fi
         done
-        # After that removal: an earlier tarball of the same version shares this run's path.
+        # A replaced hook or tarball shares the path just removed.
         if [[ -n "$tmp_dir" && -d "$tmp_dir/assets" ]]; then
             for artifact in "$tmp_dir/assets/"*; do
-                [[ -f "$artifact" ]] || continue
+                [[ -f "$artifact" || -L "$artifact" ]] || continue
                 mv -fT -- "$artifact" "$out_target/${artifact##*/}" || restore_failed=1
             done
         fi
@@ -731,27 +721,42 @@ _aurgen_on_mode_exit() {
     fi
 }
 
+_aurgen_on_output_locked() {
+    # A build or Git helper can outlive the CLI with a copy of this descriptor.
+    cli_lock_fd="$_AURGEN_LOCK_FD"
+    trap 'flock -u "$cli_lock_fd"' EXIT
+    case "$MODE" in local|aur|git) ;; *) return 0 ;; esac
+    if (( ! dry_run && ${AURGEN_KEEP_PREV:-0} != 1 )); then
+        # Keep backups on the output filesystem so hooks and release assets can be renamed.
+        _AURGEN_RECOVERY_DIR="$(mktemp -d "$OUT_DIR/.aurgen-recovery.XXXXXX")" || return 1
+        trap '_aurgen_on_mode_exit; flock -u "$cli_lock_fd"' EXIT
+        mkdir -p -- "$_AURGEN_RECOVERY_DIR/prev" "$_AURGEN_RECOVERY_DIR/assets" || return 1
+    fi
+}
+
+if (( status_json )); then
+    aurgen_init _aurgen_on_output_locked >&2
+else
+    aurgen_init _aurgen_on_output_locked
+fi
+
 # Clean up only after initialization and preflight checks succeed.
 case "$MODE" in
     local|aur|git)
-        if (( ! dry_run && ${AURGEN_KEEP_PREV:-0} != 1 )); then
-            # In aur/ itself, so an earlier tarball is moved aside by a rename, not copied.
-            _AURGEN_RECOVERY_DIR="$(mktemp -d "${OUT_DIR:-$AUR_DIR}/.aurgen-recovery.XXXXXX")" || exit 1
-            mkdir -p -- "$_AURGEN_RECOVERY_DIR/prev" "$_AURGEN_RECOVERY_DIR/assets" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
+        if [[ -n "$_AURGEN_RECOVERY_DIR" ]]; then
             for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/PKGBUILD.prev" "${OUT_DIR:-$AUR_DIR}/.SRCINFO.prev"; do
                 if [[ -f "$_aurgen_f" ]]; then
-                    cp -p -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/prev/" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
+                    cp -p -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/prev/" || exit 1
                 fi
             done
             if [[ -f "$PKGBUILD" ]]; then
-                cp -p -- "$PKGBUILD" "$_AURGEN_RECOVERY_DIR/PKGBUILD" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
+                cp -p -- "$PKGBUILD" "$_AURGEN_RECOVERY_DIR/PKGBUILD" || exit 1
                 _AURGEN_HAD_PKGBUILD=1
             fi
             if [[ -f "$SRCINFO" ]]; then
-                cp -p -- "$SRCINFO" "$_AURGEN_RECOVERY_DIR/.SRCINFO" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
+                cp -p -- "$SRCINFO" "$_AURGEN_RECOVERY_DIR/.SRCINFO" || exit 1
                 _AURGEN_HAD_SRCINFO=1
             fi
-            trap '_aurgen_on_mode_exit; flock -u "$cli_lock_fd"' EXIT
             # cleanup deletes these; a failed run gets them back, a successful one replaces them.
             for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.sig "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.asc; do
                 if [[ -f "$_aurgen_f" ]]; then

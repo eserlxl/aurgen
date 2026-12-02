@@ -167,6 +167,11 @@ aurgen_init() {
     declare -gr GOLDEN_DIR
     export PKGBUILD0 PKGBUILD SRCINFO GOLDEN_DIR TEST_DIR AUR_DIR OUT_DIR
 
+    # Let the CLI start recovery under the output lock before gen_pkgbuild0 can replace a hook.
+    if (( lock_output && $# )); then
+        "$1" || exit 1
+    fi
+
     set -E
     set -o errtrace
     trap 'err "[FATAL] ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND"' ERR
