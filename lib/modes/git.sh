@@ -95,37 +95,12 @@ _git_depends_has_git() {
 }
 
 # Rewrite PKGBUILD.0 into a VCS (-git) PKGBUILD at $2.
-# True when PKGBUILD declares a top-level name=(...) array outside function bodies.
-_git_has_top_array() {
-    local file="$1" target="$2"
-    LC_ALL=C awk -v target="$target" '
-        /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/ {
-            if ($0 !~ /\{.*\}[[:space:]]*$/) {
-                in_fn = 1
-            }
-            next
-        }
-        in_fn {
-            if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) {
-                in_fn = 0
-            }
-            next
-        }
-        $0 ~ ("^[[:space:]]*" target "[[:space:]]*=[[:space:]]*\\(") {
-            found = 1
-            exit
-        }
-        END { exit(found ? 0 : 1) }
-    ' "$file"
-}
-
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local has_provides="$6" has_conflicts="$7" has_makedepends="$8" depends_has_git="$9"
+    local depends_has_git="$6"
     LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
-        -v branch="$default_branch" -v has_provides="$has_provides" -v has_conflicts="$has_conflicts" \
-        -v has_makedepends="$has_makedepends" -v depends_has_git="$depends_has_git" -v sq="'" \
+        -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
         # A cd into the source root: its first component names the version or the
         # package, as write_source_cd writes it. cd "$srcdir/vendor" is not one.
@@ -242,13 +217,38 @@ _git_write_pkgbuild() {
                 flush_arr()
             }
         }
+        # Recognize function headers and bodies on both passes.
+        function function_line(u) {
+            if (u ~ /^[[:space:]]*function[[:space:]]+/ ||
+                u ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/) {
+                in_shell_fn = (u !~ /\{.*\}[[:space:]]*;?[[:space:]]*$/)
+                return 1
+            }
+            if (!in_shell_fn) return 0
+            if (u ~ /^[[:space:]]*}[[:space:]]*;?[[:space:]]*$/) in_shell_fn = 0
+            return 1
+        }
         BEGIN { sums = "b2sums=(\"SKIP\")" }
+        FNR == 1 { in_shell_fn = 0 }
+        # Index top-level arrays first. A checksum can precede its matching source.
+        NR == FNR {
+            u = unquoted($0)
+            if (function_line(u)) next
+            if (u ~ /^[[:space:]]*(provides|conflicts|makedepends|source_[a-zA-Z0-9_]+\+?)[[:space:]]*=[[:space:]]*\(/) {
+                match(u, /[a-zA-Z0-9_]+/)
+                top_arrays[substr(u, RSTART, RLENGTH)] = 1
+            }
+            next
+        }
         # Skip all lines of a multi-line source=(...) array until its closing ")"
         in_source && unquoted($0) ~ /\)[[:space:]]*$/ { in_source=0; next }
         in_source { next }
-        # Skip continuation lines of multi-line *sums=(...) arrays
-        in_sums && unquoted($0) ~ /\)[[:space:]]*$/ { in_sums=0; next }
-        in_sums { next }
+        # Treat each checksum array and its continuation lines alike.
+        in_sums {
+            if (keep_sums) print
+            if (unquoted($0) ~ /\)[[:space:]]*$/) in_sums = 0
+            next
+        }
         # Buffer continuation lines of provides/conflicts/makedepends arrays
         in_arr {
             abuf[++nabuf] = $0
@@ -259,13 +259,13 @@ _git_write_pkgbuild() {
         }
         /^pkgname=/ {
             print "pkgname=" pkgname_short "-git"
-            if (has_provides == 0) {
+            if (!("provides" in top_arrays)) {
                 print "provides=(" pkgname_short ")"
             }
-            if (has_conflicts == 0) {
+            if (!("conflicts" in top_arrays)) {
                 print "conflicts=(" pkgname_short ")"
             }
-            if (has_makedepends == 0 && depends_has_git == 0) {
+            if (!("makedepends" in top_arrays) && depends_has_git == 0) {
                 print "makedepends=(git)"
             }
             next
@@ -306,22 +306,13 @@ _git_write_pkgbuild() {
             }
             next
         }
-        /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/ {
-            if ($0 !~ /\{.*\}[[:space:]]*$/) {
-                in_other_fn = 1
-            }
-            print
-            next
-        }
-        in_other_fn {
-            print
-            if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) {
-                in_other_fn = 0
-            }
-            next
-        }
-        # Remove single- and multi-line checksum arrays
-        /^[[:space:]]*[a-zA-Z0-9_]*sums(_[a-zA-Z0-9_]+)?=/ {
+        function_line(unquoted($0)) { print; next }
+        # Only retained architecture sources keep their original checksum arrays.
+        /^[[:space:]]*[a-zA-Z0-9_]*sums(_[a-zA-Z0-9_]+\+?)?=/ {
+            name = $0
+            sub(/\+?=.*/, "", name)
+            keep_sums = match(name, /sums_/) && (("source_" substr(name, RSTART + RLENGTH)) in top_arrays)
+            if (keep_sums) print
             u = unquoted($0)
             if (u ~ /=[[:space:]]*\(/ && u !~ /\)[[:space:]]*$/) {
                 in_sums = 1
@@ -341,7 +332,7 @@ _git_write_pkgbuild() {
             if (in_arr) flush_arr()
             if (in_func) flush_func()
         }
-    ' "$src_pkgbuild" >| "$dest"
+    ' "$src_pkgbuild" "$src_pkgbuild" >| "$dest"
 }
 
 # Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them.
@@ -379,7 +370,7 @@ mode_git() {
     log "[git] Prepare PKGBUILD for VCS (git) package. No tarball is created."
     # origin/HEAD is the clone default; a local checkout may be on another branch.
     local default_branch pkgname_short repo_name
-    local has_provides=0 has_conflicts=0 has_makedepends=0 depends_has_git=0
+    local depends_has_git=0
     local out="${OUT_DIR:-$AUR_DIR}"
     pkgname_short="${PKGNAME%-git}"
     # Clone directory follows the remote repo, which may differ from pkgname.
@@ -398,16 +389,6 @@ mode_git() {
         err "[git] Refusing unsafe source URL parts: user '$GH_USER', repo '$repo_name', branch '$default_branch'"
         exit 1
     fi
-    # A later array in PKGBUILD0 overrides one printed at pkgname, so merge into it.
-    if _git_has_top_array "$PKGBUILD0" provides; then
-        has_provides=1
-    fi
-    if _git_has_top_array "$PKGBUILD0" conflicts; then
-        has_conflicts=1
-    fi
-    if _git_has_top_array "$PKGBUILD0" makedepends; then
-        has_makedepends=1
-    fi
     if _git_depends_has_git "$PKGBUILD0"; then
         depends_has_git=1
     fi
@@ -423,7 +404,7 @@ mode_git() {
         fi
     fi
     _git_write_pkgbuild "$PKGBUILD0" "$out/PKGBUILD.git" "$pkgname_short" "$repo_name" \
-        "$default_branch" "$has_provides" "$has_conflicts" "$has_makedepends" "$depends_has_git" || { exec {lock_fd}>&-; exit 1; }
+        "$default_branch" "$depends_has_git" || { exec {lock_fd}>&-; exit 1; }
     write_validpgpkeys "$out/PKGBUILD.git" "" || { exec {lock_fd}>&-; exit 1; }
     _git_insert_pkgver "$out/PKGBUILD.git" "$repo_name" || { exec {lock_fd}>&-; exit 1; }
     PKGBUILD_TEMPLATE="$out/PKGBUILD.git"

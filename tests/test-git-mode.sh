@@ -443,8 +443,8 @@ if ! run_git; then
 fi
 grep -q '^package() {' "$AUR_DIR/PKGBUILD.git" || fail "package() was dropped after a source array closed on its last element"
 
-# Multi-line checksum arrays (sha256sums, b2sums, sha512sums_x86_64) must be stripped cleanly,
-# and multi-line makedepends, provides, and conflicts arrays must merge git and pkgname_short once.
+# Multi-line checksum arrays follow their sources, even when the source is declared later.
+# Multi-line makedepends, provides, and conflicts arrays must merge git and pkgname_short once.
 write_multiline_arrays_pkgbuild0() {
     local dest="$1"
     cat > "$dest" <<'PKG'
@@ -452,7 +452,7 @@ pkgname=demo
 pkgver=1.0.0
 pkgrel=1
 pkgdesc='demo'
-arch=('x86_64')
+arch=('x86_64' 'i686')
 url='https://github.com/example/demo'
 license=('GPL-3.0-or-later')
 depends=()
@@ -477,11 +477,17 @@ sha256sums=(
 )
 b2sums=('SKIP'
         'SKIP')
-sha512sums_x86_64=(
+sha512sums_i686=(
   'deadbeef'
 )
+md5sums_x86_64=(
+  'd41d8cd98f00b204e9800998ecf8427e'
+  '0cc175b9c0f1b6a831c399e269772661'
+)
+source_x86_64=('z.patch' 'a.patch')
 
 package() {
+    source_i686=('function-only.patch')
     install -Dm644 README "$pkgdir/usr/share/doc/demo/README"
 }
 PKG
@@ -496,13 +502,23 @@ if ! run_git; then
 fi
 bash -n "$PKGBUILD" || fail "multi-line PKGBUILD.git failed bash -n"
 multiline_sourced=$(bash --noprofile --norc -c '
+    original_pairs=$(source "$2" && declare -p source_x86_64 md5sums_x86_64) || exit 1
     source "$1" || exit 1
+    [[ "${source[*]}" == "git+https://github.com/example/demo.git#branch=master" &&
+       "$(declare -p source_x86_64 md5sums_x86_64)" == "$original_pairs" ]] || {
+        echo "incorrect source and checksum pairing"
+        exit 1
+    }
+    if declare -p sha512sums_i686 >/dev/null 2>&1; then
+        echo "orphaned i686 checksums survived conversion"
+        exit 1
+    fi
     printf "makedepends=%s\n" "${makedepends[*]}"
     printf "provides=%s\n" "${provides[*]}"
     printf "conflicts=%s\n" "${conflicts[*]}"
     printf "b2sums=%s\n" "${b2sums[*]}"
     printf "sha256sums=%s\n" "${sha256sums[*]:-}"
-' bash "$PKGBUILD") || fail "sourcing multi-line git PKGBUILD failed: ${multiline_sourced}"
+' bash "$PKGBUILD" "$PKGBUILD0") || fail "sourcing multi-line git PKGBUILD failed: ${multiline_sourced}"
 [[ "$multiline_sourced" == $'makedepends=cmake libgit2 git\nprovides=demo-legacy demo\nconflicts=other demo\nb2sums=SKIP\nsha256sums=' ]] \
     || fail "unexpected multi-line array merge: ${multiline_sourced}"
 grep -q '^package() {' "$PKGBUILD" || fail "package() dropped after multi-line arrays"
