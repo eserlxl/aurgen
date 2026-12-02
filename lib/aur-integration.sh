@@ -398,27 +398,33 @@ aur_package_name() {
     printf '%s\n' "$name"
 }
 
+# Store the path of a local .SRCINFO source, stripping any download name.
+_aur_srcinfo_local_source() {
+    local -n _source="$2"
+    [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
+    [[ "${BASH_REMATCH[2]}" != *://* ]] || return 1
+    _source="${BASH_REMATCH[2]#*::}"
+}
+
 # Read .SRCINFO on stdin. Deploy overlays its planned changes on the index (:0).
 # Push checks the committed paths in HEAD.
-# Usage: aur_validate_local_sources <repo> <tree> <removed-lines> [added-file ...]
+# Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file ...]
 aur_validate_local_sources() {
     local LC_ALL=C
-    local repo="$1" tree="$2" removed="$3" name line value path type
+    local repo="$1" tree="$2" removed_count="$3" name line value path type
     shift 3
     local -A planned=()
-    while IFS= read -r name; do
-        [[ -n "$name" ]] && planned["$name"]=missing
-    done <<< "$removed"
+    for name in "${@:1:removed_count}"; do
+        planned["$name"]=missing
+    done
+    shift "$removed_count"
     for name in "$@"; do
         planned["$name"]=blob
     done
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && break
-        [[ "$line" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
-        value="${BASH_REMATCH[2]}"
-        value="${value#*::}"
-        [[ "$value" == *://* ]] && continue
+        _aur_srcinfo_local_source "$line" value || continue
         # Compare repo-relative names without resolving links in the maintainer's checkout.
         path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
         if [[ "$value" != /* && "$value" != */ && "$path" != .. && "$path" != ../* ]]; then
@@ -489,28 +495,41 @@ aur_srcinfo_checksums_pinned() {
     return 0
 }
 
-# Tracked *.install names at the clone root, except the current install= file.
-# git ls-files '*.install' also lists nested paths; those stay.
-# Usage: aur_stale_install_files <repo> <keep>
+# Tracked root *.install files unused by the incoming PKGBUILD and .SRCINFO.
+# Usage: aur_stale_install_files <repo> <install-file> [srcinfo [-z]]
 aur_stale_install_files() {
-    local aur_repo_path="$1"
-    local keep="$2"
-    local tracked="" name=""
+    local LC_ALL=C
+    local aur_repo_path="$1" install_file="$2" srcinfo="${3:-}"
+    local line value name metadata_hook=""
+    local -a pathspecs=(':(top,glob)*.install')
     if [[ ! -d "$aur_repo_path/.git" ]]; then
         return 0
     fi
-    if ! tracked=$(git -C "$aur_repo_path" -c core.quotePath=off ls-files -- '*.install'); then
+    if [[ -n "$srcinfo" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^[[:space:]]*install[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+                value="${BASH_REMATCH[1]}"
+            elif ! _aur_srcinfo_local_source "$line" value; then
+                continue
+            fi
+            [[ "$value" == *.install && "$value" != /* ]] || continue
+            name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
+            [[ "$name" == */* || "$name" == "$install_file" ]] && continue
+            metadata_hook="$name"
+            pathspecs+=(":(exclude,literal)$name")
+        done < "$srcinfo" || return 1
+        # A pkgbase fragment can accompany the explicitly staged hook. Additional
+        # references need the package sections to give us the complete keep set.
+        if [[ -n "$metadata_hook" ]] && ! aur_srcinfo_field pkgname "$srcinfo" >/dev/null; then
+            err "[aur-integration] .SRCINFO names $metadata_hook, but declares no pkgname. Regenerate .SRCINFO before deploying."
+            return 1
+        fi
+    fi
+    [[ -z "$install_file" ]] || pathspecs+=(":(exclude,literal)$install_file")
+    if ! git -C "$aur_repo_path" -c core.quotePath=off ls-files "${@:4}" -- "${pathspecs[@]}"; then
         err "[aur-integration] Failed to list install files in $aur_repo_path"
         return 1
     fi
-    while IFS= read -r name || [[ -n "$name" ]]; do
-        [[ -n "$name" ]] || continue
-        [[ "$name" == */* ]] && continue
-        if [[ -n "$keep" && "$name" == "$keep" ]]; then
-            continue
-        fi
-        printf '%s\n' "$name"
-    done <<< "$tracked"
 }
 
 # Usage: _aur_rev_range_count <repo> <ahead|behind>
@@ -725,9 +744,11 @@ _aur_deploy_to_repo() {
         fi
     fi
 
-    local stale_list="" stale=""
-    stale_list=$(aur_stale_install_files "$aur_repo_path" "$install_file") || return 1
-    aur_validate_local_sources "$aur_repo_path" :0 "$stale_list" "${stage_files[@]}" < "$srcinfo_src" || return 1
+    local stale
+    local -a stale_files=()
+    mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "$install_file" "$srcinfo_src" -z)
+    wait "$!" || return 1  # mapfile only reports whether it read the list.
+    aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
     # Preview only. The copy, commit, and push below must not run.
     if (( dry_run )); then
@@ -750,10 +771,9 @@ _aur_deploy_to_repo() {
                 return 1
             fi
         done
-        while IFS= read -r stale || [[ -n "$stale" ]]; do
-            [[ -n "$stale" ]] || continue
+        for stale in "${stale_files[@]}"; do
             printf 'deleted file: %s\n' "$stale"
-        done <<< "$stale_list"
+        done
         printf '%s\n' "$commit_msg"
         return 0
     fi
@@ -829,14 +849,13 @@ _aur_deploy_to_repo() {
     fi
 
     # A renamed or dropped install= file stays in the clone until it is removed.
-    while IFS= read -r stale || [[ -n "$stale" ]]; do
-        [[ -n "$stale" ]] || continue
+    for stale in "${stale_files[@]}"; do
         if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -q -- "$stale"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
             err "[aur-integration] Failed to remove $stale from $aur_repo_path"
             return 1
         fi
-    done <<< "$stale_list"
+    done
     
     # Configure git user if specified
     if [[ -n "$AUR_GIT_USER_NAME" ]]; then
@@ -928,7 +947,7 @@ aur_push_preconditions() {
         err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
         return 1
     fi
-    aur_validate_local_sources "$aur_repo_path" HEAD "" <<< "$srcinfo"
+    aur_validate_local_sources "$aur_repo_path" HEAD 0 <<< "$srcinfo"
 }
 
 # With a result variable, push only pending commits and return the reason for a no-op.

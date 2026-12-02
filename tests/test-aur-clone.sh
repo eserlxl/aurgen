@@ -6,8 +6,8 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-# Clone is https and the push URL is ssh. Deploy drops a stale root install
-# file, including when install= is gone, and does not write backup-* directories.
+# Clone is https and the push URL is ssh. Deploy keeps referenced install
+# files, drops obsolete root hooks, and does not write backup-* directories.
 
 set -uo pipefail
 
@@ -23,6 +23,7 @@ export XDG_STATE_HOME="$tmp/state"
 export XDG_CACHE_HOME="$tmp/cache"
 export GIT_CONFIG_GLOBAL="$tmp/gitconfig"
 export GIT_CONFIG_SYSTEM=/dev/null
+export GIT_ALLOW_PROTOCOL=file
 export AURGEN_ERROR_LOG="$tmp/err.log"
 export color_enabled=0
 export DEBUG_LEVEL=0
@@ -135,20 +136,24 @@ export SRCINFO="$tmp/.SRCINFO"
 printf 'pkgbase = demopkg\n\tpkgver = 1.2.3\n\tpkgrel = 1\n' >| "$SRCINFO"
 
 prepare_clone() {
-    local dest="$1"
+    local dest="$1" name
+    shift
     mkdir -p "$dest/nested"
     git init -q -b master "$dest"
     git -C "$dest" config user.email "test@example.com"
     git -C "$dest" config user.name "AURGen Test"
     git -C "$dest" config commit.gpgsign false
-    printf 'old\n' >| "$dest/old.install"
     printf 'kept\n' >| "$dest/nested/kept.install"
-    git -C "$dest" add old.install nested/kept.install
+    for name in "$@"; do
+        printf 'hook\n' >| "$dest/$name"
+    done
+    git -C "$dest" add -- nested/kept.install "$@"
     git -C "$dest" commit -q -m init
 }
 
 clone="$AUR_REPO_DIR/demopkg"
-prepare_clone "$clone"
+old_hook='old "hook".install'
+prepare_clone "$clone" "$old_hook"
 printf 'new scriptlet\n' >| "$tmp/new.install"
 printf "pkgver=1.2.3\ninstall='new.install'\n" >| "$PKGBUILD"
 if ! deploy_to_aur demopkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
@@ -156,8 +161,8 @@ if ! deploy_to_aur demopkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
     cat "$tmp/deploy.err"
     exit 1
 fi
-if git -C "$clone" cat-file -e HEAD:old.install 2>/dev/null; then
-    echo "old.install still in HEAD"
+if git -C "$clone" cat-file -e "HEAD:$old_hook" 2>/dev/null; then
+    echo "$old_hook still in HEAD"
     exit 1
 fi
 if ! git -C "$clone" cat-file -e HEAD:new.install 2>/dev/null; then
@@ -171,6 +176,25 @@ fi
 if [[ -n "$(find "$clone" -name 'backup-*' -print)" ]]; then
     echo "deploy wrote a backup directory"
     find "$clone" -name 'backup-*' -print
+    exit 1
+fi
+
+# The package drops install= but still uses the former hook as a local source.
+printf 'pkgname=demopkg\npkgver=1.2.3\npkgrel=1\nsource=(new.install)\n' >| "$PKGBUILD"
+source_srcinfo="$tmp/source.SRCINFO"
+cp -- "$SRCINFO" "$source_srcinfo"
+printf '\tsource = new.install\n' >> "$source_srcinfo"
+if dry_run=1 AUR_PREVIEW_SRCINFO="$source_srcinfo" deploy_to_aur demopkg >|"$tmp/source.out" 2>&1 \
+    || ! grep -Fq '.SRCINFO names new.install, but declares no pkgname' "$tmp/source.out"; then
+    echo "preview accepted incomplete package metadata or failed without identifying it"
+    cat "$tmp/source.out"
+    exit 1
+fi
+printf 'pkgname = demopkg\n' >> "$source_srcinfo"
+if ! SRCINFO="$source_srcinfo" deploy_to_aur demopkg >|"$tmp/source.out" 2>&1 \
+    || ! git -C "$clone" cat-file -e HEAD:new.install; then
+    echo "deploy failed to retain the former hook as a local source"
+    cat "$tmp/source.out"
     exit 1
 fi
 
@@ -190,22 +214,44 @@ if ! git -C "$clone" cat-file -e HEAD:nested/kept.install 2>/dev/null; then
 fi
 
 dry="$AUR_REPO_DIR/drypkg"
-prepare_clone "$dry"
-printf "pkgver=1.2.3\ninstall='new.install'\n" >| "$PKGBUILD"
+referenced=(split.install 'common "hook".install' arch.install)
+prepare_clone "$dry" old.install "${referenced[@]}"
+cat >| "$PKGBUILD" << 'EOF'
+pkgbase=drypkg
+pkgname=(drypkg drypkg-tools)
+pkgver=1.2.3
+pkgrel=1
+install=new.install
+source=('common "hook".install' 'old.install::https://example.invalid/hook')
+source_x86_64=('payload::./arch.install')
+package_drypkg() { :; }
+package_drypkg-tools() {
+    install=split.install
+}
+EOF
+split_srcinfo="$tmp/split.SRCINFO"
+cat > "$split_srcinfo" << 'EOF'
+pkgbase = drypkg
+	pkgver = 1.2.3
+	pkgrel = 1
+	install = new.install
+	source = common "hook".install
+	source = old.install::https://example.invalid/hook
+	source_x86_64 = payload::./arch.install
+
+pkgname = drypkg
+pkgname = drypkg-tools
+	install = split.install
+EOF
 before="$(git -C "$dry" rev-parse HEAD)"
 before_status="$(git -C "$dry" status --porcelain)"
-if ! dry_run=1 deploy_to_aur drypkg >|"$tmp/dry.out" 2>|"$tmp/dry.err"; then
+if ! dry_run=1 AUR_PREVIEW_SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/dry.out" 2>|"$tmp/dry.err"; then
     echo "dry-run deploy failed"
     cat "$tmp/dry.err"
     exit 1
 fi
-if ! grep -F -x -q 'deleted file: old.install' "$tmp/dry.out"; then
-    echo "dry-run did not print deleted file: old.install"
-    cat "$tmp/dry.out"
-    exit 1
-fi
-if grep -F -q 'deleted file: nested/kept.install' "$tmp/dry.out"; then
-    echo "dry-run named a nested install file"
+if [[ "$(grep '^deleted file: ' "$tmp/dry.out")" != 'deleted file: old.install' ]]; then
+    echo "dry-run should list only old.install for deletion"
     cat "$tmp/dry.out"
     exit 1
 fi
@@ -213,6 +259,21 @@ after="$(git -C "$dry" rev-parse HEAD)"
 after_status="$(git -C "$dry" status --porcelain)"
 if [[ "$before" != "$after" || "$before_status" != "$after_status" || ! -f "$dry/old.install" ]]; then
     echo "dry-run changed the clone"
+    exit 1
+fi
+if ! SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
+    echo "split-package deploy failed"
+    cat "$tmp/deploy.err"
+    exit 1
+fi
+for name in "${referenced[@]}"; do
+    if ! git -C "$dry" cat-file -e "HEAD:$name"; then
+        echo "split-package deploy removed $name"
+        exit 1
+    fi
+done
+if git -C "$dry" cat-file -e HEAD:old.install 2>/dev/null; then
+    echo "split-package deploy kept old.install"
     exit 1
 fi
 
