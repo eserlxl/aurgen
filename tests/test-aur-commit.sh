@@ -158,6 +158,48 @@ if ! grep -F -q "diff --cached --quiet" "$GIT_ARGV_LOG"; then
     exit 1
 fi
 
+# Stop a failing deploy inside its staging reset. Every mutating entry point
+# must refuse the same clone before running git, even during recovery.
+(
+    # shellcheck source=../lib/modes/aur-init.sh
+    source "$ROOT/lib/modes/aur-init.sh"
+    ssh() { return 1; }
+    coproc RECOVERING {
+        exec 3>&1
+        git() {
+            if [[ "${1:-}" == -C && "${3:-}" == reset ]]; then
+                printf 'reset\n' >&3
+                IFS= read -r -t 10 _ || return 1
+            fi
+            command git "$@"
+        }
+        deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/recovery.err"
+    }
+    recovering_pid=$!
+    IFS= read -r -t 10 -u "${RECOVERING[0]}" phase && [[ "$phase" == reset ]] || {
+        echo "deploy did not reach staging recovery"
+        exit 1
+    }
+    for operation in mode_aur_init init_aur_repo mode_aur_deploy deploy_to_aur mode_aur_push push_to_aur rollback_aur_repo; do
+        : >| "$GIT_ARGV_LOG"
+        if ( "$operation" "$PKGNAME" </dev/null ) >|"$tmp/busy.out" 2>|"$tmp/busy.err"; then
+            echo "$operation succeeded during staging recovery"
+            exit 1
+        fi
+        if [[ -s "$GIT_ARGV_LOG" ]] || ! grep -Fq 'locked' "$tmp/busy.err"; then
+            echo "$operation reached the busy clone or failed without reporting contention"
+            cat "$GIT_ARGV_LOG" "$tmp/busy.err"
+            exit 1
+        fi
+    done
+    printf 'finish\n' >&"${RECOVERING[1]}"
+    if wait "$recovering_pid"; then
+        echo "failed deploy reported success after recovery"
+        exit 1
+    fi
+    push_to_aur "$PKGNAME" >/dev/null || { echo "recovery left the clone locked"; exit 1; }
+) || exit 1
+
 : > "$GIT_ARGV_LOG"
 : > "$tmp/out"
 export GIT_DIFF_STATUS=0

@@ -138,43 +138,12 @@ mode_aur_push() {
     local push_name
     push_name=$(aur_package_name) || return 1
 
-    local aur_repo_path="$AUR_REPO_DIR/$push_name"
-    if ! check_aur_repo_exists "$push_name"; then
-        err "[aur-push] AUR clone does not exist: $aur_repo_path"
-        return 1
-    fi
-
-    local ahead=0
-    if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
-        # A fresh clone has no origin/master. A local HEAD still needs HEAD:master.
-        ahead=0
-        if git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
-            ahead=1
-        fi
-    fi
-    if [[ ! "$ahead" =~ ^[1-9][0-9]*$ ]]; then
-        log "[aur-push] Nothing to push"
-        return 0
-    fi
-
-    # Unpushed commits on a base origin has moved past: the push would be refused.
-    if ! aur_upstream_contained "$aur_repo_path"; then
-        err "[aur-push] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen aur --deploy"
-        return 1
-    fi
-
-    aur_push_preconditions "$push_name" || return 1
-
-    : "${dry_run:=0}"
-    if (( dry_run )); then
-        log "[aur-push] (dry run) Would push $ahead commit(s) from $aur_repo_path to AUR"
-        return 0
-    fi
-
-    local rc=0
-    push_to_aur "$push_name" || rc=$?
-    if (( rc == 0 )); then
+    local skip_reason=""
+    push_to_aur "$push_name" skip_reason || return $?
+    if [[ -n "$skip_reason" ]]; then
+        log "$skip_reason"
+    else
         aur_web_version "$push_name" just-pushed
     fi
-    return "$rc"
+    return 0
 }

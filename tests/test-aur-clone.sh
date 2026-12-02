@@ -256,7 +256,61 @@ if [[ -e "$AUR_REPO_DIR/freshfail" ]]; then
     exit 1
 fi
 
-# 3) Confirmed aur-init reinitialization restores previous clone on failure
+# Pause git after it creates partial data. A second initializer must contend
+# before inspecting the destination, while another package can finish cloning.
+coproc CLONING {
+    log() { :; }
+    git() {
+        local dest="${!#}"
+        mkdir -p -- "$dest/.git"
+        printf '%s\n' "$dest"
+        IFS= read -r -t 10 _ || return 1
+        return 1
+    }
+    init_aur_repo racing 2>|"$tmp/paused.err"
+}
+cloning_pid=$!
+IFS= read -r -t 10 -u "${CLONING[0]}" staging || { echo "clone did not reach git"; exit 1; }
+if [[ "${staging%/*}" != "$AUR_REPO_DIR" || -e "$AUR_REPO_DIR/racing" || ! -d "$staging/.git" ]]; then
+    echo "partial clone was not confined to a private sibling"
+    exit 1
+fi
+if init_aur_repo racing >|"$tmp/contender.out" 2>|"$tmp/contender.err" || ! grep -Fq 'locked' "$tmp/contender.err"; then
+    echo "concurrent initializer did not report lock contention"
+    cat "$tmp/contender.err"
+    exit 1
+fi
+init_aur_repo independent >|"$tmp/independent.out" || { echo "unrelated package was locked"; exit 1; }
+mkdir -- "$AUR_REPO_DIR/racing"
+printf 'keep\n' > "$AUR_REPO_DIR/racing/marker"
+printf 'finish\n' >&"${CLONING[1]}"
+if wait "$cloning_pid"; then
+    echo "failed clone reported success"
+    exit 1
+fi
+if [[ -e "$staging" || ! -f "$AUR_REPO_DIR/racing/marker" || ! -d "$AUR_REPO_DIR/independent/.git" ]]; then
+    echo "failed clone cleanup changed another destination or left partial data"
+    exit 1
+fi
+
+# A destination created during a successful clone must also survive publication.
+(
+    git() {
+        command git "$@" || return 1
+        printf '%s\n' "${!#}" > "$tmp/unpublished"
+        mkdir -- "$AUR_REPO_DIR/late"
+    }
+    if init_aur_repo late >|"$tmp/late.out" 2>|"$tmp/late.err"; then
+        echo "published over a destination that appeared during cloning"
+        exit 1
+    fi
+    if [[ ! -d "$AUR_REPO_DIR/late" || -n "$(ls -A -- "$AUR_REPO_DIR/late")" || -e "$(<"$tmp/unpublished")" ]]; then
+        echo "publication changed the new destination or left its staging directory"
+        exit 1
+    fi
+) || exit 1
+
+# 3) Confirmed aur-init reinitialization keeps the previous clone on failure
 before_head="$(git -C "$clone" rev-parse HEAD)"
 if (
     # shellcheck source=../lib/modes/aur-init.sh

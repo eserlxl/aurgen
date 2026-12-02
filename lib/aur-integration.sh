@@ -241,37 +241,120 @@ aur_probe_ssh() {
     return 0
 }
 
+_aur_validate_package_name() {
+    local LC_ALL=C
+    if [[ ! "$1" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
+        err "[aur-integration] Invalid AUR package name: $1"
+        return 1
+    fi
+}
+
+# Run a clone operation in the calling shell so its results reach the caller.
+# Keep the per-package lock file even when the clone is moved or replaced.
+_aur_with_clone_lock() {
+    _aur_validate_package_name "$2" || return 1
+    if [[ -z "$AUR_REPO_DIR" ]]; then
+        err "[aur-integration] AUR repository directory is not configured"
+        return 1
+    fi
+    local lock_dir="$AUR_REPO_DIR/.aurgen-locks"
+    local lock_path="$lock_dir/$2"
+    # A background subshell inherits the descriptor but starts a separate operation.
+    if [[ "${_aur_clone_lock_owner:-}" == "$BASHPID" && "$lock_path" -ef "/proc/self/fd/${_aur_clone_lock_fd:-}" ]]; then
+        "$@"
+        return $?
+    fi
+    if ! mkdir -p -- "$lock_dir" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        err "[aur-integration] Cannot create $lock_dir. Set aur_integration.aur_repo_dir in aurgen.install.yaml to a writable directory."
+        return 1
+    fi
+    local _aur_clone_lock_fd _aur_clone_lock_owner="$BASHPID" rc=0
+    if ! exec {_aur_clone_lock_fd}>>"$lock_path"; then
+        err "[aur-integration] Cannot open AUR clone lock $lock_path"
+        return 1
+    fi
+    if aurgen_lock_output "$_aur_clone_lock_fd" "$lock_path"; then
+        "$@" || rc=$?
+        # Git may have passed the descriptor to a background helper.
+        flock -u "$_aur_clone_lock_fd"
+    else
+        err "[aur-integration] AUR clone $AUR_REPO_DIR/$2 is locked by another operation. Retry when it finishes."
+        rc=1
+    fi
+    exec {_aur_clone_lock_fd}>&-
+    return "$rc"
+}
+
+# mv -n can return success when it skips an existing destination.
+_aur_move_if_absent() {
+    mv -nT -- "$1" "$2" 2>>"${AURGEN_ERROR_LOG:-/dev/null}" && [[ ! -e "$1" && ! -L "$1" ]]
+}
+
 # Initialize new AUR repository
-# Usage: init_aur_repo <pkgname>
+# Usage: init_aur_repo <pkgname> [replace]
 init_aur_repo() {
+    _aur_with_clone_lock _aur_init_repo "$@"
+}
+
+_aur_init_repo() (
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     
     log "[aur-integration] Initializing AUR repository: $aur_repo_path"
 
-    if [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
+    if [[ "${2:-}" != replace && ( -e "$aur_repo_path" || -L "$aur_repo_path" ) ]]; then
         err "[aur-integration] Destination already exists at $aur_repo_path; move/remove it or run 'aurgen aur-init' to reinitialize"
         return 1
     fi
     
-    # Create AUR directory if it doesn't exist
-    if ! mkdir -p "$AUR_REPO_DIR" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
-        err "[aur-integration] Cannot create $AUR_REPO_DIR. Set aur_integration.aur_repo_dir in aurgen.install.yaml to a writable directory."
+    local staging
+    if ! staging=$(mktemp -d -- "$AUR_REPO_DIR/.aur-clone.XXXXXX"); then
+        err "[aur-integration] Cannot create a staging directory in $AUR_REPO_DIR"
         return 1
     fi
+    trap 'rm -rf -- "$staging"' EXIT
     
     # Anonymous https clone; only the push needs the ssh key. The push URL is
     # set by the clone itself, so no clone is left without it.
     if ! git clone -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
-        "https://aur.archlinux.org/$pkgname.git" "$aur_repo_path" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
-        rm -rf "$aur_repo_path" 2>/dev/null || true
+        "https://aur.archlinux.org/$pkgname.git" "$staging" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         err "[aur-integration] Failed to clone AUR repository for $pkgname"
         return 1
+    fi
+    # Keep the confirmed original in place until its replacement is ready.
+    local backup_parent="" backup_path=""
+    if [[ "${2:-}" == replace ]]; then
+        if ! backup_parent=$(mktemp -d -- "$AUR_REPO_DIR/.aur-init-backup.XXXXXX"); then
+            err "[aur-init] Failed to create backup staging directory in $AUR_REPO_DIR"
+            return 1
+        fi
+        backup_path="$backup_parent/$pkgname"
+        log "[aur-init] Backing up existing path before reinitialization: $aur_repo_path"
+        if ! mv -T -- "$aur_repo_path" "$backup_path" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            rmdir -- "$backup_parent"
+            err "[aur-init] Failed to back up existing path: $aur_repo_path"
+            return 1
+        fi
+    fi
+    if ! _aur_move_if_absent "$staging" "$aur_repo_path"; then
+        err "[aur-integration] Failed to publish AUR repository at $aur_repo_path"
+        if [[ -n "$backup_parent" ]]; then
+            if _aur_move_if_absent "$backup_path" "$aur_repo_path"; then
+                rmdir -- "$backup_parent"
+            else
+                err "[aur-init] Failed to restore backup from $backup_path"
+            fi
+        fi
+        return 1
+    fi
+    trap - EXIT
+    if [[ -n "$backup_parent" ]]; then
+        rm -rf -- "$backup_parent"
     fi
     
     log "[aur-integration] Successfully initialized AUR repository: $aur_repo_path"
     return 0
-}
+)
 
 # First "key = value" in a makepkg .SRCINFO. Leading tabs are normal.
 # Usage: aur_srcinfo_field <key> <file> [keep-empty]
@@ -311,10 +394,7 @@ aur_package_name() {
         fi
         name="${PKGNAME:-}"
     fi
-    if [[ ! "$name" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
-        err "[aur-integration] Invalid AUR package name: $name"
-        return 1
-    fi
+    _aur_validate_package_name "$name" || return 1
     printf '%s\n' "$name"
 }
 
@@ -521,10 +601,18 @@ _aur_rollback_clone_staging() {
 }
 
 deploy_to_aur() {
-    local pkgname="$1"
-    local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     # shellcheck disable=SC2034 # read by aur-deploy.sh
     AUR_PUSH_SUCCEEDED="false"
+    if (( ${dry_run:-0} )); then
+        _aur_deploy_to_repo "$1"
+    else
+        _aur_with_clone_lock _aur_deploy_to_repo "$1"
+    fi
+}
+
+_aur_deploy_to_repo() {
+    local pkgname="$1"
+    local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     
     log "[aur-integration] Deploying to AUR repository: $aur_repo_path"
 
@@ -810,8 +898,6 @@ deploy_to_aur() {
     return 0
 }
 
-# Push changes to AUR
-# Usage: push_to_aur <pkgname>
 # Read-only checks a push must pass; aur-push --dry-run runs them too.
 # Usage: aur_push_preconditions <pkgname>
 aur_push_preconditions() {
@@ -832,11 +918,46 @@ aur_push_preconditions() {
     fi
 }
 
+# With a result variable, push only pending commits and return the reason for a no-op.
+# Usage: push_to_aur <pkgname> [skip-message-var]
 push_to_aur() {
+    _aur_with_clone_lock _aur_push_to_repo "$@"
+}
+
+_aur_push_to_repo() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
+    local ahead=0
+    if [[ -n "${2:-}" ]]; then
+        local -n skip_message="$2"
+        skip_message=""
+        if ! check_aur_repo_exists "$pkgname"; then
+            err "[aur-push] AUR clone does not exist: $aur_repo_path"
+            return 1
+        fi
+        if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
+            # A fresh clone has no origin/master. A local HEAD still needs HEAD:master.
+            ahead=0
+            if git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+                ahead=1
+            fi
+        fi
+        if [[ ! "$ahead" =~ ^[1-9][0-9]*$ ]]; then
+            skip_message="[aur-push] Nothing to push"
+            return 0
+        fi
+        if ! aur_upstream_contained "$aur_repo_path"; then
+            err "[aur-push] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen aur --deploy"
+            return 1
+        fi
+    fi
 
     aur_push_preconditions "$pkgname" || return 1
+    if [[ -n "${2:-}" ]] && (( ${dry_run:-0} )); then
+        # shellcheck disable=SC2034 # result variable read by mode_aur_push
+        skip_message="[aur-push] (dry run) Would push $ahead commit(s) from $aur_repo_path to AUR"
+        return 0
+    fi
 
     log "[aur-integration] Pushing to AUR: $pkgname"
     
@@ -1459,12 +1580,12 @@ get_aur_status() {
 
 # Safely roll back unpushed local commits and dirty working tree state in the AUR clone.
 # Usage: rollback_aur_repo <pkgname>
-rollback_aur_repo() (
+rollback_aur_repo() {
+    _aur_with_clone_lock _aur_rollback_repo "$1"
+}
+
+_aur_rollback_repo() (
     local pkgname="$1"
-    if [[ -z "$pkgname" || "$pkgname" == */* || "$pkgname" == .* ]]; then
-        err "[aur-integration] Invalid AUR package name: '$pkgname'"
-        return 1
-    fi
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     if [[ ! -d "$aur_repo_path/.git" ]]; then
         err "[aur-integration] AUR repository does not exist: $aur_repo_path"
