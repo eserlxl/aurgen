@@ -6,13 +6,16 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-set -uo pipefail
+set -euo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-gitignore.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS
+unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
 fail() {
     echo "$1"
@@ -25,7 +28,7 @@ fail() {
 
 stub="$tmp/bin"
 real_git="$(command -v git)"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
 cat > "$stub/git" <<EOF
 #!/bin/bash
@@ -41,13 +44,7 @@ chmod +x "$stub/gh"
 
 prepare_repo() {
     local repo="$1"
-    mkdir -p "$repo"
-    "$real_git" -C "$repo" init -q -b main
-    "$real_git" -C "$repo" config user.email "t@example.com"
-    "$real_git" -C "$repo" config user.name "t"
-    printf 'hello\n' > "$repo/README.md"
-    "$real_git" -C "$repo" add README.md
-    "$real_git" -C "$repo" commit -q -m init
+    "$real_git" init -q -b main "$repo"
     "$real_git" -C "$repo" remote add origin "https://github.com/example/tmpCleaner.git"
 }
 
@@ -98,6 +95,30 @@ if (( rc != 1 )); then
     fail "fresh repo: aurgen.install.yaml should be tracked (check-ignore exit $rc)" "$ignore"
 fi
 
+# Migrate the config-only default and stage the literal hook alongside the config.
+printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml' > "$ignore"
+hook='!hook [ab]*?\post.install'
+printf "package:\n  install: '%s'\n" "$hook" > "$fresh/aur/aurgen.install.yaml"
+touch "$fresh/aur/$hook" "$fresh/aur/tmpcleaner.install" \
+    "$fresh/aur/!hook [ab]extra?\post.install" "$fresh/aur/!hook [ab]*x\post.install"
+run_init "$fresh" configured || fail "aurgen_init failed with package.install" "$tmp/configured.err"
+"$real_git" -C "$fresh" add -- aur
+if ! cmp -s <("$real_git" -C "$fresh" ls-files -z -- aur) \
+    <(printf '%s\0' "aur/$hook" aur/.gitignore aur/aurgen.install.yaml); then
+    fail "git add should stage only the configured hook, .gitignore and the config" "$ignore"
+fi
+
+printf 'package:\n  install: renamed.install\n' > "$fresh/aur/aurgen.install.yaml"
+touch "$fresh/aur/renamed.install"
+run_init "$fresh" renamed || fail "aurgen_init failed after renaming package.install" "$tmp/renamed.err"
+"$real_git" -C "$fresh" add -- aur/renamed.install || fail "renamed hook is ignored" "$ignore"
+"$real_git" -C "$fresh" check-ignore --no-index -q -- "aur/$hook" ||
+    fail "the previous hook still has an exception" "$ignore"
+
+printf 'package:\n' > "$fresh/aur/aurgen.install.yaml"
+run_init "$fresh" removed || fail "aurgen_init failed after removing package.install" "$tmp/removed.err"
+cmp -s "$ignore" "$ROOT/aur/.gitignore" || fail "removing package.install should restore the default template" "$ignore"
+
 # A file written by an older aurgen (which kept PKGBUILD, .SRCINFO and *.install) is upgraded.
 legacy="$tmp/legacy"
 prepare_repo "$legacy"
@@ -105,15 +126,21 @@ mkdir -p "$legacy/aur"
 printf '%s\n' '*' '!.gitignore' '!PKGBUILD' '!.SRCINFO' '!*.install' '!aurgen.install.yaml' > "$legacy/aur/.gitignore"
 run_init "$legacy" legacy || fail "aurgen_init failed on the old aur/.gitignore" "$tmp/legacy.err"
 printf 'pkg\n' > "$legacy/aur/PKGBUILD"
-if ! "$real_git" -C "$legacy" check-ignore -q -- aur/PKGBUILD; then
+touch "$legacy/aur/tmpcleaner.install"
+if ! "$real_git" -C "$legacy" check-ignore -q -- aur/PKGBUILD ||
+    ! "$real_git" -C "$legacy" check-ignore -q -- aur/tmpcleaner.install; then
     fail "old aur/.gitignore was not upgraded" "$legacy/aur/.gitignore"
 fi
 
 custom="$tmp/custom"
 prepare_repo "$custom"
 mkdir -p "$custom/aur"
-printf 'keep-me\n' > "$custom/aur/.gitignore"
+cp "$ROOT/aur/.gitignore" "$custom/aur/.gitignore"
+printf '!keep-me\n' >> "$custom/aur/.gitignore"
+cp "$custom/aur/.gitignore" "$tmp/custom-rules"
+printf 'package:\n  install: custom.install\n' > "$custom/aur/aurgen.install.yaml"
+touch "$custom/aur/custom.install"
 run_init "$custom" custom || fail "aurgen_init failed when aur/.gitignore already exists" "$tmp/custom.err"
-if [[ "$(cat "$custom/aur/.gitignore")" != "keep-me" ]]; then
+if ! cmp -s "$tmp/custom-rules" "$custom/aur/.gitignore"; then
     fail "existing aur/.gitignore was overwritten" "$custom/aur/.gitignore"
 fi

@@ -59,6 +59,41 @@ _init_needs_aur_dir() {
     [[ "$cfg_real" == "${aur_real%/}/"* ]]
 }
 
+# Refresh only complete aurgen templates. Extra project rules make the file custom.
+_init_update_aur_gitignore() {
+    local file="$1" hook="$2" current=""
+    local defaults=$'*\n!.gitignore\n!aurgen.install.yaml'
+    local legacy=$'*\n!.gitignore\n!PKGBUILD\n!.SRCINFO\n!*.install\n!aurgen.install.yaml'
+    local begin="$defaults"$'\n# BEGIN aurgen package.install'
+    local end=$'\n# END aurgen package.install'
+    if [[ -e "$file" || -L "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" ]] || return 0
+        # Read to EOF so trailing blank lines survive the comparison. A NUL is custom.
+        IFS= read -r -d '' current < "$file" && return 0
+        current="${current%$'\n'}"
+        local rule=$'\n!/[^/\n]+'
+        if [[ "$current" != "$defaults" && "$current" != "$legacy" &&
+              ! "$current" =~ ^"$begin"($rule)?"$end"$ ]]; then
+            return 0
+        fi
+    fi
+
+    local wanted="$begin"
+    if [[ -n "$hook" && "$hook" != .* && "$hook" != */* && "$hook" != *$'\n'* ]]; then
+        hook="${hook//\\/\\\\}"
+        hook="${hook//\*/\\*}"
+        hook="${hook//\?/\\?}"
+        hook="${hook//\[/\\[}"
+        wanted+=$'\n!/'"$hook"
+    fi
+    wanted+="$end"
+    [[ "$current" != "$wanted" ]] || return 0
+    if ! printf '%s\n' "$wanted" 2>/dev/null >| "$file"; then
+        err "[aurgen] Cannot write $file"
+        return 1
+    fi
+}
+
 # Replace the previous preview only after validating a fresh import.
 _init_import_preview() (
     local pkgbuild="$1" config_file="$2" staging
@@ -134,6 +169,7 @@ aurgen_init() {
             exit 1
         fi
     fi
+    local ignore_file=""
     if _init_needs_aur_dir "$AUR_DIR"; then
         # Library callers can initialize without sourcing the CLI's modes first.
         if ! declare -F aurgen_validate_output_dirs >/dev/null; then
@@ -145,17 +181,7 @@ aurgen_init() {
             err "[aurgen] Cannot create $AUR_DIR"
             exit 1
         fi
-        # Everything in aur/ is generated except the package config: ignore all of it
-        # and re-include only aurgen.install.yaml. A file aurgen wrote with the older
-        # rules (which also kept PKGBUILD, .SRCINFO and *.install) is upgraded; any
-        # other existing file is the project's own rules.
-        local old_ignore=$'*\n!.gitignore\n!PKGBUILD\n!.SRCINFO\n!*.install\n!aurgen.install.yaml'
-        if [[ ! -e "$AUR_DIR/.gitignore" || "$(<"$AUR_DIR/.gitignore")" == "$old_ignore" ]]; then
-            if ! printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml' 2>/dev/null >| "$AUR_DIR/.gitignore"; then
-                err "[aurgen] Cannot write $AUR_DIR/.gitignore"
-                exit 1
-            fi
-        fi
+        ignore_file="$AUR_DIR/.gitignore"
     fi
 
     # --- Environment and Trap Setup ---
@@ -255,6 +281,9 @@ aurgen_init() {
     local config_loaded=0
     if load_aurgen_config "$config_file"; then
         config_loaded=1
+        if [[ -n "$ignore_file" ]]; then
+            _init_update_aur_gitignore "$ignore_file" "${PKG_INSTALL:-}" || exit 1
+        fi
     elif [[ "${AURGEN_MODE:-}" == "config" ]]; then
         warn "[aurgen] $(basename "$config_file") is invalid; config mode continues so you can fix it"
     else
