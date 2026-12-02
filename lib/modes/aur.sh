@@ -324,29 +324,57 @@ _aur_changelog_notes() {
     ' "$PROJECT_ROOT/CHANGELOG.md" | sed -e '/./,$!d'
 }
 
-# archive and signed-tag fetch the selected version tag from origin. --exit-code is 2 when that
-# tag is absent; any other status is a transport failure with a different cause.
-# AURGEN_PUSH_TAG=1 pushes an existing local tag and continues. Never --force:
-# a rejected update must stop the run rather than overwrite origin.
+# Read both IDs from one advertisement. A lightweight tag has only the direct ref.
+_aur_read_remote_tag() {
+    local ref="$1" refs oid name
+    local -n _remote_oid="$2" _remote_commit="$3"
+    refs=$(git -C "$PROJECT_ROOT" ls-remote --exit-code --tags origin "$ref" "$ref^{}" 2>>"$AURGEN_ERROR_LOG") || return $?
+    _remote_oid="" _remote_commit=""
+    while IFS=$'\t' read -r oid name; do
+        case "$name" in
+            "$ref") _remote_oid="$oid" ;;
+            "$ref^{}") _remote_commit="$oid" ;;
+        esac
+    done <<< "$refs"
+    [[ -n "$_remote_oid" ]] || return 2
+    : "${_remote_commit:=$_remote_oid}"
+}
+
+# Signed tags supply the verified object ID. Archives compare the commit when available.
 aur_require_remote_tag() {
-    local status=0 tag
-    tag="$(version_tag_name)"
-    git -C "$PROJECT_ROOT" ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>>"$AURGEN_ERROR_LOG" || status=$?
-    if (( status == 2 )); then
-        if [[ "${AURGEN_PUSH_TAG:-0}" == 1 ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
-            log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to origin"
-            status=0
-            git -C "$PROJECT_ROOT" push origin "refs/tags/${tag}:refs/tags/${tag}" || status=$?
-            if (( status != 0 )); then
-                err "[aur] Failed to push tag ${tag} to origin"
-                exit 1
-            fi
-        else
-            err "[aur] Tag ${tag} is not on origin; push it first: git push origin ${tag}"
+    local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}"
+    local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" push_oid="" local_commit
+    _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+    if (( status == 2 )) && [[ "${AURGEN_PUSH_TAG:-0}" == 1 ]] \
+        && push_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
+        if [[ -n "$verified_oid" && "$push_oid" != "$verified_oid" ]]; then
+            err "[aur] Local tag ${tag} changed after signature verification"
             exit 1
         fi
+        log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to origin"
+        if ! git -C "$PROJECT_ROOT" push origin "$push_oid:$ref"; then
+            err "[aur] Failed to push tag ${tag} to origin"
+            exit 1
+        fi
+        status=0
+        _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+    fi
+    if (( status == 2 )); then
+        err "[aur] Tag ${tag} is not on origin; push it first: git push origin ${tag}"
+        exit 1
     elif (( status != 0 )); then
         err "[aur] Could not check origin for tag ${tag}; see ${AURGEN_ERROR_LOG}"
+        exit 1
+    fi
+
+    if [[ -n "$verified_oid" ]]; then
+        [[ "$remote_oid" == "$verified_oid" ]] && return 0
+        err "[aur] Tag ${tag} on origin does not match the verified local tag object (origin $remote_oid, local $verified_oid)"
+        exit 1
+    fi
+    if local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${push_oid:-$ref}^{commit}" 2>>"$AURGEN_ERROR_LOG") \
+        && [[ "$remote_commit" != "$local_commit" ]]; then
+        err "[aur] Tag ${tag} on origin does not match the local commit (origin $remote_commit, local $local_commit)"
         exit 1
     fi
 }
@@ -705,22 +733,21 @@ aur_check_make_targets() {
 }
 
 _aur_verify_signed_tag() {
-    local -n _vst_signer="$1"
-    local signed_tag verify_out=""
-    signed_tag="$(version_tag_name)"
-    if ! git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${signed_tag}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
+    local signed_tag="$1" verify_out=""
+    local -n _vst_signer="$2" _vst_oid="$3"
+    if ! _vst_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${signed_tag}" 2>>"$AURGEN_ERROR_LOG"); then
         err "[aur] signed-tag requires local tag ${signed_tag}"
         exit 1
     fi
     # A lightweight tag on a signed commit is not a signed tag. The signature is on the tag object.
-    if [[ "$(git -C "$PROJECT_ROOT" cat-file -t "refs/tags/${signed_tag}" 2>>"$AURGEN_ERROR_LOG")" != "tag" ]] \
-        || ! git -C "$PROJECT_ROOT" cat-file -p "refs/tags/${signed_tag}" 2>>"$AURGEN_ERROR_LOG" | grep -q 'BEGIN PGP SIGNATURE'; then
+    if [[ "$(git -C "$PROJECT_ROOT" cat-file -t "$_vst_oid" 2>>"$AURGEN_ERROR_LOG")" != "tag" ]] \
+        || ! git -C "$PROJECT_ROOT" cat-file -p "$_vst_oid" 2>>"$AURGEN_ERROR_LOG" | grep -q 'BEGIN PGP SIGNATURE'; then
         err "[aur] Tag ${signed_tag} is not a signed tag"
         exit 1
     fi
     # makepkg accepts the key that signed the tag. Another local secret key must not be published instead.
     verify_out="$(mktemp)"
-    if ! git -C "$PROJECT_ROOT" verify-tag --raw "refs/tags/${signed_tag}" >| "$verify_out" 2>&1; then
+    if ! git -C "$PROJECT_ROOT" verify-tag --raw "$_vst_oid" >| "$verify_out" 2>&1; then
         cat "$verify_out" >>"$AURGEN_ERROR_LOG"
         rm -f "$verify_out"
         err "[aur] Tag ${signed_tag} signature verification failed"
@@ -1075,10 +1102,10 @@ mode_aur() {
     extract_pkgbuild_data || { _aur_release_lock; exit 1; }
 
     # release publishes a signed asset. archive and signed-tag point at the tag.
-    local source_kind="${PKG_SOURCE:-}" tag_signer=""
-    : "${source_kind:=release}"
+    local source_kind="${PKG_SOURCE:-release}" RELEASE_TAG="" tag_signer="" verified_tag_oid=""
     case "$source_kind" in
-        release|archive|signed-tag) ;;
+        release) ;;
+        archive|signed-tag) RELEASE_TAG="$(version_tag_name)" ;;
         *)
             _aur_release_lock
             err "[aur] Unknown package.source: $source_kind"
@@ -1087,7 +1114,7 @@ mode_aur() {
     esac
     aur_check_make_targets
     if [[ "$source_kind" == "signed-tag" ]]; then
-        _aur_verify_signed_tag tag_signer
+        _aur_verify_signed_tag "$RELEASE_TAG" tag_signer verified_tag_oid
     fi
 
     # Keep the lock inode. Unlinking it lets a second run create a new file and pass flock.
@@ -1103,7 +1130,7 @@ mode_aur() {
 
     # Dynamic scope contract across _aur_* helpers and aur_upload_assets.
     # shellcheck disable=SC2034
-    local RELEASE_COMMIT="" RELEASE_TAG="" TARBALL_URL="" OLD_PKGVER="" OLD_PKGREL="" aur_clone="" published_pkgbuild="" asset_exists=0 assets_uploaded=0 release_state="none"
+    local RELEASE_COMMIT="" TARBALL_URL="" OLD_PKGVER="" OLD_PKGREL="" aur_clone="" published_pkgbuild="" asset_exists=0 assets_uploaded=0 release_state="none"
     # shellcheck disable=SC2034
     local -a uploaded_assets=()
 
@@ -1137,11 +1164,10 @@ mode_aur() {
     if [[ "$source_kind" == "release" ]]; then
         _aur_publish_release_assets
     else
-        RELEASE_TAG="$(version_tag_name)"
         # The source line from PKGBUILD.0 stays. archive sums are real; a signed tag stays SKIP.
         : "${dry_run:=0}"
         if (( dry_run == 0 )); then
-            aur_require_remote_tag
+            aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid"
         fi
         if [[ "$source_kind" == "archive" ]]; then
             write_validpgpkeys "$PKGBUILD" "" || exit 1

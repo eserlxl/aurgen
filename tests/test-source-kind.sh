@@ -118,13 +118,15 @@ func_body() {
 new_repo() {
     local name="$1"
     local repo="$tmp/$name"
+    local origin="$tmp/remotes/$name/testuser/testpkg.git"
     mkdir -p "$repo/aur"
+    git init -q --bare "$origin"
     git -C "$repo" init -q
     git -C "$repo" config user.email "t@example.com"
     git -C "$repo" config user.name "t"
     git -C "$repo" config commit.gpgsign false
     git -C "$repo" config tag.gpgsign false
-    git -C "$repo" remote add origin "https://example.com/testuser/testpkg.git"
+    git -C "$repo" remote add origin "$origin"
     printf 'all:\n\t@true\ncheck:\n\t@true\n' > "$repo/Makefile"
     printf 'demo package\n' > "$repo/README.md"
     git -C "$repo" add Makefile README.md
@@ -160,7 +162,7 @@ type commit
 tag ${tag}
 tagger Test <t@example.com> 1700000000 +0000
 
-${tag}
+${3:-$tag}
 
 -----BEGIN PGP SIGNATURE-----
 
@@ -207,8 +209,6 @@ run_aur() {
         gen_pkgbuild0 || exit 1
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
-        # origin is https://example.com; the remote-tag check is covered by test-remote-tag.sh.
-        aur_require_remote_tag() { :; }
         mode_aur
     ) >"$tmp/run.out" 2>"$tmp/run.err"
 }
@@ -314,6 +314,7 @@ fi
 repo="$(new_repo archive)"
 write_config "$repo" archive
 light_tag "$repo"
+git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not publish the archive tag"
 run_aur "$repo"
 status=$?
 if (( status != 0 )); then
@@ -369,7 +370,6 @@ printf "validpgpkeys=('%s')\n" "$KEY" >> "$repo/aur/PKGBUILD.0"
     source "$ROOT/lib/helpers.sh"
     # shellcheck source=../lib/modes/aur.sh
     source "$ROOT/lib/modes/aur.sh"
-    aur_require_remote_tag() { :; }
     mode_aur
 ) >"$tmp/run.out" 2>"$tmp/run.err" || fail "archive mode_aur with pre-existing validpgpkeys in PKGBUILD.0 failed"
 if grep -q '^validpgpkeys=' "$repo/aur/PKGBUILD"; then
@@ -380,7 +380,7 @@ fi
 repo="$(new_repo signed-no-secret)"
 write_config "$repo" signed-tag
 signed_tag "$repo"
-run_aur "$repo" ""
+AURGEN_PUSH_TAG=1 run_aur "$repo" ""
 status=$?
 if (( status != 0 )); then
     fail "signed-tag should generate without a secret key, got $status"
@@ -399,6 +399,7 @@ fi
 repo="$(new_repo signed)"
 write_config "$repo" signed-tag
 signed_tag "$repo"
+git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not publish the signed tag"
 run_aur "$repo"
 status=$?
 if (( status != 0 )); then
@@ -446,6 +447,15 @@ git -C "$repo" tag 1.0.0
 run_aur "$repo" || fail "signed-tag with both tags failed"
 cmp -s "$tmp/signed-prefixed" "$repo/aur/PKGBUILD.0" || fail "bare tag changed v-prefixed signed-tag template"
 
+# Only the annotation changes. Both tags still peel to the same commit.
+signed_tag "$repo" v1.0.0 replacement
+if run_aur "$repo"; then
+    fail "signed-tag accepted a replacement local tag on the published commit"
+fi
+grep -F -q 'Tag v1.0.0 on origin does not match the verified local tag object' "$tmp/run.err" || fail "signed-tag did not report the object mismatch"
+write_config "$repo" archive
+run_aur "$repo" || fail "archive rejected a replacement annotation on the published commit"
+
 # Bare tags keep makepkg variables and use the same tag for signature verification.
 for kind in archive signed-tag; do
     repo="$(new_repo "$kind-bare")"
@@ -459,6 +469,7 @@ for kind in archive signed-tag; do
         # shellcheck disable=SC2016 # makepkg variables must remain literal
         expected='source=("$pkgname::git+$url.git#tag=$pkgver?signed")'
     fi
+    git -C "$repo" push -q origin refs/tags/1.2.3 || fail "could not publish the bare version tag"
     run_aur "$repo" || fail "$kind with bare tag failed"
     pkg="$repo/aur/PKGBUILD"
     grep -F -x -q "$expected" "$pkg" || fail "$kind bare source line mismatch" "$pkg"

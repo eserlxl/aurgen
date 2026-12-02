@@ -12,8 +12,9 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-remote-tag.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-export HOME="$tmp/home"
-mkdir -p "$HOME"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+mkdir -p "$HOME" "$XDG_CONFIG_HOME"
 # Scratch-repo commits and tags must never sign with the user's key.
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
@@ -43,6 +44,8 @@ source "$ROOT/lib/helpers.sh"
 # shellcheck source=../lib/modes/aur.sh
 source "$ROOT/lib/modes/aur.sh"
 
+# ls-remote patterns can also match a suffix of another ref.
+git -C "$repo" push -q origin HEAD:refs/tags/nested/refs/tags/v1.0.0 || exit 1
 if ( aur_require_remote_tag ) >"$tmp/before.out" 2>"$tmp/before.err"; then
     echo "expected failure before the tag is pushed"
     exit 1
@@ -92,6 +95,29 @@ if ! git -C "$bare" rev-parse -q --verify refs/tags/v1.1.0 >/dev/null; then
     echo "AURGEN_PUSH_TAG=1 did not push v1.1.0"
     exit 1
 fi
+
+# A successful push can be followed by an advertisement of a different commit.
+PKGVER=1.1.1
+git -C "$repo" commit --allow-empty -qm next || exit 1
+git -C "$repo" tag v1.1.1 || exit 1
+if (
+    git() {
+        if [[ "${3:-}" == push ]]; then
+            command git -C "$bare" update-ref refs/tags/v1.1.1 refs/tags/v1.0.0
+        else
+            command git "$@"
+        fi
+    }
+    aur_require_remote_tag
+) >|"$tmp/push-mismatch.out" 2>|"$tmp/push-mismatch.err"; then
+    echo "archive accepted a different commit after pushing the tag"
+    exit 1
+fi
+grep -F -q "Tag v1.1.1 on origin does not match the local commit" "$tmp/push-mismatch.err" || exit 1
+
+# An archive can use a published tag even when the tag is absent locally.
+git -C "$repo" tag -d v1.1.1 >/dev/null || exit 1
+( aur_require_remote_tag ) || { echo "archive rejected a remote-only tag"; exit 1; }
 
 # Unset keeps the hint and does not push.
 unset AURGEN_PUSH_TAG

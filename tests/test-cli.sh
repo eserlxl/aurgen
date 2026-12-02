@@ -261,14 +261,13 @@ fi
     export BUILD_TRACE="$tmp/build.trace" BUILT="$tmp/built.pkg.tar.zst"
     export RECIPE_BUILT="$tmp/recipe-built" REAL_GIT
     REAL_GIT="$(command -v git)"
-    export PATH="$stub:$PATH" DRY_RUN=0
+    export PATH="$stub:$PATH" DRY_RUN=0 GIT_ALLOW_PROTOCOL=file
     unset AURGEN_CHROOT_DIR
     cat >| "$stub/git" <<'EOF'
 #!/bin/bash
 args=("$@")
 [[ "${1:-}" != -C ]] || shift 2
 case "${1:-}" in
-    ls-remote) exit 0 ;;
     verify-tag)
         printf '[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567\n'
         exit 0 ;;
@@ -327,6 +326,7 @@ EOF
     # AUR lookup stays local, and the signed-tag fixture needs no real key.
     mkdir -p "$XDG_DATA_HOME/aurgen/aur/demo"
     printf 'pkgbase = demo\n\tpkgver = 0.9\n\tpkgrel = 1\n' >| "$XDG_DATA_HOME/aurgen/aur/demo/.SRCINFO"
+    git -C "$repo" config "url.$repo.insteadOf" "https://github.com/example/demo.git"
     commit="$(git -C "$repo" rev-parse HEAD)"
     tagsha="$(printf 'object %s\ntype commit\ntag v1.0.0\ntagger Test <t@example.com> 1700000000 +0000\n\nv1.0.0\n\n-----BEGIN PGP SIGNATURE-----\n\nZmFrZQ==\n-----END PGP SIGNATURE-----\n' "$commit" | git -C "$repo" hash-object -t tag -w --stdin)"
     git -C "$repo" update-ref refs/tags/v1.0.0 "$tagsha"
