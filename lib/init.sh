@@ -68,6 +68,22 @@ _init_import_preview() (
     mv -fT -- "$staging/aurgen.install.yaml" "$config_file"
 )
 
+# A valid unstamped template is hand-written. A generated one needs both its
+# original inputs and any install scriptlet it generated beside PKGBUILD.0.
+_init_pkgbuild0_current() {
+    local dir="$1" config_file="$2" header_file="$3" stamp install_file
+    [[ -f "$dir/.PKGBUILD.0.stamp" ]] || return 0
+    stamp=$(pkgbuild0_input_stamp "$config_file" "$header_file") || return 1
+    [[ "$stamp" == "$(<"$dir/.PKGBUILD.0.stamp")" ]] || return 1
+
+    pkgbuild0_has_configured_install && return 0
+    # Generated metadata starts at column one. A package() command can assign
+    # an indented install variable of its own.
+    grep -q '^install=' "$dir/PKGBUILD.0" || return 0
+    install_file=$(pkgbuild_install_file "$dir/PKGBUILD.0") || return 1
+    [[ -z "$install_file" || ( "$install_file" != */* && "$install_file" != .* && -f "$dir/$install_file" ) ]]
+}
+
 # shellcheck disable=SC1091
 # --- Directory Setup ---
 # Always require git repo for project root
@@ -288,18 +304,10 @@ aurgen_init() {
         local target_dir="$AUR_DIR"
         local stamp_header="$AUR_DIR/PKGBUILD.HEADER"
         if (( dry_isolated )); then
-            if [[ -f "$AUR_DIR/PKGBUILD.0" ]] && check_pkgbuild0 "$AUR_DIR/PKGBUILD.0"; then
-                if [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" ]]; then
-                    local stamp_now stamp_saved
-                    stamp_now=$(pkgbuild0_input_stamp "$config_file" "$AUR_DIR/PKGBUILD.HEADER")
-                    stamp_saved=$(<"$AUR_DIR/.PKGBUILD.0.stamp")
-                    [[ "$stamp_now" == "$stamp_saved" ]] && use_aur_pkgbuild0=1
-                else
-                    # A valid hand-written PKGBUILD.0 with no stamp; read it in place.
-                    use_aur_pkgbuild0=1
-                fi
-            fi
-            if (( ! use_aur_pkgbuild0 )); then
+            if [[ -f "$PKGBUILD0" ]] && check_pkgbuild0 "$PKGBUILD0" &&
+                _init_pkgbuild0_current "$AUR_DIR" "$config_file" "$stamp_header"; then
+                use_aur_pkgbuild0=1
+            else
                 target_dir="$out_dir"
                 PKGBUILD0="$out_dir/PKGBUILD.0"
                 [[ -f "$stamp_header" ]] || stamp_header="$out_dir/PKGBUILD.HEADER"
@@ -322,19 +330,13 @@ aurgen_init() {
                 else
                     log "[aurgen] Created new PKGBUILD.0 in $PKGBUILD0"
                 fi
-            elif [[ -f "$target_dir/.PKGBUILD.0.stamp" ]]; then
-                # A valid PKGBUILD.0 with no stamp was written by hand; leave it alone.
-                local stamp_now stamp_saved
-                stamp_now=$(pkgbuild0_input_stamp "$config_file" "$stamp_header")
-                stamp_saved=$(<"$target_dir/.PKGBUILD.0.stamp")
-                if [[ "$stamp_now" != "$stamp_saved" ]]; then
-                    cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
-                    warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated. The previous file has been backed up as ${bak_label}."
-                    gen_pkgbuild0 || exit 1
-                    if ! check_pkgbuild0 "$PKGBUILD0"; then
-                        err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
-                        exit 1
-                    fi
+            elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
+                cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
+                warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
+                gen_pkgbuild0 || exit 1
+                if ! check_pkgbuild0 "$PKGBUILD0"; then
+                    err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
+                    exit 1
                 fi
             fi
         fi

@@ -263,7 +263,7 @@ set_notice() {
     printf 'package:\n  source: archive\n  description: %s\n  install_messages:\n    post_install:\n      - %s\n' "$1" "$1" >| aur/aurgen.install.yaml
 }
 run_git_mode() {
-    "$ROOT/bin/aurgen" git </dev/null >| "$tmp/recovery.log" 2>&1
+    "$ROOT/bin/aurgen" "$@" git </dev/null >| "$tmp/recovery.log" 2>&1
 }
 expect_recovery() {
     local file
@@ -284,6 +284,29 @@ STUB_SRCINFO_RC=1 expect_recovery 'makepkg --printsrcinfo failed'
 run_git_mode || { cat "$tmp/recovery.log" >&2; fail 'first retry failed'; }
 [[ "$(run_hook post_install)" == 'first notice' ]] || fail 'first retry lost the generated hook'
 cp -- aur/{PKGBUILD,.SRCINFO,demo.install} "$tmp/published/"
+
+# A preview can reuse the published template while its generated hook is present.
+published_files=(aur/PKGBUILD.0 aur/.PKGBUILD.0.stamp aur/PKGBUILD aur/.SRCINFO)
+published_before=$(sha256sum "${published_files[@]}")
+run_git_mode --dry-run || { cat "$tmp/recovery.log" >&2; fail 'preview with an intact hook failed'; }
+[[ ! -e aur/dry-run/PKGBUILD.0 ]] || fail 'preview regenerated an intact published template'
+cmp -s "$scriptlet" aur/dry-run/demo.install || fail 'preview did not copy the published hook'
+
+# Lose the published hook, then the hook beside the stamped preview template.
+for missing_hook in "$scriptlet" aur/dry-run/demo.install; do
+    rm -- "$missing_hook"
+    run_git_mode --dry-run || { cat "$tmp/recovery.log" >&2; fail "preview after removing $missing_hook failed"; }
+    [[ -f aur/dry-run/PKGBUILD.0 ]] || fail 'preview reused a published template with a missing hook'
+    cmp -s "$tmp/published/demo.install" aur/dry-run/demo.install || fail "preview did not repair $missing_hook in aur/dry-run"
+    [[ ! -e "$scriptlet" ]] || fail 'preview wrote the hook to aur/'
+done
+[[ "$published_before" == "$(sha256sum "${published_files[@]}")" ]] || fail 'preview changed the published packaging files'
+run_git_mode || { cat "$tmp/recovery.log" >&2; fail 'git mode with a missing hook failed'; }
+cmp -s "$tmp/published/demo.install" "$scriptlet" || fail 'git mode did not recreate the published hook'
+rm -f -- aur/PKGBUILD.0.bak
+run_git_mode || { cat "$tmp/recovery.log" >&2; fail 'git mode with a repaired hook failed'; }
+[[ ! -e aur/PKGBUILD.0.bak ]] || fail 'git mode regenerated an intact template after repairing the hook'
+
 set_notice 'second notice'
 GH_USER=bad/owner expect_recovery 'Invalid GitHub owner'
 STUB_SRCINFO_RC=1 expect_recovery 'makepkg --printsrcinfo failed'

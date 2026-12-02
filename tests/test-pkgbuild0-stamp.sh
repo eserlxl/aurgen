@@ -11,6 +11,10 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pkgbuild0-stamp.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 # Scratch-repo commits must never sign with the user's key (commit.gpgsign in ~/.gitconfig).
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
@@ -27,7 +31,7 @@ fail() {
 
 stub="$tmp/bin"
 real_git="$(command -v git)"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" || exit 1
 
 cat > "$stub/git" <<EOF
 #!/bin/bash
@@ -247,8 +251,6 @@ grep -qx 'pkgver=1.1.0' "$versioned/aur/PKGBUILD.0" || fail "a new VERSION shoul
 
 # Required fields do not make an unclosed source array valid bash.
 (
-    export HOME="$tmp/home"
-    mkdir -p "$HOME"
     AUR_DIR="$tmp"
     cp "$pkg" "$AUR_DIR/PKGBUILD.0"
     printf '\nsource=(\n' >> "$AUR_DIR/PKGBUILD.0"
@@ -326,7 +328,7 @@ run_ri_init() {
     local err_file="$1"
     (
         cd "$ri" || exit 1
-        export PATH="$ri_stub:$PATH"
+        export PATH="$ri_stub:$stub:$PATH"
         export LIB_INSTALL_DIR="$ROOT/lib"
         export AURGEN_ERROR_LOG="$tmp/ri.errlog"
         export AURGEN_LOG="$tmp/ri.log"
@@ -345,6 +347,12 @@ run_ri_init() {
 run_ri_init "$tmp/ri1.err" || fail "initial aurgen_init failed for README/install stamp test" "$tmp/ri1.err"
 grep -Fq "pkgdesc='Initial README summary'" "$ri/aur/PKGBUILD.0" || fail "initial PKGBUILD.0 missing README pkgdesc" "$ri/aur/PKGBUILD.0"
 grep -Fq "install='rmpkg.install'" "$ri/aur/PKGBUILD.0" || fail "initial PKGBUILD.0 did not fall back to rmpkg.install" "$ri/aur/PKGBUILD.0"
+
+# Removing only the generated fallback leaves the configured hand.install absent.
+mv -- "$ri/aur/rmpkg.install" "$tmp/expected.install" || fail "initial generated install scriptlet is missing"
+run_ri_init "$tmp/missing-hook.err" || fail "aurgen_init failed after removing the generated scriptlet" "$tmp/missing-hook.err"
+cmp -s "$tmp/expected.install" "$ri/aur/rmpkg.install" || fail "aurgen_init did not recreate the generated install scriptlet"
+rm -f "$ri/aur/PKGBUILD.0.bak"
 
 run_ri_init "$tmp/ri2.err" || fail "unchanged aurgen_init failed" "$tmp/ri2.err"
 [[ ! -e "$ri/aur/PKGBUILD.0.bak" ]] || fail "unchanged README/install triggered PKGBUILD.0 regeneration"

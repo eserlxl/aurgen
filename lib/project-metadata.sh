@@ -406,6 +406,11 @@ default_check_command() {
     return 0
 }
 
+# An existing package.install is supplied from aur/ even when generating a preview.
+pkgbuild0_has_configured_install() {
+    [[ -n "${AUR_DIR:-}" && -n "${PKG_INSTALL:-}" && "$PKG_INSTALL" != */* && "$PKG_INSTALL" != .* && -f "$AUR_DIR/$PKG_INSTALL" ]]
+}
+
 # Checksums of the files baked into PKGBUILD.0, one per line.
 # A missing file is a blank line so creating it later still mismatches.
 # VERSION is included because, without a tag, it is pkgver.
@@ -456,7 +461,7 @@ pkgbuild0_input_stamp() {
     printf '%s\n' "${AURGEN_VERSION:-}"
     # url= and the release owner come from origin; a moved repository must regenerate.
     printf '%s\n' "$(git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null || true)"
-    if [[ -n "${AUR_DIR:-}" && -n "${PKG_INSTALL:-}" && "$PKG_INSTALL" != */* && "$PKG_INSTALL" != .* && -f "$AUR_DIR/$PKG_INSTALL" ]]; then
+    if pkgbuild0_has_configured_install; then
         printf '1\n'
     else
         printf '0\n'
