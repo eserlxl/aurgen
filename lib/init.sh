@@ -144,16 +144,22 @@ aurgen_init() {
                 ;;
         esac
     fi
+    local lock_output=0
     case "${AURGEN_MODE:-}" in
-        local|aur|git|golden)
-            mkdir -p -- "$out_dir" || exit 1
-            exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
-            if ! aurgen_lock_output "$_AURGEN_LOCK_FD" "$out_dir/.aurgen.lock"; then
-                err "Another process is already updating PKGBUILD. Aborting."
-                exit 1
-            fi
+        local|aur|git|golden) lock_output=1 ;;
+        aur-deploy)
+            # A real deployment regenerates the published .SRCINFO before copying it.
+            lock_output=$(( ! ${dry_run:-0} && ! ${AURGEN_ROLLBACK:-0} ))
             ;;
     esac
+    if (( lock_output )); then
+        mkdir -p -- "$out_dir" || exit 1
+        exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
+        if ! aurgen_lock_output "$_AURGEN_LOCK_FD" "$out_dir/.aurgen.lock"; then
+            err "Another process is already updating PKGBUILD. Aborting."
+            exit 1
+        fi
+    fi
     declare -g PKGBUILD0="$AUR_DIR/PKGBUILD.0"
     declare -gr OUT_DIR="$out_dir"
     declare -gr PKGBUILD="$OUT_DIR/PKGBUILD"

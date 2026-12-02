@@ -45,6 +45,26 @@ mode_aur_deploy() {
         err "[aur-deploy] .SRCINFO not found. Run 'aurgen aur' first to generate it."
         return 1
     fi
+    if [[ -n "${_AURGEN_LOCK_FD:-}" ]] || (( ${dry_run:-0} )); then
+        _aur_deploy_package
+        return $?
+    fi
+
+    # A direct caller can reach metadata regeneration without running aurgen_init.
+    local out="${OUT_DIR:-${AUR_DIR:-$(dirname -- "$PKGBUILD")}}" lock_fd status=0
+    exec {lock_fd}>>"$out/.aurgen.lock" || return 1
+    if aurgen_lock_output "$lock_fd" "$out/.aurgen.lock"; then
+        _aur_deploy_package || status=$?
+        flock -u "$lock_fd"
+    else
+        err "[aur-deploy] Another process is already updating PKGBUILD. Aborting."
+        status=1
+    fi
+    exec {lock_fd}>&-
+    return "$status"
+}
+
+_aur_deploy_package() {
     local deploy_name deploy_status=0
     deploy_name=$(aur_package_name) || return 1
 

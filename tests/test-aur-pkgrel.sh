@@ -619,6 +619,19 @@ grep -F -q "keeping pkgrel=9" "$tmp/aur.out" || fail "keeping the fallback pkgre
         mode_git >"$tmp/lock-git-2.out" 2>"$tmp/lock-git-2.err" || { cat "$tmp/lock-git-2.err"; fail "second mode_git failed"; }
         assert_lock_free "$OUT_DIR/.aurgen.lock" "mode_git post-exit"
         [[ "$seen_srcinfo" -eq 2 && "$seen_install" -eq 2 ]] || fail "mode_git stages did not all run"
+
+        # A direct deploy owns the lock through metadata regeneration and restoration.
+        source "$ROOT/lib/modes/aur-deploy.sh"
+        generate_srcinfo() {
+            assert_lock_held "$OUT_DIR/.aurgen.lock" "mode_aur_deploy generate_srcinfo"
+            printf 'pkgbase = Bad\n' >| "$SRCINFO"
+        }
+        if mode_aur_deploy >|"$tmp/lock-deploy.out" 2>|"$tmp/lock-deploy.err"; then
+            fail "mode_aur_deploy accepted an invalid regenerated package name"
+        fi
+        grep -Fq 'Invalid AUR package name: Bad' "$tmp/lock-deploy.err" || fail "mode_aur_deploy failed before regenerating metadata under the lock"
+        [[ "$(<"$SRCINFO")" == 'pkgbase = demo-git' ]] || fail "mode_aur_deploy did not restore the previous metadata"
+        assert_lock_free "$OUT_DIR/.aurgen.lock" "mode_aur_deploy post-exit"
     ) || exit 1
 ) || exit 1
 

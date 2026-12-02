@@ -226,6 +226,22 @@ git -C "$rec_repo" commit -q -m init
 
 rec_stub="$tmp/rec-bin"
 mkdir -p "$rec_stub"
+# Run a competing CLI at the exact point where the first one consumes its output.
+probe_clean() (
+    cd "$OUT_DIR" || exit 1
+    local rc=0
+    AURGEN_LOG=/dev/null AURGEN_ERROR_LOG=/dev/null "$AURGEN_BIN" clean >|"$CLEAN_PROBE" 2>&1 || rc=$?
+    if (( rc != 1 )); then
+        printf 'clean exited %s\n' "$rc" >|"$CLEAN_PROBE"
+    fi
+)
+export -f probe_clean
+assert_clean_blocked() {
+    if ! grep -Fq "An aur run holds $rec_repo/aur/.aurgen.lock" "$tmp/$1.clean"; then
+        echo "concurrent clean was not blocked during $1"
+        exit 1
+    fi
+}
 printf '#!/bin/bash\nexit "${STUB_UPDPKGSUMS_RC:-1}"\n' >| "$rec_stub/updpkgsums"
 cat >| "$rec_stub/makepkg" << 'EOF'
 #!/bin/bash
@@ -233,6 +249,7 @@ if [[ "$*" == *"--printsrcinfo"* ]]; then
     printf 'pkgbase = rec-demo\n\tpkgver = 0.1.0\n\tpkgrel = 1\n\npkgname = rec-demo\n'
     exit 0
 fi
+if [[ -n "${CLEAN_PROBE:-}" ]]; then probe_clean; fi
 exit "${STUB_MAKEPKG_BUILD_RC:-0}"
 EOF
 printf '#!/bin/bash\nexit 0\n' >| "$rec_stub/curl"
@@ -259,14 +276,18 @@ cmp -s "$rec_repo/aur/rec-demo-0.0.9.tar.gz" <(printf 'earlier release tarball\n
 rm "$rec_stub/mv"
 cat >| "$rec_stub/cp" <<'EOF'
 #!/bin/bash
-if [[ ${*: -2:1} == */.aurgen-recovery.*/PKGBUILD ]]; then exit 1; fi
+if [[ ${*: -2:1} == */.aurgen-recovery.*/PKGBUILD ]]; then
+    probe_clean
+    exit 1
+fi
 exec /usr/bin/cp "$@"
 EOF
 chmod +x "$rec_stub/cp"
-if (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/restoration.out" 2>&1; then
+if (cd "$rec_repo" && CLEAN_PROBE="$tmp/restoration.clean" PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/restoration.out" 2>&1; then
     echo "generation unexpectedly succeeded"
     exit 1
 fi
+assert_clean_blocked restoration
 shopt -s nullglob
 recovery_copies=("$rec_repo"/aur/.aurgen-recovery.*/PKGBUILD)
 shopt -u nullglob
@@ -322,10 +343,11 @@ fi
 
 printf '# stale pkgbuild\n' >| "$rec_repo/aur/PKGBUILD"
 printf '# stale srcinfo\n' >| "$rec_repo/aur/.SRCINFO"
-if (cd "$rec_repo" && STUB_UPDPKGSUMS_RC=0 STUB_MAKEPKG_BUILD_RC=1 PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/rec-c.out" 2>|"$tmp/rec-c.err"; then
+if (cd "$rec_repo" && CLEAN_PROBE="$tmp/build.clean" STUB_UPDPKGSUMS_RC=0 STUB_MAKEPKG_BUILD_RC=1 PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/rec-c.out" 2>|"$tmp/rec-c.err"; then
     echo "local mode unexpectedly succeeded when makepkg install failed"
     exit 1
 fi
+assert_clean_blocked build
 if grep -Fq "restored previous PKGBUILD/.SRCINFO state" "$tmp/rec-c.err" "$tmp/rec-c.out"; then
     echo "post-srcinfo build failure incorrectly reverted generated files"
     cat "$tmp/rec-c.err"
@@ -335,6 +357,38 @@ if cmp -s "$rec_repo/aur/PKGBUILD" <(printf '# stale pkgbuild\n') || [[ ! -s "$r
     echo "post-srcinfo build failure failed to preserve newly generated PKGBUILD and .SRCINFO"
     exit 1
 fi
+
+# Both deploy entry points must still hold the output lock when copying to the clone.
+export STUB_CLONE="$tmp/clones/rec-demo"
+git init -q -b master "$STUB_CLONE" || exit 1
+printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n  git_user_name: Tester\n  git_user_email: test@example.com\n' "$tmp/clones" >> "$rec_repo/aur/aurgen.install.yaml"
+export STUB_HELPER_FIFO="$tmp/deploy-helper"
+mkfifo "$STUB_HELPER_FIFO" || exit 1
+exec {helper_input}<>"$STUB_HELPER_FIFO"
+trap 'printf "\n" >&"$helper_input"; rm -rf "$tmp"' EXIT
+cat >| "$rec_stub/cp" <<'EOF'
+#!/bin/bash
+if [[ ${*: -1} == "$STUB_CLONE/PKGBUILD" ]]; then
+    probe_clean
+    # A helper from the combined deploy keeps its descriptors during the next CLI run.
+    if [[ "$AURGEN_MODE" == git ]]; then
+        IFS= read -r -t 30 _ <"$STUB_HELPER_FIFO" &
+    fi
+fi
+exec /usr/bin/cp "$@"
+EOF
+chmod +x "$rec_stub/cp"
+check_deploy_lock() {
+    if ! (cd "$rec_repo" && CLEAN_PROBE="$tmp/$1.clean" GIT_ALLOW_PROTOCOL=file PATH="$rec_stub:$PATH" \
+        "$ROOT/bin/aurgen" "$@" </dev/null) >|"$tmp/deploy.out" 2>&1; then
+        cat "$tmp/deploy.out"
+        exit 1
+    fi
+    assert_clean_blocked "$1"
+}
+check_deploy_lock git --deploy
+check_deploy_lock aur-deploy
+rm "$rec_stub/cp"
 
 # A second aurgen run while aur/.aurgen.lock is held must abort before moving
 # release tarballs/signatures into a recovery directory or deleting PKGBUILD/.SRCINFO.
@@ -351,7 +405,7 @@ flock -n "$cli_lock_fd" || { echo "could not take aur/.aurgen.lock for CLI conte
 # The trap of a run that cleaned up first restores copies, so content alone would match:
 # the same inodes prove nothing was deleted and recreated.
 held_inodes="$(stat -c %i "$rec_repo/aur/PKGBUILD" "$rec_repo/aur/.SRCINFO")"
-for contended_mode in aur local golden; do
+for contended_mode in aur local golden aur-deploy; do
     contended_rc=0
     (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" "$contended_mode" </dev/null) >|"$tmp/contended-$contended_mode.out" 2>|"$tmp/contended-$contended_mode.err" || contended_rc=$?
     if (( contended_rc != 1 )); then

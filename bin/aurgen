@@ -659,6 +659,12 @@ else
     aurgen_init
 fi
 
+# A build or Git helper can outlive the CLI with a copy of this descriptor.
+cli_lock_fd="$_AURGEN_LOCK_FD"
+if [[ -n "$cli_lock_fd" ]]; then
+    trap 'flock -u "$cli_lock_fd"' EXIT
+fi
+
 _AURGEN_RECOVERY_DIR=""
 _AURGEN_CLEANUP_STARTED=0
 _AURGEN_HAD_PKGBUILD=0
@@ -723,11 +729,6 @@ _aurgen_on_mode_exit() {
             rm -rf -- "$tmp_dir" || warn "[aurgen] Could not remove $tmp_dir."
         fi
     fi
-    # Release the startup lock last, so a new run cannot start while files are put back.
-    if [[ -n "${_AURGEN_LOCK_FD:-}" ]]; then
-        exec {_AURGEN_LOCK_FD}>&- 2>/dev/null || true
-        _AURGEN_LOCK_FD=""
-    fi
 }
 
 # Clean up only after initialization and preflight checks succeed.
@@ -750,7 +751,7 @@ case "$MODE" in
                 cp -p -- "$SRCINFO" "$_AURGEN_RECOVERY_DIR/.SRCINFO" || { rm -rf -- "$_AURGEN_RECOVERY_DIR"; exit 1; }
                 _AURGEN_HAD_SRCINFO=1
             fi
-            trap _aurgen_on_mode_exit EXIT
+            trap '_aurgen_on_mode_exit; flock -u "$cli_lock_fd"' EXIT
             # cleanup deletes these; a failed run gets them back, a successful one replaces them.
             for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.sig "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.asc; do
                 if [[ -f "$_aurgen_f" ]]; then
@@ -766,17 +767,11 @@ esac
 
 log "Running in \"$MODE\" mode"
 case "$MODE" in
-    local)
-        mode_local || exit $?
-        ;;
-    aur)
-        mode_aur || exit $?
-        if (( deploy )); then
-            mode_aur_deploy || exit 1
-        fi
-        ;;
-    git)
-        mode_git || exit $?
+    local|aur|git)
+        # The mode closes its copy before install_pkg or on error. The CLI's
+        # descriptor stays open through --deploy and any EXIT recovery.
+        exec {mode_lock_fd}>&"$cli_lock_fd" || exit 1
+        _AURGEN_LOCK_FD="$mode_lock_fd" "mode_$MODE" || exit $?
         if (( deploy )); then
             mode_aur_deploy || exit 1
         fi
