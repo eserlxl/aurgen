@@ -8,6 +8,11 @@
 
 set -uo pipefail
 
+if ! command -v makepkg >/dev/null 2>&1; then
+    echo "test-deploy-e2e requires a real makepkg to generate .SRCINFO" >&2
+    exit 1
+fi
+
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-e2e.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -73,6 +78,13 @@ fail() {
     fi
     exit 1
 }
+
+# A locally installed makepkg can hide a missing packaging environment in CI.
+awk '
+    /^  [[:alnum:]_-]+:/ { test_job = ($1 == "test:") }
+    test_job && /^    container:/ && $2 == "archlinux:base-devel" { has_makepkg = 1 }
+    END { exit !has_makepkg }
+' "$ROOT/.github/workflows/test.yml" || fail "Functional CI is missing the Arch base-devel image that supplies makepkg"
 
 stub="$tmp/bin"
 mkdir -p "$stub"

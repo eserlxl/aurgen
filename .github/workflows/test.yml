@@ -29,11 +29,14 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    container: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
+        run: pacman -Syu --needed --noconfirm git curl jq gnupg util-linux pacman-contrib python shellcheck
+      - uses: actions/checkout@v4
+      - name: Prepare writable checkout
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bash curl jq gnupg util-linux bsdextrautils shellcheck
+          useradd --create-home --user-group tester
+          chown -R tester:tester "$GITHUB_WORKSPACE"
       - name: Run functional tests
-        run: bash tests/run.sh
+        run: runuser -u tester -- bash tests/run.sh
