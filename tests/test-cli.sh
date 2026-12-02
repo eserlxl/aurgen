@@ -259,6 +259,7 @@ fi
     stub="$tmp/build-bin"
     mkdir -p "$stub" "$tmp/chroot/root"
     export BUILD_TRACE="$tmp/build.trace" BUILT="$tmp/built.pkg.tar.zst"
+    export BUILT_GIT_VERSION=1.0.0.r1.gabcdef0
     export RECIPE_BUILT="$tmp/recipe-built" REAL_GIT
     REAL_GIT="$(command -v git)"
     export PATH="$stub:$PATH" DRY_RUN=0 GIT_ALLOW_PROTOCOL=file
@@ -281,10 +282,14 @@ EOF
 #!/bin/bash
 printf 'makepkg %s|%s\n' "$PWD" "$*" >> "$BUILD_TRACE"
 case "${1:-}" in
-    --printsrcinfo) printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\n' ;;
+    --printsrcinfo)
+        sed -n -e 's/^pkgname=/pkgbase = /p' -e 's/^pkgver=/\tpkgver = /p' -e 's/^pkgrel=/\tpkgrel = /p' PKGBUILD ;;
     -sf)
-        cp PKGBUILD "$RECIPE_BUILT" || exit 1
         (( ${BUILD_STATUS:-0} == 0 )) || exit "$BUILD_STATUS"
+        if grep -q '^pkgver()' PKGBUILD; then
+            sed -i "s/^pkgver=.*/pkgver=$BUILT_GIT_VERSION/" PKGBUILD || exit 1
+        fi
+        cp PKGBUILD "$RECIPE_BUILT" || exit 1
         printf 'pkg\n' >| "$BUILT" ;;
     --packagelist) printf '%s\n' "$BUILT" ;;
     *) exit 99 ;;
@@ -344,6 +349,10 @@ EOF
             : >| "$BUILD_TRACE"
             run_in_repo "build-$kind-$builder" "$ROOT/bin/aurgen" --build-only "$mode"
             cmp -s "$RECIPE_BUILT" "$repo/aur/PKGBUILD" || fail "$kind $builder did not build the final recipe"
+            if [[ "$kind" == git && "$builder" == host ]]; then
+                grep -Fxq "pkgver=$BUILT_GIT_VERSION" "$repo/aur/PKGBUILD" || fail "git build did not update pkgver" "$RECIPE_BUILT"
+                grep -Fxq $'\t'"pkgver = $BUILT_GIT_VERSION" "$repo/aur/.SRCINFO" || fail "git build left .SRCINFO at the pre-build version" "$repo/aur/.SRCINFO"
+            fi
             case "$kind" in
                 archive) source_pattern='/archive/refs/tags/' ;;
                 signed-tag) source_pattern='?signed' ;;

@@ -13,7 +13,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
+    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH BUILT_VERSION FAIL_SRCINFO_VERSION \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 fail() {
@@ -31,8 +31,26 @@ for tool in gh curl gpg updpkgsums; do
     printf '#!/bin/bash\nexit 1\n' > "$stub/$tool"
     chmod +x "$stub/$tool"
 done
-printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
-chmod +x "$stub/makepkg"
+cat > "$stub/makepkg" <<'EOF'
+#!/bin/bash
+case "$1" in
+    -sf)
+        sed -i "s/^pkgver=.*/pkgver=${BUILT_VERSION:?}/" PKGBUILD || exit 1
+        : >| demo-git.pkg.tar.zst ;;
+    --packagelist) printf '%s\n' "$PWD/demo-git.pkg.tar.zst" ;;
+    --printsrcinfo)
+        if flock -n .aurgen.lock true; then
+            echo "makepkg --printsrcinfo ran without the output lock" >&2
+            exit 1
+        fi
+        version=$(sed -n 's/^pkgver=//p' PKGBUILD) || exit 1
+        [[ "$version" != "${FAIL_SRCINFO_VERSION:-}" ]] || exit 1
+        printf 'pkgbase = demo-git\n\tpkgver = %s\n' "$version" ;;
+    *) exit 1 ;;
+esac
+EOF
+printf '#!/bin/bash\nexit 0\n' > "$stub/namcap"
+chmod +x "$stub/makepkg" "$stub/namcap"
 
 export PATH="$stub:$PATH"
 export AURGEN_ERROR_LOG="$tmp/err.log"
@@ -164,6 +182,35 @@ expect=$(git -C "$srcdir/demo" describe --long --tags | sed 's/^v//;s/\([^-]*-g\
 if [[ "$got" != "$expect" ]]; then
     fail "pkgver describe should be ${expect}, got ${got}"
 fi
+
+# makepkg writes the VCS version back to PKGBUILD during a build.
+(
+    cd "$srcdir/demo" || exit 1
+    PKGBUILD="$PWD/aur/PKGBUILD"
+    git remote add origin https://github.com/example/demo.git || exit 1
+    printf '1.2.3\n' > VERSION
+    git_cli() {
+        env -i HOME="$HOME" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
+            BUILT_VERSION="$expect" FAIL_SRCINFO_VERSION="${FAIL_SRCINFO_VERSION:-}" \
+            "$ROOT/bin/aurgen" -n "$@" git >| "$tmp/git.out" 2>| "$tmp/git.err"
+    }
+    git_cli || fail "git preparation failed"
+    grep -Fxq $'\tpkgver = 1.2.3' aur/.SRCINFO || fail "prepared metadata has the wrong version"
+    git_cli --build-only --dry-run || fail "git build-only dry run failed"
+    grep -Fxq $'\tpkgver = 1.2.3' aur/dry-run/.SRCINFO || fail "dry-run metadata has the wrong version"
+    git_cli --build-only || fail "git build-only failed"
+    grep -Fxq "pkgver=$expect" "$PKGBUILD" || fail "makepkg did not update pkgver"
+    grep -Fxq $'\t'"pkgver = $expect" aur/.SRCINFO || fail ".SRCINFO did not pick up the built version"
+    grep -Fxq 'Next: aurgen aur-init' "$tmp/git.out" || fail "git build-only lost the next command"
+    if FAIL_SRCINFO_VERSION="$expect" git_cli --build-only; then
+        fail "git build-only succeeded after final metadata generation failed"
+    fi
+    grep -Fq 'makepkg --printsrcinfo failed' "$tmp/git.err" || fail "missing metadata failure diagnostic"
+    if grep -q '^Next:' "$tmp/git.out"; then
+        fail "git build-only printed the next command after metadata generation failed"
+    fi
+    grep -Fxq $'\t'"pkgver = $expect" aur/.SRCINFO || fail "failed refresh lost the previous metadata"
+) || exit 1
 
 # Each inline function must enter the checkout when invoked.
 cat >> "$PKGBUILD0" <<'PKG'

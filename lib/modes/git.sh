@@ -366,6 +366,14 @@ _git_safe_url_parts() {
     [[ "$1" =~ ^[A-Za-z0-9._/+-]*$ && "$2" =~ ^[A-Za-z0-9._-]+$ && "$3" =~ ^[a-z0-9@._+-]+$ && "$4" =~ ^[A-Za-z0-9@._+-]+$ ]]
 }
 
+_git_generate_srcinfo() {
+    # Let CLI recovery restore the previous files if either metadata write fails.
+    _AURGEN_ARTIFACTS_COMMITTED=0
+    generate_srcinfo || return 1
+    # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
+    _AURGEN_ARTIFACTS_COMMITTED=1
+}
+
 mode_git() {
     log "[git] Prepare PKGBUILD for VCS (git) package. No tarball is created."
     # origin/HEAD is the clone default; a local checkout may be on another branch.
@@ -410,9 +418,20 @@ mode_git() {
     PKGBUILD_TEMPLATE="$out/PKGBUILD.git"
     cp -f "$PKGBUILD_TEMPLATE" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }
     log "[git] PKGBUILD.git generated and copied to PKGBUILD."
-    generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
-    # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
-    _AURGEN_ARTIFACTS_COMMITTED=1
-    exec {lock_fd}>&-
-    install_pkg "git" || exit $?
+    _git_generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
+    if [[ "${build_only:-0}" == 1 && "${dry_run:-0}" == 0 ]]; then
+        # Defer the deployment hint until .SRCINFO reflects makepkg's final pkgver.
+        (
+            exec {lock_fd}>&-
+            # shellcheck disable=SC2329 # Called by install_pkg on success.
+            _install_pkg_next_command() { :; }
+            install_pkg "git"
+        ) || exit $?
+        _git_generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
+        exec {lock_fd}>&-
+        _install_pkg_next_command git
+    else
+        exec {lock_fd}>&-
+        install_pkg "git" || exit $?
+    fi
 }
