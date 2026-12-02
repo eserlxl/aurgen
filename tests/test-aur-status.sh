@@ -12,7 +12,7 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-status.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
-export AURGEN_ERROR_LOG="$tmp/err.log"
+export TMPDIR="$tmp" XDG_CACHE_HOME="$tmp/cache" AURGEN_LOG="$tmp/aurgen.log" AURGEN_ERROR_LOG="$tmp/err.log"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -m 700 "$GNUPGHOME"
@@ -100,7 +100,9 @@ write_srcinfo() {
     printf 'pkgbase = demopkg\n\tpkgver = %s\n\tpkgrel = %s\n' "$pkgver" "$pkgrel" >|"$path"
 }
 
-export SRCINFO="$tmp/generated.SRCINFO"
+export SRCINFO="$tmp/generated/.SRCINFO" PKGBUILD="$tmp/generated/PKGBUILD" AUR_DIR="$tmp/aur-source"
+mkdir -p "$tmp/generated" "$AUR_DIR"
+cp "$repo/PKGBUILD" "$PKGBUILD"
 write_srcinfo "$SRCINFO" "1.2.3" "1"
 write_srcinfo "$repo/.SRCINFO" "1.2.3" "1"
 
@@ -114,16 +116,16 @@ if ! grep -F -q 'Version: AUR 1.2.3-1, generated 1.2.3-1 (up to date)' "$tmp/sam
     exit 1
 fi
 
-export PKGBUILD="$tmp/generated/PKGBUILD" AUR_DIR="$tmp/aur-source"
-mkdir -p "$(dirname "$PKGBUILD")" "$AUR_DIR"
 printf "pkgname=demopkg\ninstall='demopkg.install'\n" >|"$PKGBUILD"
 cp "$PKGBUILD" "$repo/PKGBUILD"
-printf '\tinstall = demopkg.install\n' >> "$SRCINFO"
+printf 'pkgname = demopkg\n\tinstall = demopkg.install\npkgname = demopkg-extra\n\tinstall = extra.install\n' >> "$SRCINFO"
 cp "$SRCINFO" "$repo/.SRCINFO"
 printf 'post_install() { :; }\n' >|"$tmp/generated/demopkg.install"
 cp "$tmp/generated/demopkg.install" "$repo/demopkg.install"
+cp "$repo/demopkg.install" "$AUR_DIR/extra.install"
+cp "$AUR_DIR/extra.install" "$repo/extra.install"
 
-for scriptlet_case in unchanged changed missing-clone missing-source fallback; do
+for scriptlet_case in unchanged changed missing-clone missing-source fallback missing-split; do
     scriptlet_rc=0
     scriptlet_want=3
     scriptlet_verdict='deploy pending; install scriptlet differs or is missing'
@@ -143,8 +145,9 @@ for scriptlet_case in unchanged changed missing-clone missing-source fallback; d
             scriptlet_want=0
             scriptlet_verdict='up to date'
             ;;
+        missing-split) rm "$repo/extra.install" ;;
     esac
-    get_aur_status demopkg >|"$tmp/scriptlet-$scriptlet_case.out" || scriptlet_rc=$?
+    AURGEN_STATUS_DIFF=1 get_aur_status demopkg >|"$tmp/scriptlet-$scriptlet_case.out" || scriptlet_rc=$?
     if [[ "$scriptlet_rc" -ne "$scriptlet_want" ]] \
         || ! grep -F -q "Version: AUR 1.2.3-1, generated 1.2.3-1 ($scriptlet_verdict)" "$tmp/scriptlet-$scriptlet_case.out"; then
         echo "$scriptlet_case scriptlet: exit $scriptlet_rc, expected $scriptlet_want and $scriptlet_verdict"
@@ -152,6 +155,12 @@ for scriptlet_case in unchanged changed missing-clone missing-source fallback; d
         exit 1
     fi
 done
+grep -Fq 'Diff (extra.install): missing in AUR clone' "$tmp/scriptlet-missing-split.out" || {
+    echo "--diff missed the split-package install scriptlet"
+    exit 1
+}
+printf 'pkgname=demopkg\n' >|"$PKGBUILD"
+cp "$PKGBUILD" "$repo/PKGBUILD"
 unset PKGBUILD AUR_DIR
 write_srcinfo "$SRCINFO" "1.2.3" "1"
 write_srcinfo "$repo/.SRCINFO" "1.2.3" "1"
@@ -244,11 +253,8 @@ git -C "$cli_clone" init -q -b main
 git -C "$cli_clone" config user.email "t@example.com"
 git -C "$cli_clone" config user.name "t"
 git -C "$cli_clone" config commit.gpgsign false
-printf 'pkg\n' > "$cli_clone/PKGBUILD"
+printf 'pkg\n' > "$proj/aur/PKGBUILD"
 write_srcinfo "$proj/aur/.SRCINFO" "1.2.3" "1"
-write_srcinfo "$cli_clone/.SRCINFO" "1.2.3" "1"
-git -C "$cli_clone" add PKGBUILD .SRCINFO
-git -C "$cli_clone" commit -q -m init
 
 assert_aur_status() {
     local name="$1"
@@ -288,6 +294,32 @@ assert_aur_status() {
     fi
 }
 
+assert_aur_status cli-empty 3 'deploy pending'
+json_rc=0
+(cd "$proj" && "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/empty.json" 2>|"$tmp/empty.err" || json_rc=$?
+if (( json_rc != 3 )) || ! jq -e '
+    .repo_exists == true and .pending == true and
+    .aur_version == null and .generated_version == "1.2.3-1" and
+    (.verdict | startswith("deploy pending") and contains("PKGBUILD") and contains(".SRCINFO"))
+' "$tmp/empty.json" >/dev/null; then
+    echo "empty clone JSON did not report the pending first deployment (exit $json_rc)"
+    cat "$tmp/empty.json" "$tmp/empty.err"
+    exit 1
+fi
+
+mv "$proj/aur/.SRCINFO" "$cli_clone/.SRCINFO"
+assert_aur_status cli-missing-srcinfo 3 'missing generated .SRCINFO'
+cp "$cli_clone/.SRCINFO" "$proj/aur/.SRCINFO"
+mv "$proj/aur/PKGBUILD" "$cli_clone/PKGBUILD"
+assert_aur_status cli-missing-recipe 3 'missing generated PKGBUILD'
+cp "$cli_clone/PKGBUILD" "$proj/aur/PKGBUILD"
+
+printf 'post_remove() { :; }\n' > "$cli_clone/old.install"
+git -C "$cli_clone" add old.install
+assert_aur_status cli-stale-hook 3 'stale install scriptlet old.install will be deleted'
+git -C "$cli_clone" rm -q --cached -- old.install
+git -C "$cli_clone" add PKGBUILD .SRCINFO
+git -C "$cli_clone" commit -q -m init
 assert_aur_status cli-match 0 'Version: AUR 1.2.3-1, generated 1.2.3-1 (up to date)'
 # aur-status is read-only: it no longer generates PKGBUILD.0, so it never asks gh for metadata.
 if grep -F -q 'repo view' "$GH_ARGV_LOG"; then

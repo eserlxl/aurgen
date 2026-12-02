@@ -402,11 +402,11 @@ _aur_srcinfo_install_files() {
         [[ -z "${seen[$name]:-}" ]] || continue
         seen["$name"]=1
         _files+=("$name")
-    done < "$1" || return 1
+    done < "${1:-/dev/null}" || return 1
 
     # Direct deploy callers can supply a pkgbase fragment. makepkg itself always
-    # emits a pkgname section, including for packages with no install scriptlet.
-    if [[ -n "$fallback_pkgbuild" ]] && aur_srcinfo_field pkgbase "$1" >/dev/null; then
+    # emits a pkgname section. Status can also have just the generated PKGBUILD.
+    if [[ -n "$fallback_pkgbuild" ]] && { [[ -z "$1" ]] || aur_srcinfo_field pkgbase "$1" >/dev/null; }; then
         name=$(pkgbuild_install_file "$fallback_pkgbuild") || return 1
         [[ -z "$name" ]] || _files+=("$name")
     fi
@@ -414,6 +414,20 @@ _aur_srcinfo_install_files() {
         if [[ "$name" == */* || "$name" == .* ]]; then
             err "[aur-integration] Invalid install= path in ${fallback_pkgbuild:-.SRCINFO}: $name"
             return 1
+        fi
+    done
+}
+
+# Generated scriptlets live beside PKGBUILD. Hand-written ones can remain in AUR_DIR.
+_aur_install_sources() {
+    local srcinfo="$1" pkgbuild_src="$2" dir name
+    local -n _names="$3" _sources="$4"
+    _aur_srcinfo_install_files "$srcinfo" "$3" "$pkgbuild_src" || return 1
+    dir=$(dirname -- "$pkgbuild_src") || return 1
+    for name in "${_names[@]}"; do
+        _sources["$name"]="$dir/$name"
+        if [[ ! -f "$dir/$name" && -n "${AUR_DIR:-}" ]]; then
+            _sources["$name"]="$AUR_DIR/$name"
         fi
     done
 }
@@ -736,22 +750,15 @@ _aur_deploy_to_repo() {
         return 1
     fi
 
-    # Generated scriptlets live beside PKGBUILD; hand-written ones stay in AUR_DIR.
-    local install_file install_src pkgbuild_dir
+    local install_file
     local -a install_files=()
     local -A install_sources=()
-    _aur_srcinfo_install_files "$srcinfo_src" install_files "$PKGBUILD" || return 1
-    pkgbuild_dir=$(dirname -- "$PKGBUILD") || return 1
+    _aur_install_sources "$srcinfo_src" "$PKGBUILD" install_files install_sources || return 1
     for install_file in "${install_files[@]}"; do
-        install_src="$pkgbuild_dir/$install_file"
-        if [[ ! -f "$install_src" ]]; then
-            install_src="$AUR_DIR/$install_file"
-        fi
-        if [[ ! -f "$install_src" ]]; then
-            err "[aur-integration] install file not found: $install_src"
+        if [[ ! -f "${install_sources[$install_file]}" ]]; then
+            err "[aur-integration] install file not found: ${install_sources[$install_file]}"
             return 1
         fi
-        install_sources["$install_file"]="$install_src"
     done
 
     # aur-deploy does not set PKGVER; the commit message version is
@@ -1398,6 +1405,7 @@ _aur_st_fetch_github() {
 _aur_print_file_diff() {
     local label="$1" left="$2" right="$3"
     if [[ ! -f "$left" && ! -f "$right" ]]; then
+        echo "Diff ($label): missing in both AUR clone and generated artifacts"
         return 0
     elif [[ ! -f "$left" ]]; then
         echo "Diff ($label): missing in AUR clone ($left)"
@@ -1410,6 +1418,80 @@ _aur_print_file_diff() {
         return 0
     fi
     diff -u "$left" "$right" || true
+}
+
+_aur_st_version() {
+    local srcinfo="$1" epoch pkgver pkgrel
+    [[ -f "$srcinfo" ]] || return 1
+    pkgver=$(aur_srcinfo_field pkgver "$srcinfo") || return 1
+    pkgrel=$(aur_srcinfo_field pkgrel "$srcinfo") || return 1
+    epoch=$(aur_srcinfo_field epoch "$srcinfo") || epoch=""
+    printf '%s\n' "${epoch:+${epoch}:}${pkgver}-${pkgrel}"
+}
+
+_aur_st_inspect_deployment() {
+    local repo="$1" name src dest details="" changed=""
+    local missing_hook=0 hook_difference="install scriptlet differs or is missing"
+    local -a install_files=()
+    [[ -n "${PKGBUILD:-}" || -n "${SRCINFO:-}" ]] || return 0
+    local pkgbuild_src="${PKGBUILD:-$(dirname -- "$SRCINFO")/PKGBUILD}"
+    local srcinfo="${SRCINFO:-$(dirname -- "$pkgbuild_src")/.SRCINFO}"
+    [[ -f "$pkgbuild_src" || -f "$srcinfo" || -f "$repo/PKGBUILD" || -f "$repo/.SRCINFO" ]] || return 0
+
+    AUR_ST_FILES=(PKGBUILD .SRCINFO)
+    AUR_ST_SOURCES=([PKGBUILD]="$pkgbuild_src" [.SRCINFO]="$srcinfo")
+    [[ -f "$srcinfo" ]] || srcinfo=""
+    if _aur_install_sources "$srcinfo" "$pkgbuild_src" install_files AUR_ST_SOURCES; then
+        AUR_ST_FILES+=("${install_files[@]}")
+        # Only the incoming metadata lists every scriptlet or source the clone must keep.
+        if [[ -n "$srcinfo" ]]; then
+            mapfile -d '' -t AUR_ST_STALE_FILES < <(aur_stale_install_files "$repo" "${install_files[0]:-}" "$srcinfo" -z)
+            wait "$!" || details="cannot determine stale install scriptlets"
+        fi
+    else
+        details="cannot determine expected install scriptlets"
+    fi
+
+    for name in "${AUR_ST_FILES[@]}"; do
+        src="${AUR_ST_SOURCES[$name]}"
+        dest="$repo/$name"
+        if [[ -f "$src" && -f "$dest" ]]; then
+            cmp -s -- "$src" "$dest" && continue
+            case "$name" in
+                PKGBUILD) changed="PKGBUILD differs" ;;
+                .SRCINFO) changed="${changed:-only metadata differs}" ;;
+                *) changed="$hook_difference" ;;
+            esac
+        elif [[ "$name" != PKGBUILD && "$name" != .SRCINFO ]]; then
+            missing_hook=1
+        elif [[ ! -f "$src" ]]; then
+            details+="${details:+, }missing generated $name"
+        else
+            details+="${details:+, }$name missing in AUR clone"
+        fi
+    done
+    if (( missing_hook )); then
+        details+="${details:+, }$hook_difference"
+    fi
+    for name in "${AUR_ST_STALE_FILES[@]}"; do
+        details+="${details:+, }stale install scriptlet $(printf '%q' "$name") will be deleted"
+    done
+
+    AUR_ST_GEN_VER=$(_aur_st_version "$srcinfo") || AUR_ST_GEN_VER=""
+    AUR_ST_AUR_VER=$(_aur_st_version "$repo/.SRCINFO") || AUR_ST_AUR_VER=""
+    if [[ -n "$details" ]]; then
+        AUR_ST_VERDICT="deploy pending; $details"
+    elif [[ -n "$AUR_ST_GEN_VER" && -n "$AUR_ST_AUR_VER" && "$AUR_ST_GEN_VER" != "$AUR_ST_AUR_VER" ]]; then
+        AUR_ST_VERDICT="deploy pending"
+    elif [[ -n "$changed" ]]; then
+        AUR_ST_VERDICT="deploy pending; $changed"
+    else
+        if [[ -n "$AUR_ST_GEN_VER" && -n "$AUR_ST_AUR_VER" ]]; then
+            AUR_ST_VERDICT="up to date"
+        fi
+        return 0
+    fi
+    AUR_ST_RC=3
 }
 
 _aur_inspect_status() {
@@ -1425,8 +1507,9 @@ _aur_inspect_status() {
     AUR_ST_GEN_VER=""
     AUR_ST_VERDICT=""
     AUR_ST_RELEASE_PENDING=""
-    AUR_ST_INSTALL_FILE=""
-    AUR_ST_INSTALL_SRC=""
+    AUR_ST_FILES=()
+    declare -gA AUR_ST_SOURCES=()
+    AUR_ST_STALE_FILES=()
     AUR_ST_AUR_WEB=""
     AUR_ST_OUT_OF_DATE=""
     AUR_ST_ORPHANED=""
@@ -1452,54 +1535,10 @@ _aur_inspect_status() {
     AUR_ST_GIT_STATUS=$(git -C "$aur_repo_path" status --porcelain 2>/dev/null || echo "error")
     AUR_ST_REMOTE_STATUS=$(git -C "$aur_repo_path" status --porcelain --branch 2>/dev/null | grep '^##' || echo "error")
 
-    if [[ -n "${SRCINFO:-}" && -f "$SRCINFO" && -f "$aur_repo_path/.SRCINFO" ]]; then
-        local gen_epoch gen_pkgver gen_pkgrel aur_epoch aur_pkgver aur_pkgrel gen_ver aur_ver verdict
-        gen_epoch=$(aur_srcinfo_field epoch "$SRCINFO") || gen_epoch=""
+    _aur_st_inspect_deployment "$aur_repo_path"
+    if [[ -f "${SRCINFO:-}" ]]; then
+        local gen_pkgver
         gen_pkgver=$(aur_srcinfo_field pkgver "$SRCINFO") || gen_pkgver=""
-        gen_pkgrel=$(aur_srcinfo_field pkgrel "$SRCINFO") || gen_pkgrel=""
-        aur_epoch=$(aur_srcinfo_field epoch "$aur_repo_path/.SRCINFO") || aur_epoch=""
-        aur_pkgver=$(aur_srcinfo_field pkgver "$aur_repo_path/.SRCINFO") || aur_pkgver=""
-        aur_pkgrel=$(aur_srcinfo_field pkgrel "$aur_repo_path/.SRCINFO") || aur_pkgrel=""
-        if [[ -n "$gen_pkgver" && -n "$gen_pkgrel" && -n "$aur_pkgver" && -n "$aur_pkgrel" ]]; then
-            gen_ver="${gen_epoch:+${gen_epoch}:}${gen_pkgver}-${gen_pkgrel}"
-            aur_ver="${aur_epoch:+${aur_epoch}:}${aur_pkgver}-${aur_pkgrel}"
-            if [[ "$aur_ver" == "$gen_ver" ]]; then
-                verdict="up to date"
-                if ! cmp -s "$SRCINFO" "$aur_repo_path/.SRCINFO"; then
-                    verdict="deploy pending; only metadata differs"
-                    AUR_ST_RC=3
-                else
-                    local install_file="" install_src=""
-                    install_file=$(pkgbuild_install_file "${PKGBUILD:-}")
-                    if [[ -n "$install_file" ]]; then
-                        install_src="$(dirname "$PKGBUILD")/$install_file"
-                        if [[ ! -f "$install_src" ]]; then
-                            install_src="$AUR_DIR/$install_file"
-                        fi
-                        AUR_ST_INSTALL_FILE="$install_file"
-                        AUR_ST_INSTALL_SRC="$install_src"
-                        if ! cmp -s "$install_src" "$aur_repo_path/$install_file"; then
-                            verdict="deploy pending; install scriptlet differs or is missing"
-                            AUR_ST_RC=3
-                        fi
-                    fi
-                    if [[ "$verdict" == "up to date" ]]; then
-                        if [[ -n "${PKGBUILD:-}" && -f "$PKGBUILD" ]]; then
-                            if ! cmp -s "$PKGBUILD" "$aur_repo_path/PKGBUILD"; then
-                                verdict="deploy pending; PKGBUILD differs"
-                                AUR_ST_RC=3
-                            fi
-                        fi
-                    fi
-                fi
-            else
-                verdict="deploy pending"
-                AUR_ST_RC=3
-            fi
-            AUR_ST_AUR_VER="$aur_ver"
-            AUR_ST_GEN_VER="$gen_ver"
-            AUR_ST_VERDICT="$verdict"
-        fi
         if [[ -n "$gen_pkgver" ]]; then
             local pkgbase=""
             pkgbase=$(aur_srcinfo_field pkgbase "$SRCINFO" 2>/dev/null) || pkgbase=""
@@ -1685,8 +1724,12 @@ get_aur_status() {
         fi
     fi
 
-    if [[ -n "$AUR_ST_AUR_VER" && -n "$AUR_ST_GEN_VER" ]]; then
-        echo "Version: AUR ${AUR_ST_AUR_VER}, generated ${AUR_ST_GEN_VER} (${AUR_ST_VERDICT})"
+    if [[ -n "$AUR_ST_VERDICT" ]]; then
+        if [[ -n "$AUR_ST_AUR_VER" || -n "$AUR_ST_GEN_VER" ]]; then
+            echo "Version: AUR ${AUR_ST_AUR_VER:-unknown}, generated ${AUR_ST_GEN_VER:-unknown} (${AUR_ST_VERDICT})"
+        else
+            echo "Deployment: $AUR_ST_VERDICT"
+        fi
     fi
 
     if [[ -n "${AUR_ST_INDEX_LOCK:-}" ]]; then
@@ -1711,24 +1754,13 @@ get_aur_status() {
     if (( ${AURGEN_STATUS_DIFF:-0} )); then
         echo ""
         echo "=== AUR Clone Diff ==="
-        if [[ -n "${PKGBUILD:-}" ]]; then
-            _aur_print_file_diff "PKGBUILD" "$AUR_ST_REPO_PATH/PKGBUILD" "$PKGBUILD"
-        fi
-        if [[ -n "${SRCINFO:-}" ]]; then
-            _aur_print_file_diff ".SRCINFO" "$AUR_ST_REPO_PATH/.SRCINFO" "$SRCINFO"
-        fi
-        local diff_install_file="$AUR_ST_INSTALL_FILE" diff_install_src="$AUR_ST_INSTALL_SRC"
-        if [[ -z "$diff_install_file" ]]; then
-            diff_install_file=$(pkgbuild_install_file "${PKGBUILD:-}")
-            [[ -n "$diff_install_file" ]] || diff_install_file=$(pkgbuild_install_file "$AUR_ST_REPO_PATH/PKGBUILD")
-            if [[ -n "$diff_install_file" && -n "${PKGBUILD:-}" ]]; then
-                diff_install_src="$(dirname "$PKGBUILD")/$diff_install_file"
-                [[ -f "$diff_install_src" ]] || diff_install_src="$AUR_DIR/$diff_install_file"
-            fi
-        fi
-        if [[ -n "$diff_install_file" ]]; then
-            _aur_print_file_diff "$diff_install_file" "$AUR_ST_REPO_PATH/$diff_install_file" "$diff_install_src"
-        fi
+        local name
+        for name in "${AUR_ST_FILES[@]}"; do
+            _aur_print_file_diff "$name" "$AUR_ST_REPO_PATH/$name" "${AUR_ST_SOURCES[$name]}"
+        done
+        for name in "${AUR_ST_STALE_FILES[@]}"; do
+            printf 'Diff (%q): pending deletion from AUR clone\n' "$name"
+        done
         if [[ -n "$AUR_ST_GIT_STATUS" && "$AUR_ST_GIT_STATUS" != "error" ]]; then
             git -C "$AUR_ST_REPO_PATH" diff || true
         fi
