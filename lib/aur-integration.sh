@@ -636,24 +636,25 @@ _aur_rollback_clone_staging() {
     fi
 }
 
+# Usage: deploy_to_aur <pkgname> [srcinfo]
 deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
     AUR_PUSH_SUCCEEDED="false"
     if (( ${dry_run:-0} )); then
-        _aur_deploy_to_repo "$1"
+        _aur_deploy_to_repo "$1" "${2:-${AUR_PREVIEW_SRCINFO:-$SRCINFO}}"
     else
-        _aur_with_clone_lock _aur_deploy_to_repo "$1"
+        _aur_with_clone_lock _aur_deploy_to_repo "$1" "${2:-$SRCINFO}"
     fi
 }
 
 _aur_deploy_to_repo() {
-    local pkgname="$1"
+    local pkgname="$1" srcinfo_src="$2"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     
     log "[aur-integration] Deploying to AUR repository: $aur_repo_path"
 
     : "${dry_run:=0}"
-    if (( ! dry_run )) && ! aur_srcinfo_checksums_pinned "$SRCINFO"; then
+    if (( ! dry_run )) && ! aur_srcinfo_checksums_pinned "$srcinfo_src"; then
         return 1
     fi
 
@@ -678,12 +679,6 @@ _aur_deploy_to_repo() {
     # aur-deploy does not set PKGVER; the commit message version is
     # pkgver-pkgrel from .SRCINFO. A caller that already exported PKGVER (the
     # commit unit test) keeps that string when .SRCINFO has no pkgver line.
-    # A dry-run aur-deploy previews the .SRCINFO a real run would regenerate; SRCINFO
-    # itself is readonly, so mode_aur_deploy passes that file as AUR_PREVIEW_SRCINFO.
-    local srcinfo_src="$SRCINFO"
-    if (( ${dry_run:-0} )) && [[ -n "${AUR_PREVIEW_SRCINFO:-}" ]]; then
-        srcinfo_src="$AUR_PREVIEW_SRCINFO"
-    fi
     local src_epoch src_pkgver src_pkgrel version
     src_epoch=$(aur_srcinfo_field epoch "$srcinfo_src") || src_epoch=""
     src_pkgver=$(aur_srcinfo_field pkgver "$srcinfo_src") || src_pkgver=""
@@ -827,7 +822,7 @@ _aur_deploy_to_repo() {
         return 1
     fi
     (( ! had_pre_pkgbuild )) && newly_created+=(PKGBUILD)
-    if ! cp -T -- "$SRCINFO" "$aur_repo_path/.SRCINFO"; then
+    if ! cp -T -- "$srcinfo_src" "$aur_repo_path/.SRCINFO"; then
         _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
         err "[aur-integration] Failed to copy .SRCINFO to $aur_repo_path"
         return 1

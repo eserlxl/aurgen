@@ -12,10 +12,11 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-e2e.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export TMPDIR="$tmp" XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -m 700 "$GNUPGHOME"
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
+unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LOG AURGEN_ERROR_LOG AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
     AURGEN_CHROOT_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
@@ -77,7 +78,8 @@ stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
 printf '#!/bin/bash\nexit 1\n' > "$stub/gpg"
-chmod +x "$stub/gh" "$stub/gpg"
+printf '#!/bin/bash\nexit 1\n' > "$stub/curl"
+chmod +x "$stub/gh" "$stub/gpg" "$stub/curl"
 
 repo="$tmp/src"
 mkdir -p "$repo"
@@ -211,6 +213,8 @@ awk 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=2"
     "$repo/aur/PKGBUILD" > "$tmp/PKGBUILD.hand" || exit 1
 cp "$tmp/PKGBUILD.hand" "$repo/aur/PKGBUILD" || exit 1
 grep -qx 'pkgrel=2' "$repo/aur/PKGBUILD" || fail "hand edit did not set pkgrel=2"
+# The renamed pkgbase has an empty clone. The pkgname still points to the populated clone.
+printf '\npkgbase=linux-tmpcleaner\n' >> "$repo/aur/PKGBUILD"
 if ! (
     cd "$repo" || exit 1
     "$ROOT/bin/aurgen" -n --dry-run aur-deploy
@@ -224,6 +228,10 @@ fi
 # The preview is what a real run would publish: the regenerated pkgrel, not the stale one.
 grep -E -q 'Update to version [^ ]+-2$' "$tmp/handdry.out" || fail "hand-edit dry-run did not preview the regenerated pkgrel"
 grep -F -q ".SRCINFO would be regenerated" "$tmp/handdry.out" || fail "hand-edit dry-run did not say .SRCINFO would be regenerated"
+grep -Fxq "[aur-integration] Deploying to AUR repository: $release_pkg" "$tmp/handdry.out" || fail "preview selected the wrong clone after a pkgbase rename"
+grep -Fxq 'new file: .SRCINFO' "$tmp/handdry.out" || fail "preview did not diff against the empty clone"
+grep -Fxq '+pkgbase = linux-tmpcleaner' "$tmp/handdry.out" || fail "preview diff omitted the regenerated pkgbase"
+cp "$tmp/PKGBUILD.hand" "$repo/aur/PKGBUILD" || exit 1
 # An exported AUR_PREVIEW_SRCINFO (the stale pkgrel=1 copy) must not reach a real deploy.
 if ! (
     cd "$repo" || exit 1
@@ -262,6 +270,20 @@ cp "$tmp/srcinfo.good" "$srcinfo" || exit 1
 # makepkg cannot read a broken PKGBUILD: deploy stops, commits nothing, and keeps the old .SRCINFO.
 cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.good" || exit 1
 printf 'pkgname=(\n' >> "$repo/aur/PKGBUILD"
+if (
+    cd "$repo" || exit 1
+    "$ROOT/bin/aurgen" -n --dry-run aur-deploy
+) >"$tmp/brokendry.out" 2>"$tmp/brokendry.err"; then
+    fail "preview with a broken PKGBUILD succeeded"
+fi
+grep -Fq 'Could not regenerate .SRCINFO' "$tmp/brokendry.err" || fail "broken preview did not report the regeneration failure"
+cmp -s "$tmp/srcinfo.good" "$srcinfo" || fail "broken preview changed aur/.SRCINFO"
+if grep -Eq 'Dry run: nothing was copied|Successfully deployed' "$tmp/brokendry.out"; then
+    fail "broken preview reported success"
+fi
+if compgen -G "$tmp/aurgen-srcinfo.*" >/dev/null; then
+    fail "preview left temporary metadata behind"
+fi
 if (
     cd "$repo" || exit 1
     "$ROOT/bin/aurgen" -n aur-deploy

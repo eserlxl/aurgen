@@ -65,23 +65,20 @@ mode_aur_deploy() {
 }
 
 _aur_deploy_package() {
-    local deploy_name deploy_status=0
-    deploy_name=$(aur_package_name) || return 1
-
-    # generate_srcinfo cds into the PKGBUILD directory; the subshell keeps that local.
-    # A second run after aur or git rewrites the same bytes when the PKGBUILD is unchanged.
+    local deploy_srcinfo="$SRCINFO" deploy_name deploy_status=0
     # shellcheck disable=SC2154 # dry_run is set by the caller; default to 0 if unset
     : "${dry_run:=0}"
-    # Set only below, for a dry run; an exported value must not reach deploy_to_aur.
-    local srcinfo_preview="" AUR_PREVIEW_SRCINFO=""
     if (( ! dry_run )); then
+        # Validate the current name before replacing the on-disk metadata.
+        aur_package_name "$SRCINFO" >/dev/null || return 1
         local srcinfo_prev cmp_status
         srcinfo_prev=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
         if ! cp -f "$SRCINFO" "$srcinfo_prev"; then
             rm -f "$srcinfo_prev"
             return 1
         fi
-        if ! ( generate_srcinfo ) || ! deploy_name=$(aur_package_name); then
+        # generate_srcinfo changes to the PKGBUILD directory.
+        if ! ( generate_srcinfo ) || ! deploy_name=$(aur_package_name "$deploy_srcinfo"); then
             # Restore the previous metadata if makepkg fails or produces an invalid name.
             err "[aur-deploy] Could not regenerate .SRCINFO from $PKGBUILD"
             if cp -f "$srcinfo_prev" "$SRCINFO"; then
@@ -101,31 +98,25 @@ _aur_deploy_package() {
             return 1
         fi
     else
-        # Preview what a real run would publish without touching aur/. deploy_to_aur
-        # reads AUR_PREVIEW_SRCINFO for its diff and commit version (SRCINFO is readonly).
-        srcinfo_preview=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
-        if (cd "$(dirname "$PKGBUILD")" && makepkg --printsrcinfo) >| "$srcinfo_preview" 2>>"$AURGEN_ERROR_LOG"; then
-            if ! cmp -s "$srcinfo_preview" "$SRCINFO"; then
-                if ! deploy_name=$(aur_package_name "$srcinfo_preview"); then
-                    rm -f "$srcinfo_preview"
-                    return 1
-                fi
-                log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
-                # shellcheck disable=SC2034 # read by deploy_to_aur through dynamic scope
-                AUR_PREVIEW_SRCINFO="$srcinfo_preview"
-            fi
-        else
-            warn "[aur-deploy] (dry run) Could not regenerate .SRCINFO from $PKGBUILD; previewing the current file"
+        deploy_srcinfo=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
+        if ! (cd "$(dirname "$PKGBUILD")" && makepkg --printsrcinfo) >| "$deploy_srcinfo" 2>>"$AURGEN_ERROR_LOG" \
+            || ! deploy_name=$(aur_package_name "$deploy_srcinfo"); then
+            rm -f -- "$deploy_srcinfo"
+            err "[aur-deploy] (dry run) Could not regenerate .SRCINFO from $PKGBUILD"
+            return 1
+        fi
+        if ! cmp -s "$deploy_srcinfo" "$SRCINFO"; then
+            log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
         fi
     fi
     
     log "[aur-deploy] Deploying package $deploy_name to AUR"
     
-    # Deploy to AUR. The dry-run preview file is no longer needed afterwards.
-    deploy_to_aur "$deploy_name" || deploy_status=$?
-    [[ -z "$srcinfo_preview" ]] || rm -f "$srcinfo_preview"
+    deploy_to_aur "$deploy_name" "$deploy_srcinfo" || deploy_status=$?
+    if (( dry_run )); then
+        rm -f -- "$deploy_srcinfo"
+    fi
     if (( deploy_status == 0 )); then
-        : "${dry_run:=0}"
         if (( dry_run )); then
             log "[aur-deploy] Dry run: nothing was copied, committed or pushed"
             return 0
