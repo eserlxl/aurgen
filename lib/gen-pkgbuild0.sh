@@ -929,8 +929,11 @@ EOB
             ;;
         node)
             cat >> "$PKGBUILD0" <<'EOB'
-    # Install Node.js package
-    npm install -g --prefix "$pkgdir/usr" .
+    local tarball
+    # Capture only the filename, even when lifecycle scripts print to stdout.
+    tarball=$(npm pack --pack-destination "$pkgdir" --no-json --foreground-scripts=false) || return 1
+    npm install -g --prefix "$pkgdir/usr" "$pkgdir/$tarball" || return 1
+    rm -- "$pkgdir/$tarball"
 EOB
             ;;
         rust)

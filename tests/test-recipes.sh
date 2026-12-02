@@ -43,6 +43,15 @@ generate() {
         printf 'install:\n\ttrue\n' > "$repo/$marker"
     elif [[ "$marker" == pyproject.toml ]]; then
         printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$repo/$marker"
+    elif [[ "$marker" == package.json ]]; then
+        cat > "$repo/$marker" <<'EOF'
+{
+  "name": "@example/hello",
+  "version": "1.2.3",
+  "bin": { "hello": "cli.js" },
+  "scripts": { "prepack": "echo preparing package" }
+}
+EOF
     elif [[ -n "$marker" ]]; then
         printf 'x\n' > "$repo/$marker"
     fi
@@ -107,8 +116,35 @@ check_pkgbuild python-pep517 'python -m installer --destdir="$pkgdir" dist/*.whl
 generate setup.py
 check_pkgbuild python 'python setup.py install --root="$pkgdir" --optimize=1 --skip-build'
 generate package.json
-check_pkgbuild node 'npm install -g --prefix "$pkgdir/usr" .'
 check_pkgbuild node "depends=('nodejs')"
+(
+    command -v npm >/dev/null || exit 0
+    cd "$repo" || exit 1
+    # shellcheck disable=SC1091
+    source ./aur/PKGBUILD.0 || exit 1
+    srcdir="$tmp/node source"
+    pkgdir="$tmp/node stage"
+    mkdir -p "$srcdir" "$pkgdir" || exit 1
+    cp package.json "$srcdir/" || exit 1
+    printf '#!/usr/bin/env node\nconsole.log(require("./package.json").name)\n' > "$srcdir/cli.js"
+    chmod +x "$srcdir/cli.js" || exit 1
+
+    export npm_config_cache="$XDG_CACHE_HOME/npm" npm_config_prefix="$tmp/npm-global"
+    export npm_config_offline=true npm_config_audit=false npm_config_update_notifier=false
+    (cd "$srcdir" && build) || exit 1
+    (cd "$srcdir" && package) || exit 1
+    rm -rf "$srcdir" || exit 1
+
+    module='usr/lib/node_modules/@example/hello'
+    cli="$pkgdir/usr/bin/hello"
+    if [[ ! -r "$pkgdir/$module/package.json" ||
+          "$(realpath -e --relative-to="$pkgdir" "$cli")" != "$module/cli.js" ||
+          "$("$cli")" != '@example/hello' ]]; then
+        echo 'The staged npm command failed to run from its packaged module after source removal'
+        exit 1
+    fi
+) || exit 1
+check_pkgbuild node 'npm pack'
 generate Cargo.toml
 check_pkgbuild rust
 (
