@@ -55,8 +55,12 @@ emit_array() {
     builtin local name="$1" decl item
     decl="$(builtin declare -p "$name" 2>/dev/null)" || return 0
     if [[ "$decl" != "declare -a"* ]]; then
-        emit_s "$name" "${!name}"
-        return 0
+        case "$name" in
+            source) ;;
+            # A scalar such as source_url can be an ordinary recipe variable.
+            source_*) [[ " ${arch[*]-} " == *" ${name#source_} "* ]] || return 0 ;;
+            *) emit_s "$name" "${!name}"; return 0 ;;
+        esac
     fi
     builtin local -n ref="$name"
     for item in "${ref[@]}"; do
@@ -91,6 +95,9 @@ emit_array options
 emit_array backup
 emit_array validpgpkeys
 emit_array source
+for _import_var in "${!source_@}"; do
+    emit_array "$_import_var"
+done
 for _import_fn in "${_import_functions[@]}"; do
     case "$_import_fn" in
         build|check|package|prepare) emit_s "${_import_fn}_fn" "$(builtin declare -f -- "$_import_fn")" ;;
@@ -453,23 +460,75 @@ _import_check_command() {
     printf '%s\n' "$cmd"
 }
 
-# archive/refs/tags → archive, git+...?signed → signed-tag, else release.
+# Check config_import's expanded sources against the shapes generation emits.
+# Only a release tarball can have a companion, its .sig or .asc at the same URL.
 _import_source_kind() {
-    local item kind=release
-    for item in "$@"; do
-        if [[ "$item" == *'archive/refs/tags'* ]]; then
-            kind=archive
-            break
+    local i item url name repo kind primary release_url="" signature=0 failed=0
+    local upstream="${pkg_url%/}"
+    local tarball="$pkg_name-$pkg_ver.tar.gz" repo_tarball="$archive_repo-$pkg_ver.tar.gz"
+    local -A first=()
+    for i in "${!sources[@]}"; do
+        [[ "${source_keys[i]}" == source ]] || continue
+        item="${sources[i]}"
+        url="${item#*::}"
+        name="${url##*/}"
+        repo=""
+        case "$url" in
+            */archive/refs/tags/"$pkg_ver.tar.gz"|*/archive/refs/tags/"v$pkg_ver.tar.gz")
+                [[ "$item" == "$url" || "${item%%::*}" == "$tarball" || "${item%%::*}" == "$name" ]] || continue
+                repo="${url%/archive/refs/tags/*}"
+                kind=archive
+                ;;
+            git+*"#tag=$pkg_ver?signed"|git+*"#tag=v$pkg_ver?signed")
+                [[ "$item" == "$url" || "${item%%::*}" == "$pkg_name" ]] || continue
+                repo="${url%%#*}"
+                kind=signed-tag
+                ;;
+            "$tarball"|"$repo_tarball"|*://*/"$tarball"|*://*/"$repo_tarball")
+                [[ "$item" == "$url" || "${item%%::*}" == "$name" ]] || continue
+                if [[ -n "$default_gh_url" && "$url" != "$name" ]]; then
+                    repo="${url%/releases/download/*}"
+                    [[ "$url" == "$repo/releases/download/$pkg_ver/$name" ||
+                       "$url" == "$repo/releases/download/v$pkg_ver/$name" ]] || continue
+                fi
+                kind=release
+                ;;
+            git+*.git|git+*.git'#branch='*)
+                [[ "$item" == "$url" ]] || continue
+                repo="${url%%#*}"
+                kind=release
+                ;;
+            *) continue ;;
+        esac
+        repo="${repo#git+}"
+        # A recipe imported in a fork can still refer to its declared upstream.
+        [[ -z "$repo" || -z "$default_gh_url" || "${repo%.git}" == "$default_gh_url" ||
+           "${repo%.git}" == "${upstream%.git}" ]] || continue
+        [[ -z "${first[$kind]:-}" ]] || continue
+        first[$kind]="$i"
+        if [[ "$kind" == release && "$name" == "$tarball" ]]; then
+            release_url="$url"
         fi
     done
-    if [[ "$kind" == release ]]; then
-        for item in "$@"; do
-            if [[ "$item" == *git+* && "$item" == *'?signed'* ]]; then
-                kind=signed-tag
-                break
-            fi
-        done
-    fi
+    for kind in archive signed-tag release; do
+        primary="${first[$kind]:--1}"
+        (( primary >= 0 )) && break
+    done
+
+    for i in "${!sources[@]}"; do
+        (( i == primary )) && continue
+        item="${sources[i]}"
+        url="${item#*::}"
+        if [[ "${source_keys[i]}" == source && "$kind" == release && -n "$release_url" && "$signature" == 0 &&
+            ( "$url" == "$release_url.sig" || "$url" == "$release_url.asc" ) &&
+            ( "$item" == "$url" || "${item%%::*}" == "${url##*/}" ) ]]; then
+            signature=1
+            continue
+        fi
+        printf '[config] Cannot import %s: package.source=%s cannot regenerate %s entry %s\n' "$pkgbuild" "$kind" "${source_keys[i]}" "$item" >&2
+        failed=1
+    done
+    (( ! failed )) || return 1
     printf '%s\n' "$kind"
 }
 
@@ -612,7 +671,7 @@ config_import() {
     local fn origin_url="" default_gh_url="" archive_repo
     local source_kind="" runtime_deps="" dep="" doc="" block="" status=0
     local -a arch=() license=() depends=() optdepends=() makedepends=() checkdepends=()
-    local -a conflicts=() groups=() provides=() replaces=() options=() backup=() sources=()
+    local -a conflicts=() groups=() provides=() replaces=() options=() backup=() sources=() source_keys=()
     local -a install_vars=() post_package=() prepare=() validpgpkeys=() kept=() detected_deps=()
     local -a saved_depends=() saved_vars=()
     local -A detected_set=() helpers=()
@@ -672,7 +731,7 @@ config_import() {
                     options) options+=("$payload") ;;
                     backup) backup+=("$payload") ;;
                     validpgpkeys) validpgpkeys+=("$payload") ;;
-                    source) sources+=("$payload") ;;
+                    source|source_*) sources+=("$payload"); source_keys+=("$key") ;;
                 esac
                 ;;
         esac
@@ -683,20 +742,15 @@ config_import() {
         return 1
     fi
 
-    if (( ${#sources[@]} )); then
-        source_kind="$(_import_source_kind "${sources[@]}")"
-    else
-        source_kind=release
-    fi
-
     archive_repo="${REPO_NAME:-$pkg_name}"
-    if [[ -n "${PROJECT_ROOT:-}" && ( -n "$pkg_url" || "$source_kind" == archive ) ]]; then
+    if [[ -n "${PROJECT_ROOT:-}" && ( -n "$pkg_url" || ${#sources[@]} -gt 0 ) ]]; then
         origin_url=$(git -C "$PROJECT_ROOT" config --get remote.origin.url 2>/dev/null || true)
         if [[ "$origin_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
             archive_repo="${BASH_REMATCH[2]%.git}"
             default_gh_url="https://github.com/${BASH_REMATCH[1]}/$archive_repo"
         fi
     fi
+    source_kind="$(_import_source_kind)" || return 1
 
     if (( ${#helpers[@]} )); then
         _import_load_detector

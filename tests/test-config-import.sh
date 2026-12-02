@@ -88,6 +88,8 @@ prepare_repo() {
     git -C "$repo" config user.email "t@example.com" || return 1
     git -C "$repo" config user.name "t" || return 1
     git -C "$repo" config commit.gpgsign false || return 1
+    # The checkout can be a fork with a different owner and repository name.
+    git -C "$repo" remote add origin "https://github.com/example/$name-fork.git" || return 1
     git -C "$repo" add -A || return 1
     git -C "$repo" commit -q -m init || return 1
     printf '%s\n' "$repo"
@@ -1347,6 +1349,70 @@ write_prep_pkgbuild() {
     } >| "$prep_repo/aur/PKGBUILD"
     rm -f "$prep_repo/aur/aurgen.install.yaml"
 }
+
+assert_sources_rejected() {
+    local message entry
+    printf '# Existing config\n' >| "$prep_repo/aur/aurgen.install.yaml" || exit 1
+    if message="$(
+        export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+        mode_config import 2>&1
+    )"; then
+        echo "import accepted unsupported sources: $*"
+        exit 1
+    fi
+    for entry in "$@"; do
+        [[ "$message" == *"$entry"* ]] || { echo "missing source $entry in: $message"; exit 1; }
+    done
+    cmp -s "$prep_repo/aur/aurgen.install.yaml" <(printf '# Existing config\n') || { echo "rejected sources changed the config"; exit 1; }
+}
+
+# The archive supplies the tree, but prepare() also needs a patch in $srcdir.
+write_prep_pkgbuild '  cd "$srcdir/$pkgname-$pkgver"
+  patch -Np1 -i ../fix.patch'
+cat >> "$prep_repo/aur/PKGBUILD" <<'EOF'
+arch=(x86_64 aarch64)
+archive="https://github.com/example/prep-import/archive/refs/tags/v$pkgver.tar.gz"
+vendor="https://github.com/example/vendor/archive/refs/tags/v$pkgver.tar.gz"
+source=(fix.patch "$vendor" "$pkgname-$pkgver.tar.gz::$archive" "$archive.sig")
+source+=("extra.patch::https://example.invalid/extra.patch")
+source_aarch64=('arm tuning.patch')
+source_x86_64=(x86.conf)
+EOF
+assert_sources_rejected fix.patch 'https://github.com/example/vendor/archive/refs/tags/v1.0.0.tar.gz' \
+    v1.0.0.tar.gz.sig 'extra.patch::https://example.invalid/extra.patch' 'arm tuning.patch' x86.conf
+
+# A release can regenerate one tarball and its matching detached signature.
+for ext in '' .sig .asc; do
+    write_prep_pkgbuild ''
+    cat >> "$prep_repo/aur/PKGBUILD" <<'EOF'
+asset="$pkgname-$pkgver.tar.gz"
+url="https://github.com/upstream/prep-import"
+source_url="$url/releases/download/v$pkgver/$asset"
+source=("$source_url")
+EOF
+    if [[ -n "$ext" ]]; then
+        printf 'source=("$asset%s::$source_url%s" "${source[@]}")\n' "$ext" "$ext" >> "$prep_repo/aur/PKGBUILD"
+    fi
+    if ! message="$(
+        export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+        mode_config import 2>&1 && load_aurgen_config && [[ "$PKG_SOURCE" == release ]]
+    )"; then
+        echo "could not import a release tarball with signature extension '$ext'"
+        echo "$message"
+        exit 1
+    fi
+done
+
+# Neither an unrelated signature nor an architecture-specific companion is regenerated.
+write_prep_pkgbuild ''
+cat >> "$prep_repo/aur/PKGBUILD" <<'EOF'
+asset="$pkgname-$pkgver.tar.gz"
+source=("$asset" "different.sig::$asset.sig" "https://example.invalid/$asset.asc")
+source_aarch64=("$asset.sig")
+EOF
+assert_sources_rejected 'different.sig::prep-import-1.0.0.tar.gz.sig' \
+    'https://example.invalid/prep-import-1.0.0.tar.gz.asc' 'source_aarch64 entry prep-import-1.0.0.tar.gz.sig'
+
 write_prep_pkgbuild '  cd "$srcdir/$pkgname-$pkgver"
   patch -Np1 -i ../fix.patch
   cd docs'
@@ -1407,7 +1473,7 @@ for bad_prep in 'patch -Np1 -d "$pkgname-$pkgver" -i ../fix.patch|before it ente
     'cd "$srcdir/vendor/lib"
   make|changes directory with cd "$srcdir/vendor/lib"'; do
     write_prep_pkgbuild "  ${bad_prep%%|*}"
-    sed -i "/^license=/a source=('https://github.com/example/prep-import/archive/refs/tags/v\$pkgver.tar.gz')" "$prep_repo/aur/PKGBUILD"
+    sed -i '/^license=/a source=("https://github.com/example/prep-import/archive/refs/tags/v$pkgver.tar.gz")' "$prep_repo/aur/PKGBUILD"
     if (
         export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
         mode_config import
