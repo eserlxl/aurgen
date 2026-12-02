@@ -165,6 +165,42 @@ for recipe in 'pkgname=(demo-cli demo-docs)' $'pkgname=demo-cli\npackage_demo-do
     [[ "$before" == "$after" ]] || { echo "split import changed the recipe or config"; exit 1; }
 done
 
+# Each failure identifies the lost logic and leaves the destination as it was.
+logic_repo="$tmp/build-logic"
+mkdir -p "$logic_repo/aur" || exit 1
+printf 'all:\n\t@:\ninstall:\n\t@:\n' > "$logic_repo/Makefile" || exit 1
+config="$logic_repo/aur/aurgen.install.yaml"
+while IFS='|' read -r phase expected body; do
+    {
+        printf '%s\n' 'pkgname=demo' '_recipe_step() { :; }' 'recipe::docs() { :; }' 'printf() { :; }'
+        printf '%s() { %s; }\n' "$phase" "$body"
+    } >| "$logic_repo/aur/PKGBUILD" || exit 1
+    if [[ "$phase" != build ]]; then
+        printf '# Keep this config\n' >| "$config" || exit 1
+    fi
+    if message="$(
+        export PROJECT_ROOT="$logic_repo" AUR_DIR="$logic_repo/aur"
+        mode_config import 2>&1
+    )"; then
+        echo "import accepted custom logic in $phase(): $body"
+        exit 1
+    fi
+    [[ "$message" == *"$phase()"* && "$message" == *"$expected"* ]] || { echo "missing $phase() or $expected in: $message"; exit 1; }
+    if [[ "$phase" == build ]]; then
+        [[ ! -e "$config" ]] || { echo "rejected build created a config"; exit 1; }
+    else
+        cmp -s "$config" <(printf '# Keep this config\n') || { echo "rejected $phase changed the config"; exit 1; }
+    fi
+done <<'EOF'
+build|FEATURE=custom|make FEATURE=custom
+build|vendor|cd "$srcdir/vendor" && make
+build|cargo build|cargo build --release
+prepare|_recipe_step|[[ -f fix.patch ]] && _recipe_step patch
+check|_recipe_step|test -n "$(_recipe_step check)"
+check|printf|printf '%s\n' done
+package|recipe::docs|make install; "recipe::docs"
+EOF
+
 # A read-only config without package: must report a failed append.
 readonly_dir="$tmp/readonly/aur"
 mkdir -p "$readonly_dir" "$tmp/readonly-home" || exit 1
@@ -351,12 +387,20 @@ cat > "$quote_repo/hand/PKGBUILD" <<'EOF'
 pkgname=quotepkg
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='quote round trip'
+_metadata() { printf 'quote round trip'; }
+pkgdesc=$(_metadata)
 arch=('any')
 url='https://example.com/quotepkg'
 license=('GPL-3.0-or-later')
 checkdepends=('bats' 'python-pytest>=8')
 _arch=$CARCH
+
+build() {
+  cd -- "${srcdir}/" || return 1
+  make
+}
+
+check() { printf '%s\n' "_metadata"; }
 
 package() {
   make install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system
@@ -401,6 +445,7 @@ if ! (
     fi
     gen_pkgbuild0 || exit 1
     bash -n "$quote_repo/aur/PKGBUILD.0" || exit 1
+    grep -Fxq "    printf '%s\n' \"_metadata\"" "$quote_repo/aur/PKGBUILD.0" || { echo "lost the literal helper name in check()"; exit 1; }
     if ! grep -Fxq "checkdepends=('bats' 'python-pytest>=8')" "$quote_repo/aur/PKGBUILD.0"; then
         echo "generated PKGBUILD lost checkdepends"
         exit 1
@@ -440,8 +485,15 @@ pkgdesc='cmake without check'
 arch=('x86_64')
 url='https://example.com/cmakepkg'
 license=('MIT')
+source=("$url/archive/refs/tags/v$pkgver.tar.gz")
+
+build() {
+  cd -- "${srcdir}/${pkgname}-${pkgver}/" || return 1
+  cmake -B build -S . -DCMAKE_BUILD_TYPE="None" '-DCMAKE_INSTALL_PREFIX=/usr' && cmake --build build
+}
 
 package() {
+  cd "$srcdir/$pkgname-$pkgver"
   make install DESTDIR="$pkgdir"
 }
 EOF

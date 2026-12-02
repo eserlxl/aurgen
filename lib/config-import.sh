@@ -46,22 +46,25 @@ HOME=$(mktemp -d)
 export HOME
 # shellcheck disable=SC1090
 source "$1"
-b64() { printf '%s' "$1" | base64 -w0; }
-emit_s() { printf 's %s %s\n' "$1" "$(b64 "$2")"; }
+# The sandbox starts with no functions. Take the inventory before defining
+# the extractors, even if a recipe uses one of their names for a helper.
+builtin mapfile -t _import_functions < <(builtin compgen -A function)
+b64() { builtin printf '%s' "$1" | builtin command base64 -w0; }
+emit_s() { builtin printf 's %s %s\n' "$1" "$(b64 "$2")"; }
 emit_array() {
-    local name="$1" decl item
-    decl="$(declare -p "$name" 2>/dev/null)" || return 0
+    builtin local name="$1" decl item
+    decl="$(builtin declare -p "$name" 2>/dev/null)" || return 0
     if [[ "$decl" != "declare -a"* ]]; then
         emit_s "$name" "${!name}"
         return 0
     fi
-    local -n ref="$name"
+    builtin local -n ref="$name"
     for item in "${ref[@]}"; do
-        printf 'a %s %s\n' "$name" "$(b64 "$item")"
+        builtin printf 'a %s %s\n' "$name" "$(b64 "$item")"
     done
 }
 _import_names=("${pkgname[@]}")
-mapfile -t _import_package_fns < <(compgen -A function package_)
+builtin mapfile -t _import_package_fns < <(builtin compgen -A function package_)
 if (( ${#_import_names[@]} > 1 || ${#_import_package_fns[@]} )); then
     IFS=' '
     _import_details=("pkgname=(${_import_names[*]})" "${_import_package_fns[@]}")
@@ -69,6 +72,7 @@ if (( ${#_import_names[@]} > 1 || ${#_import_package_fns[@]} )); then
     exit 0
 fi
 [[ -n "${_import_names[0]:-}" ]] && emit_s pkgname "${_import_names[0]}"
+[[ -n "${pkgver:-}" ]] && emit_s pkgver "$pkgver"
 [[ -n "${pkgdesc:-}" ]] && emit_s pkgdesc "$pkgdesc"
 [[ -n "${url:-}" ]] && emit_s url "$url"
 [[ -n "${epoch:-}" ]] && emit_s epoch "$epoch"
@@ -87,15 +91,12 @@ emit_array options
 emit_array backup
 emit_array validpgpkeys
 emit_array source
-if declare -F package >/dev/null 2>&1; then
-    emit_s package_fn "$(declare -f package)"
-fi
-if declare -F check >/dev/null 2>&1; then
-    emit_s check_fn "$(declare -f check)"
-fi
-if declare -F prepare >/dev/null 2>&1; then
-    emit_s prepare_fn "$(declare -f prepare)"
-fi
+for _import_fn in "${_import_functions[@]}"; do
+    case "$_import_fn" in
+        build|check|package|prepare) emit_s "${_import_fn}_fn" "$(builtin declare -f -- "$_import_fn")" ;;
+        *) builtin printf 'a helpers %s\n' "$(b64 "$_import_fn")" ;;
+    esac
+done
 EOF
 )
     # makepkg defines CARCH. A top-level $CARCH must be set under set -u.
@@ -132,14 +133,13 @@ _import_fn_lines() {
     done
 }
 
-# A cd target is the source root only when it is $srcdir or $srcdir/<one
-# component>, quoted or written as ${srcdir}. A deeper target is a subdirectory
-# of that root. Prints "root", "sub <relative cd target>", or "other".
-# shellcheck disable=SC2016 # literal $srcdir as written in the PKGBUILD
-_import_cd_place() {
+# Parse a standalone cd, preserving the target's quoting for retained commands.
+# shellcheck disable=SC2034 # cd_quote is an output nameref
+_import_cd_target() {
     local LC_ALL=C
-    local line="$1" target="" quote="" inner="" prefix="" tail="" rel=""
-    [[ "$line" == cd[[:space:]]* ]] || { printf 'other\n'; return 0; }
+    local line="$1" target
+    local -n cd_path="$2" cd_quote="$3"
+    [[ "$line" == cd[[:space:]]* ]] || return 1
     target="$(_yaml_trim "${line#cd}")"
     if [[ "$target" =~ ^(.*)[[:space:]]+\|\|[[:space:]]+(return|exit)([[:space:]]+[0-9]+)?[[:space:]]*$ ]]; then
         target="$(_yaml_trim "${BASH_REMATCH[1]}")"
@@ -148,17 +148,26 @@ _import_cd_place() {
         target="$(_yaml_trim "${target#--}")"
     fi
     if [[ "$target" =~ ^\"[^\"]*\"$ ]]; then
-        quote='"'
-        inner="${target:1:$((${#target} - 2))}"
+        cd_quote='"'
+        cd_path="${target:1:$((${#target} - 2))}"
     elif [[ "$target" =~ ^[^[:space:]\"\'\&\|\;]+$ ]]; then
-        inner="$target"
+        cd_quote=""
+        cd_path="$target"
     else
-        printf 'other\n'
-        return 0
+        return 1
     fi
-    while [[ "$inner" == */ ]]; do
-        inner="${inner%/}"
+    while [[ "$cd_path" == */ ]]; do
+        cd_path="${cd_path%/}"
     done
+}
+
+# A cd target is the source root only when it is $srcdir or $srcdir/<one
+# component>, quoted or written as ${srcdir}. A deeper target is a subdirectory
+# of that root. Prints "root", "sub <relative cd target>", or "other".
+# shellcheck disable=SC2016 # literal $srcdir as written in the PKGBUILD
+_import_cd_place() {
+    local quote="" inner="" prefix tail rel
+    _import_cd_target "$1" inner quote || { printf 'other\n'; return 0; }
     if [[ "$inner" == '$srcdir' || "$inner" == '$srcdir/'* ]]; then
         prefix='$srcdir'
     elif [[ "$inner" == '${srcdir}' || "$inner" == '${srcdir}/'* ]]; then
@@ -464,6 +473,78 @@ _import_source_kind() {
     printf '%s\n' "$kind"
 }
 
+# makepkg starts build() in $srcdir. Compare the first cd by its destination
+# and the remaining commands in order, without evaluating recipe text.
+# shellcheck disable=SC2016 # literal variables in the two build functions
+_import_build_steps() {
+    local body first last line dir="" quote=""
+    local literal='[A-Za-z0-9_./:+,=-]+'
+    local simple="^([[:blank:]]|$literal|\"$literal\"|'$literal')+$"
+    body="$(_import_fn_lines "$1")"
+    # A final && list of generated commands returns the first failing status.
+    last="${body##*$'\n'}"
+    body="${body%"$last"}${last//' && '/$'\n'}"
+    first="${body%%$'\n'*}"
+    if _import_cd_target "$first" dir quote; then
+        case "$dir" in
+            '$srcdir'|'${srcdir}'|.) ;;
+            *)
+                case "$dir" in '$srcdir/'*|'${srcdir}/'*) dir="${dir#*/}" ;; esac
+                if [[ "$dir" == '$pkgname' || "$dir" == '$pkgname-'* ]]; then
+                    dir="$pkg_name${dir#'$pkgname'}"
+                else
+                    dir="${dir/#'${pkgname}'/"$pkg_name"}"
+                fi
+                dir="${dir/%'${pkgver}'/'$pkgver'}"
+                [[ -z "$pkg_ver" ]] || dir="${dir/%'$pkgver'/"$pkg_ver"}"
+                printf 'cd %s\n' "$dir"
+                ;;
+        esac
+        body="${body#"$first"}"
+        body="${body#$'\n'}"
+    fi
+    while IFS= read -r line; do
+        # Literal options such as -DCMAKE_BUILD_TYPE="None" need no quotes.
+        if [[ "$line" =~ $simple ]]; then
+            line="${line//\"/}"
+            line="${line//\'/}"
+        fi
+        [[ "$line" == true || "$line" == 'return 0' ]] && line=:
+        printf '%s\n' "$line"
+    done <<< "$body"
+}
+
+# Render just the build() that an imported config would generate.
+# shellcheck disable=SC2034 # _pkgbuild0_emit_build_and_check reads these locals
+_import_generated_build() {
+    local BUILDSYS PKGBUILD0=/dev/stdout PKG_CHECK=false
+    local -a PKG_PREPARE=() PKG_CMAKE_ARGS=()
+    : "${PROJECT_ROOT:=$(dirname -- "$1")}"
+    BUILDSYS="$(detect_buildsys "$PROJECT_ROOT")" || return 1
+    _pkgbuild0_emit_build_and_check
+}
+
+# Only the command word can resolve to a recipe function. Arguments to
+# command, env, and other external command wrappers bypass function lookup.
+_import_check_helpers() {
+    local fn="$1" text segment word
+    local assignment='[A-Za-z_][A-Za-z0-9_]*\+?=[^[:space:]]*'
+    local prefix="if|then|elif|else|while|until|do|time|time[[:space:]]+-p|coproc|!|\\{|$assignment"
+    local invocation="^[[:space:](]*(($prefix)[[:space:](]+)*([^[:space:]]+)"
+    # The shell scanner hides strings. Move literal word fragments outside
+    # their quotes so that e.g. "_install_docs" in command position counts.
+    text="${fn//' & '/'; '}"
+    text="$(sed -E "s~(['\"])([[:alnum:]_./:+@%=-]+)\1~\2\1\1~g" <<< "$text" | _shell_walk_segments /dev/stdin)" || return 1
+    while IFS= read -r segment; do
+        [[ "$segment" =~ $invocation ]] || continue
+        word="${BASH_REMATCH[3]#\\}"
+        if [[ -n "$word" && -n "${helpers[$word]:-}" ]]; then
+            printf '[config] Cannot import %s: %s() calls recipe helper %s()\n' "$pkgbuild" "${fn%% *}" "$word" >&2
+            return 1
+        fi
+    done <<< "$text"
+}
+
 # Generation writes arch=('any') unless the project compiles.
 _import_project_compiles() {
     local root="${PROJECT_ROOT:-}"
@@ -481,7 +562,7 @@ _import_default_check() {
 }
 
 _import_load_detector() {
-    if declare -F detect_runtime_deps >/dev/null 2>&1 && declare -F filter_pkgbuild_sources >/dev/null 2>&1; then
+    if declare -F _pkgbuild0_emit_build_and_check >/dev/null; then
         return 0
     fi
     # shellcheck source=lib/gen-pkgbuild0.sh
@@ -526,14 +607,15 @@ config_import() {
     local pkgbuild="$1"
     local config_file="$2"
     local output line kind rest key payload
-    local pkg_name="" pkg_desc="" pkg_url="" pkg_epoch="" pkg_install=""
-    local package_fn="" check_fn="" prepare_fn="" check_cmd="" default_check=""
+    local pkg_name="" pkg_ver="" pkg_desc="" pkg_url="" pkg_epoch="" pkg_install=""
+    local package_fn="" check_fn="" prepare_fn="" build_fn="" check_cmd="" default_check=""
+    local fn origin_url="" default_gh_url="" archive_repo
     local source_kind="" runtime_deps="" dep="" doc="" block="" status=0
     local -a arch=() license=() depends=() optdepends=() makedepends=() checkdepends=()
     local -a conflicts=() groups=() provides=() replaces=() options=() backup=() sources=()
     local -a install_vars=() post_package=() prepare=() validpgpkeys=() kept=() detected_deps=()
     local -a saved_depends=() saved_vars=()
-    local -A detected_set=()
+    local -A detected_set=() helpers=()
 
     if [[ ! -f "$pkgbuild" ]]; then
         echo -e "${RED}[config] PKGBUILD not found: $pkgbuild${RESET}" >&2
@@ -563,10 +645,12 @@ config_import() {
                         return 1
                         ;;
                     pkgname) pkg_name="$payload" ;;
+                    pkgver) pkg_ver="$payload" ;;
                     pkgdesc) pkg_desc="$payload" ;;
                     url) pkg_url="$payload" ;;
                     epoch) pkg_epoch="$payload" ;;
                     install) pkg_install="$payload" ;;
+                    build_fn) build_fn="$payload" ;;
                     package_fn) package_fn="$payload" ;;
                     check_fn) check_fn="$payload" ;;
                     prepare_fn) prepare_fn="$payload" ;;
@@ -574,6 +658,7 @@ config_import() {
                 ;;
             a)
                 case "$key" in
+                    helpers) helpers["$payload"]=1 ;;
                     arch) arch+=("$payload") ;;
                     license) license+=("$payload") ;;
                     depends) depends+=("$payload") ;;
@@ -602,6 +687,31 @@ config_import() {
         source_kind="$(_import_source_kind "${sources[@]}")"
     else
         source_kind=release
+    fi
+
+    archive_repo="${REPO_NAME:-$pkg_name}"
+    if [[ -n "${PROJECT_ROOT:-}" && ( -n "$pkg_url" || "$source_kind" == archive ) ]]; then
+        origin_url=$(git -C "$PROJECT_ROOT" config --get remote.origin.url 2>/dev/null || true)
+        if [[ "$origin_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
+            archive_repo="${BASH_REMATCH[2]%.git}"
+            default_gh_url="https://github.com/${BASH_REMATCH[1]}/$archive_repo"
+        fi
+    fi
+
+    if (( ${#helpers[@]} )); then
+        _import_load_detector
+        for fn in "$build_fn" "$prepare_fn" "$check_fn" "$package_fn"; do
+            [[ -n "$fn" ]] || continue
+            _import_check_helpers "$fn" || return 1
+        done
+    fi
+    if [[ -n "$build_fn" ]]; then
+        _import_load_detector
+        output="$(_import_generated_build "$pkgbuild")" || return 1
+        if [[ "$(_import_build_steps "$build_fn")" != "$(_import_build_steps "$output")" ]]; then
+            printf '[config] Cannot import %s: build() differs from the generated steps\n%s\n' "$pkgbuild" "$build_fn" >&2
+            return 1
+        fi
     fi
 
     if [[ -n "$package_fn" ]]; then
@@ -704,18 +814,9 @@ config_import() {
     [[ -n "$block" ]] && doc+="$block"$'\n'
     block="$(_import_yaml_scalar description "$pkg_desc")"
     [[ -n "$block" ]] && doc+="$block"$'\n'
-    if [[ -n "$pkg_url" ]]; then
-        local origin_url="" default_gh_url=""
-        if [[ -n "${PROJECT_ROOT:-}" ]]; then
-            origin_url=$(git -C "$PROJECT_ROOT" config --get remote.origin.url 2>/dev/null || true)
-            if [[ "$origin_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
-                default_gh_url="https://github.com/${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
-            fi
-        fi
-        if [[ -z "$default_gh_url" || "${pkg_url%/}" != "$default_gh_url" ]]; then
-            block="$(_import_yaml_scalar url "$pkg_url")"
-            [[ -n "$block" ]] && doc+="$block"$'\n'
-        fi
+    if [[ -n "$pkg_url" && ( -z "$default_gh_url" || "${pkg_url%/}" != "$default_gh_url" ) ]]; then
+        block="$(_import_yaml_scalar url "$pkg_url")"
+        [[ -n "$block" ]] && doc+="$block"$'\n'
     fi
     if [[ -n "$pkg_epoch" ]]; then
         block="$(_import_yaml_scalar epoch "$pkg_epoch")"
