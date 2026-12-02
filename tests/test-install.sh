@@ -65,6 +65,13 @@ run_gen() {
     fi
 }
 
+run_package() (
+    cd "$1" || exit 1
+    # shellcheck disable=SC1090
+    source "$pkgbuild" || exit 1
+    pkgdir="$2" package
+)
+
 repo="$(new_repo make-install)"
 printf 'all:\n\t@true\ninstall:\n\t@true\n' > "$repo/Makefile"
 cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
@@ -149,13 +156,7 @@ printf 'x\n' > "$deep/src/skip/no.sh"
 printf 'outside\n' > "$sibling/outside"
 ln -s ../../deep-sibling "$deep/src/alias"
 ln -s src "$deep/lib"
-run_package() (
-    cd "$deep" || exit 1
-    # shellcheck disable=SC1090
-    source "$pkgbuild" || exit 1
-    pkgdir="$1" package
-)
-if ! run_package "$deep/pkg" 2>"$tmp/deep.err"; then
+if ! run_package "$deep" "$deep/pkg" 2>"$tmp/deep.err"; then
     fail "package failed for an in-project copy root" "$tmp/deep.err"
 fi
 [[ -f "$deep/pkg/usr/lib/demo/a/b/c/d/e/six.sh" ]] || fail "copy_tree left out a file six levels deep"
@@ -165,11 +166,59 @@ fi
 # A sibling with the same path prefix is outside the project. The later lib rule must not mask the failure.
 mkdir -p "$tmp/rejected"
 ln -s ../deep-sibling "$deep/bin"
-if run_package "$tmp/rejected" 2>"$tmp/rejected.err"; then
+if run_package "$deep" "$tmp/rejected" 2>"$tmp/rejected.err"; then
     fail "package accepted a copy root linked to a sibling directory"
 fi
 [[ ! -e "$tmp/rejected/usr/bin/outside" ]] || fail "package copied a file from the sibling directory"
 [[ ! -e "$tmp/rejected/usr/lib/demo" ]] || fail "package continued after rejecting a copy root"
+
+repo="$tmp/script-only"
+pkgbuild="$repo/aur/PKGBUILD.0"
+mkdir -p "$repo/aur"
+printf '#!/bin/sh\necho hello\n' > "$repo/hello"
+chmod +x "$repo/hello"
+printf 'MIT License\n' > "$repo/LICENSE"
+git -C "$repo" init -q
+git -C "$repo" add hello LICENSE
+
+expect_no_payload() {
+    if run_package "$repo" "$tmp/script-pkg" 2>"$tmp/script.err"; then
+        fail "$1"
+    fi
+    grep -Eq 'copy rule|post_package' "$tmp/script.err" || fail "missing packaging hint" "$tmp/script.err"
+}
+
+printf 'package:\n  post_package: []\n' > "$repo/aur/aurgen.install.yaml"
+run_gen "$repo" || fail "template generation failed without copy rules" "$tmp/gen.err"
+expect_no_payload "package accepted an extensionless root script with only its license installed"
+
+git -C "$repo" mv hello hello.sh
+cat >| "$repo/aur/aurgen.install.yaml" <<'EOF'
+executables:
+  source: commands
+  destination: usr/bin
+  permissions: executable
+  exclude: [skip]
+EOF
+run_gen "$repo" || fail "no-build template generation failed" "$tmp/gen.err"
+expect_no_payload "package accepted a root script with only its license installed"
+grep -Fq 'commands' "$tmp/script.err" || fail "missing copy source in the error" "$tmp/script.err"
+
+mkdir -p "$repo/commands/skip"
+cp "$repo/hello.sh" "$repo/commands/skip/hello"
+expect_no_payload "package accepted a copy rule that excluded every file"
+mv "$repo/commands/skip/hello" "$repo/commands/hello"
+run_package "$repo" "$tmp/script-pkg" || fail "package failed with a matching copy rule"
+[[ "$("$tmp/script-pkg/usr/bin/hello")" == hello ]] || fail "copy rule did not install a runnable script"
+
+cat >| "$repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  post_package:
+    - install -Dm755 hello.sh "$pkgdir/usr/bin/hello"
+EOF
+run_gen "$repo" || fail "no-build template generation failed with post_package" "$tmp/gen.err"
+run_package "$repo" "$tmp/script-post" || fail "package failed with a post_package installer"
+[[ "$("$tmp/script-post/usr/bin/hello")" == hello ]] || fail "post_package did not install a runnable script"
 
 repo="$(new_repo make-unsafe)"
 printf 'all:\n\t@true\ninstall:\n\t@true\n' > "$repo/Makefile"

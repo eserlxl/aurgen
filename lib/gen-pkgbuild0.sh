@@ -758,6 +758,15 @@ _pkgbuild0_emit_package() {
         use_make_install=1
     fi
 
+    local require_copy=0
+    if (( ${#PKG_POST_PACKAGE[@]} == 0 )); then
+        case "$BUILDSYS" in
+            none) require_copy=1 ;;
+            # An extensionless script can select the placeholder recipe.
+            unknown) project_compiles "$PROJECT_ROOT" || require_copy=1 ;;
+        esac
+    fi
+
     # Generate copy commands.
     # Destinations stay double-quoted so $pkgname still expands at package time.
     local dir_rule="" src_dir="" dest_dir="" permissions="" excludes="" pattern=""
@@ -825,14 +834,16 @@ copy_tree() {
         local relpath
         relpath="$(realpath -s --relative-to="$abs_src" "$file")"
         if [[ -L "$file" ]]; then
-            mkdir -p "$(dirname "$pkgdir/$destbase/$relpath")"
-            ln -s "$(readlink "$file")" "$pkgdir/$destbase/$relpath"
+            mkdir -p "$(dirname "$pkgdir/$destbase/$relpath")" || return
+            ln -s "$(readlink "$file")" "$pkgdir/$destbase/$relpath" || return
         else
-            install -Dm"$mode" "$file" "$pkgdir/$destbase/$relpath"
+            install -Dm"$mode" "$file" "$pkgdir/$destbase/$relpath" || return
         fi
-    done
-}
 EOF
+        if (( require_copy )); then
+            printf '        copied_payload=1\n' >> "$PKGBUILD0"
+        fi
+        printf '    done\n}\n' >> "$PKGBUILD0"
     fi
     printf '\npackage() {\n' >> "$PKGBUILD0"
     if [[ "$source_kind" == "release" ]]; then
@@ -876,6 +887,9 @@ EOF
         # shellcheck disable=SC2016,SC2154 # $name and $pkgdir are for makepkg; LICENSE_FILE_NAMES from project-metadata.sh
         printf '    # Install license file\n    for name in %s; do\n        [[ -f "$name" ]] && install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" && break\n    done\n' \
             "${license_names[*]}" >> "$PKGBUILD0"
+    fi
+    if (( require_copy )); then
+        printf '    local copied_payload=0\n' >> "$PKGBUILD0"
     fi
     if [[ -n "$copy_calls" ]]; then
         cat >> "$PKGBUILD0" <<'EOF'
@@ -955,10 +969,7 @@ EOB
     DESTDIR="$pkgdir" meson install -C build
 EOB
             ;;
-        none)
-            cat >> "$PKGBUILD0" <<EOB
-EOB
-            ;;
+        none) ;;
         *)
             cat >> "$PKGBUILD0" <<'EOB'
     # Add your installation steps here
@@ -969,6 +980,16 @@ EOB
 EOB
             ;;
     esac
+
+    if (( require_copy )); then
+        local -a copy_sources=("${copy_rules[@]%%:*}")
+        cat >> "$PKGBUILD0" <<EOB
+    if (( ! copied_payload )); then
+        echo 'No copy rule installed a payload. Check the copy sources (${copy_sources[*]:-none}) or set package.post_package in aurgen.install.yaml.' >&2
+        return 1
+    fi
+EOB
+    fi
 
     # post_package is shell code, written like a custom check command.
     if (( ${#PKG_POST_PACKAGE[@]} )); then
