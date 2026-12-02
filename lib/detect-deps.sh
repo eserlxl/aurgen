@@ -360,7 +360,7 @@ detect_makedepends() {
     printf '%s\n' "${makedepends[@]}" | sort -u | tr '\n' ' '
 }
 
-# Package name without a version operator, so systemd>=249 and systemd are one entry.
+# Package name without a version operator.
 pkg_dep_base() {
     local dep="$1"
     dep="${dep%%>=*}"
@@ -369,6 +369,31 @@ pkg_dep_base() {
     dep="${dep%%>*}"
     dep="${dep%%<*}"
     printf '%s' "$dep"
+}
+
+# Keep each distinct constraint, replacing a bare name in its original position.
+_merge_dep_constraints() {
+    local -n deps="$1"
+    local -a kept=()
+    local -A seen=() first_index=()
+    local dep base index
+    for dep in "${deps[@]}"; do
+        [[ -z "$dep" || -n "${seen[$dep]:-}" ]] && continue
+        base="$(pkg_dep_base "$dep")"
+        [[ -n "$base" ]] || continue
+        seen["$dep"]=1
+        index="${first_index[$base]:-}"
+        if [[ -z "$index" ]]; then
+            first_index["$base"]=${#kept[@]}
+        elif [[ "$dep" == "$base" ]]; then
+            continue
+        elif [[ "${kept[index]}" == "$base" ]]; then
+            kept[index]="$dep"
+            continue
+        fi
+        kept+=("$dep")
+    done
+    deps=("${kept[@]}")
 }
 
 # Interpreter token from a shebang line, or nothing.
@@ -1004,8 +1029,8 @@ _runtime_script_kind() {
 # target is scanned from the files it installs; otherwise copy-rule sources;
 # otherwise tracked files except tests/, test/, doc/ and docs/. Commands named
 # by command -v, type -p, type -P, type -a, hash or which in the same script
-# are optdepends suggestions. Configured PKG_DEPENDS win on the same base
-# name, a !name entry in PKG_DEPENDS drops name from the detected set without
+# are optdepends suggestions. Configured PKG_DEPENDS are listed first.
+# A !name entry in PKG_DEPENDS drops name from the detected set without
 # being emitted itself, and a detected package named in PKG_OPTDEPENDS is left out.
 # Space-separated, empty when there is nothing to emit.
 _detect_runtime_deps_impl() {
@@ -1013,7 +1038,6 @@ _detect_runtime_deps_impl() {
     local -a detected=()
     local -a merged=()
     local -A seen=()
-    local -A merged_base=()
     local -A dropped=()
     local -A guarded=()
     local -A file_guarded=()
@@ -1140,9 +1164,6 @@ _detect_runtime_deps_impl() {
                 [[ -n "$base" ]] && dropped["$base"]=1
                 continue
             fi
-            base="$(pkg_dep_base "$cfg")"
-            [[ -z "$base" || -n "${merged_base[$base]:-}" ]] && continue
-            merged_base["$base"]=1
             merged+=("$cfg")
         done
     fi
@@ -1150,14 +1171,14 @@ _detect_runtime_deps_impl() {
         while IFS= read -r pkg; do
             [[ -z "$pkg" ]] && continue
             base="$(pkg_dep_base "$pkg")"
-            [[ -n "${merged_base[$base]:-}" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && continue
-            merged_base["$base"]=1
+            [[ -z "$base" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && continue
             merged+=("$pkg")
         done < <(printf '%s\n' "${detected[@]}" | sort -u)
     fi
     if (( ${#unmapped[@]} )); then
         warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${!unmapped[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2
     fi
+    _merge_dep_constraints merged
     if (( ${#merged[@]} )); then
         printf '%s\n' "${merged[@]}" | tr '\n' ' '
     fi

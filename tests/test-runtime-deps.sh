@@ -431,8 +431,11 @@ EOF
 cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
 package:
   depends:
-    - systemd>=249
+    - systemd
     - git
+    - systemd>=249
+    - systemd<260
+    - systemd>=249
 EOF
 
 git -C "$repo" init -q
@@ -465,7 +468,7 @@ fi
 pkgbuild="$repo/aur/PKGBUILD.0"
 [[ -f "$pkgbuild" ]] || fail "PKGBUILD.0 was not written"
 
-expected="depends=('systemd>=249' 'git' 'bash' 'findutils' 'python' 'python-requests' 'sed')"
+expected="depends=('systemd>=249' 'git' 'systemd<260' 'bash' 'findutils' 'python' 'python-requests' 'sed')"
 if ! grep -F -x -q "$expected" "$pkgbuild"; then
     echo "depends missing interpreter, mapped commands, or configured entries"
     cat "$pkgbuild"
@@ -486,7 +489,8 @@ if ! (
     # find and sed, and the mapped third-party import.
     [[ "${depends[0]}" == "systemd>=249" ]] || exit 1
     [[ "${depends[1]}" == "git" ]] || exit 1
-    [[ "${depends[*]:2}" == "bash findutils python python-requests sed" ]] || exit 1
+    [[ "${depends[2]}" == "systemd<260" ]] || exit 1
+    [[ "${depends[*]:3}" == "bash findutils python python-requests sed" ]] || exit 1
     for dep in "${depends[@]}"; do
         case "$dep" in
             file|find|json|python-json|curl|wget|jq|tar|systemd) exit 1 ;;

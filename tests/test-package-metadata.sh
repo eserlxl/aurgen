@@ -198,6 +198,19 @@ if ! (
     exit 1
 fi
 
+# Runtime and build requirements can each carry both bounds for the same package.
+for bounds in 'libfoo>=1 libfoo<2' 'libfoo<2 libfoo>=1'; do
+    read -r first second <<< "$bounds"
+    cat > "$repo/aur/aurgen.install.yaml" <<EOF
+package:
+  depends: ["$first", "$second", libfoo, "$first"]
+  makedepends: ["$second", libfoo, "$first", "$second"]
+EOF
+    run_gen "$repo" || fail "gen_pkgbuild0 failed for $bounds"
+    grep -Fxq "makedepends=('$second' '$first')" "$pkgbuild" || fail "wrong build constraints for $bounds"
+    grep -Fxq "depends=('$first' '$second')" "$pkgbuild" || fail "wrong runtime constraints for $bounds"
+done
+
 bare="$(new_repo bare)"
 printf 'executables:\n  source: bin\n  destination: usr/bin\n  permissions: "755"\n' > "$bare/aur/aurgen.install.yaml"
 if ! run_gen "$bare"; then

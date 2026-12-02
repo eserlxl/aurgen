@@ -474,12 +474,11 @@ _pkgbuild0_emit_depends_and_sources() {
     local -a md_items=()
     local -a dep_items=()
     local -a md_kept=()
-    local -A md_seen=()
     # A !name in package.makedepends drops that detected build dependency.
     local -A md_dropped=()
     local -A runtime_bases=()
     local -A optional_bases=()
-    local dep rt base index
+    local dep rt base
     # A tool the config lists in optdepends is optional at run time; a script that
     # mentions it does not make it a build dependency.
     for dep in "${PKG_OPTDEPENDS[@]}"; do
@@ -509,23 +508,13 @@ _pkgbuild0_emit_depends_and_sources() {
         [[ -z "$dep" || "$dep" == \!* ]] && continue
         base="$(pkg_dep_base "$dep")"
         [[ -n "${md_dropped[$base]:-}" ]] && continue
-        if [[ -n "${md_seen[$base]:-}" ]]; then
-            index=$((${md_seen[$base]} - 1))
-            if [[ "${md_kept[$index]}" == "$base" && "$dep" != "$base" ]]; then
-                md_kept[index]="$dep"
-            fi
-            continue
-        fi
         md_kept+=("$dep")
-        md_seen[$base]=${#md_kept[@]}
     done
-    md_items=("${md_kept[@]}")
-    md_kept=()
     # makepkg clones a signed tag with git, which has to be a makedepend.
-    if [[ "$source_kind" == "signed-tag" && -z "${md_seen[git]:-}" ]]; then
-        md_seen[git]=1
-        md_items+=("git")
+    if [[ "$source_kind" == "signed-tag" ]]; then
+        md_kept+=(git)
     fi
+    _merge_dep_constraints md_kept
     if [[ -n "${RUNTIME_DEPENDS// }" ]]; then
         local -a detected_rt=()
         read -ra detected_rt <<< "$RUNTIME_DEPENDS"
@@ -535,16 +524,11 @@ _pkgbuild0_emit_depends_and_sources() {
             runtime_bases["$(pkg_dep_base "$rt")"]=1
         done
     fi
-    if (( ${#md_items[@]} && ${#runtime_bases[@]} )); then
-        for dep in "${md_items[@]}"; do
-            [[ -n "${runtime_bases[$dep]:-}" ]] && continue
-            md_kept+=("$dep")
-        done
-        md_items=()
-        if (( ${#md_kept[@]} )); then
-            md_items=("${md_kept[@]}")
-        fi
-    fi
+    md_items=()
+    for dep in "${md_kept[@]}"; do
+        [[ -n "${runtime_bases[$dep]:-}" ]] && continue
+        md_items+=("$dep")
+    done
 
     {
         pkgbuild_write_array groups "${PKG_GROUPS[@]}"
