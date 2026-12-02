@@ -658,6 +658,54 @@ _import_yaml_list() {
     done
 }
 
+_import_publish_config() (
+    local target parent staging original staged lock_fd mode
+    target="$(realpath -m -- "$1")" || return 1
+    parent="$(dirname -- "$target")" || return 1
+    mkdir -p -- "$parent" || return 1
+    # Concurrent imports must check the package section of the last published file.
+    exec {lock_fd}<"$parent" || return 1
+    flock "$lock_fd" || return 1
+
+    staging="$(mktemp -d -- "$parent/.aurgen-import.XXXXXX")" || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    original="$staging/original"
+    staged="$staging/aurgen.install.yaml"
+    if [[ -e "$target" || -L "$target" ]]; then
+        [[ -f "$target" && -w "$target" ]] || return 1
+        cat -- "$target" > "$original" || return 1
+        cp -- "$original" "$staged" || return 1
+    else
+        generate_default_config "$staged" >/dev/null 2>&1 || return 1
+    fi
+    if _import_has_package_section "$staged"; then
+        echo -e "${RED}[config] package: section already exists in $1${RESET}" >&2
+        return 1
+    fi
+    printf '\n%s' "$2" >> "$staged" || return 1
+
+    # First-run library callers can import before the CLI loads config mode.
+    if ! declare -F _config_validate_file >/dev/null; then
+        # shellcheck source=lib/modes/config.sh
+        # shellcheck disable=SC1091
+        . "$LIB_INSTALL_DIR/modes/config.sh" || return 1
+    fi
+    _config_validate_file "$staged" || return 1
+
+    if [[ -f "$original" ]]; then
+        # An editor may have changed the file while we validated our copy.
+        [[ -f "$target" && ! -L "$target" && -w "$target" ]] || return 1
+        cmp -s -- "$original" "$target" || { err "[config] $1 changed during import"; return 1; }
+        mode="$(stat -c %a -- "$target")" || return 1
+        (( 8#$mode & 0222 )) || return 1
+        cp --attributes-only --preserve=mode,ownership -- "$target" "$staged" || return 1
+        mv -fT -- "$staged" "$target"
+    else
+        # mv -n can succeed without moving if another writer created the destination.
+        mv -nT -- "$staged" "$target" && [[ ! -e "$staged" ]]
+    fi
+)
+
 # Usage: config_import <pkgbuild> <aurgen.install.yaml>
 config_import() {
     local -x LC_ALL=C
@@ -959,17 +1007,9 @@ config_import() {
         [[ -n "$block" ]] && doc+="$block"$'\n'
     fi
 
-    if [[ ! -f "$config_file" ]]; then
-        generate_default_config "$config_file" || return 1
-    fi
-    if _import_has_package_section "$config_file"; then
-        echo -e "${RED}[config] package: section already exists in $config_file${RESET}" >&2
-        echo -e "${YELLOW}[config] Refusing to overwrite it.${RESET}" >&2
-        return 1
-    fi
-    if ! printf '\n%s' "$doc" >> "$config_file"; then
+    if ! _import_publish_config "$config_file" "$doc"; then
         echo -e "${RED}[config] Cannot write $config_file${RESET}" >&2
         return 1
     fi
-    echo -e "${GREEN}[config] Imported package metadata from $pkgbuild${RESET}" >&2
+    echo -e "${GREEN}[config] Imported package metadata from $pkgbuild into $config_file${RESET}" >&2
 }

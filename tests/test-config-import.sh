@@ -95,6 +95,59 @@ prepare_repo() {
     printf '%s\n' "$repo"
 }
 
+# Fail the metadata write after its first bytes reach the file.
+(
+    unset PROJECT_ROOT
+    export AUR_DIR="$tmp/publish"
+    mkdir -p "$AUR_DIR" || exit 1
+    : > "$AUR_DIR/PKGBUILD" || exit 1
+    _import_source_pkgbuild() { printf 's pkgname %s\n' "$(printf %s demo | base64)"; }
+    config="$AUR_DIR/aurgen.install.yaml"
+    printf '%s' '# Keep this comment without a final newline' > "$tmp/original.yaml" || exit 1
+    for initial in absent existing; do
+        if [[ "$initial" == existing ]]; then
+            cp "$tmp/original.yaml" "$config" || exit 1
+            chmod 640 "$config" || exit 1
+        fi
+        if (
+            printf() {
+                if [[ "${2:-}" == package:$'\n'* ]]; then
+                    builtin printf '\npack'
+                    echo 'simulated partial write' >&2
+                    return 1
+                fi
+                # shellcheck disable=SC2059 # Forward the caller's format and arguments.
+                builtin printf "$@"
+            }
+            mode_config import
+        ) 2>|"$tmp/publish.err"; then
+            echo "import succeeded after a partial write"
+            exit 1
+        fi
+        grep -Fq 'simulated partial write' "$tmp/publish.err" || { cat "$tmp/publish.err"; exit 1; }
+        if [[ "$initial" == absent ]]; then
+            [[ ! -e "$config" ]] || { echo "partial import left a config"; exit 1; }
+        else
+            cmp "$tmp/original.yaml" "$config" || exit 1
+        fi
+    done
+
+    mode_config import 2>|"$tmp/publish.err" || { cat "$tmp/publish.err"; exit 1; }
+    cmp -n "$(stat -c %s "$tmp/original.yaml")" "$tmp/original.yaml" "$config" || exit 1
+    grep -Fxq "  name: 'demo'" "$config" || { echo "retry lost the imported package"; exit 1; }
+    [[ "$(stat -c %a "$config")" == 640 ]] || { echo "retry changed config permissions"; exit 1; }
+
+    # The existing AUR settings must also pass validation with the imported package.
+    printf '%s\n' 'aur_integration:' '  auto_push: invalid' >| "$tmp/original.yaml" || exit 1
+    cp "$tmp/original.yaml" "$config" || exit 1
+    if mode_config import 2>|"$tmp/publish.err"; then
+        echo "import published invalid AUR settings"
+        exit 1
+    fi
+    grep -Fq 'Invalid configuration value for auto_push' "$tmp/publish.err" || { cat "$tmp/publish.err"; exit 1; }
+    cmp "$tmp/original.yaml" "$config" || exit 1
+) || exit 1
+
 # A recipe can read project inputs and compute metadata in its private home.
 isolated_repo="$tmp/isolated project"
 mkdir -p "$isolated_repo/aur/src" || exit 1
