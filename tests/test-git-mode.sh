@@ -729,12 +729,12 @@ run_git || fail "mode_git failed on cd-less prepare()"
 assert_repo_cd prepare
 assert_repo_cd package
 
-# A later cd "$srcdir/vendor" in package() must survive unchanged while the leading cd is rewritten.
+# Only the archive root of the source cd changes in package().
 cat >| "$PKGBUILD0" <<'PKG'
 pkgname=demo
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='demo'
+pkgdesc="Vendor files for $pkgname-$pkgver"
 arch=('x86_64')
 url='https://github.com/example/demo'
 license=('GPL-3.0-or-later')
@@ -743,15 +743,18 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 b2sums=('SKIP')
 
 package() {
-    cd "$srcdir/$pkgname-$pkgver"
+    cd "$srcdir/${pkgname}-${pkgver}/tools"
     make DESTDIR="$pkgdir" install
     cd "$srcdir/vendor"
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/demo/VENDOR_LICENSE"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-${pkgver}/$pkgname-$pkgver.LICENSE"
 }
 PKG
-run_git || fail "mode_git failed on later cd \"\$srcdir/vendor\" in package()"
-assert_repo_cd package
+REPO_NAME=upstream-demo run_git || fail "mode_git failed for a versioned install path"
+grep -Fqx '    cd "$srcdir/upstream-demo/tools"' "$PKGBUILD" || fail "package() lost the clone subdirectory"
 grep -qx '    cd "$srcdir/vendor"' "$PKGBUILD" || fail "later cd \"\$srcdir/vendor\" in package() was rewritten or dropped"
+grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
+    || fail "package() changed the versioned install destination"
+grep -Fqx 'pkgdesc="Vendor files for $pkgname-$pkgver"' "$PKGBUILD" || fail "mode_git changed the package description"
 
 # A comment before the source cd does not hide it: the cd is rewritten and no second cd is added.
 cat >| "$PKGBUILD0" <<'PKG'

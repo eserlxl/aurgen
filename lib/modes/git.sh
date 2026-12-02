@@ -127,10 +127,6 @@ _git_write_pkgbuild() {
         -v branch="$default_branch" -v has_provides="$has_provides" -v has_conflicts="$has_conflicts" \
         -v has_makedepends="$has_makedepends" -v depends_has_git="$depends_has_git" -v sq="'" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
-        function emit(line) {
-            gsub(/\${pkgname}-\${pkgver}|\$pkgname-\$pkgver/, pkgname_short, line)
-            print line
-        }
         # A cd into the source root: its first component names the version or the
         # package, as write_source_cd writes it. cd "$srcdir/vendor" is not one.
         function is_root_cd(line,    comp) {
@@ -175,9 +171,9 @@ _git_write_pkgbuild() {
                 if (has_cd && (i == first_cd || is_root_cd(line))) {
                     sub(/cd "\$srcdir\/[^"\/]*/, "cd \"$srcdir/" repo_name, line)
                 }
-                emit(line)
+                print line
                 if (i == insert_at) {
-                    emit("    cd \"$srcdir/" repo_name "\"")
+                    print "    cd \"$srcdir/" repo_name "\""
                 }
             }
             nbuf = 0
@@ -229,7 +225,7 @@ _git_write_pkgbuild() {
                 }
             }
             for (i = 1; i <= nabuf; i++) {
-                emit(abuf[i])
+                print abuf[i]
             }
             nabuf = 0
             in_arr = 0
@@ -314,11 +310,11 @@ _git_write_pkgbuild() {
             if ($0 !~ /\{.*\}[[:space:]]*$/) {
                 in_other_fn = 1
             }
-            emit($0)
+            print
             next
         }
         in_other_fn {
-            emit($0)
+            print
             if ($0 ~ /^[[:space:]]*}[[:space:]]*$/) {
                 in_other_fn = 0
             }
@@ -340,8 +336,7 @@ _git_write_pkgbuild() {
                 next
             }
         }
-        # Otherwise, print lines as-is, with variable substitution
-        { emit($0) }
+        { print }
         END {
             if (in_arr) flush_arr()
             if (in_func) flush_func()
