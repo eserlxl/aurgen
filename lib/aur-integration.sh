@@ -505,14 +505,14 @@ _aur_rollback_clone_staging() {
         git -C "$aur_repo_path" reset -q --hard HEAD >/dev/null 2>&1 || true
         for f in "${newly_created[@]}"; do
             [[ -n "$f" && -e "$aur_repo_path/$f" ]] || continue
-            if head_entry=$(git -C "$aur_repo_path" ls-tree --name-only HEAD -- "$f" 2>/dev/null) \
+            if head_entry=$(GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" ls-tree --name-only HEAD -- "$f" 2>/dev/null) \
                 && [[ -z "$head_entry" ]]; then
                 rm -f -- "$aur_repo_path/$f"
             fi
         done
     else
         if (( ${#staged_targets[@]} > 0 )); then
-            git -C "$aur_repo_path" rm -r -q --cached --ignore-unmatch -- "${staged_targets[@]}" >/dev/null 2>&1 || true
+            GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -r -q --cached --ignore-unmatch -- "${staged_targets[@]}" >/dev/null 2>&1 || true
         fi
         for f in "${newly_created[@]}"; do
             [[ -n "$f" ]] && rm -f -- "$aur_repo_path/$f"
@@ -591,15 +591,16 @@ deploy_to_aur() {
     commit_msg="${commit_msg//\{pkgrel\}/"$src_pkgrel"}"
     commit_msg="${commit_msg//\{epoch\}/"$src_epoch"}"
 
+    local -a stage_files=(PKGBUILD .SRCINFO)
+    if [[ -n "$install_file" ]]; then
+        stage_files+=("$install_file")
+    fi
+
     # Preview only. The copy, commit, and push below must not run.
     : "${dry_run:=0}"
     if (( dry_run )); then
-        local -a preview_names=(PKGBUILD .SRCINFO)
-        if [[ -n "$install_file" ]]; then
-            preview_names+=("$install_file")
-        fi
         local preview_name preview_src preview_dest preview_status
-        for preview_name in "${preview_names[@]}"; do
+        for preview_name in "${stage_files[@]}"; do
             case "$preview_name" in
                 PKGBUILD) preview_src="$PKGBUILD" ;;
                 .SRCINFO) preview_src="$srcinfo_src" ;;
@@ -683,6 +684,22 @@ deploy_to_aur() {
         return 1
     fi
 
+    # Check the whole copy set before writing. An ignored file can hold local work too.
+    local name dest
+    for name in "${stage_files[@]}"; do
+        dest="$aur_repo_path/$name"
+        [[ -e "$dest" || -L "$dest" ]] || continue
+        if [[ -L "$dest" || ! -f "$dest" ]]; then
+            err "[aur-integration] Refusing to overwrite symlink or non-regular file $dest"
+            return 1
+        fi
+        # :0: looks up the exact name in the index, even if it contains a wildcard.
+        if ! git -C "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
+            err "[aur-integration] Refusing to overwrite untracked file $dest"
+            return 1
+        fi
+    done
+
     local had_pre_pkgbuild=0 had_pre_srcinfo=0 had_pre_install=0
     [[ -e "$aur_repo_path/PKGBUILD" ]] && had_pre_pkgbuild=1
     [[ -e "$aur_repo_path/.SRCINFO" ]] && had_pre_srcinfo=1
@@ -691,19 +708,19 @@ deploy_to_aur() {
 
     # Copy PKGBUILD and .SRCINFO. errexit is off: mode_aur_deploy calls this
     # function inside if, so a failed cp must be checked here.
-    if ! cp "$PKGBUILD" "$aur_repo_path/"; then
+    if ! cp -T -- "$PKGBUILD" "$aur_repo_path/PKGBUILD"; then
         err "[aur-integration] Failed to copy PKGBUILD to $aur_repo_path"
         return 1
     fi
     (( ! had_pre_pkgbuild )) && newly_created+=(PKGBUILD)
-    if ! cp "$SRCINFO" "$aur_repo_path/"; then
+    if ! cp -T -- "$SRCINFO" "$aur_repo_path/.SRCINFO"; then
         _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
         err "[aur-integration] Failed to copy .SRCINFO to $aur_repo_path"
         return 1
     fi
     (( ! had_pre_srcinfo )) && newly_created+=(.SRCINFO)
     if [[ -n "$install_file" ]]; then
-        if ! cp "$install_src" "$aur_repo_path/"; then
+        if ! cp -T -- "$install_src" "$aur_repo_path/$install_file"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
             err "[aur-integration] Failed to copy $install_file to $aur_repo_path"
             return 1
@@ -725,7 +742,7 @@ deploy_to_aur() {
     fi
     while IFS= read -r stale || [[ -n "$stale" ]]; do
         [[ -n "$stale" ]] || continue
-        if ! git -C "$aur_repo_path" rm -q -- "$stale"; then
+        if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -q -- "$stale"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
             err "[aur-integration] Failed to remove $stale from $aur_repo_path"
             return 1
@@ -740,11 +757,7 @@ deploy_to_aur() {
         git -C "$aur_repo_path" config user.email "$AUR_GIT_USER_EMAIL"
     fi
     
-    local -a stage_files=(PKGBUILD .SRCINFO)
-    if [[ -n "$install_file" ]]; then
-        stage_files+=("$install_file")
-    fi
-    if ! git -C "$aur_repo_path" add -- "${stage_files[@]}"; then
+    if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" add -- "${stage_files[@]}"; then
         _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
         err "[aur-integration] Failed to stage files for commit"
         return 1

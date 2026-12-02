@@ -929,6 +929,70 @@ fi
     fi
 ) || exit 1
 
+# Every copy destination must be checked before the first write.
+(
+    export PATH="${PATH#"$stub:"}"
+    AUR_REPO_DIR="$tmp/collision-aur"
+    AUR_AUTO_PUSH=false
+    AUR_GIT_USER_NAME=tester
+    AUR_GIT_USER_EMAIL=tester@example.com
+    aur_upstream_contained() { :; }
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    git init -q "$clone" || exit 1
+    seed_clone_markers || exit 1
+
+    assert_collision() (
+        local copied=0
+        cp() { copied=1; return 1; }
+        if dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/collision.err" \
+            || (( copied )) || ! grep -Fq -- "$clone/$1" "$tmp/collision.err"; then
+            echo "deploy did not reject $1 before the first copy"
+            cat "$tmp/collision.err"
+            return 1
+        fi
+    )
+
+    assert_collision PKGBUILD || exit 1
+    target="$tmp/link-target"
+    printf 'keep target\n' > "$target"
+    ln -s "$target" "$clone/linked" || exit 1
+    ln -s "$tmp/absent" "$clone/dangling" || exit 1
+    printf 'tracked\n' > "$clone/note1.txt"
+    git -C "$clone" add PKGBUILD linked dangling note1.txt || exit 1
+    git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
+        -c commit.gpgsign=false commit -qm baseline || exit 1
+    assert_collision .SRCINFO || exit 1
+    rm -- "$clone/.SRCINFO" || exit 1
+
+    printf '/ignored\n' >> "$clone/.git/info/exclude"
+    printf 'ignored work\n' > "$clone/ignored"
+    scriptlet='note[12].txt'
+    printf 'local work\n' > "$clone/$scriptlet"
+    printf 'keep note\n' > "$clone/note2.txt"
+    mkdir "$clone/directory" || exit 1
+    mkfifo "$clone/fifo" || exit 1
+    for name in ignored linked dangling directory fifo "$scriptlet"; do
+        printf "install='%s'\n" "$name" >| "$PKGBUILD"
+        printf 'source scriptlet\n' >| "$tmp/$name"
+        assert_collision "$name" || exit 1
+    done
+    if [[ "$(<"$clone/$scriptlet")" != 'local work' || "$(<"$clone/ignored")" != 'ignored work' \
+          || "$(<"$target")" != 'keep target' || -e "$tmp/absent" || -e "$clone/.SRCINFO" ]] \
+        || ! git -C "$clone" diff --quiet HEAD --; then
+        echo "refused deploy changed a destination or link target"
+        exit 1
+    fi
+
+    # Removing the exact collision should allow deploy even with the matching note present.
+    rm -- "$clone/$scriptlet" || exit 1
+    dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null || exit 1
+    if ! git -C "$clone" show "HEAD:$scriptlet" | cmp -s - "$tmp/$scriptlet" \
+        || [[ "$(<"$clone/note2.txt")" != 'keep note' || "$(git -C "$clone" ls-files --others -- note2.txt)" != note2.txt ]]; then
+        echo "deploy failed to copy the install file and preserve the unrelated untracked note"
+        exit 1
+    fi
+) || exit 1
+
 # A failed commit must put the clone back. The copies are staged, and a new
 # install file is not in HEAD; the next deploy refuses a dirty clone.
 (
@@ -1184,7 +1248,7 @@ EOF
     PKGBUILD="$rb_dir/PKGBUILD"
     SRCINFO="$rb_dir/.SRCINFO"
     printf 'pkgver=2.0.0\ninstall=new.install\n' > "$PKGBUILD"
-    printf 'pkgbase = demopkg\n\tpkgver = 2.0.0\n' > "$SRCINFO"
+    printf 'pkgbase = demopkg\n\tpkgver = 2.0.0\n\tpkgrel = 1\n' > "$SRCINFO"
     printf 'post_install() { echo hi; }\n' > "$rb_dir/new.install"
 
     clean_path="$(printf '%s' "$PATH" | tr ':' '\n' | grep -Fxv "$stub" | paste -sd: -)"
@@ -1192,9 +1256,9 @@ EOF
     # Case 1: secondary cp (.SRCINFO) failure after cp PKGBUILD succeeds restores PKGBUILD.
     cat > "$rb_dir/bin/cp" << EOF
 #!/bin/bash
-if [[ "\$1" == "$SRCINFO" ]]; then
-    exit 1
-fi
+for file in "\$@"; do
+    [[ "\$file" == "$SRCINFO" ]] && exit 1
+done
 exec "$real_cp" "\$@"
 EOF
     chmod +x "$rb_dir/bin/cp"
@@ -1254,7 +1318,7 @@ exec "$real_git" "\$@"
 EOF
     chmod +x "$rb_dir/bin/git"
     printf 'pkgver=2.0.0\n' >| "$PKGBUILD"
-    printf 'pkgbase = unbornpkg\n\tpkgver = 2.0.0\n' >| "$SRCINFO"
+    printf 'pkgbase = unbornpkg\n\tpkgver = 2.0.0\n\tpkgrel = 1\n' >| "$SRCINFO"
     if PATH="$rb_dir/bin:$clean_path" dry_run=0 deploy_to_aur unbornpkg >"$rb_dir/unborn.out" 2>"$rb_dir/unborn.err"; then
         echo "deploy_to_aur succeeded when git commit failed on unborn HEAD"
         exit 1
