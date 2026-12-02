@@ -690,15 +690,40 @@ _node_is_buildsys() {
     ! pyproject_is_pep517 "$root/pyproject.toml"
 }
 
+_pyproject_marker_excludes_linux() {
+    local marker="${1,,}" possible=""
+    local comparison_re="^[[:space:]]*([a-z_]+)[[:space:]]*(===?|!=|~=|[<>]=?|in|not[[:space:]]+in)[[:space:]]*('[^']*'|\"[^\"]*\")"
+    local operator_re='^[[:space:]]*(and|or|[()])'
+    while [[ "$marker" == *[![:space:]]* ]]; do
+        if [[ "$marker" =~ $comparison_re ]]; then
+            case "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]:1:-1}" in
+                'sys_platform == win32'|'sys_platform == cygwin'|'sys_platform == darwin'|\
+                'platform_system == windows'|'platform_system == darwin'|'os_name == nt') possible+=' 0' ;;
+                *) possible+=' 1' ;; # Other comparisons may hold on Linux.
+            esac
+        elif [[ "$marker" =~ $operator_re ]]; then
+            case "${BASH_REMATCH[1]}" in
+                and) possible+=' &&' ;;
+                or)  possible+=' ||' ;;
+                '(') possible+=' (' ;;
+                ')') possible+=' )' ;;
+            esac
+        else
+            return 1
+        fi
+        marker="${marker:${#BASH_REMATCH[0]}}"
+    done
+    # Only generated tokens reach arithmetic evaluation. A syntax error keeps the requirement eligible.
+    [[ -n "$possible" ]] && (( ! possible )) 2>/dev/null
+}
+
 _pyproject_pep508_name() {
     local -x LC_ALL=C
-    local spec="$1" name marker marker_lc
-    local win_mac_re='(sys_platform[[:space:]]*==[[:space:]]*["'\''](win32|cygwin|darwin)["'\'']|platform_system[[:space:]]*==[[:space:]]*["'\''](windows|darwin)["'\'']|os_name[[:space:]]*==[[:space:]]*["'\'']nt["'\''])'
+    local spec="$1" name marker
     if [[ "$spec" == *";"* ]]; then
         marker="${spec#*;}"
         spec="${spec%%;*}"
-        marker_lc="$(printf '%s' "$marker" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$marker_lc" =~ $win_mac_re ]]; then
+        if _pyproject_marker_excludes_linux "$marker"; then
             return 0
         fi
     fi

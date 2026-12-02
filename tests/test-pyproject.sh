@@ -104,7 +104,7 @@ check_pkg_vars() {
 }
 
 # 1. PEP 621 [project] without explicit build-backend defaults to python-setuptools,
-#    parses multi-line TOML arrays, normalizes PEP 508 names, skips Windows/macOS markers,
+#    parses multi-line TOML arrays, normalizes PEP 508 names, skips Windows/macOS-only markers,
 #    ignores [project.optional-dependencies], and falls back cleanly to [project] description.
 pwned="$tmp/pwned"
 repo_pep621="$(new_repo pep621)"
@@ -120,9 +120,11 @@ dependencies = [
   "Requests [socks] >= 2.28 ; python_version >= '3.8'", # inline comment
   'Pillow>=10.0',
   "certifi",
+  "watchdog; sys_platform == 'win32' or sys_platform == 'linux'",
+  "semantic-version; os_name == 'nt' or 'arm' in platform_machine",
   "unmapped-pypi-pkg >= 1.0",
-  "pywin32>=300; sys_platform == 'win32'",
-  "pyobjc; platform_system == 'Darwin'",
+  "pip; sys_platform == 'win32'",
+  "pyqt5; (sys_platform == 'linux' or os_name == 'nt') and platform_system == 'Darwin'",
 ]
 
 [project.optional-dependencies]
@@ -150,10 +152,10 @@ check_pkg_vars "$pkg"
     for md in python-build python-installer python-wheel python-setuptools; do
         array_contains "$md" "${makedepends[@]}" || { printf 'missing makedepend: %s\n' "$md"; exit 1; }
     done
-    for dep in python python-requests python-pillow python-certifi; do
+    for dep in python python-requests python-pillow python-certifi python-watchdog python-semantic-version; do
         array_contains "$dep" "${depends[@]}" || { printf 'missing runtime depend: %s\n' "$dep"; exit 1; }
     done
-    for bad in python-unmapped-pypi-pkg python-pywin32 python-pyobjc python-numpy python-pytest; do
+    for bad in python-unmapped-pypi-pkg python-pip python-pyqt5 python-numpy python-pytest; do
         if array_contains "$bad" "${depends[@]}"; then
             printf 'unexpected runtime depend: %s\n' "$bad"
             exit 1
@@ -267,7 +269,9 @@ EOF
     ) || fail "backend assertions failed for $name" "$pkgbuild"
 }
 
-check_backend hatchling "hatchling.build" '"hatchling>=1.18"' "" "any" python-build python-installer python-wheel python-hatchling
+check_backend hatchling "hatchling.build" \
+    "\"hatchling>=1.18\", \"pip; os_name == 'nt' or python_version >= '3.10'\"" "" "any" \
+    python-build python-installer python-wheel python-hatchling python-pip
 check_backend flit "flit_core.buildapi" '"flit_core>=3.8"' "" "any" python-build python-installer python-wheel python-flit-core
 check_backend poetry "poetry.core.masonry.api" '"poetry-core"' "" "any" python-build python-installer python-wheel python-poetry-core
 check_backend pdm "pdm.backend" '"pdm-backend"' "" "any" python-build python-installer python-wheel python-pdm-backend
