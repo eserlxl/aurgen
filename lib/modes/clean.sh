@@ -16,6 +16,25 @@ fi
 
 init_error_trap
 
+# Resolve missing output directories too, so a first run can check them before mkdir.
+aurgen_validate_output_dirs() {
+    local project published dir resolved
+    project=$(realpath -e -- "$PROJECT_ROOT") || return 1
+    published=$(realpath -m -- "$AUR_DIR") || return 1
+    if [[ -L "$AUR_DIR" || "$published" != "${project%/}/aur" || ( -e "$AUR_DIR" && ! -d "$AUR_DIR" ) ]]; then
+        err "[aurgen] Unsafe published output directory '$AUR_DIR'. Expected a non-symlink directory at '${project%/}/aur'."
+        return 1
+    fi
+    for dir in "$@"; do
+        [[ "$dir" == "$AUR_DIR" ]] && continue
+        resolved=$(realpath -m -- "$dir") || return 1
+        if [[ -L "$dir" || "$resolved" != "$published/"* || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            err "[aurgen] Unsafe scratch output directory '$dir'. Expected a non-symlink directory below '$AUR_DIR'."
+            return 1
+        fi
+    done
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -23,6 +42,7 @@ cleanup() {
     # aurgen test sets AURGEN_KEEP_PREV so later cleanups keep that first snapshot.
     # OUT_DIR is aur/dry-run during a dry run, so published files stay put.
     local out="${OUT_DIR:-$AUR_DIR}"
+    aurgen_validate_output_dirs "$out" || return 1
     if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -f "$out/PKGBUILD" ]]; then
         cp -f "$out/PKGBUILD" "$out/PKGBUILD.prev"
     fi
@@ -60,6 +80,8 @@ cleanup() {
 
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
+    local dry="$AUR_DIR/dry-run" dry_lock_fd
+    aurgen_validate_output_dirs "$out" "$dry" || exit 1
     # An aur run holds this lock while it updates PKGBUILD. Refuse while it is
     # taken, and hold it until clean ends so a run that starts meanwhile aborts.
     mkdir -p "$out"
@@ -68,7 +90,6 @@ mode_clean() {
         err "[clean] An aur run holds $out/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi
-    local dry="$AUR_DIR/dry-run" dry_lock_fd
     mkdir -p -- "$dry" || exit 1
     exec {dry_lock_fd}>>"$dry/.aurgen.lock" || exit 1
     if ! aurgen_lock_output "$dry_lock_fd" "$dry/.aurgen.lock"; then

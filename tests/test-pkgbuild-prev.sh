@@ -33,7 +33,8 @@ export PATH="$stub:$PATH"
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_KEEP_PREV RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
-export AUR_DIR="$tmp/aur"
+export PROJECT_ROOT="$tmp"
+export AUR_DIR="$PROJECT_ROOT/aur"
 export TEST_DIR="$tmp/test"
 export GOLDEN_DIR="$tmp/golden"
 export PKGNAME=example
@@ -52,6 +53,31 @@ source "$ROOT/lib/modes/clean.sh"
 printf 'old pkgbuild\n' > "$AUR_DIR/PKGBUILD"
 printf 'stale prev\n' > "$AUR_DIR/PKGBUILD.prev"
 printf 'old srcinfo\n' > "$AUR_DIR/.SRCINFO"
+
+# Direct callers of clean must validate both roots even without running aurgen_init.
+ln -s . "$AUR_DIR/dry-run"
+mkdir "$tmp/aur-backup"
+printf 'external recipe\n' > "$tmp/aur-backup/PKGBUILD"
+for out in "$AUR_DIR/dry-run/." "$tmp/aur-backup"; do
+    if (OUT_DIR="$out" cleanup) >/dev/null 2>&1; then
+        echo "cleanup accepted unsafe output directory $out"
+        exit 1
+    fi
+done
+if (mode_clean) >/dev/null 2>&1; then
+    echo "mode_clean accepted a scratch directory linked to the published directory"
+    exit 1
+fi
+if [[ -e "$AUR_DIR/.aurgen.lock" ]] || ! cmp -s "$AUR_DIR/PKGBUILD" <(printf 'old pkgbuild\n') ||
+    ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'stale prev\n') || ! cmp -s "$AUR_DIR/.SRCINFO" <(printf 'old srcinfo\n'); then
+    echo "clean locked or modified the published directory before rejecting the linked scratch directory"
+    exit 1
+fi
+if ! cmp -s "$tmp/aur-backup/PKGBUILD" <(printf 'external recipe\n'); then
+    echo "cleanup changed a recipe outside the published directory"
+    exit 1
+fi
+rm -- "$AUR_DIR/dry-run"
 
 cleanup
 

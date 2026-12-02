@@ -14,6 +14,7 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-dry-run.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
+export XDG_CACHE_HOME="$tmp/cache" AURGEN_LOG="$tmp/aurgen.log" AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -m 700 "$GNUPGHOME"
@@ -51,6 +52,7 @@ git -C "$repo" remote add origin "https://github.com/eserlxl/tmpCleaner.git"
 
 printf 'published pkgbuild\n' > "$repo/aur/PKGBUILD"
 printf 'published srcinfo\n' > "$repo/aur/.SRCINFO"
+printf 'published scriptlet\n' > "$repo/aur/published.install"
 cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.orig"
 cp "$repo/aur/.SRCINFO" "$tmp/SRCINFO.orig"
 
@@ -74,9 +76,14 @@ assert_no_aur_templates() {
     done
 }
 
-assert_published() {
+assert_published_files() {
     cmp -s "$tmp/PKGBUILD.orig" "$repo/aur/PKGBUILD" || fail "published PKGBUILD changed" "$repo/aur/PKGBUILD"
     cmp -s "$tmp/SRCINFO.orig" "$repo/aur/.SRCINFO" || fail "published .SRCINFO changed" "$repo/aur/.SRCINFO"
+    cmp -s <(printf 'published scriptlet\n') "$repo/aur/published.install" || fail "published scriptlet changed"
+}
+
+assert_published() {
+    assert_published_files
     assert_no_aur_templates
     [[ -f "$repo/aur/dry-run/PKGBUILD" ]] || fail "aur/dry-run/PKGBUILD was not written"
     [[ -f "$repo/aur/dry-run/PKGBUILD.0" ]] || fail "aur/dry-run/PKGBUILD.0 was not written"
@@ -94,6 +101,35 @@ assert_published() {
     stray=$(find "$repo" -path "$repo/aur/dry-run" -prune -o -type f \( -name '*.tar.gz' -o -name '*.tar.gz.sig' -o -name '*.tar.gz.asc' -o -name '*.pkg.tar.*' \) -print)
     [[ -z "$stray" ]] || fail "generated archive outside aur/dry-run/: $stray"
 }
+
+expect_unsafe_dir() {
+    local dir="$1"
+    shift
+    if (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >"$tmp/unsafe.out" 2>&1; then
+        fail "aurgen $* accepted the linked output directory $dir"
+    fi
+    grep -Fq "output directory '$dir'" "$tmp/unsafe.out" || fail "aurgen $* did not identify $dir" "$tmp/unsafe.out"
+    [[ ! -e "$repo/aur/.gitignore" && ! -e "$repo/aur/.aurgen.lock" && ! -e "$dir/.aurgen.lock" ]] ||
+        fail "aurgen $* wrote an ignore file or lock before rejecting $dir"
+}
+
+outside="$tmp/repo-sibling"
+mkdir "$outside"
+printf 'external scriptlet\n' > "$outside/sentinel.install"
+for target in . "$outside"; do
+    ln -s -- "$target" "$repo/aur/dry-run"
+    expect_unsafe_dir "$repo/aur/dry-run" --dry-run local
+    expect_unsafe_dir "$repo/aur/dry-run" clean
+    assert_published_files
+    rm -- "$repo/aur/dry-run"
+done
+mv -- "$repo/aur" "$tmp/published"
+ln -s -- "$outside" "$repo/aur"
+expect_unsafe_dir "$repo/aur" --dry-run local
+[[ ! -e "$outside/dry-run" ]] || fail "initialization created a scratch directory outside the project"
+cmp -s <(printf 'external scriptlet\n') "$outside/sentinel.install" || fail "external scriptlet changed"
+rm -- "$repo/aur"
+mv -- "$tmp/published" "$repo/aur"
 
 mkdir -p "$repo/aur/dry-run"
 printf 'post_install() { :; }\n' > "$repo/aur/dry-run/stale.install"
