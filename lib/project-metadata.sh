@@ -30,19 +30,25 @@ if ! declare -F pyproject_is_pep517 >/dev/null 2>&1; then
 fi
 unset _project_metadata_lib_dir
 
-# Map a license file to an SPDX id. An SPDX-License-Identifier line wins.
+# Map a license file to an SPDX expression. An SPDX-License-Identifier line wins.
 # Titles are ordered so AGPL/LGPL are not read as GPL, and BSD is not read as MIT
 # (the BSD grant says "are permitted", which used to match a bare MIT search).
 # Usage: detect_license_spdx <file>
 detect_license_spdx() {
     local -x LC_ALL=C
     local file="$1"
-    local line id
+    local expression
 
-    if line=$(grep -m1 -ioE 'SPDX-License-Identifier:[[:space:]]*[^[:space:]]+' "$file"); then
-        id="${line#*:}"
-        id="${id#"${id%%[![:space:]]*}"}"
-        printf '%s\n' "$id"
+    if expression=$(awk '
+        match(tolower($0), /spdx-license-identifier:[[:space:]]*/) {
+            expr = substr($0, RSTART + RLENGTH)
+            sub(/[[:space:]]*(\*\/|-->).*$/, "", expr)
+            sub(/[[:space:]]+$/, "", expr)
+            gsub(/\t/, " ", expr) # Tabs delimit detect_project_license fields.
+            if (expr != "") { print expr; exit }
+        }
+    ' "$file") && [[ -n "$expression" ]]; then
+        printf '%s\n' "$expression"
         return 0
     fi
     if grep -qF 'GNU AFFERO' "$file"; then
@@ -640,7 +646,7 @@ _project_pattern_license_files() {
 }
 
 # Usage: detect_project_license [project_root]
-# Prints "<found>\t<spdx_id>\t<filename>". The id and the file come from the
+# Prints "<found>\t<spdx_expression>\t<filename>". Both come from the
 # first recognized file in LICENSE_FILE_NAMES order (or, when none of those
 # exists, tracked root-level LICENSE-*/COPYING-*/LICENCE-* files in sorted
 # order), so package() can install that text; with none recognized, the first

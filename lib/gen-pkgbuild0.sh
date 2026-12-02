@@ -73,7 +73,7 @@ EOF
 # Maintainer: $USER_NAME <$GH_USER_EMAIL>
 EOF
             ;;
-        Apache*)
+        Apache-2.0)
             cat > "$HEADER_FILE" <<EOF
 # Copyright © $(date +%Y) $USER_NAME <$GH_USER_EMAIL>
 # SPDX-License-Identifier: Apache-2.0

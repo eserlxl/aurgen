@@ -11,6 +11,9 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-license-detect.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
@@ -141,6 +144,11 @@ if ! run_gen "$detected_repo" detected; then
 fi
 grep -F -x -q "license=('MIT')" "$detected_repo/aur/PKGBUILD.0" || fail "detected license should be MIT" "$detected_repo/aur/PKGBUILD.0"
 grep -F -x -q '# SPDX-License-Identifier: MIT' "$detected_repo/aur/PKGBUILD.HEADER" || fail "detected MIT header should keep its license id"
+
+expression_repo="$(new_repo expression)"
+printf '/* SPDX-License-Identifier: MIT\tOR Apache-2.0 */\r\n' >| "$expression_repo/LICENSE"
+run_gen "$expression_repo" expression || fail "gen_pkgbuild0 failed for SPDX expression" "$tmp/expression.err"
+grep -F -x -q "license=('MIT OR Apache-2.0')" "$expression_repo/aur/PKGBUILD.0" || fail "detected SPDX expression should be one license entry" "$expression_repo/aur/PKGBUILD.0"
 
 bsd_repo="$(new_repo bsd)"
 cat "$bsd3" >| "$bsd_repo/LICENSE"
@@ -293,6 +301,13 @@ if ! run_gen "$override_repo" override; then
 fi
 grep -F -x -q "license=('Apache-2.0')" "$override_repo/aur/PKGBUILD.0" || fail "package.license should override detection" "$override_repo/aur/PKGBUILD.0"
 grep -F -x -q '# SPDX-License-Identifier: Apache-2.0' "$override_repo/aur/PKGBUILD.HEADER" || fail "configured Apache header should keep its license id"
+grep -F -q 'the Apache License 2.0.' "$override_repo/aur/PKGBUILD.HEADER" || fail "Apache-2.0 header should include its boilerplate"
+
+apache11_repo="$(new_repo apache11)"
+printf 'package:\n  license: [Apache-1.1]\n' > "$apache11_repo/aur/aurgen.install.yaml"
+run_gen "$apache11_repo" apache11 || fail "gen_pkgbuild0 failed for Apache-1.1 override" "$tmp/apache11.err"
+grep -F -x -q '# SPDX-License-Identifier: Apache-1.1' "$apache11_repo/aur/PKGBUILD.HEADER" || fail "configured Apache-1.1 header should keep its version"
+! grep -F -q 'Apache License 2.0' "$apache11_repo/aur/PKGBUILD.HEADER" || fail "Apache-1.1 header contains Apache 2.0 boilerplate"
 
 bsd_override_repo="$(new_repo bsd-override)"
 cat > "$bsd_override_repo/aur/aurgen.install.yaml" <<'EOF'
@@ -305,7 +320,7 @@ fi
 grep -F -x -q "license=('BSD-3-Clause')" "$bsd_override_repo/aur/PKGBUILD.0" || fail "configured BSD should override detection"
 grep -F -x -q '# SPDX-License-Identifier: BSD-3-Clause' "$bsd_override_repo/aur/PKGBUILD.HEADER" || fail "configured BSD header should keep its license id"
 
-for license in '' custom 'BSD-3-Clause OR MIT' $'BSD-3-Clause\n# injected'; do
+for license in '' custom 'BSD-3-Clause OR MIT' 'Apache-2.0 OR MIT' $'BSD-3-Clause\n# injected'; do
     AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")"
     gen_pkgbuild_header t t@example.com testpkg "$license"
     grep -F -x -q '# SPDX-License-Identifier: Custom' "$AUR_DIR/PKGBUILD.HEADER" || fail "unknown or invalid header license should use Custom"
