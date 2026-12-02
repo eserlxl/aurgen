@@ -693,7 +693,22 @@ EOB
                 ;;
             go)
                 cat >> "$PKGBUILD0" <<'EOB'
-    go build -o "${pkgname%-git}" .
+    local packages name import_path
+    local -a main_packages=()
+    packages=$(go list -f '{{.Name}} {{.ImportPath}}' ./...) || return 1
+    while IFS=' ' read -r name import_path; do
+        [[ "$name" == main ]] || continue
+        main_packages+=("$import_path")
+    done <<< "$packages"
+    if (( ${#main_packages[@]} == 0 )); then
+        echo 'No Go main package found' >&2
+        return 1
+    elif (( ${#main_packages[@]} > 1 )); then
+        echo 'Multiple Go main packages found:' >&2
+        printf '  %s\n' "${main_packages[@]}" >&2
+        return 1
+    fi
+    go build -o "${pkgname%-git}" "${main_packages[0]}"
 EOB
                 ;;
             meson)

@@ -109,16 +109,6 @@ check_pkgbuild python 'python setup.py install --root="$pkgdir" --optimize=1 --s
 generate package.json
 check_pkgbuild node 'npm install -g --prefix "$pkgdir/usr" .'
 check_pkgbuild node "depends=('nodejs')"
-# A -git package keeps the binary's base name; package() runs with an install stub.
-git_package_installs() {
-    local label="$1" want="$2" got
-    got=$(cd "$repo" && bash -c 'source aur/PKGBUILD.0 >/dev/null 2>&1; pkgname=testpkg-git; pkgdir=/pkg; srcdir=.; install() { printf "%s\n" "$*"; }; package || echo "package() exited $?"' 2>/dev/null)
-    if grep -F -q 'package() exited' <<< "$got" || ! grep -F -x -q -- "$want" <<< "$got"; then
-        echo "$label -git package() did not run: $want"
-        printf '%s\n' "$got"
-        exit 1
-    fi
-}
 generate Cargo.toml
 check_pkgbuild rust
 (
@@ -166,9 +156,69 @@ check_pkgbuild rust
     fi
 ) || exit 1
 generate go.mod
-check_pkgbuild go 'go build -o "${pkgname%-git}" .'
-check_pkgbuild go 'install -Dm755 "${pkgname%-git}" "$pkgdir/usr/bin/${pkgname%-git}"'
-git_package_installs go '-Dm755 testpkg /pkg/usr/bin/testpkg'
+check_pkgbuild go
+(
+    cd "$repo" || exit 1
+    # shellcheck disable=SC1091
+    source ./aur/PKGBUILD.0 || exit 1
+    export srcdir="$repo"
+
+    # Main packages produce a runnable command. Libraries produce an archive.
+    # shellcheck disable=SC2329 # Called by the generated build().
+    go() {
+        [[ $# == 4 ]] || return 1
+        case "$1" in
+            list)
+                [[ "$2" == -f && "$3" == '{{.Name}} {{.ImportPath}}' && "$4" == ./... ]] || return 1
+                printf '%s\n' "${go_packages[@]}"
+                return "${go_list_status:-0}"
+                ;;
+            build)
+                [[ "$2" == -o ]] || return 1
+                local target="$4" entry
+                [[ "$target" != . ]] || target="$module"
+                for entry in "${go_packages[@]}"; do
+                    if [[ "$entry" == "main $target" ]]; then
+                        printf '#!/bin/sh\necho %s\n' "$target" > "$3"
+                        return
+                    fi
+                done
+                printf '!<arch>\n' > "$3"
+                ;;
+            *) return 1 ;;
+        esac
+    }
+
+    check_go_install() {
+        local pkgname="$1" pkgdir="$tmp/$1" got
+        (build) || exit 1
+        (package) || exit 1
+        if ! got=$("$pkgdir/usr/bin/testpkg") || [[ "$got" != "$2" ]]; then
+            echo "$pkgname did not stage Go command $2 (got $got)"
+            exit 1
+        fi
+    }
+
+    module=example.com/demo
+    go_packages=("main $module")
+    check_go_install testpkg "$module"
+    go_packages=("demo $module" "main $module/cmd/tool")
+    check_go_install testpkg-git "$module/cmd/tool"
+    if go_list_status=1 build; then
+        echo 'Go build accepted a partial package list'
+        exit 1
+    fi
+    go_packages+=("main $module/cmd/helper")
+    if output=$(build 2>&1) || [[ "$output" != *"$module/cmd/tool"* || "$output" != *"$module/cmd/helper"* ]]; then
+        echo "Expected both Go command paths in the error, got: $output"
+        exit 1
+    fi
+    go_packages=("demo $module")
+    if output=$(build 2>&1) || [[ "$output" != *'No Go main package found'* ]]; then
+        echo "Expected a missing Go main package error, got: $output"
+        exit 1
+    fi
+) || exit 1
 generate meson.build
 check_pkgbuild meson 'meson setup --prefix=/usr build'
 check_pkgbuild meson 'DESTDIR="$pkgdir" meson install -C build'
