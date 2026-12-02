@@ -43,6 +43,13 @@ fail() {
     exit 1
 }
 
+origin_credential=synthetic-origin-token
+assert_origin_redacted() {
+    if grep -Fq -- "$origin_credential" "$@"; then
+        fail "doctor exposed the origin credential in $*"
+    fi
+}
+
 # 1. Library execution guard
 if bash "$ROOT/lib/modes/doctor.sh" >|"$tmp/guard.out" 2>|"$tmp/guard.err"; then
     fail "direct execution of lib/modes/doctor.sh should fail"
@@ -112,7 +119,7 @@ git -C "$ready_repo" init -q -b main
 git -C "$ready_repo" config user.name "Tester"
 git -C "$ready_repo" config user.email "test@example.com"
 git -C "$ready_repo" config commit.gpgsign false
-git -C "$ready_repo" remote add origin "https://github.com/example/ready-demo.git"
+git -C "$ready_repo" remote add origin "https://$origin_credential@github.com/example/ready-demo.git"
 git -C "$ready_repo" add -A
 git -C "$ready_repo" commit -q -m init
 
@@ -123,7 +130,8 @@ export DOCTOR_TEST_GPG_FPR="0123456789ABCDEF0123456789ABCDEF01234567"
 if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ready.out" 2>|"$tmp/ready.err"; then
     fail "doctor failed on ready repo" "$tmp/ready.out"
 fi
-grep -Fq "[PASS] GitHub origin:" "$tmp/ready.out" || fail "missing GitHub origin PASS" "$tmp/ready.out"
+assert_origin_redacted "$tmp/ready.out" "$tmp/ready.err"
+grep -Eq '\[PASS\] GitHub origin:[[:space:]]+https://github\.com/example/ready-demo\.git$' "$tmp/ready.out" || fail "missing GitHub origin URL" "$tmp/ready.out"
 grep -Fq "[PASS] Configuration:" "$tmp/ready.out" || fail "missing Configuration PASS" "$tmp/ready.out"
 grep -Fq "[PASS] Version:" "$tmp/ready.out" || fail "missing Version PASS" "$tmp/ready.out"
 grep -Fq "[PASS] License:" "$tmp/ready.out" || fail "missing License PASS" "$tmp/ready.out"
@@ -212,11 +220,12 @@ grep -Fq "[FAIL] GitHub origin:" "$tmp/noorigin.out" || fail "missing no-origin 
 gitlab_repo="$tmp/gitlab-repo"
 mkdir -p "$gitlab_repo"
 git -C "$gitlab_repo" init -q -b main
-git -C "$gitlab_repo" remote add origin "https://gitlab.com/example/demo.git"
+git -C "$gitlab_repo" remote add origin "$origin_credential@gitlab.com:demo.git"
 if (cd "$gitlab_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/gitlab.out" 2>|"$tmp/gitlab.err"; then
     fail "doctor should exit 1 for non-GitHub origin" "$tmp/gitlab.out"
 fi
-grep -Fq "non-GitHub URL" "$tmp/gitlab.out" || fail "missing non-GitHub FAIL detail" "$tmp/gitlab.out"
+assert_origin_redacted "$tmp/gitlab.out" "$tmp/gitlab.err"
+grep -Fq "non-GitHub URL: gitlab.com:demo.git" "$tmp/gitlab.out" || fail "missing non-GitHub FAIL detail" "$tmp/gitlab.out"
 [[ ! -e "$gitlab_repo/aur" ]] || fail "doctor created aur/ on non-GitHub failure"
 
 # GitHub's ssh.github.com host is a GitHub origin for doctor too.
@@ -449,6 +458,7 @@ rm -rf "$git_clone" "$ready_repo/aur/.SRCINFO"
 json_ready_rc=0
 (cd "$ready_repo" && RELEASE=0 PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/json-ready.out" 2>|"$tmp/json-ready.err" || json_ready_rc=$?
 (( json_ready_rc == 0 )) || fail "--json doctor failed on ready repo (rc=$json_ready_rc)" "$tmp/json-ready.err"
+assert_origin_redacted "$tmp/json-ready.out" "$tmp/json-ready.err"
 grep -Fq 'DEVELOPMENT mode' "$tmp/json-ready.err" || fail "--json doctor did not route RELEASE=0 dev info to stderr" "$tmp/json-ready.err"
 python3 - "$tmp/json-ready.out" <<'PY' || fail "--json doctor ready output invalid" "$tmp/json-ready.out"
 import json, sys
@@ -462,6 +472,7 @@ assert d["summary"]["passed"] > 0, d
 labels = {c["label"]: c for c in d["checks"]}
 assert labels["Bash"]["level"] == "PASS"
 assert labels["Git repository"]["section"] == "Git & Remote"
+assert labels["GitHub origin"]["detail"] == "https://github.com/example/ready-demo.git"
 assert labels["Package name"]["detail"] == "ready-demo"
 assert labels["GPG signing"]["level"] == "PASS"
 PY

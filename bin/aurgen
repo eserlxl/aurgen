@@ -580,11 +580,12 @@ REPO_URL=$(git config --get remote.origin.url || true)
 # The host must be github.com itself: an optional scheme and user, then the host.
 github_remote_re='^([[:alnum:]+.-]+://)?([^/@]+@)?((www|ssh)\.)?github\.com[:/][^/]+/[^/]+$'
 if [[ ! "$REPO_URL" =~ $github_remote_re ]]; then
+    display_url=$(aurgen_display_remote_url "$REPO_URL")
     if (( color_enabled )); then
         printf '%bAURGen only supports GitHub projects%b\n' "${RED:-}" "${RESET:-}" >&2
         printf '%b\n' "${RED:-}" >&2
         if [[ -n "$REPO_URL" ]]; then
-            printf '%bCurrent repository URL: %b%s%b\n' "${RED:-}" "${CYAN:-}" "$REPO_URL" "${RESET:-}" >&2
+            printf '%bCurrent repository URL: %b%s%b\n' "${RED:-}" "${CYAN:-}" "$display_url" "${RESET:-}" >&2
             printf '%bThis does not appear to be a GitHub repository.%b\n' "${RED:-}" "${RESET:-}" >&2
         else
             printf '%bNo remote origin URL found. Please set up a GitHub remote:%b\n' "${RED:-}" "${RESET:-}" >&2
@@ -597,7 +598,7 @@ if [[ ! "$REPO_URL" =~ $github_remote_re ]]; then
         err "AURGen only supports GitHub projects"
         err ""
         if [[ -n "$REPO_URL" ]]; then
-            err "Current repository URL: $REPO_URL"
+            err "Current repository URL: $display_url"
             err "This does not appear to be a GitHub repository."
         else
             err "No remote origin URL found. Please set up a GitHub remote:"

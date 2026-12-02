@@ -745,11 +745,24 @@ grep -F -q 'No remote origin URL found' "$tmp/pf-noorigin.err" || fail "missing 
 [[ ! -e "$preflight/aur" ]] || fail "missing origin refusal created aur/"
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "missing origin refusal dirtied worktree"
 
-git -C "$preflight" remote add origin "https://gitlab.com/example/preflight.git"
-if (cd "$preflight" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n local) >"$tmp/pf-gitlab.out" 2>"$tmp/pf-gitlab.err"; then
-    fail "non-GitHub origin should be refused" "$tmp/pf-gitlab.out"
-fi
-grep -F -q 'only supports GitHub projects' "$tmp/pf-gitlab.err" || fail "non-GitHub refusal missing message" "$tmp/pf-gitlab.err"
+origin_credential=synthetic-origin-token
+git -C "$preflight" remote add origin "https://fixture-user:$origin_credential@gitlab.com:8443/example/preflight@v2.git"
+for color in 0 1; do
+    origin_err="$tmp/pf-gitlab-$color.err"
+    # Color detection needs a terminal on stdout. Capture aurgen's stderr separately.
+    if (cd "$preflight" && TERM=xterm COLOR="$color" PATH="$ROOT/bin:$stub:$PATH" \
+        cli_stderr="$origin_err" script -qec 'aurgen local 2>"$cli_stderr"' /dev/null) >|"$tmp/pf-gitlab.out"; then
+        fail "non-GitHub origin should be refused with COLOR=$color" "$tmp/pf-gitlab.out"
+    fi
+    if grep -Fq -- "$origin_credential" "$tmp/pf-gitlab.out" "$origin_err"; then
+        fail "non-GitHub refusal exposed the origin credential with COLOR=$color"
+    fi
+    if (( color )) && ! grep -Fq $'\e[' "$origin_err"; then
+        fail "non-GitHub refusal did not use color on a terminal" "$origin_err"
+    fi
+    grep -Fq 'only supports GitHub projects' "$origin_err" || fail "non-GitHub refusal missing message" "$origin_err"
+    grep -Fq 'https://gitlab.com:8443/example/preflight@v2.git' "$origin_err" || fail "non-GitHub refusal missing origin URL" "$origin_err"
+done
 [[ ! -e "$preflight/aur" ]] || fail "non-GitHub refusal created aur/"
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "non-GitHub refusal modified .gitattributes"
 
@@ -774,7 +787,7 @@ grep -F -q "Missing required tool(s) for 'local' mode" "$tmp/pf-notool.out" "$tm
 grep -F -q "sudo pacman -S pacman-contrib" "$tmp/pf-notool.out" "$tmp/pf-notool.err" || fail "missing-tool hint for updpkgsums not printed" "$tmp/pf-notool.out"
 [[ ! -e "$preflight/aur" ]] || fail "missing-tool refusal created aur/"
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "missing-tool refusal modified .gitattributes"
-if grep -F -q '[FATAL]' "$tmp/pf-noorigin.err" "$tmp/pf-gitlab.err" "$tmp/pf-dry-clean.err" "$tmp/pf-dry-golden.err" "$tmp/pf-notool.err" "$AURGEN_ERROR_LOG"; then
+if grep -F -q '[FATAL]' "$tmp/pf-noorigin.err" "$tmp"/pf-gitlab-{0,1}.err "$tmp/pf-dry-clean.err" "$tmp/pf-dry-golden.err" "$tmp/pf-notool.err" "$AURGEN_ERROR_LOG"; then
     fail "preflight refusal emitted [FATAL]" "$AURGEN_ERROR_LOG"
 fi
 

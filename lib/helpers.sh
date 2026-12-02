@@ -281,6 +281,19 @@ version_tag_name() {
     fi
 }
 
+# Format a Git remote for diagnostics, stripping URI userinfo or an scp-style username.
+aurgen_display_remote_url() {
+    local url="$1"
+    local uri_with_user='^([[:alnum:]+.-]+://)[^/?#]*@(.*)$'
+    local scp_with_user='^[^/:]+@([^/:]+[:/].*)$'
+    if [[ "$url" =~ $uri_with_user ]]; then
+        url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    elif [[ "$url" =~ $scp_with_user ]]; then
+        url="${BASH_REMATCH[1]}"
+    fi
+    printf '%s\n' "$url"
+}
+
 aurgen_ls_files() {
     local root="$1"
     shift

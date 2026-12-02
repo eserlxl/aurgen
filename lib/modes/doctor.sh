@@ -142,13 +142,16 @@ _doctor_check_git() {
             _doctor_emit FAIL "GitHub origin" "no remote 'origin' configured"
             _doctor_hint "Run: git remote add origin https://github.com/<user>/<repo>.git"
             repo_name="$(basename "$PROJECT_ROOT")"
-        elif [[ ! "$repo_url" =~ $github_remote_re ]]; then
-            _doctor_emit FAIL "GitHub origin" "non-GitHub URL: $repo_url"
-            _doctor_hint "Set origin to github.com (https://github.com/<user>/<repo>.git or git@github.com:<user>/<repo>.git)"
-            repo_name="$(basename "${repo_url%.git}")"
         else
-            _doctor_emit PASS "GitHub origin" "$repo_url"
-            repo_name="$(basename "${repo_url%.git}")"
+            local display_url
+            display_url=$(aurgen_display_remote_url "$repo_url")
+            if [[ "$repo_url" =~ $github_remote_re ]]; then
+                _doctor_emit PASS "GitHub origin" "$display_url"
+            else
+                _doctor_emit FAIL "GitHub origin" "non-GitHub URL: $display_url"
+                _doctor_hint "Set origin to github.com (https://github.com/<user>/<repo>.git or git@github.com:<user>/<repo>.git)"
+            fi
+            repo_name="$(basename "${display_url%.git}")"
         fi
         REPO_NAME="$repo_name"
 
