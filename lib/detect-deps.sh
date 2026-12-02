@@ -1028,9 +1028,9 @@ _runtime_script_kind() {
 # depends for shipped scripts: shebang interpreter, mapped shell commands, and
 # python-<module> only when that name is in the mapping table. An install
 # target is scanned from the files it installs; otherwise copy-rule sources;
-# otherwise tracked files except tests/, test/, doc/ and docs/. Commands named
-# by command -v, type -p, type -P, type -a, hash or which in the same script
-# are optdepends suggestions. Configured PKG_DEPENDS are listed first.
+# otherwise tracked files except tests/, test/, doc/ and docs/. A presence check
+# suggests an optdepend unless its missing branch fails. Unguarded calls still
+# contribute depends. Configured PKG_DEPENDS are listed first.
 # A !name entry in PKG_DEPENDS drops name from the detected set without
 # being emitted itself, and a detected package named in PKG_OPTDEPENDS is left out.
 # Space-separated, empty when there is nothing to emit.
@@ -1040,24 +1040,16 @@ _detect_runtime_deps_impl() {
     local -a merged=()
     local -A seen=()
     local -A dropped=()
-    local -A guarded=()
-    local -A file_guarded=()
+    local -A suggestions=()
     local -A file_defined=()
     local -A unmapped=() own_names=()
-    local path first prog kind pkg cmd mod base cfg
+    local path first prog kind pkg cmd usage mod base cfg
 
     trap _runtime_install_cleanup EXIT
     _RUNTIME_COPY=""
     _RUNTIME_DEST=""
     _runtime_collect_files
 
-    for path in "${_RUNTIME_FILES[@]}"; do
-        [[ -f "$path" && -r "$path" ]] || continue
-        [[ "$(_runtime_script_kind "$path")" == shell ]] || continue
-        while IFS= read -r cmd; do
-            [[ -n "$cmd" ]] && guarded["$cmd"]=1
-        done < <(_shell_guarded_commands "$path")
-    done
     # A package the config lists in optdepends stays optional: it is neither
     # suggested again nor added to depends below.
     local -A optional=()
@@ -1066,11 +1058,6 @@ _detect_runtime_deps_impl() {
             [[ -n "$cfg" ]] && optional["$(pkg_dep_base "${cfg%%:*}")"]=1
         done
     fi
-    for cmd in "${!guarded[@]}"; do
-        pkg="$(_resolved_package "$cmd")"
-        [[ -z "$pkg" || -n "${optional[$(pkg_dep_base "$pkg")]:-}" ]] && continue
-        warn "[detect_runtime_deps] optdepends suggestion: $pkg $cmd" >&2
-    done
 
     # Commands named after the project's own files (its bin/ scripts) are not missing packages.
     while IFS= read -r cmd; do
@@ -1095,20 +1082,17 @@ _detect_runtime_deps_impl() {
             fi
         fi
         if [[ "$kind" == shell ]]; then
-            # A guard covers this file only. The union above is the suggestion list.
-            file_guarded=()
             file_defined=()
             while IFS= read -r cmd; do
                 [[ -n "$cmd" ]] && file_defined["$cmd"]=1
             done < <(_shell_defined_functions "$path")
-            while IFS= read -r cmd; do
-                [[ -n "$cmd" ]] && file_guarded["$cmd"]=1
-            done < <(_shell_guarded_commands "$path")
-            while IFS= read -r cmd; do
-                [[ -z "$cmd" ]] && continue
-                if [[ -n "${file_guarded[$cmd]:-}" || -n "${file_defined[$cmd]:-}" ]]; then
-                    continue
-                fi
+            while IFS=' ' read -r usage cmd; do
+                case "$usage" in
+                    optional) suggestions["${cmd##*/}"]=1; continue ;;
+                    guarded) continue ;;
+                esac
+                [[ -n "${file_defined[$cmd]:-}" ]] && continue
+                cmd="${cmd##*/}"
                 pkg="$(_resolved_package "$cmd")"
                 if [[ -z "$pkg" ]]; then
                     case "$(type -t -- "$cmd" 2>/dev/null)" in
@@ -1120,7 +1104,7 @@ _detect_runtime_deps_impl() {
                 [[ -n "${seen[$pkg]:-}" ]] && continue
                 seen["$pkg"]=1
                 detected+=("$pkg")
-            done < <(_shell_commands "$path")
+            done < <(_shell_command_usage "$path")
         elif [[ "$kind" == python ]]; then
             while IFS= read -r mod; do
                 [[ -z "$mod" ]] && continue
@@ -1131,6 +1115,12 @@ _detect_runtime_deps_impl() {
                 detected+=("$pkg")
             done < <(_python_modules "$path")
         fi
+    done
+
+    for cmd in "${!suggestions[@]}"; do
+        pkg="$(_resolved_package "$cmd")"
+        [[ -z "$pkg" || -n "${optional[$(pkg_dep_base "$pkg")]:-}" ]] && continue
+        warn "[detect_runtime_deps] optdepends suggestion: $pkg $cmd" >&2
     done
 
     if pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then

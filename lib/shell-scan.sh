@@ -86,6 +86,7 @@ _shell_visible_line() {
     local -a _frame_refs=("$4" "${10}" "${11}" "$5" "$6" "$7")
     local in_pattern=$(( ${12} > 0 && ${13} ))
     local -n _heredoc_line=${14}
+    local group_end="${15:-;}"
     _heredoc_line="$line"
     local pattern_src pattern_dst pattern_depth pattern_arm
     local i c out="" esc=0
@@ -94,6 +95,7 @@ _shell_visible_line() {
     local subshell_open='(^|;|\|\||\||&&|\(|!|\{)[[:space:]]*((if|elif|while|until|then|else|do)[[:space:]]+)?(![[:space:]]+)?$'
     local pattern_close='\)[[:space:]]*$'
     local case_subshell_open='(^|;|[[:space:]]in)[[:space:]]*$'
+    local quoted_path="^(['\"])(/[A-Za-z0-9._+/-]+)\\1([[:space:];|&()<>\`]|$)"
     # A newline separates commands inside $(...). A continued line does not.
     if (( ! _sq && ! _dq && ! _sub_cont && ${#_kind[@]} )); then
         if [[ "${_kind[-1]}" == p || "${_kind[-1]}" == u || "${_kind[-1]}" == s ]]; then
@@ -269,7 +271,7 @@ _shell_visible_line() {
                         fi
                         _shell_pop_frame "${_frame_refs[@]}"
                         # Ends the body's segment: x"$(date)" jq runs jq, not date jq.
-                        out+=";"
+                        out+="$group_end"
                     else
                         # Keep inner parentheses visible so multi-line array literals can end.
                         out+="$c"
@@ -279,13 +281,19 @@ _shell_visible_line() {
             elif [[ ( "${_kind[-1]}" == b || "${_kind[-1]}" == v ) && "$c" == '`' ]]; then
                 [[ "${_kind[-1]}" == b ]] && _dq=1
                 _shell_pop_frame "${_frame_refs[@]}"
-                out+=";"
+                out+="$group_end"
                 continue
             fi
         fi
         if [[ "$c" == "\\" ]]; then
             esc=1
             out+="$c"
+            continue
+        fi
+        # Keep a whole quoted path as one literal word, including in command position.
+        if [[ ( "$c" == "'" || "$c" == '"' ) && "${line:i+1:1}" == / && "${line:i}" =~ $quoted_path ]]; then
+            out+="${BASH_REMATCH[2]}"
+            i=$((i + ${#BASH_REMATCH[2]} + 1))
             continue
         fi
         if [[ "$c" == "'" ]]; then
@@ -619,7 +627,7 @@ _shell_visible_lines() {
         fi
         sq0=$in_sq
         dq0=$in_dq
-        _shell_visible_line in_sq in_dq visible sub_kind sub_depth sub_case sub_at sub_cont "$line" in_test in_arith "$case_depth" "$case_arm" heredoc_line
+        _shell_visible_line in_sq in_dq visible sub_kind sub_depth sub_case sub_at sub_cont "$line" in_test in_arith "$case_depth" "$case_arm" heredoc_line "${2:-;}"
         _shell_apply_case visible filtered case_depth case_pending case_arm
         _shell_queue_heredocs "$heredoc_line" "$sq0" "$dq0" hd_delim hd_tabs
         # Elements of a multi-line array literal are data: `linux gnu unix` is not a command.
@@ -633,20 +641,12 @@ _shell_visible_lines() {
             in_array=1
             filtered="${filtered%"${BASH_REMATCH[0]}"}"
         fi
-        printf '%s\n' "$filtered"
+        if (( sub_cont )); then
+            printf '%s' "${filtered%\\}"
+        else
+            printf '%s\n' "$filtered"
+        fi
     done < "$file"
-}
-
-_shell_segments_of() {
-    local line="$1"
-    line="${line//$'\t'/ }"
-    line="${line//||/$'\n'}"
-    line="${line//&&/$'\n'}"
-    line="${line//;/$'\n'}"
-    line="${line//|/$'\n'}"
-    line="${line//\`/$'\n'}"
-    line="${line//\$\(/$'\n'}"
-    printf '%s\n' "$line"
 }
 
 # Consume one separate option or positional argument from a segment that starts
@@ -661,11 +661,11 @@ _shell_skip_arg() {
     fi
 }
 
-# Assignments, keywords, command wrappers and their options, and one leading "("
-# removed, so the first word of each emitted line is a command.
+# Emit control words separately from the commands they govern. Assignments and
+# wrapper options are skipped, and each external wrapper is itself a command.
 _shell_command_text() {
     local LC_ALL=C
-    local segment="$1"
+    local segment="$1" system_bin="$2"
     local word wrapper rest is_query
     segment="${segment#"${segment%%[![:space:]]*}"}"
     [[ -z "$segment" ]] && return 0
@@ -678,6 +678,7 @@ _shell_command_text() {
         fi
         # One "(" opens a subshell (cd dir && tar xf a.tar). "((" stays arithmetic.
         if [[ "$segment" == '('* && "$segment" != '(('* ]]; then
+            printf '(\n'
             segment="${segment:1}"
             segment="${segment#"${segment%%[![:space:]]*}"}"
             [[ -z "$segment" ]] && return 0
@@ -686,7 +687,7 @@ _shell_command_text() {
         word="${segment%%[[:space:]]*}"
         # The word after for/select is a loop variable (for file in ...), never a command.
         case "$word" in
-            for|select) return 0 ;;
+            for|select) printf '%s\n' "$word"; return 0 ;;
         esac
         # exec replaces the shell. Skip it and -a NAME, -c, -l, and -- so the next
         # word is the command. A redirection-only exec runs nothing new.
@@ -756,11 +757,12 @@ _shell_command_text() {
             esac
             continue
         fi
-        case "$word" in
+        wrapper="$word"
+        [[ "$word" =~ $system_bin ]] && wrapper="${word#"${BASH_REMATCH[0]}"}"
+        case "$wrapper" in
             nohup|nice|timeout|sudo|env|stdbuf|xargs)
-                wrapper="$word"
-                printf '%s\n' "$wrapper"
-                segment="${segment#"$wrapper"}"
+                printf '%s\n' "$word"
+                segment="${segment#"$word"}"
                 if [[ "$wrapper" == timeout ]]; then
                     while [[ "$segment" =~ ^[[:space:]]+(-[^[:space:]]*) ]]; do
                         word="${BASH_REMATCH[1]}"
@@ -812,6 +814,9 @@ _shell_command_text() {
                 ;;
         esac
         _is_shell_keyword "$word" || break
+        case "$word" in
+            if|then|elif|else|fi|while|until|do|done|!|'{'|'}') printf '%s\n' "$word" ;;
+        esac
         segment="${segment#"$word"}"
         segment="${segment#"${segment%%[![:space:]]*}"}"
         [[ -z "$segment" ]] && return 0
@@ -820,109 +825,171 @@ _shell_command_text() {
 }
 
 _shell_walk_segments() {
-    local file="$1"
-    local line segment
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ -z "${line//[[:space:]]}" ]] && continue
-        while IFS= read -r segment || [[ -n "$segment" ]]; do
-            [[ -z "$segment" ]] && continue
-            printf '%s\n' "$segment"
-        done < <(_shell_segments_of "$line")
-    done < <(_shell_visible_lines "$file")
+    local control="${2:-}" group_end=';'
+    # Mark the synthetic semicolon closing a subshell or substitution with ASCII FS.
+    [[ -n "$control" ]] && group_end=$';\034'
+    _shell_visible_lines "$1" "$group_end" | LC_ALL=C awk -v control="$control" '
+        {
+            gsub(/\t/, " ")
+            line = $0
+            while (match(line, /;\034|&&|\|\||[;|`]|\$\(/)) {
+                if (RSTART > 1) print substr(line, 1, RSTART - 1)
+                op = substr(line, RSTART, RLENGTH)
+                if (control) print (op == ";\034" ? "}" : op)
+                line = substr(line, RSTART + RLENGTH)
+            }
+            if (line ~ /[^[:space:]]/) print line
+            if (control) print ";"
+        }
+    '
+}
+
+# Emit call/guarded for invocations and optional/required for presence checks.
+# A positive probe ID means this branch needs the probe to succeed. A negative
+# ID identifies a probe whose failure leads into the branch.
+_shell_command_usage() {
+    local LC_ALL=C segment system_bin='^/(usr/)?s?bin/'
+    while IFS= read -r segment; do
+        _shell_command_text "$segment" "$system_bin"
+    done < <(_shell_walk_segments "$1" control) | LC_ALL=C awk -v system_bin="$system_bin" '
+        function command_name(word) {
+            sub(system_bin, "", word)
+            return word ~ /^[A-Za-z0-9._+][A-Za-z0-9._+-]*$/ ? word : ""
+        }
+        # Return the literal names tested by command -v/-V, type, hash or which.
+        function probe_args(name,    i, query, names) {
+            i = 2
+            if ($1 == "command") {
+                while ($i ~ /^-[pvV]+$/) {
+                    if ($i ~ /[vV]/) query = 1
+                    i++
+                }
+                if ($i == "--") i++
+                return query && command_name($i) ? $i : ""
+            }
+            if ($1 == "type" && $i ~ /^-[pPa]$/) i++
+            else if ($1 != "hash" && name != "which") return ""
+            for (; i <= NF && command_name($i) != ""; i++)
+                names = names (names ? " " : "") $i
+            return names
+        }
+        function context() {
+            if (op[depth] == "&&") return branch[depth] " " yes[depth]
+            if (op[depth] == "||") return branch[depth] " " no[depth]
+            return branch[depth]
+        }
+        function set_status(on_success, on_failure) {
+            success[depth] = on_success
+            failure[depth] = on_failure
+            pending[depth] = 1
+        }
+        function signed_ids(facts, sign,    n, ids, i, kept) {
+            n = split(facts, ids)
+            for (i = 1; i <= n; i++)
+                if (sign * ids[i] > 0) kept = kept " " ids[i]
+            return kept
+        }
+        # All words of a wrapped command or pipeline share the same branch.
+        # Its final command supplies the status at the next list separator.
+        function finish(    passed, failed, sign) {
+            if (!pending[depth]) return
+            passed = negated[depth] ? failure[depth] : success[depth]
+            failed = negated[depth] ? success[depth] : failure[depth]
+            if (op[depth] == "&&" || op[depth] == "||") {
+                # Both sides must pass an AND or fail an OR. Missing a tool
+                # can alone fail an AND or satisfy a negated check in an OR.
+                sign = (op[depth] == "&&" ? 1 : -1)
+                passed = signed_ids(yes[depth] " " passed, sign)
+                failed = signed_ids(no[depth] " " failed, -sign)
+            }
+            yes[depth] = passed
+            no[depth] = failed
+            pending[depth] = negated[depth] = 0
+            op[depth] = ""
+        }
+        function push(kind, facts) {
+            depth++
+            block[depth] = kind
+            branch[depth] = facts
+            yes[depth] = no[depth] = op[depth] = ""
+            pending[depth] = negated[depth] = 0
+        }
+        BEGIN { depth = 0 }
+        $0 == ";" { finish(); next }
+        $0 == "&&" || $0 == "||" { finish(); op[depth] = $0; next }
+        $0 == "|" { pending[depth] = 0; next }
+        $0 == "!" { negated[depth] = !negated[depth]; next }
+        $0 == "if" || $0 == "while" || $0 == "until" || $0 == "for" || $0 == "select" ||
+        $0 == "{" || $0 == "(" { push($0, context()); next }
+        $0 == "$(" || $0 == "`" {
+            if (!pending[depth]) set_status("", "")
+            push("substitution", context())
+            next
+        }
+        $0 == "then" || $0 == "do" {
+            finish()
+            otherwise[depth] = branch[depth] " " (block[depth] == "until" ? yes[depth] : no[depth])
+            branch[depth] = branch[depth] " " (block[depth] == "until" ? no[depth] : yes[depth])
+            yes[depth] = no[depth] = ""
+            next
+        }
+        $0 == "else" || $0 == "elif" {
+            branch[depth] = otherwise[depth]
+            yes[depth] = no[depth] = ""
+            next
+        }
+        $0 == "fi" || $0 == "done" {
+            if (depth > 0) depth--
+            set_status("", "")
+            next
+        }
+        $0 == "}" {
+            if (block[depth] == "substitution") depth--
+            else if (block[depth] == "{" || block[depth] == "(") {
+                finish()
+                depth--
+                set_status(yes[depth + 1], no[depth + 1])
+            }
+            next
+        }
+        {
+            name = command_name($1)
+            guarded = 0
+            count = split(context(), ids)
+            for (i = 1; i <= count; i++) {
+                id = ids[i]
+                if (id > 0 && ((id, name) in tested)) guarded = 1
+                if (id < 0 && ($1 == "exit" || $1 == "return") && $2 !~ /^0+$/)
+                    required[-id] = 1
+            }
+            if (name != "") print (guarded ? "guarded" : "call"), $1
+
+            args = probe_args(name)
+            if (args != "") {
+                probes[++last] = args
+                count = split(args, words)
+                for (i = 1; i <= count; i++) tested[last, command_name(words[i])] = 1
+                set_status(last, -last)
+            } else set_status("", "")
+        }
+        END {
+            for (id = 1; id <= last; id++) {
+                count = split(probes[id], words)
+                for (i = 1; i <= count; i++)
+                    print (required[id] ? "required" : "optional"), words[i]
+            }
+        }
+    '
 }
 
 # Command names in command position, one per line.
 _shell_commands() {
-    local LC_ALL=C
-    local file="$1"
-    local segment text line word
-    while IFS= read -r segment || [[ -n "$segment" ]]; do
-        text="$(_shell_command_text "$segment")"
-        [[ -z "$text" ]] && continue
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            word="${line%%[[:space:]]*}"
-            case "$word" in
-                ''|-*) continue ;;
-                *[!A-Za-z0-9._+-]*) continue ;;
-            esac
-            printf '%s\n' "$word"
-        done <<< "$text"
-    done < <(_shell_walk_segments "$file")
+    _shell_command_usage "$1" | awk '$1 == "call" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
 }
 
-# Arguments of presence checks. Those tools are optional, not hard depends.
+# Arguments of all presence checks, including checks that fail the script.
 _shell_guarded_commands() {
-    local LC_ALL=C
-    local file="$1"
-    local segment raw text word
-    while IFS= read -r segment || [[ -n "$segment" ]]; do
-        raw="$(_shell_command_text "$segment")"
-        [[ -z "$raw" ]] && continue
-        while IFS= read -r text; do
-            [[ -z "$text" ]] && continue
-            word="${text%%[[:space:]]*}"
-            case "$word" in
-                command)
-                    # A presence query is any option cluster with v or V (-v, -V, -pv, -p -v),
-                    # optionally ended by --, followed by the name.
-                    local is_query=0
-                    text="${text#"$word"}"
-                    text="${text#"${text%%[![:space:]]*}"}"
-                    while [[ "$text" == -* ]]; do
-                        word="${text%%[[:space:]]*}"
-                        if [[ "$word" == -- ]]; then
-                            text="${text#--}"
-                            text="${text#"${text%%[![:space:]]*}"}"
-                            break
-                        fi
-                        [[ "$word" =~ ^-[pvV]+$ ]] || { is_query=0; break; }
-                        [[ "$word" == *[vV]* ]] && is_query=1
-                        text="${text#"$word"}"
-                        text="${text#"${text%%[![:space:]]*}"}"
-                    done
-                    (( is_query )) || continue
-                    word="${text%%[[:space:]]*}"
-                    [[ "$word" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || continue
-                    printf '%s\n' "$word"
-                    ;;
-                type)
-                    text="${text#"$word"}"
-                    text="${text#"${text%%[![:space:]]*}"}"
-                    # -p is the usual spelling; -P and -a are the same presence check.
-                    case "$text" in
-                        -p|-p[[:space:]]*|-P|-P[[:space:]]*|-a|-a[[:space:]]*)
-                            text="${text:2}"
-                            ;;
-                        *) continue ;;
-                    esac
-                    text="${text#"${text%%[![:space:]]*}"}"
-                    while [[ -n "$text" ]]; do
-                        word="${text%%[[:space:]]*}"
-                        case "$word" in
-                            -*|*[!A-Za-z0-9._+-]*) break ;;
-                        esac
-                        printf '%s\n' "$word"
-                        text="${text#"$word"}"
-                        text="${text#"${text%%[![:space:]]*}"}"
-                    done
-                    ;;
-                hash|which)
-                    text="${text#"$word"}"
-                    text="${text#"${text%%[![:space:]]*}"}"
-                    while [[ -n "$text" ]]; do
-                        word="${text%%[[:space:]]*}"
-                        case "$word" in
-                            -*|*[!A-Za-z0-9._+-]*) break ;;
-                        esac
-                        printf '%s\n' "$word"
-                        text="${text#"$word"}"
-                        text="${text#"${text%%[![:space:]]*}"}"
-                    done
-                    ;;
-            esac
-        done <<< "$raw"
-    done < <(_shell_walk_segments "$file")
+    _shell_command_usage "$1" | awk '$1 == "optional" || $1 == "required" { sub(/^.*\//, "", $2); print $2 }'
 }
 
 # Print the names a script defines as functions (name(), name (), function name), one per line.

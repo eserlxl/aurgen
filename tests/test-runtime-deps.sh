@@ -1944,17 +1944,53 @@ EOF
 git -C "$repo24" init -q
 git -C "$repo24" add bin
 git -C "$repo24" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
-if ! got24="$(
+guard_deps() (
     export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo24" AURGEN_ERROR_LOG="$tmp/err24.log" AURGEN_MODE=test color_enabled=0
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
-    detect_runtime_deps 2>/dev/null
-)"; then
-    fail "detect_runtime_deps failed on command -V/-pv guards"
-fi
+    detect_runtime_deps
+)
+got24="$(guard_deps 2>"$tmp/guard24.err")" || fail "detect_runtime_deps failed on command -V/-pv guards" "$tmp/guard24.err"
 for guarded_pkg in gnupg jq curl; do
     [[ " $got24 " != *" $guarded_pkg "* ]] || fail "a command behind a command -V/-pv guard became a hard dependency: $guarded_pkg (got: $got24)"
 done
+grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "the optional jq branch lost its suggestion" "$tmp/guard24.err"
+
+# Failure on a missing tool requires it even when the probe is its only mention.
+# An optional branch also cannot hide an unconditional call later in this file.
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+if ! command -v jq >/dev/null 2>&1; then
+    echo "jq is required" >&2
+    exit 1
+fi
+jq .
+command -v gpg >/dev/null || { echo "gpg is required" >&2; exit 1; }
+if command -v curl >/dev/null; then curl --version; fi
+curl --version
+command -v notify-send >/dev/null && \
+    /usr/bin/env notify-send done
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on required checks" "$tmp/guard24.err"
+[[ "${got24% }" == "bash coreutils curl gnupg jq" ]] || fail "wrong dependencies for checked commands (got: $got24)"
+grep -Fq 'optdepends suggestion: libnotify notify-send' "$tmp/guard24.err" || fail "the guarded notification lost its suggestion" "$tmp/guard24.err"
+if grep -Eq 'optdepends suggestion: (jq|gnupg) ' "$tmp/guard24.err"; then
+    fail "a missing-tool failure suggested an optional dependency" "$tmp/guard24.err"
+fi
+
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+jq() { :; }
+/usr/bin/jq .
+/bin/gzip -d a.gz
+"/usr/sbin/tar" tf a.tar
+'/sbin/gpg' --version
+./bin/wget
+/opt/bin/curl
+/usr/bin/private/rsync
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on literal command paths" "$tmp/guard24.err"
+[[ "${got24% }" == "bash gnupg gzip jq tar" ]] || fail "wrong dependencies for literal command paths (got: $got24)"
 
 # A "name() {" line inside a heredoc body defines nothing: the real curl call stays a dependency.
 repo25="$tmp/repo-heredoc-func"
