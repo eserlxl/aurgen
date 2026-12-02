@@ -543,10 +543,19 @@ aur_stale_install_files() {
     fi
 }
 
+# Read the current branch's upstream configuration even if its tracking ref is broken.
+_aur_branch_tracking() {
+    local repo="$1" format="$2" branch
+    branch=$(git -C "$repo" branch --show-current) || return 1
+    if [[ -n "$branch" ]]; then
+        git -C "$repo" for-each-ref --format="$format" "refs/heads/$branch"
+    fi
+}
+
 # Usage: _aur_rev_range_count <repo> <ahead|behind>
 _aur_rev_range_count() {
     local repo="$1" direction="$2" upstream range
-    upstream=$(git -C "$repo" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) || upstream=""
+    upstream=$(_aur_branch_tracking "$repo" '%(upstream)') || return 1
     upstream="${upstream:-origin/master}"
     if [[ "$direction" == behind ]]; then
         range="HEAD..${upstream}"
@@ -597,24 +606,50 @@ aur_https_push_url() {
     printf '%s\n' "$push_url"
 }
 
-# Fetch origin and return 1 when it has commits HEAD lacks (behind or diverged).
-# Offline, the last fetched state is checked. A missing ref or unborn HEAD is not behind.
-# Usage: aur_upstream_contained <aur_repo_path>
+# Compare with the fetched upstream, or the cached ref when offline.
+_aur_upstream_status() {
+    local repo="$1" push_enabled="$2" tracking upstream branch remotes refs
+    local -a git_cmd=(git -C "$repo")
+    aur_apply_ssh_key git_cmd
+    if ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
+    fi
+    tracking=$(_aur_branch_tracking "$repo" '%(upstream)') || return 2
+    upstream="${tracking:-refs/remotes/origin/master}"
+    # Only show-ref --exists status 2 proves that a ref is absent.
+    if git -C "$repo" show-ref --exists "$upstream" 2>/dev/null; then
+        git -C "$repo" merge-base --is-ancestor "$upstream" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
+        return $?
+    elif (( $? != 2 )); then
+        return 2
+    fi
+
+    # A first publication can have local commits or an unborn branch.
+    if ! git -C "$repo" rev-list --count 'HEAD^{commit}' -- >/dev/null 2>&1; then
+        branch=$(git -C "$repo" symbolic-ref -q HEAD) || return 2
+        local branch_status=0
+        git -C "$repo" show-ref --exists "$branch" 2>/dev/null || branch_status=$?
+        (( branch_status == 2 )) || return 2
+    fi
+
+    # A commit-only deployment can also target a local repository with no remotes.
+    if [[ "$push_enabled" == false && -z "$tracking" ]] && remotes=$(git -C "$repo" remote) && [[ -z "$remotes" ]]; then
+        return 0
+    fi
+    refs=$("${git_cmd[@]}" ls-remote --refs -- origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
+    [[ -z "$refs" ]] || return 2
+}
+
+# Return 0 to proceed, 1 for a non-ancestor, and 2 when ancestry cannot be verified.
+# Usage: aur_upstream_contained <repo> [push-enabled]
 aur_upstream_contained() {
-    local aur_repo_path="$1"
-    local -a fetch_cmd=(git -C "$aur_repo_path")
-    aur_apply_ssh_key fetch_cmd
-    fetch_cmd+=(fetch -q origin)
-    if ! "${fetch_cmd[@]}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
-        warn "[aur-integration] Cannot fetch origin in $aur_repo_path; checking against the last fetched state"
+    local status=0
+    _aur_upstream_status "$1" "${2:-true}" || status=$?
+    if (( status > 1 )); then
+        err "[aur-integration] Cannot verify ancestry in $1. Check the upstream ref and Git objects before retrying."
+        return 2
     fi
-    local upstream='@{u}'
-    if ! git -C "$aur_repo_path" rev-parse --verify --quiet "$upstream" >/dev/null 2>&1; then
-        upstream=origin/master
-    fi
-    local ancestor_status=0
-    git -C "$aur_repo_path" merge-base --is-ancestor "$upstream" HEAD 2>/dev/null || ancestor_status=$?
-    (( ancestor_status != 1 ))
+    return "$status"
 }
 
 # Roll back copied or staged files after the initial PKGBUILD copy succeeds.
@@ -726,7 +761,9 @@ _aur_deploy_to_repo() {
                 err "[aur-integration] Failed to initialize AUR repository"
                 return 1
             fi
-        elif ! aur_upstream_contained "$aur_repo_path"; then
+        fi
+        aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" || {
+            (( $? == 1 )) || return 1
             # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
             local rerun_mode=aur
             [[ "$pkgname" == *-git ]] && rerun_mode=git
@@ -739,7 +776,7 @@ _aur_deploy_to_repo() {
                 err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
             fi
             return 1
-        fi
+        }
 
         aur_clone_unlocked "$aur_repo_path" || return 1
 
@@ -965,11 +1002,9 @@ _aur_report_push_divergence() {
 
 # Count commits ahead of the advertised upstream using only local history.
 _aur_preview_push_count() {
-    local repo="$1" branch tracking="" remote ref refs tip counts behind
+    local repo="$1" tracking remote ref refs tip counts behind
     local -n _ahead="$2"
-    if branch=$(git -C "$repo" symbolic-ref -q HEAD); then
-        tracking=$(git -C "$repo" for-each-ref --format='%(upstream:remotename)%09%(upstream:remoteref)' "$branch") || return 1
-    fi
+    tracking=$(_aur_branch_tracking "$repo" '%(upstream:remotename)%09%(upstream:remoteref)') || return 1
     IFS=$'\t' read -r remote ref <<< "$tracking"
     remote=${remote:-origin}
     ref=${ref:-refs/heads/master}
@@ -1050,10 +1085,12 @@ _aur_push_to_repo() {
             fi
             return 0
         fi
-        if ! aur_upstream_contained "$aur_repo_path"; then
-            _aur_report_push_divergence "$aur_repo_path" origin
+        aur_upstream_contained "$aur_repo_path" || {
+            if (( $? == 1 )); then
+                _aur_report_push_divergence "$aur_repo_path" origin
+            fi
             return 1
-        fi
+        }
     fi
 
     log "[aur-integration] Pushing to AUR: $pkgname"

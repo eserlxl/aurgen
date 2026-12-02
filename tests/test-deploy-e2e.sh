@@ -116,6 +116,9 @@ for dest in "$git_pkg" "$release_pkg"; do
     git -C "$dest" config user.name "AURGen Test"
     git -C "$dest" config commit.gpgsign false
 done
+upstream="$tmp/upstream.git"
+git init -q --bare -b master "$upstream" || exit 1
+git -C "$git_pkg" remote add origin "$upstream" || exit 1
 
 export PATH="$stub:$PATH"
 export XDG_STATE_HOME="$tmp/state"
@@ -188,6 +191,18 @@ if git -C "$git_pkg" rev-parse --verify HEAD >"$tmp/dry.head" 2>"$tmp/dry.head.e
 fi
 if [[ -n "$(git -C "$git_pkg" status --porcelain --untracked-files=all)" ]]; then
     fail "dry-run changed files in the AUR clone"
+fi
+
+if (
+    cd "$repo" || exit 1
+    GIT_ALLOW_PROTOCOL=none "$ROOT/bin/aurgen" -n aur-deploy
+) >"$tmp/unverified.out" 2>"$tmp/unverified.err"; then
+    fail "first deploy accepted an unreachable origin without a cached ref"
+fi
+grep -Fqi 'cannot verify ancestry' "$tmp/unverified.err" || fail "first deploy did not report the unverified origin"
+[[ ! -e "$git_pkg/PKGBUILD" && ! -e "$git_pkg/.SRCINFO" ]] || fail "unverified first deploy copied files"
+if git -C "$git_pkg" rev-parse --verify --quiet HEAD >/dev/null; then
+    fail "unverified first deploy committed"
 fi
 
 if ! (
@@ -296,11 +311,8 @@ cmp -s "$tmp/srcinfo.good" "$srcinfo" || fail "a failed regeneration did not kee
 cp "$tmp/PKGBUILD.good" "$repo/aur/PKGBUILD" || exit 1
 
 # A co-maintainer pushes to the AUR from a second clone; ours is now behind.
-upstream="$tmp/upstream.git"
 other="$tmp/other"
 {
-    git init -q --bare -b master "$upstream" &&
-    git -C "$git_pkg" remote add origin "$upstream" &&
     git -C "$git_pkg" push -q -u origin master &&
     git clone -q "$upstream" "$other" &&
     git -C "$other" config user.email "co@example.com" &&
@@ -353,3 +365,23 @@ if ! (
 fi
 grep -F -q "Cannot fetch origin in $git_pkg" "$tmp/offline.out" || { cat "$tmp/offline.out"; fail "failing fetch did not warn"; }
 git -C "$git_pkg" show HEAD:PKGBUILD | grep -qx '# offline change' || fail "offline deploy did not commit the PKGBUILD"
+
+# Bring origin back empty. A broken configured upstream must still block deployment.
+git init -q --bare -b master "$tmp/missing.git" || exit 1
+before=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
+git -C "$git_pkg" update-ref refs/remotes/origin/tracked "$before" || exit 1
+git -C "$git_pkg" branch --set-upstream-to=origin/tracked >/dev/null || exit 1
+missing_oid=$(git -C "$git_pkg" hash-object --stdin <<< 'missing upstream object') || exit 1
+printf '# unverified change\n' >> "$repo/aur/PKGBUILD"
+for bad_tip in "$missing_oid" 'unreadable ref'; do
+    printf '%s\n' "$bad_tip" >| "$git_pkg/.git/refs/remotes/origin/tracked" || exit 1
+    if (
+        cd "$repo" || exit 1
+        "$ROOT/bin/aurgen" -n aur-deploy
+    ) >|"$tmp/unverified.out" 2>|"$tmp/unverified.err"; then
+        fail "deploy accepted a broken tracking ref containing $bad_tip"
+    fi
+    grep -Fqi 'cannot verify ancestry' "$tmp/unverified.err" || fail "deploy did not report the broken tracking ref"
+    [[ "$(git -C "$git_pkg" rev-parse HEAD)" == "$before" ]] || fail "unverified deploy created a commit"
+    git -C "$git_pkg" diff --quiet HEAD -- || fail "unverified deploy changed files in the clone"
+done

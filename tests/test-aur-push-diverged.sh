@@ -64,7 +64,8 @@ state=$(clone_state)
 grep -Fq 'Would push 1 commit(s)' "$tmp/first.out" || fail "first push count was wrong" "$tmp/first.out"
 [[ "$(clone_state)" == "$state" ]] || fail "first push preview changed the clone"
 [[ ! -e "$tmp/aur/.aurgen-locks" ]] || fail "preview created a clone lock directory"
-git -C "$clone" push -q -u origin master
+( mode_aur_push ) >"$tmp/first-push.out" 2>"$tmp/first-push.err" || fail "aur-push refused an empty origin" "$tmp/first-push.err"
+[[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "first push did not publish HEAD"
 
 # Publish one commit without refreshing origin/master in the clone.
 printf '# shared\n' >> "$clone/PKGBUILD"
@@ -84,6 +85,23 @@ if ( GIT_ALLOW_PROTOCOL=none dry_run=1 mode_aur_push ) >"$tmp/offline.out" 2>"$t
 fi
 grep -Fqi 'cannot verify ancestry' "$tmp/offline.err" || fail "preview did not report the failed query" "$tmp/offline.err"
 [[ "$(clone_state)" == "$state" ]] || fail "offline preview changed the clone"
+
+# Origin would accept this fast-forward if an ancestry error reached the push.
+upstream_before=$(git -C "$upstream" rev-parse master)
+if (
+    git() {
+        if [[ "${3:-}" == merge-base ]]; then return 128; fi
+        command git "$@"
+    }
+    mode_aur_push
+) >"$tmp/unverified.out" 2>"$tmp/unverified.err"; then
+    fail "aur-push pushed after merge-base failed"
+fi
+grep -Fqi 'cannot verify ancestry' "$tmp/unverified.err" || fail "aur-push did not report the ancestry failure" "$tmp/unverified.err"
+if grep -Fq -- '--rollback' "$tmp/unverified.err"; then
+    fail "aur-push suggested a rollback after an ancestry error" "$tmp/unverified.err"
+fi
+[[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "unverified push changed origin"
 ( mode_aur_push ) >"$tmp/ahead.out" 2>"$tmp/ahead.err" || fail "aur-push refused a clone that is only ahead" "$tmp/ahead.err"
 [[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "the ahead clone was not pushed"
 
