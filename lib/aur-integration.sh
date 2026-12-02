@@ -252,6 +252,11 @@ _aur_validate_package_name() {
 # Run a clone operation in the calling shell so its results reach the caller.
 # Keep the per-package lock file even when the clone is moved or replaced.
 _aur_with_clone_lock() {
+    local read_only=0
+    if [[ "$1" == --read-only ]]; then
+        read_only=1
+        shift
+    fi
     _aur_validate_package_name "$2" || return 1
     if [[ -z "$AUR_REPO_DIR" ]]; then
         err "[aur-integration] AUR repository directory is not configured"
@@ -264,12 +269,18 @@ _aur_with_clone_lock() {
         "$@"
         return $?
     fi
-    if ! mkdir -p -- "$lock_dir" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+    local _aur_clone_lock_fd _aur_clone_lock_owner="$BASHPID" rc=0
+    if (( read_only )); then
+        # Honor an existing lock without creating one for a preview.
+        if [[ ! -e "$lock_path" ]]; then
+            "$@"
+            return $?
+        fi
+        exec {_aur_clone_lock_fd}<"$lock_path" || return 1
+    elif ! mkdir -p -- "$lock_dir" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         err "[aur-integration] Cannot create $lock_dir. Set aur_integration.aur_repo_dir in aurgen.install.yaml to a writable directory."
         return 1
-    fi
-    local _aur_clone_lock_fd _aur_clone_lock_owner="$BASHPID" rc=0
-    if ! exec {_aur_clone_lock_fd}>>"$lock_path"; then
+    elif ! exec {_aur_clone_lock_fd}>>"$lock_path"; then
         err "[aur-integration] Cannot open AUR clone lock $lock_path"
         return 1
     fi
@@ -919,8 +930,10 @@ aur_push_preconditions() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
 
+    aur_clone_unlocked "$aur_repo_path" || return 1
+
     local repo_status
-    if ! repo_status=$(git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+    if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
         err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes in $aur_repo_path, then re-run aurgen aur-push"
         return 1
     fi
@@ -945,10 +958,60 @@ aur_push_preconditions() {
     aur_validate_local_sources "$aur_repo_path" HEAD 0 <<< "$srcinfo"
 }
 
+_aur_report_push_divergence() {
+    local repo="$1" remote="$2"
+    err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and re-run aurgen aur --deploy"
+}
+
+# Count commits ahead of the advertised upstream using only local history.
+_aur_preview_push_count() {
+    local repo="$1" branch tracking="" remote ref refs tip counts behind
+    local -n _ahead="$2"
+    if branch=$(git -C "$repo" symbolic-ref -q HEAD); then
+        tracking=$(git -C "$repo" for-each-ref --format='%(upstream:remotename)%09%(upstream:remoteref)' "$branch") || return 1
+    fi
+    IFS=$'\t' read -r remote ref <<< "$tracking"
+    remote=${remote:-origin}
+    ref=${ref:-refs/heads/master}
+
+    local -a git_cmd=(git -C "$repo")
+    aur_apply_ssh_key git_cmd
+    if ! refs=$("${git_cmd[@]}" ls-remote --refs -- "$remote" "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+        err "[aur-push] (dry run) Cannot verify ancestry of $ref in $repo because Git could not query $remote"
+        return 1
+    fi
+    # ls-remote patterns can match a suffix of another ref. Use only the exact name.
+    tip=$(awk -F '\t' -v ref="$ref" '$2 == ref { print $1 }' <<< "$refs") || return 1
+    if [[ -z "$tip" ]]; then
+        # The first push of this branch publishes all of HEAD.
+        _ahead=$(git -C "$repo" rev-list --count HEAD --)
+        return $?
+    fi
+    if counts=$(git -C "$repo" rev-list --left-right --count "$tip...HEAD" -- 2>/dev/null); then
+        IFS=$'\t' read -r behind _ahead <<< "$counts"
+        (( behind == 0 || _ahead == 0 )) && return 0
+        # Missing parents in a shallow clone can look like divergence.
+        if [[ "$(git -C "$repo" rev-parse --is-shallow-repository)" == false ]]; then
+            _aur_report_push_divergence "$repo" "$remote"
+            return 1
+        fi
+    fi
+    err "[aur-push] (dry run) Cannot verify ancestry of $ref at $tip with the history in $repo. Fetch the missing history from $remote and retry."
+    return 1
+}
+
 # With a result variable, push only pending commits and return the reason for a no-op.
 # Usage: push_to_aur <pkgname> [skip-message-var]
 push_to_aur() {
-    _aur_with_clone_lock _aur_push_to_repo "$@"
+    if (( ${dry_run:-0} )); then
+        [[ -n "${2:-}" ]] || local preview_message
+        GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_push_to_repo "$1" "${2:-preview_message}" || return 1
+        if [[ -z "${2:-}" ]]; then
+            log "$preview_message"
+        fi
+    else
+        _aur_with_clone_lock _aur_push_to_repo "$@"
+    fi
 }
 
 _aur_push_to_repo() {
@@ -973,17 +1036,24 @@ _aur_push_to_repo() {
             skip_message="[aur-push] Nothing to push"
             return 0
         fi
-        if ! aur_upstream_contained "$aur_repo_path"; then
-            err "[aur-push] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen aur --deploy"
-            return 1
-        fi
     fi
 
     aur_push_preconditions "$pkgname" || return 1
-    if [[ -n "${2:-}" ]] && (( ${dry_run:-0} )); then
-        # shellcheck disable=SC2034 # result variable read by mode_aur_push
-        skip_message="[aur-push] (dry run) Would push $ahead commit(s) from $aur_repo_path to AUR"
-        return 0
+    if [[ -n "${2:-}" ]]; then
+        if (( ${dry_run:-0} )); then
+            _aur_preview_push_count "$aur_repo_path" ahead || return 1
+            if (( ahead )); then
+                skip_message="[aur-push] (dry run) Would push $ahead commit(s) from $aur_repo_path to AUR"
+            else
+                # shellcheck disable=SC2034 # result variable read by mode_aur_push
+                skip_message="[aur-push] Nothing to push"
+            fi
+            return 0
+        fi
+        if ! aur_upstream_contained "$aur_repo_path"; then
+            _aur_report_push_divergence "$aur_repo_path" origin
+            return 1
+        fi
     fi
 
     log "[aur-integration] Pushing to AUR: $pkgname"

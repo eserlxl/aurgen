@@ -6,7 +6,7 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-# A leftover .git/index.lock in the AUR clone stops aur-deploy and --rollback with one clear message.
+# Deploy, rollback and pending pushes report the same leftover index.lock.
 
 set -uo pipefail
 
@@ -22,6 +22,8 @@ fail() {
 
 export color_enabled=0 AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log"
 export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null dry_run=0
+export XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
 export SILVER="" RESET="" YELLOW="" GREEN="" RED="" CYAN=""
 mkdir -p "$HOME" "$tmp/proj"
 export PKGBUILD="$tmp/proj/PKGBUILD" SRCINFO="$tmp/proj/.SRCINFO" AUR_DIR="$tmp/proj"
@@ -41,6 +43,8 @@ printf 'pkgname=demo\n' > "$clone/PKGBUILD"
 git -C "$clone" add PKGBUILD
 git -C "$clone" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
 git -C "$clone" push -q -u origin master
+published="$(git -C "$upstream" rev-parse master)"
+git -C "$clone" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m pending
 before="$(git -C "$clone" rev-parse HEAD)"
 
 : > "$clone/.git/index.lock"
@@ -52,11 +56,23 @@ if ( deploy_to_aur demo ) >"$tmp/dep.out" 2>"$tmp/dep.err"; then
     fail "deploy ran with a leftover index.lock"
 fi
 grep -Fq "leftover $clone/.git/index.lock" "$tmp/dep.err" || fail "deploy did not name the leftover index.lock" "$tmp/dep.err"
+for dry_run in 1 0; do
+    if ( push_to_aur demo skip_reason ) >"$tmp/push.out" 2>"$tmp/push.err"; then
+        fail "pending push accepted a leftover index.lock (dry_run=$dry_run)"
+    fi
+    cmp -s "$tmp/rb.err" "$tmp/push.err" || fail "push gave a different lock diagnostic (dry_run=$dry_run)" "$tmp/push.err"
+done
+[[ -f "$clone/.git/index.lock" ]] || fail "push removed the index.lock"
+[[ "$(git -C "$upstream" rev-parse master)" == "$published" ]] || fail "a locked push reached origin"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$before" ]] || fail "a locked clone was changed"
 [[ "$(cat "$clone/PKGBUILD")" == "pkgname=demo" ]] || fail "a locked clone's PKGBUILD was overwritten"
 
-# Without the lock the same rollback runs (nothing to roll back).
+# Once unlocked, a direct push preview reports the pending commit and rollback removes it.
 rm -f "$clone/.git/index.lock"
+( dry_run=1 push_to_aur demo ) >"$tmp/direct.out" 2>"$tmp/direct.err" || fail "unlocked push preview failed" "$tmp/direct.err"
+grep -Fq 'Would push 1 commit(s)' "$tmp/direct.out" || fail "direct push preview did not report the commit" "$tmp/direct.out"
+[[ "$(git -C "$upstream" rev-parse master)" == "$published" ]] || fail "direct preview pushed to origin"
 ( rollback_aur_repo demo ) >"$tmp/rb2.out" 2>"$tmp/rb2.err" || fail "rollback failed on an unlocked clone" "$tmp/rb2.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$published" ]] || fail "rollback left the pending commit"
 
 echo "PASS test-aur-index-lock.sh"

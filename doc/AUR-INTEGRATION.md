@@ -111,9 +111,10 @@ aurgen --dry-run aur-push
 This command:
 - Uses the package in `aur/.SRCINFO` (or the configured package name when `.SRCINFO` is absent) and requires an existing clone under `aur_repo_dir`
 - Exits `0` with `Nothing to push` when `HEAD` is not ahead of its tracked upstream (`@{u}`, or `origin/master` when no upstream is set); a fresh clone with a local `HEAD` and no `origin/master` counts as ahead
-- `--dry-run` still fetches `origin` to check for divergence and checks for a clean working tree and valid push URL, then prints how many commits would be pushed without running `validate_aur_repo` or pushing
+- For a pending push, `--dry-run` checks the clone and push URL, then queries the upstream branch with `git ls-remote`. It uses local commit history to report divergence or count the commits to push. The clone's refs, `FETCH_HEAD`, and index stay intact
+- If the remote query fails or the clone lacks the history needed to verify ancestry, the preview exits with an error. Fetch the upstream and retry the preview. A first push to a missing remote branch includes all local commits reachable from `HEAD`
 - Refuses to push when tracked files in the clone have uncommitted modifications
-- Validates PKGBUILD and `.SRCINFO` when `validate_before_push` is `true`, then runs `git push origin HEAD:master` (applying `ssh_key` if configured)
+- A real push validates PKGBUILD and `.SRCINFO` when `validate_before_push` is `true`, then runs `git push origin HEAD:master` (applying `ssh_key` if configured)
 - After a successful push, prints the `AUR web:` status line from the AUR RPC
 
 **Requirements:**
@@ -251,7 +252,7 @@ When `validate_before_push` is enabled, AURGen validates:
 - The clone's push URL is not the anonymous `https://aur.archlinux.org/...` URL, which cannot push (set it with `git remote set-url --push origin ssh://aur@aur.archlinux.org/<pkg>.git`)
 - When `namcap` is installed, the clone's PKGBUILD has no namcap error (`E:` lines stop the push; `W:` lines are printed as warnings)
 
-A leftover `.git/index.lock` in the clone (from an interrupted git command) stops `aur-deploy` and `aur-deploy --rollback` with a message naming the file; remove it once no git process runs there.
+A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-push`, including a push preview. Each reports the lock's path. Remove the file once no Git process is using the clone.
 
 `aur-deploy` regenerates .SRCINFO from the PKGBUILD before copying it to the clone, and automatically rolls back copied/staged clone changes if an intermediate copy, stale `.install` removal, `git add`, or `git commit` step fails (leaving pre-existing files on an unborn repository intact).
 
@@ -259,7 +260,7 @@ A leftover `.git/index.lock` in the clone (from an interrupted git command) stop
 
 `aurgen --dry-run aur-deploy` prints a per-file diff, each root `*.install` file that would be removed, and the commit message. Nothing is copied, committed, or pushed.
 
-`auto_push: false` still copies and commits in the local clone. The push is the step it skips. `aurgen aur-push` pushes that clone: validation when `validate_before_push` is enabled, the configured SSH key, and `git push origin HEAD:master`. It first fetches origin and refuses a clone that has diverged (unpushed commits on a base origin has moved past), naming `aurgen aur-deploy --rollback` and `git pull --ff-only` as the way back. Nothing ahead of the upstream (`@{u}`, or `origin/master` when no upstream is set) exits 0 without pushing. A missing clone exits non-zero. A tracked file changed in the clone but not committed also stops the push, since validation reads the files and the push sends `HEAD`: commit the change or rerun `aurgen aur-deploy`.
+`auto_push: false` still copies and commits in the local clone. The push is the step it skips. `aurgen aur-push` pushes that clone: validation when `validate_before_push` is enabled, the configured SSH key, and `git push origin HEAD:master`. A pending real push fetches origin and refuses a clone that has diverged (unpushed commits on a base origin has moved past), naming `aurgen aur-deploy --rollback` and `git pull --ff-only` as the way back. Nothing ahead of the upstream (`@{u}`, or `origin/master` when no upstream is set) exits 0 without pushing. A missing clone exits non-zero. A tracked file changed in the clone but not committed also stops the push, since validation reads the files and the push sends `HEAD`: commit the change or rerun `aurgen aur-deploy`.
 
 ## Troubleshooting
 
