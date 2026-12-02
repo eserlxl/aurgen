@@ -498,6 +498,10 @@ _pkgbuild0_emit_depends_and_sources() {
             md_items+=("$dep")
         done
     fi
+    if [[ "$BUILDSYS" == rust ]]; then
+        # The Rust recipe uses jq to read Cargo's executable artifacts.
+        md_items+=(jq)
+    fi
     for dep in "${PKG_MAKEDEPENDS[@]}"; do
         [[ "$dep" == \!* ]] && md_dropped["$(pkg_dep_base "${dep#!}")"]=1
     done
@@ -668,15 +672,24 @@ EOB
                 fi
                 ;;
             rust)
+                local cargo_build='cargo build --release'
                 if [[ -f "$PROJECT_ROOT/Cargo.lock" ]]; then
-                    cat >> "$PKGBUILD0" <<'EOB'
-    cargo build --release --locked
-EOB
-                else
-                    cat >> "$PKGBUILD0" <<'EOB'
-    cargo build --release
-EOB
+                    cargo_build+=' --locked'
                 fi
+                cat >> "$PKGBUILD0" <<EOB
+    local executable
+    executable=\$(
+        set -o pipefail
+        $cargo_build --message-format=json-render-diagnostics |
+            jq -ner '
+                [inputs | select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .executable)]
+                | unique_by(.package_id, .executable)
+                | if length == 1 then .[0].executable
+                  else error("Expected exactly one Cargo binary, found \(length)") end'
+    ) || return 1
+    # makepkg runs package() in a separate shell.
+    printf '%s\n' "\$executable" >| "\$srcdir/.aurgen-cargo-executable"
+EOB
                 ;;
             go)
                 cat >> "$PKGBUILD0" <<'EOB'
@@ -907,8 +920,9 @@ EOB
             ;;
         rust)
             cat >> "$PKGBUILD0" <<'EOB'
-    # Install Rust binary; a -git package still ships the crate's binary name
-    install -Dm755 "target/release/${pkgname%-git}" "$pkgdir/usr/bin/${pkgname%-git}"
+    local executable
+    executable=$(<"$srcdir/.aurgen-cargo-executable") || return 1
+    install -Dm755 "$executable" "$pkgdir/usr/bin/${pkgname%-git}" || return 1
 EOB
             ;;
         go)

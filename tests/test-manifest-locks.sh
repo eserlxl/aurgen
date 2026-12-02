@@ -130,7 +130,8 @@ name = "helper"
 EOF
 run_gen "$rust_repo"
 rust_pkg="$rust_repo/aur/PKGBUILD.0"
-grep -Fxq '    cargo build --release' "$rust_pkg" || { echo "rust without lockfile missing bare build"; cat "$rust_pkg"; exit 1; }
+grep -Eq '^[[:space:]]+cargo build --release( |$)' "$rust_pkg" || { echo "rust without lockfile missing release build"; cat "$rust_pkg"; exit 1; }
+assert_array_contains "$rust_pkg" makedepends jq 1
 if grep -Fq -- '--locked' "$rust_pkg"; then
     echo "rust without Cargo.lock unexpectedly used --locked"
     cat "$rust_pkg"
@@ -151,7 +152,7 @@ printf 'version = 3\n' > "$rust_repo/Cargo.lock"
 git -C "$rust_repo" add Cargo.toml Cargo.lock
 git -C "$rust_repo" commit -q -m lock
 run_gen "$rust_repo"
-grep -Fxq '    cargo build --release --locked' "$rust_pkg" || { echo "rust with Cargo.lock missing --locked build"; cat "$rust_pkg"; exit 1; }
+grep -Eq '^[[:space:]]+cargo build --release --locked( |$)' "$rust_pkg" || { echo "rust with Cargo.lock missing --locked build"; cat "$rust_pkg"; exit 1; }
 grep -Fxq '    cargo test --release --locked' "$rust_pkg" || { echo "rust with Cargo.lock missing --locked check"; cat "$rust_pkg"; exit 1; }
 
 # 2. [[bin]] table after [package] without description must not bleed into pkgdesc

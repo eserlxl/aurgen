@@ -14,11 +14,13 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-recipes.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS
 
 repo="$tmp/repo"
 stub="$tmp/bin"
-mkdir -p "$stub" "$repo"
+mkdir -p "$stub" "$repo" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
 chmod +x "$stub/gh"
 printf 'int main(void){return 0;}\n' > "$repo/main.c"
@@ -118,8 +120,51 @@ git_package_installs() {
     fi
 }
 generate Cargo.toml
-check_pkgbuild rust 'install -Dm755 "target/release/${pkgname%-git}" "$pkgdir/usr/bin/${pkgname%-git}"'
-git_package_installs rust '-Dm755 target/release/testpkg /pkg/usr/bin/testpkg'
+check_pkgbuild rust
+(
+    cd "$repo" || exit 1
+    # shellcheck disable=SC1091
+    source ./aur/PKGBUILD.0 || exit 1
+    export srcdir="$repo"
+    bindir="$tmp/custom target/release"
+    mkdir -p "$bindir" || exit 1
+
+    # shellcheck disable=SC2329 # Called by the generated build().
+    cargo() {
+        [[ "$1" == build && " $* " == *' --message-format=json'* ]] || return 1
+        printf '%s\n' '{"reason":"compiler-artifact","target":{"kind":["example"]},"executable":"/unused/example"}'
+        local bin
+        for bin in "${bins[@]}"; do
+            printf '#!/bin/sh\necho %s\n' "$bin" > "$bindir/$bin" || return 1
+            chmod +x "$bindir/$bin" || return 1
+            jq -nc --arg name "$bin" --arg path "$bindir/$bin" \
+                '{reason:"compiler-artifact", package_id:"demo", target:{kind:["bin"], name:$name}, executable:$path}'
+        done
+        return "${cargo_status:-0}"
+    }
+
+    bins=(cleaner)
+    for pkgname in linux-cleaner linux-cleaner-git; do
+        pkgdir="$tmp/$pkgname"
+        (build) || exit 1
+        (package) || exit 1
+        [[ "$("$pkgdir/usr/bin/linux-cleaner")" == cleaner ]] || exit 1
+    done
+    for count in 0 2; do
+        bins=()
+        if (( count == 2 )); then bins=(cleaner helper); fi
+        if output=$(build 2>&1) || [[ "$output" != *"Expected exactly one Cargo binary, found $count"* ]]; then
+            echo "Unexpected build result for $count Cargo binaries: $output"
+            exit 1
+        fi
+    done
+    bins=(cleaner)
+    set +o pipefail
+    if cargo_status=1 build; then
+        echo "Rust build accepted an artifact from a failed Cargo command"
+        exit 1
+    fi
+) || exit 1
 generate go.mod
 check_pkgbuild go 'go build -o "${pkgname%-git}" .'
 check_pkgbuild go 'install -Dm755 "${pkgname%-git}" "$pkgdir/usr/bin/${pkgname%-git}"'
