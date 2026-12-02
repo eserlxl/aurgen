@@ -226,6 +226,16 @@ _reset_package_vars() {
     PKG_PREPARE=()
 }
 
+_check_install_var_keys() {
+    local install_var
+    for install_var in "$@"; do
+        if [[ "$install_var" == DESTDIR=* ]]; then
+            echo "[config] package.install_vars cannot set DESTDIR because it is reserved for package staging." >&2
+            return 1
+        fi
+    done
+}
+
 _pkg_add() {
     local LC_ALL=C
     local key="$1"
@@ -254,7 +264,10 @@ _pkg_add() {
         replaces) PKG_REPLACES+=("$item") ;;
         options) PKG_OPTIONS+=("$item") ;;
         backup) PKG_BACKUP+=("$item") ;;
-        install_vars) PKG_INSTALL_VARS+=("$item") ;;
+        install_vars)
+            _check_install_var_keys "$item" || return 1
+            PKG_INSTALL_VARS+=("$item")
+            ;;
         cmake_args)
             if [[ ! "$item" =~ ^-D[A-Za-z0-9_]+(:[A-Z]+)?=[A-Za-z0-9_./+=,-]*$ ]]; then
                 echo "[config] Invalid package.cmake_args entry: $item" >&2
@@ -1186,6 +1199,7 @@ validate_config() {
         valid=0
     fi
 
+    _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || valid=0
     local install_var
     for install_var in "${PKG_INSTALL_VARS[@]}"; do
         if [[ ! "$install_var" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._/+-]+$ ]]; then

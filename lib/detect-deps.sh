@@ -15,17 +15,19 @@ fi
 
 set -euo pipefail
 
+_detect_deps_lib_dir="$(realpath -- "$(dirname "${BASH_SOURCE[0]}")")"
+
 # Source tool mapping functions
 # shellcheck source=/dev/null
-source "$(dirname "${BASH_SOURCE[0]}")/tool-mapping.sh"
+source "$_detect_deps_lib_dir/tool-mapping.sh"
 
 # Source exclusion words functions
 # shellcheck source=/dev/null
-source "$(dirname "${BASH_SOURCE[0]}")/exclude-words.sh"
+source "$_detect_deps_lib_dir/exclude-words.sh"
 
 # Source shell command scanner functions
 # shellcheck source=/dev/null
-source "$(dirname "${BASH_SOURCE[0]}")/shell-scan.sh"
+source "$_detect_deps_lib_dir/shell-scan.sh"
 
 if ! declare -F aurgen_ls_files >/dev/null 2>&1; then
     # Same as lib/helpers.sh, for callers that source this file alone.
@@ -420,7 +422,7 @@ _resolved_package() {
         [[ -n "$pkg" ]] && printf '%s\n' "$pkg"
         return 0
     fi
-    map_file="$(dirname "${BASH_SOURCE[0]}")/tool-mapping.sh"
+    map_file="$_detect_deps_lib_dir/tool-mapping.sh"
     pkg=""
     if awk -v tool="$tool" 'BEGIN { found = 0 } $1 == tool ")" { found = 1; exit } END { exit (found ? 0 : 1) }' "$map_file"; then
         pkg="$(map_tool_to_package "$tool")"
@@ -1167,6 +1169,17 @@ _detect_runtime_deps_impl() {
 
 detect_runtime_deps() {
     local result status=0
+    if [[ -n "${PKG_INSTALL_VARS[*]-}" ]]; then
+        (
+            # Keep a standalone caller's package settings when config.sh initializes its defaults.
+            local -a install_vars=("${PKG_INSTALL_VARS[@]}")
+            if ! declare -F _check_install_var_keys >/dev/null; then
+                # shellcheck source=/dev/null
+                source "$_detect_deps_lib_dir/config.sh" || exit 1
+            fi
+            _check_install_var_keys "${install_vars[@]}"
+        ) || return 1
+    fi
     # The install tree lives in this subshell so its EXIT trap cannot replace the caller's.
     result="$(_detect_runtime_deps_impl "$@")" || status=$?
     printf '%s' "$result"

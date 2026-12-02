@@ -330,7 +330,7 @@ _pkgbuild0_resolve_metadata() {
     fi
 
     local runtime_scan
-    runtime_scan=$(detect_runtime_deps --units)
+    runtime_scan=$(detect_runtime_deps --units) || return 1
     mapfile -t scan_lines <<< "$runtime_scan"
     RUNTIME_DEPENDS="${scan_lines[0]:-}"
     if [[ -n "${RUNTIME_DEPENDS// }" ]]; then
@@ -730,16 +730,11 @@ _pkgbuild0_emit_package() {
         use_make_install=1
     fi
 
-    # Load configuration and generate copy commands.
+    # Generate copy commands.
     # Destinations stay double-quoted so $pkgname still expands at package time.
     local dir_rule="" src_dir="" dest_dir="" permissions="" excludes="" pattern=""
-    local copy_rules_output=""
     local -a exclude_array=() copy_rules=()
-    if ! copy_rules_output=$(get_copy_directories); then
-        rm -f "$PKGBUILD0"
-        return 1
-    fi
-    mapfile -t copy_rules <<< "$copy_rules_output"
+    mapfile -t copy_rules <<< "$1"
     local copy_calls=""
     (( use_make_install )) || for dir_rule in "${copy_rules[@]}"; do
         [[ -z "$dir_rule" ]] && continue
@@ -958,6 +953,7 @@ EOF
 
 gen_pkgbuild0() {
     local -x LC_ALL=C
+    _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || return 1
     if (( ${dry_run:-0} == 0 )); then
         generate_gitattributes_from_filter
     fi
@@ -995,13 +991,15 @@ gen_pkgbuild0() {
         rm -f "$PKGBUILD0"
     fi
 
+    local copy_rules_output
+    copy_rules_output=$(get_copy_directories) || return 1
     _pkgbuild0_resolve_metadata || return 1
     local gh_repo_url="https://github.com/${GH_USER:-}/${REPO_NAME:-$PKGNAME}"
 
     _pkgbuild0_emit_header || return 1
     _pkgbuild0_emit_depends_and_sources || return 1
     _pkgbuild0_emit_build_and_check || return 1
-    _pkgbuild0_emit_package || return 1
+    _pkgbuild0_emit_package "$copy_rules_output" || return 1
 
     if [[ "$BUILDSYS" == "none" ]]; then
         log "${GREEN:-}[gen-pkgbuild0] Generated $PKGBUILD0 for $PKGNAME (no-build project)${RESET:-}"

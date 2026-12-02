@@ -14,6 +14,8 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-runtime-deps.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache"
+export XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 # Scratch-repo commits must never sign with the user's key (commit.gpgsign in ~/.gitconfig).
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
@@ -30,9 +32,25 @@ fail() {
 
 repo="$tmp/repo"
 stub="$tmp/bin"
-mkdir -p "$stub" "$repo/bin" "$repo/tests" "$repo/test" "$repo/docs" "$repo/doc" "$repo/aur"
+mkdir -p "$HOME" "$stub" "$repo/bin" "$repo/tests" "$repo/test" "$repo/docs" "$repo/doc" "$repo/aur"
 printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
 chmod +x "$stub/gh"
+
+if (
+    export PROJECT_ROOT="$repo"
+    # shellcheck disable=SC2034 # the standalone detector reads the array
+    PKG_INSTALL_VARS=(UNITDIR=/usr/lib/systemd/system "DESTDIR=$tmp/override")
+    cd "$ROOT" || exit 1
+    # shellcheck source=../lib/detect-deps.sh
+    source lib/detect-deps.sh || exit 1
+    cd "$repo" || exit 1
+    _runtime_collect_files() { : > "$tmp/destdir-scan"; _RUNTIME_FILES=(); }
+    detect_runtime_deps
+) >"$tmp/destdir.out" 2>"$tmp/destdir.err"; then
+    fail "detect_runtime_deps accepted DESTDIR"
+fi
+grep -Eq 'package\.install_vars.*DESTDIR' "$tmp/destdir.err" || fail "missing detector DESTDIR diagnostic" "$tmp/destdir.err"
+[[ ! -e "$tmp/destdir-scan" ]] || fail "detect_runtime_deps scanned files with a reserved install variable"
 
 # Inside a case arm, $(...) and subshells run; only the arm's pattern is stripped.
 # An array, a function definition, an =~ group and (( )) are not commands.

@@ -58,7 +58,7 @@ run_gen() {
         export color_enabled=0
         # shellcheck source=../lib/gen-pkgbuild0.sh
         source "$ROOT/lib/gen-pkgbuild0.sh"
-        load_aurgen_config
+        load_aurgen_config || exit 1
         gen_pkgbuild0
     ) >"$tmp/gen.out" 2>"$tmp/gen.err"; then
         return 1
@@ -196,6 +196,33 @@ if ! grep -F -q 'Unsafe install variable' "$tmp/gen.err"; then
     cat "$tmp/gen.err"
     exit 1
 fi
+
+repo="$tmp/make-destdir"
+mkdir -p "$repo/aur"
+printf 'install:\n\t@true\n' > "$repo/Makefile"
+(
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"
+    export PATH="$stub:$PATH" dry_run=1 OUT_DIR="$AUR_DIR" PKGNAME=testpkg AURGEN_ERROR_LOG="$tmp/err.log"
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
+    detect_runtime_deps() { : > "$tmp/destdir-scan"; }
+    expect_destdir_rejected() {
+        if "$1" >"$tmp/destdir.out" 2>"$tmp/destdir.err"; then
+            fail "$1 accepted DESTDIR"
+        fi
+        grep -Eq 'package\.install_vars.*DESTDIR' "$tmp/destdir.err" || fail "missing DESTDIR diagnostic from $1" "$tmp/destdir.err"
+    }
+    PKG_INSTALL_VARS=(UNITDIR=/usr/lib/systemd/system "DESTDIR=$tmp/override")
+    expect_destdir_rejected validate_config
+    expect_destdir_rejected gen_pkgbuild0
+
+    printf 'package:\n  install_vars: [%s, %s]\n' "${PKG_INSTALL_VARS[@]}" >| "$AUR_DIR/aurgen.install.yaml"
+    PKG_INSTALL_VARS=()
+    expect_destdir_rejected gen_pkgbuild0
+    expect_destdir_rejected load_aurgen_config
+) || exit 1
+[[ ! -e "$tmp/destdir-scan" ]] || fail "gen_pkgbuild0 invoked the scan with a reserved install variable"
+[[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "gen_pkgbuild0 emitted a recipe with a reserved install variable"
 
 # Turkish LC_ALL must not misparse INSTALL_DIR := in makefile_default_goal or reject UNITDIR install_vars.
 if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
