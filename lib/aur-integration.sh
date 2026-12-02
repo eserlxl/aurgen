@@ -398,31 +398,48 @@ aur_package_name() {
     printf '%s\n' "$name"
 }
 
-# Deploy PKGBUILD and .SRCINFO to AUR repository
-# Usage: deploy_to_aur <pkgname>
-# A downloaded file must be pinned before it reaches the AUR: SKIP is only valid for a
-# VCS source (git+...), a local file, or a signature file. Reads .SRCINFO, where sources and each
-# checksum array are listed in the same order.
-# Print the first source in .SRCINFO the AUR build could not fetch: not a URL, not a VCS
-# source, and not a file already in the AUR clone. 1 when every source is fetchable.
-# Usage: aur_srcinfo_local_source <srcinfo> <aur_repo_path>
-aur_srcinfo_local_source() {
+# Read .SRCINFO on stdin. Deploy overlays its planned changes on the index (:0).
+# Push checks the committed paths in HEAD.
+# Usage: aur_validate_local_sources <repo> <tree> <removed-lines> [added-file ...]
+aur_validate_local_sources() {
     local LC_ALL=C
-    local srcinfo="$1" clone="$2" line value
-    [[ -f "$srcinfo" ]] || return 1
+    local repo="$1" tree="$2" removed="$3" name line value path type
+    shift 3
+    local -A planned=()
+    while IFS= read -r name; do
+        [[ -n "$name" ]] && planned["$name"]=missing
+    done <<< "$removed"
+    for name in "$@"; do
+        planned["$name"]=blob
+    done
+
     while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]= ]] && break
-        [[ "$line" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]=[[:space:]](.*)$ ]] || continue
+        [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && break
+        [[ "$line" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
         value="${BASH_REMATCH[2]}"
         value="${value#*::}"
         [[ "$value" == *://* ]] && continue
-        [[ -e "$clone/$value" ]] && continue
-        printf '%s\n' "$value"
-        return 0
-    done < "$srcinfo"
-    return 1
+        # Compare repo-relative names without resolving links in the maintainer's checkout.
+        path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
+        if [[ "$value" != /* && "$value" != */ && "$path" != .. && "$path" != ../* ]]; then
+            type="${planned[$path]-}"
+            if [[ -z "$type" ]]; then
+                if [[ ! -d "$repo/.git" ]] || ! type=$(git -C "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
+                    err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
+                    return 1
+                fi
+            fi
+            [[ "$type" == blob ]] && continue
+        fi
+        err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with aurgen aur or aurgen git."
+        return 1
+    done
+    return 0
 }
 
+# A downloaded file must be pinned before it reaches the AUR: SKIP is only valid for a
+# VCS source (git+...), a local file, or a signature file. Reads .SRCINFO, where sources and each
+# checksum array are listed in the same order.
 aur_srcinfo_checksums_pinned() {
     local LC_ALL=C
     local srcinfo="$1" line key value i src fname arch_suffix
@@ -620,13 +637,6 @@ _aur_deploy_to_repo() {
     if (( ! dry_run )) && ! aur_srcinfo_checksums_pinned "$SRCINFO"; then
         return 1
     fi
-    # aur-deploy copies PKGBUILD, .SRCINFO and the install file only. A local-mode tarball
-    # (or any other local file) would be missing from the AUR package, so nothing is committed.
-    local local_source=""
-    if local_source="$(aur_srcinfo_local_source "${AUR_PREVIEW_SRCINFO:-$SRCINFO}" "$aur_repo_path")"; then
-        err "[aur-integration] .SRCINFO names $local_source, a local file the AUR build cannot fetch; aurgen local packages for this machine only, so run aurgen aur or aurgen git before aurgen aur-deploy"
-        return 1
-    fi
 
     # Generated scriptlets live beside PKGBUILD; hand-written ones stay in AUR_DIR.
     local install_file="" install_src=""
@@ -684,8 +694,42 @@ _aur_deploy_to_repo() {
         stage_files+=("$install_file")
     fi
 
+    if (( ! dry_run )); then
+        if ! check_aur_repo_exists "$pkgname"; then
+            warn "[aur-integration] AUR repository does not exist for $pkgname"
+            if ! init_aur_repo "$pkgname"; then
+                err "[aur-integration] Failed to initialize AUR repository"
+                return 1
+            fi
+        elif ! aur_upstream_contained "$aur_repo_path"; then
+            # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
+            local rerun_mode=aur
+            [[ "$pkgname" == *-git ]] && rerun_mode=git
+            # With commits of its own the clone has diverged: a pull --ff-only would abort.
+            local own_commits=0
+            own_commits="$(aur_ahead_count "$aur_repo_path" 2>/dev/null)" || own_commits=0
+            if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
+                err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
+            else
+                err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
+            fi
+            return 1
+        fi
+
+        aur_clone_unlocked "$aur_repo_path" || return 1
+
+        local repo_status
+        if ! repo_status=$(git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+            err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes there before deploying"
+            return 1
+        fi
+    fi
+
+    local stale_list="" stale=""
+    stale_list=$(aur_stale_install_files "$aur_repo_path" "$install_file") || return 1
+    aur_validate_local_sources "$aur_repo_path" :0 "$stale_list" "${stage_files[@]}" < "$srcinfo_src" || return 1
+
     # Preview only. The copy, commit, and push below must not run.
-    : "${dry_run:=0}"
     if (( dry_run )); then
         local preview_name preview_src preview_dest preview_status
         for preview_name in "${stage_files[@]}"; do
@@ -706,10 +750,6 @@ _aur_deploy_to_repo() {
                 return 1
             fi
         done
-        local stale_list="" stale=""
-        if ! stale_list=$(aur_stale_install_files "$aur_repo_path" "$install_file"); then
-            return 1
-        fi
         while IFS= read -r stale || [[ -n "$stale" ]]; do
             [[ -n "$stale" ]] || continue
             printf 'deleted file: %s\n' "$stale"
@@ -718,40 +758,6 @@ _aur_deploy_to_repo() {
         return 0
     fi
     
-    # Check if AUR repository exists
-    if ! check_aur_repo_exists "$pkgname"; then
-        warn "[aur-integration] AUR repository does not exist for $pkgname"
-        if ! init_aur_repo "$pkgname"; then
-            err "[aur-integration] Failed to initialize AUR repository"
-            return 1
-        fi
-    else
-        # A clone behind origin would commit on a stale base and the push would be
-        # refused as non-fast-forward.
-        if ! aur_upstream_contained "$aur_repo_path"; then
-            # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
-            local rerun_mode=aur
-            [[ "$pkgname" == *-git ]] && rerun_mode=git
-            # With commits of its own the clone has diverged: a pull --ff-only would abort.
-            local own_commits=0
-            own_commits="$(aur_ahead_count "$aur_repo_path" 2>/dev/null)" || own_commits=0
-            if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
-                err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
-            else
-                err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
-            fi
-            return 1
-        fi
-    fi
-
-    aur_clone_unlocked "$aur_repo_path" || return 1
-
-    local repo_status
-    if ! repo_status=$(git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
-        err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes there before deploying"
-        return 1
-    fi
-
     # A commit with no identity fails after the copy and git add. Refuse first.
     # The override, when set, is the identity; otherwise the clone's config
     # (local, then global) supplies it. The write of the override stays below.
@@ -823,11 +829,6 @@ _aur_deploy_to_repo() {
     fi
 
     # A renamed or dropped install= file stays in the clone until it is removed.
-    local stale_list="" stale=""
-    if ! stale_list=$(aur_stale_install_files "$aur_repo_path" "$install_file"); then
-        _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
-        return 1
-    fi
     while IFS= read -r stale || [[ -n "$stale" ]]; do
         [[ -n "$stale" ]] || continue
         if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -q -- "$stale"; then
@@ -916,6 +917,18 @@ aur_push_preconditions() {
         err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $aur_repo_path remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
         return 1
     fi
+
+    local srcinfo entry
+    if ! srcinfo=$(git -C "$aur_repo_path" cat-file blob HEAD:.SRCINFO 2>/dev/null); then
+        # Optional package validation allows absent metadata. A checkout-only copy cannot supply it.
+        if [[ "$AUR_VALIDATE_BEFORE_PUSH" != true && ! -e "$aur_repo_path/.SRCINFO" && ! -L "$aur_repo_path/.SRCINFO" ]] \
+            && entry=$(git -C "$aur_repo_path" ls-tree --name-only HEAD -- .SRCINFO) && [[ -z "$entry" ]]; then
+            return 0
+        fi
+        err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
+        return 1
+    fi
+    aur_validate_local_sources "$aur_repo_path" HEAD "" <<< "$srcinfo"
 }
 
 # With a result variable, push only pending commits and return the reason for a no-op.

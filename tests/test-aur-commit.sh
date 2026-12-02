@@ -478,6 +478,53 @@ if grep -F -q 'add -- PKGBUILD' "$GIT_ARGV_LOG"; then
     exit 1
 fi
 
+# First deploy must see both a patch in the upstream clone and a newly added scriptlet.
+(
+    export PATH="${PATH#"$stub:"}" GIT_ALLOW_PROTOCOL=file
+    AUR_REPO_DIR="$tmp/source-clones"
+    AUR_AUTO_PUSH=false
+    AUR_GIT_USER_NAME=tester
+    AUR_GIT_USER_EMAIL=tester@example.com
+    PKGBUILD="$tmp/source.PKGBUILD"
+    SRCINFO="$tmp/source.SRCINFO"
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    upstream="$tmp/source-upstream"
+    git init -q "$upstream" || exit 1
+    printf 'upstream patch\n' > "$upstream/fix.patch"
+    git -C "$upstream" add fix.patch || exit 1
+    git -C "$upstream" -c user.name=tester -c user.email=tester@example.com -c commit.gpgsign=false commit -qm patch || exit 1
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$upstream.insteadOf" GIT_CONFIG_VALUE_0="https://aur.archlinux.org/$PKGNAME.git"
+
+    printf 'pkgver=1\npkgrel=1\ninstall=new.install\nsource=(./new.install)\nsource_x86_64=(fix.patch)\n' > "$PKGBUILD"
+    printf 'post_install() { :; }\n' > "$tmp/new.install"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource_x86_64 = fix.patch\n\tsource = ./new.install\n' "$PKGNAME" > "$SRCINFO"
+    if dry_run=1 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/source.err" \
+        || ! grep -Fq 'Cannot check local source fix.patch' "$tmp/source.err" || [[ -e "$clone" ]]; then
+        echo "preview did not report the unavailable clone"
+        exit 1
+    fi
+    dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null || exit 1
+    git -C "$clone" cat-file -e HEAD:fix.patch || exit 1
+    git -C "$clone" cat-file -e HEAD:new.install || exit 1
+    before=$(git -C "$clone" rev-parse HEAD) || exit 1
+
+    printf 'private patch\n' > "$clone/private.patch"
+    for missing in private.patch new.install; do
+        printf 'pkgver=2\npkgrel=1\nsource=(%s)\n' "$missing" >| "$PKGBUILD"
+        printf 'pkgbase = %s\n\tpkgver = 2\n\tpkgrel = 1\n\tsource = %s\n' "$PKGNAME" "$missing" >| "$SRCINFO"
+        if dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/source.err" \
+            || ! grep -Fq ".SRCINFO names $missing," "$tmp/source.err"; then
+            echo "deploy did not reject the missing source $missing"
+            cat "$tmp/source.err"
+            exit 1
+        fi
+        if [[ "$(git -C "$clone" rev-parse HEAD)" != "$before" ]] || ! git -C "$clone" diff --quiet HEAD --; then
+            echo "refusing $missing changed the clone"
+            exit 1
+        fi
+    done
+) || exit 1
+
 assert_no_identity() {
     if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG"; then
         echo "$1 added core.sshCommand"

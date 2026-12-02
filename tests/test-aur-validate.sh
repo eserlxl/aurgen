@@ -13,7 +13,10 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 stub="$tmp/bin"
-mkdir -p "$stub"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 cat > "$stub/makepkg" << 'EOF'
 #!/bin/bash
 printf '%s\n' 'pkgbase = demopkg' 'pkgver = 1.0.0'
@@ -246,4 +249,41 @@ EOF
         cat "$tmp/val.err"
         exit 1
     fi
+) || exit 1
+
+# A standalone push checks the declarations and the patch in HEAD, even with optional validation off.
+(
+    clone="$AUR_REPO_DIR/pushpkg"
+    origin="$tmp/pushpkg.git"
+    git init -q --bare -b master "$origin" || exit 1
+    git init -q -b master "$clone" || exit 1
+    git -C "$clone" remote add origin "$origin" || exit 1
+    git -C "$clone" config user.name tester || exit 1
+    git -C "$clone" config user.email tester@example.com || exit 1
+    git -C "$clone" config commit.gpgsign false || exit 1
+    printf 'pkgname=pushpkg\nsource_x86_64=(fix.patch)\n' > "$clone/PKGBUILD"
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\npkgname = pushpkg\n' > "$clone/.SRCINFO"
+    printf 'patch\n' > "$clone/fix.patch"
+    git -C "$clone" add PKGBUILD .SRCINFO fix.patch || exit 1
+    git -C "$clone" commit -qm 'Include patch' || exit 1
+
+    export AUR_VALIDATE_BEFORE_PUSH=false
+    dry_run=0 push_to_aur pushpkg reason >/dev/null || exit 1
+    published=$(git -C "$origin" rev-parse master) || exit 1
+    [[ "$published" == "$(git -C "$clone" rev-parse HEAD)" ]] || exit 1
+
+    git -C "$clone" rm -q --cached -- fix.patch || exit 1
+    git -C "$clone" commit -qm 'Remove patch' || exit 1
+    # Leave the patch on disk and hide the declaration only in the working copy.
+    git -C "$clone" update-index --assume-unchanged -- .SRCINFO || exit 1
+    printf 'pkgbase = pushpkg\n' >| "$clone/.SRCINFO"
+    for dry_run in 1 0; do
+        if push_to_aur pushpkg reason >|"$tmp/push.out" 2>|"$tmp/push.err" \
+            || ! grep -Fq '.SRCINFO names fix.patch,' "$tmp/push.err"; then
+            echo "push did not reject a patch missing from HEAD (dry_run=$dry_run)"
+            cat "$tmp/push.err"
+            exit 1
+        fi
+    done
+    [[ "$(git -C "$origin" rev-parse master)" == "$published" ]] || exit 1
 ) || exit 1
