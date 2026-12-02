@@ -826,42 +826,36 @@ _runtime_install_cleanup() {
     exit "$status"
 }
 
+# Emit the current working-tree entries shipped by local packaging as NUL-delimited paths.
+_runtime_packaged_files() {
+    local rel
+    if ! declare -F filter_pkgbuild_sources >/dev/null; then
+        # Standalone callers may not have loaded the packaging filter yet.
+        # shellcheck source=/dev/null
+        source "$_detect_deps_lib_dir/project-metadata.sh" || return 1
+    fi
+    aurgen_ls_files "$PROJECT_ROOT" "$@" | filter_pkgbuild_sources |
+        while IFS= read -r rel; do
+            if [[ -f "$PROJECT_ROOT/$rel" || -L "$PROJECT_ROOT/$rel" ]]; then
+                printf '%s\0' "$rel"
+            fi
+        done
+}
+
 # The copy goes to <private mktemp dir>/src. That dir is never deleted and re-created,
 # so no other user can slip a symlink into the path between the two steps.
 _runtime_project_copy() {
     local work="$1"
     local dest="$work/src"
-    local rel raw_list="$work/raw.nul" list_file="$work/tracked.nul"
     mkdir "$dest" || return 1
-    if command -v git >/dev/null 2>&1 \
-            && git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-            && git -c core.quotePath=false -C "$PROJECT_ROOT" ls-files -z > "$raw_list" 2>/dev/null; then
-        : >| "$list_file"
-        while IFS= read -r -d '' rel; do
-            [[ -n "$rel" ]] || continue
-            if [[ -e "$PROJECT_ROOT/$rel" || -L "$PROJECT_ROOT/$rel" ]]; then
-                printf '%s\0' "$rel" >> "$list_file"
-            fi
-        done < "$raw_list"
-        rm -f -- "$raw_list"
-        if [[ ! -s "$list_file" ]]; then
-            rm -f -- "$list_file"
-            return 0
-        fi
-        if tar -C "$PROJECT_ROOT" --null --verbatim-files-from -T "$list_file" -cf - 2>/dev/null \
-                | tar -C "$dest" -xf - 2>/dev/null; then
-            rm -f -- "$list_file"
-            return 0
-        fi
-        rm -f -- "$list_file"
-        return 1
+    if [[ "$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
+        _runtime_packaged_files |
+            tar -C "$PROJECT_ROOT" --no-recursion --null --verbatim-files-from -T - -cf - 2>/dev/null |
+            tar -C "$dest" -xf - 2>/dev/null
+    else
+        tar -C "$PROJECT_ROOT" --exclude=.git --exclude=aur -cf - . 2>/dev/null |
+            tar -C "$dest" -xf - 2>/dev/null
     fi
-    rm -f -- "$raw_list"
-    if tar -C "$PROJECT_ROOT" --exclude=.git --exclude=aur -cf - . 2>/dev/null \
-            | tar -C "$dest" -xf - 2>/dev/null; then
-        return 0
-    fi
-    return 1
 }
 
 _runtime_bwrap_usable() {
@@ -920,47 +914,54 @@ _runtime_try_install() {
 
 # Copy-rule sources are what package() installs when there is no install target.
 _runtime_fill_copy_rules() {
-    local rule src excludes exclude abs path
+    local rule src excludes exclude path in_work_tree
     local found=0
-    local -a rules=() exclude_array=() find_cmd=()
+    local -a rules=() exclude_array=() patterns=()
     declare -F get_copy_directories >/dev/null 2>&1 || return 1
     mapfile -t rules < <(get_copy_directories)
     (( ${#rules[@]} )) || return 1
+    in_work_tree=$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null) || in_work_tree=false
     for rule in "${rules[@]}"; do
         [[ -z "$rule" ]] && continue
         IFS=':' read -r src _ _ excludes <<< "$rule"
         [[ -n "$src" && -d "$PROJECT_ROOT/$src" ]] || continue
         found=1
-        abs="$PROJECT_ROOT/$src"
-        find_cmd=(find "$abs" -type f)
-        if [[ -n "${excludes:-}" ]]; then
-            IFS=',' read -ra exclude_array <<< "$excludes"
-            for exclude in "${exclude_array[@]}"; do
-                exclude="${exclude#"${exclude%%[![:space:]]*}"}"
-                exclude="${exclude%"${exclude##*[![:space:]]}"}"
-                [[ -z "$exclude" ]] && continue
-                find_cmd+=(-not -path "$abs/$exclude/*")
+        patterns=()
+        IFS=',' read -ra exclude_array <<< "$excludes"
+        for exclude in "${exclude_array[@]}"; do
+            exclude="${exclude#"${exclude%%[![:space:]]*}"}"
+            exclude="${exclude%"${exclude##*[![:space:]]}"}"
+            [[ -n "$exclude" ]] && patterns+=("$exclude")
+        done
+        while IFS= read -r -d '' path; do
+            path="${path#./}"
+            [[ -L "$PROJECT_ROOT/$path" ]] && continue
+            for exclude in "${patterns[@]}"; do
+                case "$path" in
+                    "$src"/$exclude/*) continue 2 ;;
+                esac
             done
-        fi
-        find_cmd+=(-print)
-        while IFS= read -r path; do
-            [[ -n "$path" ]] && _RUNTIME_FILES+=("$path")
-        done < <("${find_cmd[@]}")
+            _RUNTIME_FILES+=("$PROJECT_ROOT/$path")
+        done < <(
+            if [[ "$in_work_tree" == true ]]; then
+                _runtime_packaged_files -- "$src/"
+            else
+                cd -- "$PROJECT_ROOT" && find "./$src" -type f -print0
+            fi
+        )
     done
     (( found ))
 }
 
 _runtime_fill_tracked() {
     local file
-    declare -F filter_pkgbuild_sources >/dev/null 2>&1 || return 1
-    while IFS= read -r file; do
-        [[ -z "$file" ]] && continue
+    while IFS= read -r -d '' file; do
         case "$file" in
             tests/*|test/*|doc/*|docs/*) continue ;;
         esac
         [[ -f "$PROJECT_ROOT/$file" && -r "$PROJECT_ROOT/$file" ]] || continue
         _RUNTIME_FILES+=("$PROJECT_ROOT/$file")
-    done < <(aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources)
+    done < <(_runtime_packaged_files)
 }
 
 _runtime_collect_files() {

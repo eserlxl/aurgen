@@ -1498,6 +1498,47 @@ exec "$@"
 EOF
 chmod +x "$stub_bwrap/bwrap"
 
+# Copy rules and make install must both see the packaged working-tree files.
+(
+    set -e
+    export PROJECT_ROOT="$tmp/repo-packaged" LIB_INSTALL_DIR="$ROOT/lib"
+    export AUR_DIR="$PROJECT_ROOT/aur" PATH="$stub_bwrap:$stub:$PATH" TMPDIR="$tmp"
+    export AURGEN_ERROR_LOG="$tmp/packaged.err" AURGEN_MODE=test color_enabled=0
+    mkdir -p "$PROJECT_ROOT/bin"
+    cd "$PROJECT_ROOT"
+    git init -q
+    printf 'bin/ignored\n' > .gitignore
+    printf '#!/bin/sh\njq --version\n' > 'bin/shipped tool'
+    printf '#!/bin/sh\nrsync --version\n' > bin/excluded
+    printf '#!/bin/sh\ntar --version\n' > bin/ignored
+    printf '#!/bin/sh\nsed --version\n' > make-only
+    : > bin/replaced
+    git add .gitignore bin make-only
+    printf '#!/bin/sh\ncurl --version\n' >| 'bin/shipped tool'
+    rm bin/replaced
+    mkdir bin/replaced
+    printf '#!/bin/sh\nwget --version\n' > bin/replaced/local
+
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config
+    # shellcheck disable=SC2034 # read by filter_pkgbuild_sources
+    PKG_EXCLUDE=(bin/excluded)
+    packaged_deps="$(detect_runtime_deps)"
+    [[ "${packaged_deps% }" == 'bash curl' ]] || fail "copy rules produced unexpected dependencies ($packaged_deps)"
+
+    cat > Makefile <<'MAKE'
+install:
+	cp -R bin "$(DESTDIR)/bin"
+	cp make-only "$(DESTDIR)/bin/"
+MAKE
+    git add Makefile
+    packaged_deps="$(detect_runtime_deps)"
+    [[ "${packaged_deps% }" == 'bash curl sed' ]] || fail "make install produced unexpected dependencies ($packaged_deps)"
+) >"$tmp/packaged.out" 2>&1
+packaged_status=$?
+(( packaged_status == 0 )) || fail "packaged-file dependency scan failed" "$tmp/packaged.out"
+
 repo19="$tmp/repo-stub-bwrap"
 mkdir -p "$repo19/bin" "$repo19/extra" "$repo19/systemd" "$repo19/aur"
 cat > "$repo19/bin/shipped.sh" <<'EOF'
