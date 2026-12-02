@@ -20,15 +20,32 @@ export XDG_CACHE_HOME="$tmp/cache"
 export GNUPGHOME="$tmp/gnupg"
 export AURGEN_LOG="$tmp/aurgen.log"
 export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+unset GH_USER DRY_RUN _AURGEN_OFFLINE_DRY_RUN RELEASE AURGEN_LIB_DIR
 
 stub="$tmp/bin"
 mkdir -p "$stub"
-printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
-chmod +x "$stub/gh"
+for tool in makepkg updpkgsums curl jq; do
+    printf '#!/bin/bash\nexit 0\n' > "$stub/$tool"
+    chmod +x "$stub/$tool"
+done
+cat > "$stub/gh" <<'EOF'
+#!/bin/bash
+if [[ "$1 $2" == "release upload" ]]; then
+    while (( $# > 1 )) && [[ "$1" != --repo ]]; do shift; done
+    [[ "$1" == --repo ]] || exit 1
+    printf '%s\n' "$2" >> "$XDG_STATE_HOME/upload-repos"
+fi
+EOF
+cat > "$stub/gpg" <<'EOF'
+#!/bin/bash
+while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+[[ "$1" == --output ]] && printf 'test signature\n' > "$2"
+EOF
+chmod +x "$stub/gh" "$stub/gpg"
 export PATH="$stub:$PATH"
 
 fail() {
@@ -300,7 +317,7 @@ done
 
 # Custom url, epoch, replaces, and options emit into PKGBUILD.0 while archive sources keep GitHub origin URL and GH_USER resolution works end to end.
 custom_meta="$(new_repo custom-meta)"
-git -C "$custom_meta" remote set-url origin https://github.com/testuser/custom-meta.git
+git -C "$custom_meta" remote set-url origin git@github.com:team/custom-meta.git
 mkdir -p "$custom_meta/bin"
 printf '#!/bin/bash\necho hi\n' > "$custom_meta/bin/tool.sh"
 chmod +x "$custom_meta/bin/tool.sh"
@@ -344,3 +361,20 @@ if ! (
 fi
 grep -Fxq 'epoch=2' "$custom_meta/aur/dry-run/PKGBUILD" || { echo "dry-run PKGBUILD dropped epoch=2"; cat "$custom_meta/aur/dry-run/PKGBUILD"; exit 1; }
 grep -Fxq "url='https://example.org/custom-meta'" "$custom_meta/aur/dry-run/PKGBUILD" || { echo "dry-run PKGBUILD dropped custom url"; cat "$custom_meta/aur/dry-run/PKGBUILD"; exit 1; }
+
+# Release uploads use the source repository even when another account hosts the homepage.
+cat > "$custom_meta/aur/aurgen.install.yaml" <<'EOF'
+package:
+  url: https://github.com/docs-team/manual
+  source: release
+EOF
+if ! (
+    cd "$custom_meta" || exit 1
+    GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 "$ROOT/bin/aurgen" -n --no-wait --non-interactive aur
+) >"$tmp/release.out" 2>"$tmp/release.err"; then
+    cat "$tmp/release.err"
+    fail "aurgen aur failed with a GitHub homepage"
+fi
+upload_repos=$(sort -u "$XDG_STATE_HOME/upload-repos") || fail "gh did not record a release upload"
+[[ "$upload_repos" == team/custom-meta ]] || fail "expected release uploads to team/custom-meta, got '$upload_repos'"
+grep -Fxq "url='https://github.com/docs-team/manual'" "$custom_meta/aur/PKGBUILD" || fail "release PKGBUILD dropped the homepage"

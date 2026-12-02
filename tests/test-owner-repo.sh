@@ -31,12 +31,13 @@ chmod +x "$stub/makepkg" || exit 1
 
 export PATH="$stub:$PATH"
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" || exit 1
+export XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" || exit 1
 mkdir -m 700 "$GNUPGHOME" || exit 1
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
     AURGEN_CHROOT_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
+    AURGEN_LOG AURGEN_ERROR_LOG DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 init_repo() {
@@ -64,6 +65,24 @@ if ! (
 fi
 grep -qx "url='https://github.com/tmux/tmux'" "$repo/aur/dry-run/PKGBUILD.0" || fail "url should be the tmux repository" "$repo/aur/dry-run/PKGBUILD.0"
 [[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "dry-run wrote aur/PKGBUILD.0"
+
+homepage_repo="$tmp/homepage"
+init_repo "$homepage_repo" "https://github.com/team/tool.git"
+cat > "$homepage_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  url: https://github.com/docs-team/manual
+EOF
+pkgbuild="$homepage_repo/aur/dry-run/PKGBUILD"
+for override in '' release-team; do
+    if ! (
+        cd "$homepage_repo" || exit 1
+        GH_USER="$override" "$ROOT/bin/aurgen" -n --dry-run git
+    ) >"$tmp/homepage.out" 2>"$tmp/homepage.err"; then
+        fail "aurgen git failed with a GitHub homepage" "$tmp/homepage.err"
+    fi
+    grep -Fxq "url='https://github.com/docs-team/manual'" "$pkgbuild" || fail "git PKGBUILD dropped the configured homepage" "$pkgbuild"
+    grep -Fxq "source=(\"git+https://github.com/${override:-team}/tool.git#branch=master\")" "$pkgbuild" || fail "expected git source from ${override:-team}/tool" "$pkgbuild"
+done
 
 bad="$tmp/bad"
 init_repo "$bad" "https://github.com/someone/tmux.git"
