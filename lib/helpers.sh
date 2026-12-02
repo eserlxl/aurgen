@@ -518,13 +518,14 @@ update_checksums() {
                     print skip_line
                 }
             }
-        ' "$PKGBUILD" >| "$PKGBUILD.tmp" && mv "$PKGBUILD.tmp" "$PKGBUILD"
+        ' "$PKGBUILD" >| "$PKGBUILD.tmp" || return 1
+        mv "$PKGBUILD.tmp" "$PKGBUILD" || return 1
         log "[AURGen] Dry-run mode: Set b2sums=('SKIP') for consistent testing."
         return 0
     fi
     if sources_are_vcs_only "$PKGBUILD"; then
         if ! grep -q '^b2sums=' "$PKGBUILD"; then
-            printf "b2sums=('SKIP')\n" >> "$PKGBUILD"
+            printf "b2sums=('SKIP')\n" >> "$PKGBUILD" || return 1
         fi
         log "[AURGen] VCS source: keeping b2sums=('SKIP')."
         return 0
@@ -537,7 +538,7 @@ update_checksums() {
 generate_srcinfo() {
     # makepkg --printsrcinfo reads ./PKGBUILD in the working directory.
     cd "$(dirname "$PKGBUILD")" || exit 1
-    copy_install_for_makepkg
+    copy_install_for_makepkg || return 1
     rm -f "$SRCINFO" || exit 1
     if ! makepkg --printsrcinfo > "$SRCINFO"; then
         err "[AURGen] makepkg --printsrcinfo failed."
@@ -809,8 +810,9 @@ update_source_array_in_pkgbuild() {
     local tarball_url="$2"
     local sig_url="${3:-}"
     
-    # Create a backup
-    cp "$pkgbuild_file" "$pkgbuild_file.backup"
+    copy_install_for_makepkg "$pkgbuild_file" || return 1
+    # Keep the original until makepkg accepts the rewritten source array.
+    cp "$pkgbuild_file" "$pkgbuild_file.backup" || return 1
     
     # Use a more robust awk script that properly handles both single-line and multi-line arrays.
     # >| replaces a leftover .tmp; noclobber would otherwise keep the old source array.
@@ -819,6 +821,7 @@ update_source_array_in_pkgbuild() {
             in_source = 0
         }
         /^[[:space:]]*source[[:space:]]*=[[:space:]]*\(/ {
+            replaced = 1
             in_source = 1
             if (sigurl != "") {
                 print "source=(\"" newurl "\" \"" sigurl "\")"
@@ -842,6 +845,7 @@ update_source_array_in_pkgbuild() {
         {
             print $0
         }
+        END { if (!replaced || in_source) exit 1 }
     ' "$pkgbuild_file" >| "$pkgbuild_file.tmp"; then
         mv "$pkgbuild_file.backup" "$pkgbuild_file"
         err "Error: Failed to update source array in PKGBUILD. File restored from backup."
@@ -856,7 +860,6 @@ update_source_array_in_pkgbuild() {
     # Verify the file is still valid using makepkg --printsrcinfo
     local pkgbuild_dir
     local pkgbuild_name
-    copy_install_for_makepkg "$pkgbuild_file"
     pkgbuild_dir=$(dirname "$pkgbuild_file")
     pkgbuild_name=$(basename "$pkgbuild_file")
     if ! (cd "$pkgbuild_dir" && makepkg --printsrcinfo -p "$pkgbuild_name" &>/dev/null); then

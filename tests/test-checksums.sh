@@ -22,18 +22,23 @@ export HOME="$tmp/home"
 export XDG_DATA_HOME="$tmp/data"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_CACHE_HOME="$tmp/cache"
-mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+export XDG_STATE_HOME="$tmp/state"
+mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 export LIB_INSTALL_DIR="${LIB_INSTALL_DIR:-$ROOT/lib}"
 
 stub="$tmp/bin"
 mkdir -p "$stub"
+printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
 cat > "$stub/updpkgsums" <<'EOF'
 #!/bin/bash
 exit 1
 EOF
-chmod +x "$stub/updpkgsums"
+chmod +x "$stub/makepkg" "$stub/updpkgsums"
 cat > "$stub/gh" <<'EOF'
 #!/bin/bash
+case "$1 $2" in
+    'release create'|'release upload') echo "$*" >> "$PROJECT_ROOT/trace" ;;
+esac
 exit 0
 EOF
 chmod +x "$stub/gh"
@@ -112,6 +117,9 @@ fi
     mkdir -p "$tmp/dry/aur"
     write_pkgbuild "$PKGBUILD" "https://example.com/demo-1.0.0.tar.gz"
     source_libs
+    if (mv() { return 1; }; update_checksums); then
+        fail "dry-run update_checksums should fail when the PKGBUILD replacement fails"
+    fi
     update_checksums
 )
 status=$?
@@ -165,40 +173,19 @@ run_mode() {
         export no_wait=1
         export PKGNAME=demo
         export GH_USER=example
-        export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567
         : > "$AURGEN_ERROR_LOG"
         : > "$AURGEN_LOG"
         exec 2>>"$AURGEN_ERROR_LOG"
         source_libs
         # shellcheck source=../lib/modes/local.sh
         source "$ROOT/lib/modes/$mode.sh"
-        # Avoid makepkg; the real helper validates the rewrite with it.
-        update_source_array_in_pkgbuild() {
-            local pkgbuild_file="$1"
-            local tarball_url="$2"
-            # Like the real helper, list the signature after the tarball when one is given.
-            local entries="\"$tarball_url\""
-            if [[ -n "${3:-}" ]]; then
-                entries+=" \"$3\""
-            fi
-            awk -v entries="$entries" '
-                BEGIN { in_source = 0 }
-                /^[[:space:]]*source[[:space:]]*=[[:space:]]*\(/ {
-                    in_source = 1
-                    print "source=(" entries ")"
-                    if ($0 ~ /\)[[:space:]]*$/) {
-                        in_source = 0
-                    }
-                    next
-                }
-                in_source && /^[[:space:]]*\)/ { in_source = 0; next }
-                in_source { next }
-                { print }
-            ' "$pkgbuild_file" > "$pkgbuild_file.tmp"
-            mv "$pkgbuild_file.tmp" "$pkgbuild_file"
-        }
         filter_pkgbuild_sources() { cat; }
         export -f filter_pkgbuild_sources
+        gpg() {
+            while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+            [[ "$1" == --output ]] && printf 'signature\n' >| "$2"
+        }
         generate_srcinfo() { echo generate_srcinfo >> "$repo/trace"; }
         install_pkg() { echo install_pkg >> "$repo/trace"; }
         if [[ "$mode" == "aur" ]]; then
@@ -238,7 +225,7 @@ fi
 if [[ -f "$tmp/mode-aur-0/trace" ]]; then
     fail "aur mode continued after a failed checksum update"
 fi
-if ! grep -q "updpkgsums" "$tmp/err.log"; then
+if ! grep -Fq 'updpkgsums failed' "$tmp/err.log"; then
     fail "aur mode error log should name updpkgsums failure"
 fi
 
@@ -368,23 +355,6 @@ EOF
         source_libs
         # shellcheck source=../lib/modes/local.sh
         source "$ROOT/lib/modes/$mode_case.sh"
-        update_source_array_in_pkgbuild() {
-            local pkgbuild_file="$1"
-            local entries="\"$2\""
-            [[ -n "${3:-}" ]] && entries+=" \"$3\""
-            awk -v entries="$entries" '
-                BEGIN { in_source = 0 }
-                /^[[:space:]]*source[[:space:]]*=[[:space:]]*\(/ {
-                    in_source = 1
-                    print "source=(" entries ")"
-                    if ($0 ~ /\)[[:space:]]*$/) in_source = 0
-                    next
-                }
-                in_source && /^[[:space:]]*\)/ { in_source = 0; next }
-                in_source { next }
-                { print }
-            ' "$pkgbuild_file" > "$pkgbuild_file.tmp" && mv "$pkgbuild_file.tmp" "$pkgbuild_file"
-        }
         filter_pkgbuild_sources() { cat; }
         export -f filter_pkgbuild_sources
         generate_srcinfo() { bash -n "$PKGBUILD" && bash --noprofile --norc -c 'source "$1"' bash "$PKGBUILD"; }

@@ -14,12 +14,12 @@ export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=fal
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     GPG_LOG GPG_LIST_FPR GPG_SIGN_RESULT CURL_LOG CURL_SERVE_DIR AURGEN_RELEASE_NOTES_FILE \
     AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
-    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
+    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO PKG_SOURCE ascii_armor FAIL_RECIPE_STEP \
     AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
 fail() {
@@ -33,8 +33,40 @@ fail() {
 
 stub="$tmp/bin"
 mkdir -p "$stub"
-printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
-printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums"
+cat > "$stub/makepkg" << 'EOF'
+#!/bin/bash
+case "$*" in
+    '--printsrcinfo -p PKGBUILD') step=source ;;
+    --printsrcinfo) step=metadata ;;
+    --verifysource) step=verify ;;
+    *) exit 0 ;;
+esac
+if [[ "${FAIL_RECIPE_STEP:-}" == "$step" ]]; then
+    echo "injected $step failure" >> "$GH_LOG"
+    exit 1
+fi
+if [[ "$step" == metadata ]]; then
+    source ./PKGBUILD || exit 1
+    printf 'pkgbase = %s\n' "$pkgname"
+    printf '\tsource = %s\n' "${source[@]}"
+    printf '\tvalidpgpkeys = %s\n' "${validpgpkeys[@]}"
+    printf '\tb2sums = %s\n' "${b2sums[@]}"
+fi
+EOF
+cat > "$stub/updpkgsums" << 'EOF'
+#!/bin/bash
+if [[ "${FAIL_RECIPE_STEP:-}" == checksums ]]; then
+    echo "injected checksums failure" >> "$GH_LOG"
+    exit 1
+fi
+source ./PKGBUILD || exit 1
+sums=()
+for url in "${source[@]}"; do
+    sum=$(b2sum < "${SRCDEST:-$PWD}/${url##*/}") || exit 1
+    sums+=("${sum%% *}")
+done
+sed -i "s/^b2sums=.*/b2sums=(${sums[*]})/" PKGBUILD
+EOF
 signing_key=0123456789ABCDEF0123456789ABCDEF01234567
 cat > "$stub/gpg" << 'EOF'
 #!/bin/bash
@@ -244,6 +276,13 @@ run_aur() {
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
         filter_pkgbuild_sources() { cat; }
+        export FAIL_RECIPE_STEP="${1:-}"
+        if [[ "$FAIL_RECIPE_STEP" == key ]]; then
+            write_validpgpkeys() { echo "injected key failure" >> "$GH_LOG"; return 1; }
+        fi
+        if [[ "${PKG_SOURCE:-}" == signed-tag ]]; then
+            _aur_verify_signed_tag() { printf -v "$2" '%s' "$signing_key"; }
+        fi
         mode_aur
     ) >"$tmp/aur.out" 2>"$tmp/aur.err" < /dev/null
 }
@@ -278,22 +317,42 @@ assert_same_tag() {
             fail "$label: upload tag should be $expect, got ${got_upload:-<none>}" "$GH_LOG.actions"
         fi
         [[ "$(< "$GH_STATE/$expect/draft")" == false ]] || fail "$label: release should be public" "$GH_LOG"
-        local asset
-        for asset in demo-1.0.0.tar.gz demo-1.0.0.tar.gz.sig; do
+        local asset sum archive=demo-1.0.0.tar.gz
+        for asset in "$archive" "$archive${4:-.sig}"; do
             grep -Fxq -- "$asset" "$GH_LOG.actions" || fail "$label: upload should include $asset" "$GH_LOG.actions"
             cmp -s "$repo/aur/$asset" "$GH_STATE/$expect/assets/$asset" || fail "$label: incorrect published $asset" "$GH_LOG"
+            grep -Fxq $'\tsource = '"https://github.com/example/demo/releases/download/$expect/$asset" "$repo/aur/.SRCINFO" \
+                || fail "$label: metadata omits the URL for $asset" "$repo/aur/.SRCINFO"
+            sum=$(b2sum < "$GH_STATE/$expect/assets/$asset")
+            grep -Fxq $'\tb2sums = '"${sum%% *}" "$repo/aur/.SRCINFO" || fail "$label: incorrect checksum for $asset" "$repo/aur/.SRCINFO"
         done
+        grep -Fxq $'\tvalidpgpkeys = '"$signing_key" "$repo/aur/.SRCINFO" || fail "$label: incorrect signer in metadata" "$repo/aur/.SRCINFO"
     elif [[ -s "$GH_LOG.actions" ]]; then
         fail "$label: existing asset should not upload" "$GH_LOG.actions"
     fi
 }
+
+# mode_aur runs in a conditional in the CLI, so each failed write must stop publication explicitly.
+for step in source key checksums verify metadata; do
+    if run_aur "$step"; then
+        fail "$step failure should abort the release" "$tmp/aur.out"
+    fi
+    grep -Fxq "injected $step failure" "$GH_LOG" || fail "did not reach $step" "$tmp/aur.err"
+    if grep -Eq '^release (create|upload) ' "$GH_LOG"; then
+        fail "$step failure reached GitHub publication" "$GH_LOG"
+    fi
+done
+if PKG_SOURCE=signed-tag RUN_DRY=1 run_aur key; then
+    fail "signed-tag key failure should abort metadata generation" "$tmp/aur.out"
+fi
+grep -Fxq 'injected key failure' "$GH_LOG" || fail "signed-tag did not reach the key rewrite" "$tmp/aur.err"
 
 # v$PKGVER exists, so the plain tag is not used even if it already has the tarball.
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
 mark_release "v1.0.0" "other.zip"
 mark_release "1.0.0" "demo-1.0.0.tar.gz"
-if ! run_aur; then
+if ! SRCDEST="$tmp/other-source-cache" run_aur; then
     fail "v-tag aur run failed" "$tmp/aur.err"
 fi
 assert_same_tag "v1.0.0" 1 "v-prefixed release without the tarball"
@@ -301,10 +360,10 @@ assert_same_tag "v1.0.0" 1 "v-prefixed release without the tarball"
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
 mark_release "1.0.0" "other.zip"
-if ! run_aur; then
+if ! ascii_armor=1 run_aur; then
     fail "plain-tag aur run failed" "$tmp/aur.err"
 fi
-assert_same_tag "1.0.0" 1 "plain release without the tarball"
+assert_same_tag "1.0.0" 1 "plain release without the tarball" .asc
 if grep -E -q 'release (upload|create) v1\.0\.0' "$GH_LOG"; then
     fail "plain release should not upload to the v-prefixed tag" "$GH_LOG"
 fi
@@ -324,7 +383,7 @@ if ! grep -F -q 'Skipped uploading; using existing asset.' "$tmp/aur.out"; then
 fi
 grep -F -q 'No upload was performed.' "$tmp/aur.err" || fail "a declined overwrite should say no upload was performed" "$tmp/aur.err"
 
-# With no_wait=0, declining overwrite on a complete release must skip the CDN wait and after-upload note.
+# With no_wait=0, declining overwrite on a complete release must skip the CDN wait.
 export CURL_LOG="$tmp/curl.log"
 : >| "$tmp/curl.log"
 if ! RUN_NO_WAIT=0 CURL_STATUS=22 run_aur; then
@@ -332,9 +391,6 @@ if ! RUN_NO_WAIT=0 CURL_STATUS=22 run_aur; then
 fi
 if grep -F -q 'Waiting for GitHub to propagate' "$tmp/aur.err" "$tmp/aur.out"; then
     fail "declining overwrite should not wait for GitHub CDN propagation" "$tmp/aur.err"
-fi
-if grep -F -q 'Note: After upload' "$tmp/aur.err" "$tmp/aur.out"; then
-    fail "declining overwrite should not print the post-upload note" "$tmp/aur.err"
 fi
 # The published copies are downloaded once to compare them; nothing polls with HEAD requests.
 if grep -q -- '-I' "$tmp/curl.log"; then
@@ -434,10 +490,10 @@ grep -E -q '^release create .*--generate-notes' "$GH_LOG" || fail "a new release
 printf 'Release notes from a changelog tool\n' > "$tmp/notes.md"
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
-if ! CURL_STATUS=22 GH_AUTH_FAIL=0 AURGEN_RELEASE_NOTES_FILE="$tmp/notes.md" run_aur; then
+if ! (cd "$repo" && CURL_STATUS=22 GH_AUTH_FAIL=0 AURGEN_RELEASE_NOTES_FILE=../notes.md run_aur); then
     fail "a release with AURGEN_RELEASE_NOTES_FILE failed" "$tmp/aur.err"
 fi
-grep -F -q -- "--notes-file $tmp/notes.md" "$GH_LOG" || fail "gh release create should get --notes-file" "$GH_LOG"
+cmp -s "$tmp/notes.md" "$GH_LOG.notes" || fail "gh release create should get the selected notes file" "$GH_LOG"
 if grep -F -q -- '--generate-notes' "$GH_LOG"; then
     fail "--notes-file should replace --generate-notes" "$GH_LOG"
 fi

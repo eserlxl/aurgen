@@ -246,9 +246,11 @@ _aur_upload_release_files() {
     rm -r -- "$backup_dir"
 }
 
+# The optional recipe step runs after selecting the files and before the first upload.
 # shellcheck disable=SC2154 # mode_aur supplies the release, artifact paths and upload state
 aur_upload_assets() {
     local repo="${GH_USER}/$1" asset_dir="${OUT_DIR:-$AUR_DIR}"
+    local prepare_recipe="${2:-:}" upload_cwd="$PWD"
     set_signature_ext
     local sig_file="$TARBALL$SIGNATURE_EXT" release_info="" existing_names sig_status=1 upload_choice=n
     local -a files=("$TARBALL" "$sig_file")
@@ -308,11 +310,16 @@ aur_upload_assets() {
     fi
 
     aur_require_gh_auth
-    if [[ "$release_state" == created ]]; then
-        _aur_create_release "$repo" "$asset_dir/$TARBALL" "$asset_dir/$sig_file"
-    else
-        _aur_upload_release_files "$repo" "$asset_dir" "$release_info" "${files[@]}"
-    fi
+    "$prepare_recipe" || return 1
+    # Recipe preparation changes directory. Keep relative upload and notes paths valid.
+    (
+        cd "$upload_cwd" || exit 1
+        if [[ "$release_state" == created ]]; then
+            _aur_create_release "$repo" "$asset_dir/$TARBALL" "$asset_dir/$sig_file"
+        else
+            _aur_upload_release_files "$repo" "$asset_dir" "$release_info" "${files[@]}"
+        fi
+    ) || return 1
     assets_uploaded=1
     sig_only_uploaded=0
     if (( ${#files[@]} == 1 )); then sig_only_uploaded=1; fi
@@ -376,7 +383,10 @@ aur_verify_published_assets() {
     fi
     # Users download the published signature, so its bytes are the ones updpkgsums must hash;
     # the local one was made again this run and differs.
-    cp -f -- "$tmp_dir/$sig_file" "$asset_dir/$sig_file"
+    if ! cp -f -- "$tmp_dir/$sig_file" "$asset_dir/$sig_file"; then
+        rm -r -- "$tmp_dir"
+        return 1
+    fi
     rm -r -- "$tmp_dir"
     log "[aur] Verified published $TARBALL and $sig_file against local release archive."
 }
@@ -917,7 +927,7 @@ _aur_prepare_release_archive() {
 
     : "${dry_run:=0}"
     if (( dry_run )); then
-        touch "$sig_path"
+        touch "$sig_path" || exit 1
         log "[aur] (dry run) Created dummy signature file: $sig_path"
     else
         local -a gpg_args=(--detach-sign)
@@ -994,6 +1004,7 @@ _aur_publish_release_assets() {
     # 0 present, 1 missing, 2 the probe failed. An if would collapse 2 into missing
     # and aur_upload_assets would then create or --clobber. err returns 0, so exit.
     local asset_status=0 sig_only_uploaded=0 offline_probe_skip=0
+    local prepare_recipe="${1:-_aur_prepare_release_sources}"
     assets_uploaded=0
     # shellcheck disable=SC2154 # dry_run is set by environment or calling context; default to 0 if unset
     : "${dry_run:=0}"
@@ -1034,7 +1045,7 @@ _aur_publish_release_assets() {
                 warn "[aur] (dry run) Asset is missing. Would upload $TARBALL and $TARBALL$SIGNATURE_EXT to GitHub release $RELEASE_TAG."
             fi
         else
-            aur_upload_assets "$repo_name"
+            aur_upload_assets "$repo_name" "$prepare_recipe" || return 1
             if (( asset_exists == 0 || ${assets_uploaded:-0} )); then
                 local wait_url="$TARBALL_URL"
                 if (( ${sig_only_uploaded:-0} )); then
@@ -1075,7 +1086,6 @@ _aur_publish_release_assets() {
                         fi
                     done
                 fi
-                printf '[aur] Note: After upload, makepkg will attempt to download the asset to generate checksums. If you see a download error, wait a few seconds and retry. This is normal due to GitHub CDN propagation.\n' >&2
             fi
         fi
     else
@@ -1088,6 +1098,7 @@ _aur_publish_release_assets() {
         elif (( dry_run )); then
             warn "[aur] (dry run) Release asset not found at $TARBALL_URL and GitHub CLI (gh) is not installed. A real run stops here until $TARBALL and $TARBALL$SIGNATURE_EXT are uploaded."
         else
+            "$prepare_recipe" || return 1
             err "[aur] ERROR: Release asset not found at $TARBALL_URL. GitHub CLI (gh) not available for automatic upload."
             local upload_dir
             upload_dir=$(mktemp -d "$out/.aurgen-upload.XXXXXX") || exit 1
@@ -1102,21 +1113,12 @@ _aur_publish_release_assets() {
             exit 1
         fi
     fi
-    if (( asset_exists == 1 && ! ${assets_uploaded:-0} && ! dry_run )); then
-        aur_verify_published_assets
+    if (( ! assets_uploaded )); then
+        if (( asset_exists && ! dry_run )); then
+            aur_verify_published_assets || return 1
+        fi
+        "$prepare_recipe" || return 1
     fi
-    # Only update the source array once, after the final TARBALL_URL is determined.
-    # makepkg verifies the signature against validpgpkeys.
-    update_source_array_in_pkgbuild "$PKGBUILD" "$TARBALL_URL" "${TARBALL_URL}${SIGNATURE_EXT}"
-    log "[aur] Set tarball URL in source array in PKGBUILD (single authoritative update)."
-    if ! grep -q '^b2sums=' "$PKGBUILD"; then
-        printf "b2sums=('SKIP' 'SKIP')\n" >> "$PKGBUILD"
-        log "[aur] Added missing b2sums=('SKIP' 'SKIP') to PKGBUILD."
-    fi
-    if [[ -n "${GPG_KEY_ID:-}" ]]; then
-        write_validpgpkeys "$PKGBUILD" "$GPG_KEY_ID"
-    fi
-    update_checksums || exit 1
 }
 
 # Dynamic scope contract with mode_aur: reads asset_exists, assets_uploaded, RELEASE_TAG, out, TARBALL.
@@ -1156,6 +1158,55 @@ _aur_print_json() {
         printf '"%s"' "$(_aurgen_json_escape "${uploaded[$i]}")"
     done
     printf '], "dry_run": %s}\n' "$dry_json"
+}
+
+_aur_prepare_release_sources() {
+    # makepkg must use the pair selected for this release, even with a shared source cache.
+    local -x SRCDEST="$out"
+    update_source_array_in_pkgbuild "$PKGBUILD" "$TARBALL_URL" "${TARBALL_URL}${SIGNATURE_EXT}" || return 1
+    log "[aur] Set tarball URL in source array in PKGBUILD (single authoritative update)."
+    if [[ -n "${GPG_KEY_ID:-}" ]]; then
+        write_validpgpkeys "$PKGBUILD" "$GPG_KEY_ID" || return 1
+    fi
+    if ! grep -q '^b2sums=' "$PKGBUILD"; then
+        printf "b2sums=('SKIP' 'SKIP')\n" >> "$PKGBUILD" || return 1
+        log "[aur] Added missing b2sums=('SKIP' 'SKIP') to PKGBUILD."
+    fi
+    update_checksums || return 1
+    if (( ! dry_run )) && ! (cd "$out" && makepkg --verifysource); then
+        err "[aur] makepkg could not verify the release archive and signature."
+        return 1
+    fi
+}
+
+# mode_aur holds the output lock until the recipe is ready and publication succeeds.
+_aur_prepare_recipe() {
+    : "${dry_run:=0}"
+    if [[ "$source_kind" == "release" ]]; then
+        _aur_prepare_release_sources || return 1
+    else
+        # An archive clears template keys. A signed tag pins its verified signer.
+        write_validpgpkeys "$PKGBUILD" "$tag_signer" || return 1
+        if (( ! dry_run )); then
+            aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid" || return 1
+        fi
+        if [[ "$source_kind" == "archive" ]]; then
+            update_checksums || return 1
+        fi
+    fi
+
+    # Keep the published pkgrel when only the proposed bump differs.
+    if [[ -n "$published_pkgbuild" && -f "$published_pkgbuild" && "$OLD_PKGVER" == "$PKGVER" && -n "$OLD_PKGREL" ]]; then
+        if [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
+            log "[aur] AURGEN_BUMP_PKGREL=1: bumping pkgrel although the PKGBUILD may be unchanged"
+        elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL"; then
+            awk -v new_pkgrel="$OLD_PKGREL" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$PKGBUILD" >| "$PKGBUILD.tmp" || return 1
+            mv "$PKGBUILD.tmp" "$PKGBUILD" || return 1
+            final_pkgrel="$OLD_PKGREL"
+            log "[aur] PKGBUILD unchanged since the published release, keeping pkgrel=$OLD_PKGREL"
+        fi
+    fi
+    generate_srcinfo
 }
 
 mode_aur() {
@@ -1200,7 +1251,7 @@ mode_aur() {
     esac
     aur_check_make_targets
     if [[ "$source_kind" == "signed-tag" ]]; then
-        _aur_verify_signed_tag "$RELEASE_TAG" tag_signer verified_tag_oid
+        _aur_verify_signed_tag "$RELEASE_TAG" tag_signer verified_tag_oid || { _aur_release_lock; return 1; }
     fi
 
     # Keep the lock inode. Unlinking it lets a second run create a new file and pass flock.
@@ -1223,7 +1274,7 @@ mode_aur() {
     if [[ "$source_kind" == "release" ]]; then
         # shellcheck disable=SC2034 # read by _aur_* helpers and aur_upload_assets via dynamic scope
         local -r TARBALL="${PKGNAME}-${PKGVER}.tar.gz"
-        _aur_prepare_release_archive
+        _aur_prepare_release_archive || { _aur_release_lock; return 1; }
     fi
 
     _aur_resolve_published_version || return 1
@@ -1247,36 +1298,12 @@ mode_aur() {
         exit 1
     fi
 
-    if [[ "$source_kind" == "release" ]]; then
-        _aur_publish_release_assets
-    else
-        # The source line from PKGBUILD.0 stays. archive sums are real; a signed tag stays SKIP.
-        : "${dry_run:=0}"
-        if (( dry_run == 0 )); then
-            aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid"
-        fi
-        if [[ "$source_kind" == "archive" ]]; then
-            write_validpgpkeys "$PKGBUILD" "" || exit 1
-            update_checksums || exit 1
-        elif [[ "$source_kind" == "signed-tag" ]]; then
-            write_validpgpkeys "$PKGBUILD" "$tag_signer"
-        fi
-    fi
-    # Checksums are final. A PKGBUILD that matches the one pkgrel was read from (the AUR
-    # clone's, or the local fallback offline and on dry runs), aside from the bumped pkgrel,
-    # keeps that pkgrel, so a re-run does not force a rebuild or climb on every run.
-    # AURGEN_BUMP_PKGREL=1 forces the bump, as a dependency soname change needs.
     local final_pkgrel="$NEW_PKGREL"
-    if [[ -n "$published_pkgbuild" && -f "$published_pkgbuild" && "$OLD_PKGVER" == "$PKGVER" && -n "$OLD_PKGREL" ]]; then
-        if [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
-            log "[aur] AURGEN_BUMP_PKGREL=1: bumping pkgrel although the PKGBUILD may be unchanged"
-        elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL"; then
-            awk -v new_pkgrel="$OLD_PKGREL" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$PKGBUILD" >| "$PKGBUILD.tmp" && mv "$PKGBUILD.tmp" "$PKGBUILD"
-            final_pkgrel="$OLD_PKGREL"
-            log "[aur] PKGBUILD unchanged since the published release, keeping pkgrel=$OLD_PKGREL"
-        fi
+    if [[ "$source_kind" == "release" ]]; then
+        _aur_publish_release_assets _aur_prepare_recipe || { _aur_release_lock; return 1; }
+    else
+        _aur_prepare_recipe || { _aur_release_lock; return 1; }
     fi
-    generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
     # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
     _AURGEN_ARTIFACTS_COMMITTED=1
     exec {lock_fd}>&-
