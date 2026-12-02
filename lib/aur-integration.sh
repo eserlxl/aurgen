@@ -386,6 +386,38 @@ aur_srcinfo_field() {
     return 1
 }
 
+# Collect distinct scriptlets from the pkgbase and all split-package sections.
+# Usage: _aur_srcinfo_install_files <srcinfo> <array> [pkgbuild for a pkgbase fragment]
+_aur_srcinfo_install_files() {
+    local -n _files="$2"
+    local LC_ALL=C line name fallback_pkgbuild="${3:-}"
+    local -A seen=()
+    _files=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(install|pkgname)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        fallback_pkgbuild=""
+        [[ "${BASH_REMATCH[1]}" == install ]] || continue
+        name="${BASH_REMATCH[2]}"
+        [[ -n "$name" ]] || continue
+        [[ -z "${seen[$name]:-}" ]] || continue
+        seen["$name"]=1
+        _files+=("$name")
+    done < "$1" || return 1
+
+    # Direct deploy callers can supply a pkgbase fragment. makepkg itself always
+    # emits a pkgname section, including for packages with no install scriptlet.
+    if [[ -n "$fallback_pkgbuild" ]] && aur_srcinfo_field pkgbase "$1" >/dev/null; then
+        name=$(pkgbuild_install_file "$fallback_pkgbuild") || return 1
+        [[ -z "$name" ]] || _files+=("$name")
+    fi
+    for name in "${_files[@]}"; do
+        if [[ "$name" == */* || "$name" == .* ]]; then
+            err "[aur-integration] Invalid install= path in ${fallback_pkgbuild:-.SRCINFO}: $name"
+            return 1
+        fi
+    done
+}
+
 # AUR clone name. pkgbase wins (git mode stores the -git name there); else pkgname.
 # An absent .SRCINFO uses PKGNAME. Preparation can also allow an empty file.
 # Usage: aur_package_name [srcinfo [allow-empty-file]]
@@ -705,14 +737,13 @@ _aur_deploy_to_repo() {
     fi
 
     # Generated scriptlets live beside PKGBUILD; hand-written ones stay in AUR_DIR.
-    local install_file="" install_src=""
-    install_file=$(pkgbuild_install_file "$PKGBUILD")
-    if [[ -n "$install_file" ]]; then
-        if [[ "$install_file" == */* || "$install_file" == .* ]]; then
-            err "[aur-integration] install must name a file in $AUR_DIR: $install_file"
-            return 1
-        fi
-        install_src="$(dirname "$PKGBUILD")/$install_file"
+    local install_file install_src pkgbuild_dir
+    local -a install_files=()
+    local -A install_sources=()
+    _aur_srcinfo_install_files "$srcinfo_src" install_files "$PKGBUILD" || return 1
+    pkgbuild_dir=$(dirname -- "$PKGBUILD") || return 1
+    for install_file in "${install_files[@]}"; do
+        install_src="$pkgbuild_dir/$install_file"
         if [[ ! -f "$install_src" ]]; then
             install_src="$AUR_DIR/$install_file"
         fi
@@ -720,7 +751,8 @@ _aur_deploy_to_repo() {
             err "[aur-integration] install file not found: $install_src"
             return 1
         fi
-    fi
+        install_sources["$install_file"]="$install_src"
+    done
 
     # aur-deploy does not set PKGVER; the commit message version is
     # pkgver-pkgrel from .SRCINFO. A caller that already exported PKGVER (the
@@ -749,10 +781,7 @@ _aur_deploy_to_repo() {
     commit_msg="${commit_msg//\{pkgrel\}/"$src_pkgrel"}"
     commit_msg="${commit_msg//\{epoch\}/"$src_epoch"}"
 
-    local -a stage_files=(PKGBUILD .SRCINFO)
-    if [[ -n "$install_file" ]]; then
-        stage_files+=("$install_file")
-    fi
+    local -a stage_files=(PKGBUILD .SRCINFO "${install_files[@]}")
 
     if (( ! dry_run )); then
         if ! check_aur_repo_exists "$pkgname"; then
@@ -789,7 +818,7 @@ _aur_deploy_to_repo() {
 
     local stale
     local -a stale_files=()
-    mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "$install_file" "$srcinfo_src" -z)
+    mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "${install_files[0]:-}" "$srcinfo_src" -z)
     wait "$!" || return 1  # mapfile only reports whether it read the list.
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
@@ -800,7 +829,7 @@ _aur_deploy_to_repo() {
             case "$preview_name" in
                 PKGBUILD) preview_src="$PKGBUILD" ;;
                 .SRCINFO) preview_src="$srcinfo_src" ;;
-                *) preview_src="$install_src" ;;
+                *) preview_src="${install_sources[$preview_name]}" ;;
             esac
             preview_dest="$aur_repo_path/$preview_name"
             if [[ ! -f "$preview_dest" ]]; then
@@ -857,10 +886,9 @@ _aur_deploy_to_repo() {
         fi
     done
 
-    local had_pre_pkgbuild=0 had_pre_srcinfo=0 had_pre_install=0
+    local had_pre_pkgbuild=0 had_pre_srcinfo=0
     [[ -e "$aur_repo_path/PKGBUILD" ]] && had_pre_pkgbuild=1
     [[ -e "$aur_repo_path/.SRCINFO" ]] && had_pre_srcinfo=1
-    [[ -n "$install_file" && -e "$aur_repo_path/$install_file" ]] && had_pre_install=1
     local -a newly_created=()
 
     # Copy PKGBUILD and .SRCINFO. errexit is off: mode_aur_deploy calls this
@@ -876,17 +904,17 @@ _aur_deploy_to_repo() {
         return 1
     fi
     (( ! had_pre_srcinfo )) && newly_created+=(.SRCINFO)
-    if [[ -n "$install_file" ]]; then
-        if ! cp -T -- "$install_src" "$aur_repo_path/$install_file"; then
+    for install_file in "${install_files[@]}"; do
+        [[ -e "$aur_repo_path/$install_file" ]] || newly_created+=("$install_file")
+        if ! cp -T -- "${install_sources[$install_file]}" "$aur_repo_path/$install_file"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
             err "[aur-integration] Failed to copy $install_file to $aur_repo_path"
             return 1
         fi
-        (( ! had_pre_install )) && newly_created+=("$install_file")
-    fi
+    done
     
-    if [[ -n "$install_file" ]]; then
-        log "[aur-integration] Copied PKGBUILD, .SRCINFO and ${install_file} to AUR repository"
+    if (( ${#install_files[@]} )); then
+        log "[aur-integration] Copied PKGBUILD, .SRCINFO and ${install_files[*]} to AUR repository"
     else
         log "[aur-integration] Copied PKGBUILD and .SRCINFO to AUR repository"
     fi
@@ -1173,22 +1201,19 @@ validate_aur_repo() {
         return 1
     fi
 
-    local install_file=""
-    install_file=$(pkgbuild_install_file "$aur_repo_path/PKGBUILD")
-    if [[ -n "$install_file" ]]; then
-        if [[ "$install_file" == */* || "$install_file" == .* ]]; then
-            err "[aur-integration] Invalid install= path in PKGBUILD: $install_file"
-            return 1
-        fi
+    local install_file
+    local -a install_files=()
+    _aur_srcinfo_install_files "$aur_repo_path/.SRCINFO" install_files || return 1
+    for install_file in "${install_files[@]}"; do
         if [[ ! -f "$aur_repo_path/$install_file" ]]; then
             err "[aur-integration] install= file not found in AUR repository: $install_file"
             return 1
         fi
-        if ! (cd "$aur_repo_path" && bash -n -- "$install_file"); then
+        if ! bash -n -- "$aur_repo_path/$install_file"; then
             err "[aur-integration] install= script syntax validation failed: $install_file"
             return 1
         fi
-    fi
+    done
 
     # namcap's errors (W: lines stay warnings) stop the push, as in local and test mode.
     if command -v namcap >/dev/null 2>&1 && ! namcap_report "$aur_repo_path/PKGBUILD"; then

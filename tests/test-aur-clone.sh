@@ -133,7 +133,7 @@ fi
 
 export PKGBUILD="$tmp/PKGBUILD"
 export SRCINFO="$tmp/.SRCINFO"
-printf 'pkgbase = demopkg\n\tpkgver = 1.2.3\n\tpkgrel = 1\n' >| "$SRCINFO"
+base_fields=$'pkgbase = demopkg\n\tpkgver = 1.2.3\n\tpkgrel = 1'
 
 prepare_clone() {
     local dest="$1" name
@@ -155,7 +155,16 @@ clone="$AUR_REPO_DIR/demopkg"
 old_hook='old "hook".install'
 prepare_clone "$clone" "$old_hook"
 printf 'new scriptlet\n' >| "$tmp/new.install"
-printf "pkgver=1.2.3\ninstall='new.install'\n" >| "$PKGBUILD"
+printf "pkgname=demopkg\npkgver=1.2.3\npkgrel=1\ninstall='new.install'\n" >| "$PKGBUILD"
+# A direct deploy can receive just the pkgbase section alongside the recipe.
+printf '%s\n' "$base_fields" >| "$SRCINFO"
+if ! dry_run=1 deploy_to_aur demopkg >|"$tmp/deploy.out" 2>&1 \
+    || ! grep -Fxq 'new file: new.install' "$tmp/deploy.out"; then
+    echo "preview with a pkgbase fragment missed the recipe's install file"
+    cat "$tmp/deploy.out"
+    exit 1
+fi
+printf '%s\n' $'\tinstall = new.install' '' 'pkgname = demopkg' >> "$SRCINFO"
 if ! deploy_to_aur demopkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
     echo "deploy failed"
     cat "$tmp/deploy.err"
@@ -182,8 +191,7 @@ fi
 # The package drops install= but still uses the former hook as a local source.
 printf 'pkgname=demopkg\npkgver=1.2.3\npkgrel=1\nsource=(new.install)\n' >| "$PKGBUILD"
 source_srcinfo="$tmp/source.SRCINFO"
-cp -- "$SRCINFO" "$source_srcinfo"
-printf '\tsource = new.install\n' >> "$source_srcinfo"
+printf '%s\n' "$base_fields" $'\tsource = new.install' >| "$source_srcinfo"
 if dry_run=1 AUR_PREVIEW_SRCINFO="$source_srcinfo" deploy_to_aur demopkg >|"$tmp/source.out" 2>&1 \
     || ! grep -Fq '.SRCINFO names new.install, but declares no pkgname' "$tmp/source.out"; then
     echo "preview accepted incomplete package metadata or failed without identifying it"
@@ -198,7 +206,9 @@ if ! SRCINFO="$source_srcinfo" deploy_to_aur demopkg >|"$tmp/source.out" 2>&1 \
     exit 1
 fi
 
-printf 'pkgver=1.2.3\n' >| "$PKGBUILD"
+# makepkg omits an install assignment that the recipe subsequently clears.
+printf 'pkgname=demopkg\npkgver=1.2.3\npkgrel=1\ninstall=new.install\nunset install\n' >| "$PKGBUILD"
+printf '%s\n' "$base_fields" '' 'pkgname = demopkg' >| "$SRCINFO"
 if ! deploy_to_aur demopkg >|"$tmp/drop.out" 2>|"$tmp/drop.err"; then
     echo "deploy without install= failed"
     cat "$tmp/drop.err"
@@ -218,14 +228,17 @@ referenced=(split.install 'common "hook".install' arch.install)
 prepare_clone "$dry" old.install "${referenced[@]}"
 cat >| "$PKGBUILD" << 'EOF'
 pkgbase=drypkg
-pkgname=(drypkg drypkg-tools)
+pkgname=(drypkg drypkg-tools drypkg-docs)
 pkgver=1.2.3
 pkgrel=1
-install=new.install
+install="${pkgbase}.install"
 source=('common "hook".install' 'old.install::https://example.invalid/hook')
 source_x86_64=('payload::./arch.install')
 package_drypkg() { :; }
 package_drypkg-tools() {
+    install=split.install
+}
+package_drypkg-docs() {
     install=split.install
 }
 EOF
@@ -234,7 +247,7 @@ cat > "$split_srcinfo" << 'EOF'
 pkgbase = drypkg
 	pkgver = 1.2.3
 	pkgrel = 1
-	install = new.install
+	install = drypkg.install
 	source = common "hook".install
 	source = old.install::https://example.invalid/hook
 	source_x86_64 = payload::./arch.install
@@ -242,9 +255,22 @@ pkgbase = drypkg
 pkgname = drypkg
 pkgname = drypkg-tools
 	install = split.install
+
+pkgname = drypkg-docs
+	install = split.install
 EOF
+printf 'post_install() { echo base; }\n' > "$tmp/drypkg.install"
 before="$(git -C "$dry" rev-parse HEAD)"
 before_status="$(git -C "$dry" status --porcelain)"
+for preview in 1 0; do
+    if dry_run="$preview" deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/deploy.out" 2>|"$tmp/deploy.err" \
+        || ! grep -Fq "install file not found: $AUR_DIR/split.install" "$tmp/deploy.err"; then
+        echo "deploy accepted a missing split scriptlet or failed to name it (dry_run=$preview)"
+        cat "$tmp/deploy.err"
+        exit 1
+    fi
+done
+printf 'post_install() { echo split; }\n' > "$AUR_DIR/split.install"
 if ! dry_run=1 AUR_PREVIEW_SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/dry.out" 2>|"$tmp/dry.err"; then
     echo "dry-run deploy failed"
     cat "$tmp/dry.err"
@@ -255,6 +281,13 @@ if [[ "$(grep '^deleted file: ' "$tmp/dry.out")" != 'deleted file: old.install' 
     cat "$tmp/dry.out"
     exit 1
 fi
+for hook in "$tmp/drypkg.install" "$AUR_DIR/split.install"; do
+    if [[ "$(grep -Fxc "+$(<"$hook")" "$tmp/dry.out")" != 1 ]]; then
+        echo "dry-run did not preview $hook exactly once"
+        cat "$tmp/dry.out"
+        exit 1
+    fi
+done
 after="$(git -C "$dry" rev-parse HEAD)"
 after_status="$(git -C "$dry" status --porcelain)"
 if [[ "$before" != "$after" || "$before_status" != "$after_status" || ! -f "$dry/old.install" ]]; then
@@ -266,6 +299,12 @@ if ! SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/deploy.out" 2>|"$tmp/
     cat "$tmp/deploy.err"
     exit 1
 fi
+for hook in "$tmp/drypkg.install" "$AUR_DIR/split.install"; do
+    if ! git -C "$dry" show "HEAD:${hook##*/}" | cmp -s - "$hook"; then
+        echo "split-package deploy did not commit the contents of $hook"
+        exit 1
+    fi
+done
 for name in "${referenced[@]}"; do
     if ! git -C "$dry" cat-file -e "HEAD:$name"; then
         echo "split-package deploy removed $name"

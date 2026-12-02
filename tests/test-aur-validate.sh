@@ -21,7 +21,8 @@ cat > "$stub/makepkg" << 'EOF'
 #!/bin/bash
 printf '%s\n' 'pkgbase = demopkg' 'pkgver = 1.0.0'
 EOF
-chmod +x "$stub/makepkg"
+printf '#!/bin/sh\nexit 0\n' > "$stub/namcap"
+chmod +x "$stub/makepkg" "$stub/namcap"
 
 export PATH="$stub:$PATH"
 export color_enabled=0
@@ -215,13 +216,28 @@ EOF
         exit 1
     fi
 
+    cat > "$vrepo/PKGBUILD" << 'EOF'
+pkgbase=valpkg
+pkgname=(valpkg valpkg-tools)
+pkgver=1.0.0
+pkgrel=1
+install="${pkgbase}.install"
+package_valpkg() { :; }
+package_valpkg-tools() {
+    install=tools.install
+}
+EOF
     cat > "$vrepo/.SRCINFO" << 'EOF'
 pkgbase = valpkg
 	pkgver = 1.0.0
+	pkgrel = 1
+	install = valpkg.install
 
 pkgname = valpkg
+
+pkgname = valpkg-tools
+	install = tools.install
 EOF
-    printf 'pkgname=valpkg\ninstall=valpkg.install\n' > "$vrepo/PKGBUILD"
     if validate_aur_repo valpkg >"$tmp/val.out" 2>"$tmp/val.err"; then
         echo "validate_aur_repo accepted missing install= script"
         exit 1
@@ -232,20 +248,29 @@ EOF
         exit 1
     fi
 
-    printf 'post_install() {\n' > "$vrepo/valpkg.install"
+    printf 'post_install() { :; }\n' > "$vrepo/valpkg.install"
+    printf 'post_install() {\n' > "$vrepo/tools.install"
     if validate_aur_repo valpkg >"$tmp/val.out" 2>"$tmp/val.err"; then
         echo "validate_aur_repo accepted broken install= script syntax"
         exit 1
     fi
-    if ! grep -F -q "[aur-integration] install= script syntax validation failed: valpkg.install" "$tmp/val.err"; then
+    if ! grep -F -q "[aur-integration] install= script syntax validation failed: tools.install" "$tmp/val.err"; then
         echo "validate_aur_repo did not report invalid install= script syntax"
         cat "$tmp/val.err"
         exit 1
     fi
 
-    printf 'post_install() {\n    :\n}\n' > "$vrepo/valpkg.install"
+    printf 'post_install() {\n    :\n}\n' > "$vrepo/tools.install"
     if ! validate_aur_repo valpkg >"$tmp/val.out" 2>"$tmp/val.err"; then
         echo "validate_aur_repo rejected valid package with install= script"
+        cat "$tmp/val.err"
+        exit 1
+    fi
+
+    sed -i 's|tools\.install|../tools.install|' "$vrepo/PKGBUILD" "$vrepo/.SRCINFO"
+    if validate_aur_repo valpkg >"$tmp/val.out" 2>"$tmp/val.err" \
+        || ! grep -Fq 'Invalid install= path in .SRCINFO: ../tools.install' "$tmp/val.err"; then
+        echo "validate_aur_repo failed to reject an unsafe split-package install path"
         cat "$tmp/val.err"
         exit 1
     fi
