@@ -201,6 +201,10 @@ prepare|_recipe_step|[[ -f fix.patch ]] && _recipe_step patch
 check|_recipe_step|test -n "$(_recipe_step check)"
 check|printf|printf '%s\n' done
 package|recipe::docs|make install; "recipe::docs"
+package|DESTDIR=/stage|make install DESTDIR=/stage
+package|DESTDIR="${pkgdir}/stage"|make install PREFIX=/opt/demo DESTDIR="${pkgdir}/stage"
+package|DESTDIR='$pkgdir'|make install DESTDIR='$pkgdir'
+package|PREFIX="$pkgdir/usr"|make install PREFIX="$pkgdir/usr"
 EOF
 
 # A read-only config without package: must report a failed append.
@@ -762,7 +766,7 @@ if ! (
     exit 1
 fi
 
-# A quoted VAR="VALUE" after make install is stored without the quotes.
+# A quoted default PREFIX is redundant. Other literal values lose their quotes.
 quoted_repo="$tmp/repo-quoted"
 mkdir -p "$quoted_repo/hand" "$quoted_repo/aur" "$tmp/quoted-home" || exit 1
 printf 'all:\n\t@true\ninstall:\n\t@true\n' >| "$quoted_repo/Makefile" || exit 1
@@ -776,7 +780,7 @@ url='https://example.com/quotedpkg'
 license=('MIT')
 
 package() {
-  make install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR="/usr/lib/systemd/system"
+  make install DESTDIR="$pkgdir" PREFIX="/usr" UNITDIR="/usr/lib/systemd/system"
 }
 EOF
 git -C "$quoted_repo" init -q || exit 1
@@ -794,7 +798,7 @@ if ! (
     mode_config import "$quoted_repo/hand/PKGBUILD" || exit 1
     load_aurgen_config || exit 1
     if [[ "${#PKG_INSTALL_VARS[@]}" -ne 1 || "${PKG_INSTALL_VARS[0]}" != "UNITDIR=/usr/lib/systemd/system" ]]; then
-        echo "quoted install_vars lost UNITDIR"
+        echo "expected only UNITDIR in install_vars"
         printf '%s\n' "${PKG_INSTALL_VARS[@]}"
         exit 1
     fi
@@ -1518,8 +1522,8 @@ for vpk_case in "'0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567'|0123456789A
     fi
 done
 
-# Arch puts PREFIX and DESTDIR before the install target. They stay on the
-# generated make line. An assignment before that target is still an install_var.
+# Arch puts assignments before the install target. A custom prefix must still
+# override the generated default after import.
 archmake_repo="$tmp/repo-archmake"
 mkdir -p "$archmake_repo/hand" "$archmake_repo/aur" "$tmp/archmake-home" "$tmp/archmake-bin" || exit 1
 printf '#!/bin/bash\nexit 1\n' >| "$tmp/archmake-bin/gh" || exit 1
@@ -1535,7 +1539,7 @@ url='https://example.com/archmakepkg'
 license=('MIT')
 
 package() {
-  make UNITDIR=/usr/lib/systemd/system PREFIX=/usr DESTDIR="$pkgdir" install
+  make UNITDIR=/usr/lib/systemd/system PREFIX='/opt/demo' DESTDIR="${pkgdir}" install
 }
 EOF
 git -C "$archmake_repo" init -q || exit 1
@@ -1555,8 +1559,9 @@ if ! (
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
     load_aurgen_config || exit 1
-    if [[ "${#PKG_INSTALL_VARS[@]}" -ne 1 || "${PKG_INSTALL_VARS[0]}" != "UNITDIR=/usr/lib/systemd/system" ]]; then
-        echo "install_vars before install lost UNITDIR"
+    if [[ "${#PKG_INSTALL_VARS[@]}" -ne 2 || "${PKG_INSTALL_VARS[0]}" != "UNITDIR=/usr/lib/systemd/system" ||
+          "${PKG_INSTALL_VARS[1]}" != "PREFIX=/opt/demo" ]]; then
+        echo "install_vars before install lost UNITDIR or the custom PREFIX"
         printf '%s\n' "${PKG_INSTALL_VARS[@]}"
         exit 1
     fi
@@ -1566,13 +1571,20 @@ if ! (
     fi
     gen_pkgbuild0 || exit 1
     bash -n "$archmake_repo/aur/PKGBUILD.0" || exit 1
-    if ! grep -Fq 'make install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system' "$archmake_repo/aur/PKGBUILD.0"; then
+    if ! grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system PREFIX=/opt/demo' "$archmake_repo/aur/PKGBUILD.0"; then
         echo "PKGBUILD.0 lost PREFIX, DESTDIR, or UNITDIR"
         exit 1
     fi
 ) >|"$tmp/archmake.out" 2>|"$tmp/archmake.err"; then
     echo "import of make variables before install failed"
     cat "$tmp/archmake.err"
+    exit 1
+fi
+
+# A final /usr assignment restores the default after an explicit custom prefix.
+prefix_fn=$'package ()\n{\n  make install PREFIX=/opt/demo PREFIX=/usr\n}'
+if [[ "$(_import_package_tail "$prefix_fn" PKGBUILD)" != $'V PREFIX=/opt/demo\nV PREFIX=/usr' ]]; then
+    echo "import lost the final PREFIX=/usr override"
     exit 1
 fi
 

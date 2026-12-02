@@ -272,16 +272,13 @@ _import_is_make_install() {
     [[ "$saw_install" -eq 1 ]]
 }
 
-# install_vars are VAR=VALUE words other than DESTDIR and PREFIX. Those
-# assignments may come before or after the install target. One matching pair
-# of quotes around a value is removed before the check. Any word that is still
-# not a safe value stops the import. A cd into the source root is ignored. A cd
-# anywhere else stops the import. Any other command before
-# make install, and a later heredoc, also stop the import. Later lines are
-# post_package. Prints "V <var>" and "P <line>".
+# Read install_vars on either side of the install target. DESTDIR must expand to
+# $pkgdir. Keep literal assignments that override PREFIX=/usr or set other variables.
+# Only a source-root cd may precede make install. Later lines become post_package,
+# except that a heredoc stops the import. Prints "V <var>" and "P <line>".
 _import_package_tail() {
     local LC_ALL=C
-    local line seen=0 has_make_install=0 tok name value q place skipped_install=0
+    local line seen=0 has_make_install=0 tok value prefix=/usr place skipped_install=0
     local -a toks=() lines=()
     mapfile -t lines < <(_import_fn_lines "$1")
     if (( ${#lines[@]} == 0 )); then
@@ -309,29 +306,30 @@ _import_package_tail() {
                             skipped_install=1
                             continue
                         fi
-                        case "$tok" in
-                            DESTDIR=*|PREFIX=*) ;;
-                            *)
-                                # declare -f keeps the quotes that were in the PKGBUILD.
-                                if [[ "$tok" == *=* ]]; then
-                                    name="${tok%%=*}"
-                                    value="${tok#*=}"
-                                    if [[ ${#value} -ge 2 ]]; then
-                                        q="${value:0:1}"
-                                        if [[ ( "$q" == '"' || "$q" == "'" ) && "$q" == "${value: -1}" ]]; then
-                                            value="${value:1:$((${#value} - 2))}"
-                                            tok="${name}=${value}"
-                                        fi
-                                    fi
-                                fi
-                                if [[ "$tok" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._/+-]+$ ]]; then
-                                    printf 'V %s\n' "$tok"
-                                else
-                                    printf '[config] Cannot import %s: unsafe install word %s\n' "$2" "$tok" >&2
-                                    return 1
-                                fi
-                                ;;
+                        # declare -f preserves the quotes around assignment values.
+                        value="${tok#*=}"
+                        case "$value" in
+                            \"*\"|\'*\') value="${value:1:${#value}-2}" ;;
                         esac
+                        if [[ "$tok" == DESTDIR=* ]]; then
+                            # Single quotes leave $pkgdir literal.
+                            # shellcheck disable=SC2016
+                            if [[ "$tok" != "DESTDIR='"* && ( "$value" == '$pkgdir' || "$value" == '${pkgdir}' ) ]]; then
+                                continue
+                            fi
+                            printf '[config] Cannot import %s: package() uses unsupported staging assignment %s\n' "$2" "$tok" >&2
+                            return 1
+                        fi
+                        if [[ ! "$tok" =~ ^[A-Za-z_][A-Za-z0-9_]*= || ! "$value" =~ ^[A-Za-z0-9._/+-]+$ ]]; then
+                            printf '[config] Cannot import %s: package() has unsafe install word %s\n' "$2" "$tok" >&2
+                            return 1
+                        fi
+                        if [[ "$tok" == PREFIX=* ]]; then
+                            # A later /usr can reset an earlier custom prefix.
+                            [[ "$value" == /usr && "$prefix" == /usr ]] && continue
+                            prefix="$value"
+                        fi
+                        printf 'V %s=%s\n' "${tok%%=*}" "$value"
                     done
                 fi
                 continue
