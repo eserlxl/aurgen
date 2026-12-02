@@ -125,6 +125,7 @@ check_pkgbuild go 'go build -o "${pkgname%-git}" .'
 check_pkgbuild go 'install -Dm755 "${pkgname%-git}" "$pkgdir/usr/bin/${pkgname%-git}"'
 git_package_installs go '-Dm755 testpkg /pkg/usr/bin/testpkg'
 generate meson.build
+check_pkgbuild meson 'meson setup --prefix=/usr build'
 check_pkgbuild meson 'DESTDIR="$pkgdir" meson install -C build'
 generate README.md
 check_pkgbuild none

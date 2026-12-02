@@ -685,7 +685,7 @@ EOB
                 ;;
             meson)
                 cat >> "$PKGBUILD0" <<'EOB'
-    meson setup build
+    meson setup --prefix=/usr build
     meson compile -C build
 EOB
                 ;;
