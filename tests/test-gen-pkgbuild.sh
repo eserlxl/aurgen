@@ -1324,6 +1324,30 @@ if ! (
     exit 1
 fi
 
+# CMake's requested Qt major determines the Qt base package in generated makedepends.
+for qt_major in 5 6; do
+    qt_repo="$tmp/cmake-qt$qt_major"
+    mkdir -p "$qt_repo/aur"
+    printf '%s\n' 'cmake_minimum_required(VERSION 3.16)' 'project(qtpkg)' \
+        "find_package(Qt$qt_major REQUIRED COMPONENTS Core)" > "$qt_repo/CMakeLists.txt"
+    git -C "$qt_repo" init -q
+    git -C "$qt_repo" add CMakeLists.txt
+    if ! (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$qt_repo" AUR_DIR="$qt_repo/aur"
+        export PKGNAME=qtpkg AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export AURGEN_ERROR_LOG="$tmp/err-qt$qt_major.log" AURGEN_TEST_DESC="Qt project" color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        gen_pkgbuild0 || exit 1
+        qt_deps=$(grep '^makedepends=' "$AUR_DIR/PKGBUILD.0" | grep -oE "'qt[56]-base'")
+        [[ "$qt_deps" == "'qt${qt_major}-base'" ]]
+    ) >"$tmp/qt$qt_major.out" 2>&1; then
+        echo "Expected Qt$qt_major to generate only qt${qt_major}-base among the Qt makedepends"
+        cat "$tmp/qt$qt_major.out"
+        exit 1
+    fi
+done
+
 # CMake build() appends single-quoted package.cmake_args tokens and refuses unsafe tokens.
 cmake_repo="$tmp/cmake-repo"
 mkdir -p "$cmake_repo/aur"

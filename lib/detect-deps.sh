@@ -300,16 +300,21 @@ detect_makedepends() {
         makedepends+=("$mapped_make")
     fi
     
-    # Check for qmake
-    if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]] && grep -q "find_package(Qt" "$PROJECT_ROOT/CMakeLists.txt"; then
-        local mapped_qt
-        mapped_qt=$(map_tool_to_package "qt6-base")
-        makedepends+=("$mapped_qt")
-    elif aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pro$' | grep . >/dev/null; then
-        local mapped_qt
-        mapped_qt=$(map_tool_to_package "qt6-base")
-        makedepends+=("$mapped_qt")
+    # Use the Qt majors requested by CMake, falling back to Qt6 for qmake projects.
+    local -a qt_majors=()
+    if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
+        mapfile -t qt_majors < <(perl -0777 -ne '
+            print "$1\n" while /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
+        ' "$PROJECT_ROOT/CMakeLists.txt")
     fi
+    if (( ${#qt_majors[@]} == 0 )) && aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pro$' | grep . >/dev/null; then
+        qt_majors+=(6)
+    fi
+    local qt_major mapped_qt
+    for qt_major in "${qt_majors[@]}"; do
+        mapped_qt=$(map_tool_to_package "qt${qt_major}-base")
+        makedepends+=("$mapped_qt")
+    done
     
     # Check for Vala using filtered file list
     if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.vala$' | grep . >/dev/null; then
