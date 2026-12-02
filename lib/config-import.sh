@@ -60,7 +60,15 @@ emit_array() {
         printf 'a %s %s\n' "$name" "$(b64 "$item")"
     done
 }
-[[ -n "${pkgname:-}" ]] && emit_s pkgname "$pkgname"
+_import_names=("${pkgname[@]}")
+mapfile -t _import_package_fns < <(compgen -A function package_)
+if (( ${#_import_names[@]} > 1 || ${#_import_package_fns[@]} )); then
+    IFS=' '
+    _import_details=("pkgname=(${_import_names[*]})" "${_import_package_fns[@]}")
+    emit_s split_packages "${_import_details[*]}"
+    exit 0
+fi
+[[ -n "${_import_names[0]:-}" ]] && emit_s pkgname "${_import_names[0]}"
 [[ -n "${pkgdesc:-}" ]] && emit_s pkgdesc "$pkgdesc"
 [[ -n "${url:-}" ]] && emit_s url "$url"
 [[ -n "${epoch:-}" ]] && emit_s epoch "$epoch"
@@ -550,6 +558,10 @@ config_import() {
         case "$kind" in
             s)
                 case "$key" in
+                    split_packages)
+                        printf '[config] Cannot import %s: split packages are unsupported (%s)\n' "$pkgbuild" "$payload" >&2
+                        return 1
+                        ;;
                     pkgname) pkg_name="$payload" ;;
                     pkgdesc) pkg_desc="$payload" ;;
                     url) pkg_url="$payload" ;;

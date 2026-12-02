@@ -78,26 +78,38 @@ if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err"; then
 fi
 [[ ! -e "$repo/aur/aurgen.install.yaml" && ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "sandbox startup failure created a config"
 
-cat >| "$repo/aur/PKGBUILD" <<'EOF'
+expect_import_failure() {
+    cat >| "$repo/aur/PKGBUILD" || exit 1
+    cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.unimportable" || exit 1
+    if (
+        cd "$repo" || exit 1
+        "$ROOT/bin/aurgen" -n --dry-run git
+    ) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+        fail "aurgen git accepted an unimportable PKGBUILD"
+    fi
+    grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error"
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "failed import wrote aurgen.install.yaml"
+    # A dry run imports into aur/dry-run/, and the next run would reuse a file left there.
+    [[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "failed dry-run import left aur/dry-run/aurgen.install.yaml"
+    cmp -s "$tmp/PKGBUILD.unimportable" "$repo/aur/PKGBUILD" || fail "failed import changed the hand-written PKGBUILD"
+}
+
+expect_import_failure <<'EOF'
 pkgname=hand-written-package
 pkgdesc='A hand-written package with custom install steps'
 package() {
     install -Dm755 custom.sh "$pkgdir/usr/bin/custom"
 }
 EOF
-cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.unimportable" || exit 1
 
-if (
-    cd "$repo" || exit 1
-    "$ROOT/bin/aurgen" -n --dry-run git
-) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
-    fail "aurgen git accepted an unimportable PKGBUILD"
-fi
-grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error"
-[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "failed import wrote aurgen.install.yaml"
-# A dry run imports into aur/dry-run/, and the next run would reuse a file left there.
-[[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "failed dry-run import left aur/dry-run/aurgen.install.yaml"
-cmp -s "$tmp/PKGBUILD.unimportable" "$repo/aur/PKGBUILD" || fail "failed import changed the hand-written PKGBUILD"
+expect_import_failure <<'EOF'
+pkgname=(hand-cli hand-docs)
+package_hand-cli() { make install; }
+package_hand-docs() { make install-docs; }
+EOF
+for name in hand-cli hand-docs; do
+    grep -Fq "$name" "$tmp/git.err" || fail "automatic import did not report split package $name"
+done
 
 cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$repo/aur/PKGBUILD" || exit 1
 

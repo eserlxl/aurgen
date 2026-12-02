@@ -144,6 +144,27 @@ if [[ "$before" != "$after" ]]; then
     exit 1
 fi
 
+# Multiple names and package-specific functions each prevent a single-package import.
+split_dir="$tmp/split/aur"
+mkdir -p "$split_dir" || exit 1
+printf '# Existing config\n' > "$split_dir/aurgen.install.yaml" || exit 1
+for recipe in 'pkgname=(demo-cli demo-docs)' $'pkgname=demo-cli\npackage_demo-docs() { :; }'; do
+    printf '%s\n' "$recipe" 'package() { make install; }' >| "$split_dir/PKGBUILD" || exit 1
+    before="$(cksum "$split_dir/PKGBUILD" "$split_dir/aurgen.install.yaml")" || exit 1
+    if (
+        export PROJECT_ROOT="$tmp/split" AUR_DIR="$split_dir"
+        mode_config import
+    ) >|"$tmp/split.out" 2>|"$tmp/split.err"; then
+        echo "import accepted a split recipe: $recipe"
+        exit 1
+    fi
+    for expected in 'split packages' demo-cli demo-docs; do
+        grep -Fq "$expected" "$tmp/split.err" || { echo "missing '$expected' in split import error"; cat "$tmp/split.err"; exit 1; }
+    done
+    after="$(cksum "$split_dir/PKGBUILD" "$split_dir/aurgen.install.yaml")" || exit 1
+    [[ "$before" == "$after" ]] || { echo "split import changed the recipe or config"; exit 1; }
+done
+
 # A read-only config without package: must report a failed append.
 readonly_dir="$tmp/readonly/aur"
 mkdir -p "$readonly_dir" "$tmp/readonly-home" || exit 1
@@ -1190,11 +1211,11 @@ if [[ "$before" != "$after" ]]; then
     exit 1
 fi
 
-# Multi-line pkgdesc scalars must collapse CR/LF sequences into single spaces for YAML round-trip.
+# A singleton pkgname array round-trips, and pkgdesc folds CR/LF sequences into single spaces.
 ml_dir="$tmp/multiline-desc/aur"
 mkdir -p "$ml_dir" || exit 1
 cat >| "$ml_dir/PKGBUILD" <<'EOF'
-pkgname=multiline-demo
+pkgname=(multiline-demo)
 pkgver=1.0.0
 pkgrel=1
 pkgdesc=$'First line\r\n\nsecond'\''s line'
