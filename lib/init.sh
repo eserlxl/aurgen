@@ -59,6 +59,15 @@ _init_needs_aur_dir() {
     [[ "$cfg_real" == "${aur_real%/}/"* ]]
 }
 
+# Replace the previous preview only after validating a fresh import.
+_init_import_preview() (
+    local pkgbuild="$1" config_file="$2" staging
+    staging="$(mktemp -d -- "${config_file%/*}/.aurgen-import.XXXXXX")" || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    config_import "$pkgbuild" "$staging/aurgen.install.yaml" || return 1
+    mv -fT -- "$staging/aurgen.install.yaml" "$config_file"
+)
+
 # shellcheck disable=SC1091
 # --- Directory Setup ---
 # Always require git repo for project root
@@ -202,31 +211,25 @@ aurgen_init() {
     # config mode skips it: its generate and import actions decide what is written.
     local config_file
     config_file="$(aurgen_config_file)"
-    if [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]]; then
+    if (( dry_isolated || ${dry_run:-0} == 0 )) &&
+        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
+           "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
+           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]]; then
+        # shellcheck source=../lib/config-import.sh
+        # shellcheck disable=SC1091
+        . "$LIB_INSTALL_DIR/config-import.sh"
+        local import_status=0
         if (( dry_isolated )); then
             config_file="$out_dir/aurgen.install.yaml"
-            if [[ ! -f "$config_file" ]]; then
-                # shellcheck source=../lib/config-import.sh
-                # shellcheck disable=SC1091
-                . "$LIB_INSTALL_DIR/config-import.sh"
-                if config_import "$AUR_DIR/PKGBUILD" "$config_file"; then
-                    log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
-                else
-                    err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'."
-                    exit 1
-                fi
-            fi
-        elif (( ${dry_run:-0} == 0 )); then
-            # shellcheck source=../lib/config-import.sh
-            # shellcheck disable=SC1091
-            . "$LIB_INSTALL_DIR/config-import.sh"
-            if config_import "$AUR_DIR/PKGBUILD" "$config_file"; then
-                log "[aurgen] Imported $AUR_DIR/PKGBUILD into aurgen.install.yaml"
-            else
-                err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'."
-                exit 1
-            fi
+            _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
+        else
+            config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         fi
+        if (( import_status )); then
+            err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'."
+            exit "$import_status"
+        fi
+        log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
     fi
     if (( dry_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$out_dir/aurgen.install.yaml" ]]; then
         config_file="$out_dir/aurgen.install.yaml"

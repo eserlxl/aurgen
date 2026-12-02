@@ -62,15 +62,17 @@ export PATH="$stub:$PATH"
 export XDG_STATE_HOME="$tmp/state"
 mkdir -p "$XDG_STATE_HOME" || exit 1
 
+run_preview() (
+    cd "$repo" || exit 1
+    "$ROOT/bin/aurgen" -n --dry-run git
+) >|"$tmp/git.out" 2>|"$tmp/git.err"
+
 # A sandbox startup error must reach the first-run caller before any recipe code runs.
 mkdir -p "$tmp/unavailable" || exit 1
 printf '#!/bin/bash\necho "bwrap startup failed" >&2\nexit 1\n' > "$tmp/unavailable/bwrap" || exit 1
 chmod +x "$tmp/unavailable/bwrap" || exit 1
 printf '%s\n' 'echo "PKGBUILD was sourced" >&2' >> "$repo/aur/PKGBUILD" || exit 1
-if (
-    cd "$repo" || exit 1
-    PATH="$tmp/unavailable:$PATH" "$ROOT/bin/aurgen" -n --dry-run git
-) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+if PATH="$tmp/unavailable:$PATH" run_preview; then
     fail "automatic import succeeded after bwrap failed"
 fi
 grep -Fq 'bwrap startup failed' "$tmp/git.err" || fail "missing sandbox startup error"
@@ -82,15 +84,11 @@ fi
 expect_import_failure() {
     cat >| "$repo/aur/PKGBUILD" || exit 1
     cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.unimportable" || exit 1
-    if (
-        cd "$repo" || exit 1
-        "$ROOT/bin/aurgen" -n --dry-run git
-    ) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+    if run_preview; then
         fail "aurgen git accepted an unimportable PKGBUILD"
     fi
     grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error"
     [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "failed import wrote aurgen.install.yaml"
-    # A dry run imports into aur/dry-run/, and the next run would reuse a file left there.
     [[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "failed dry-run import left aur/dry-run/aurgen.install.yaml"
     cmp -s "$tmp/PKGBUILD.unimportable" "$repo/aur/PKGBUILD" || fail "failed import changed the hand-written PKGBUILD"
 }
@@ -118,12 +116,7 @@ grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "missing imported ep
 
 cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$repo/aur/PKGBUILD" || exit 1
 
-if ! (
-    cd "$repo" || exit 1
-    "$ROOT/bin/aurgen" -n --dry-run git
-) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
-    fail "aurgen git failed"
-fi
+run_preview || fail "aurgen git failed"
 
 pkg="$repo/aur/dry-run/PKGBUILD.0"
 [[ -f "$pkg" ]] || fail "PKGBUILD.0 was not written to aur/dry-run"
@@ -135,3 +128,17 @@ grep -qx "pkgdesc='Systemd timer that deletes old /tmp entries while protecting 
 grep -qx "conflicts=('tmpcleaner')" "$pkg" || fail "conflicts should keep tmpcleaner" "$pkg"
 grep -qx "backup=('etc/tmpcleaner/tmpcleaner.conf')" "$pkg" || fail "backup should keep the hand-written path" "$pkg"
 grep -qx "install='tmpcleaner.install'" "$pkg" || fail "install should keep tmpcleaner.install" "$pkg"
+
+sed -i -e "s/^pkgdesc=.*/pkgdesc='Updated cleaner description'/" \
+    -e 's/^  make test$/  make test VERBOSE=1/' "$repo/aur/PKGBUILD" || exit 1
+run_preview || fail "dry-run failed after editing the hand-written PKGBUILD"
+preview="$repo/aur/dry-run/PKGBUILD"
+grep -Fxq "pkgdesc='Updated cleaner description'" "$preview" || fail "preview missed the edited description" "$preview"
+grep -Fxq '    make test VERBOSE=1' "$preview" || fail "preview missed the edited check command" "$preview"
+
+printf '\nepoch=0\n' >> "$repo/aur/PKGBUILD" || exit 1
+if run_preview; then
+    fail "dry-run accepted an invalid edit after a successful import"
+fi
+grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "preview did not report the invalid edit"
+[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "re-import wrote aur/aurgen.install.yaml"
