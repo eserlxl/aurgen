@@ -30,10 +30,11 @@ printf '#!/bin/bash\nexit 1\n' > "$stub/gh"
 chmod +x "$stub/gh"
 export PATH="$stub:$PATH"
 
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_KEEP_PREV RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE \
+unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_KEEP_PREV RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE MAXDEPTH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 export PROJECT_ROOT="$tmp"
+export LIB_INSTALL_DIR="$ROOT/lib"
 export AUR_DIR="$PROJECT_ROOT/aur"
 export TEST_DIR="$tmp/test"
 export GOLDEN_DIR="$tmp/golden"
@@ -143,10 +144,13 @@ printf 'dry example\n' > "$AUR_DIR/dry-run/aurgen.install.yaml.example"
 : > "$AUR_DIR/dry-run/example-1.0.0.tar.gz.sig"
 # An idle dry-run lock goes with the rest, so aur/dry-run disappears.
 : > "$AUR_DIR/dry-run/.aurgen.lock"
-# A build dir holding another one: find must not descend into what it removed.
-mkdir -p "$AUR_DIR/example-1.0/sub/example-1.0"
+# Legacy builds can contain another directory with the same name.
+mkdir -p "$AUR_DIR/example-1.0/sub/example-1.0" "$AUR_DIR/src/example-1.1rc2" "$AUR_DIR/dry-run/example-1.0"
+kept_dirs=("$AUR_DIR/example-notes/example-1.0" "$AUR_DIR/example-1.0-notes"
+    "$AUR_DIR/.aurgen-recovery.saved/example-1.0" "$AUR_DIR/example-2.0/.aurgen-recovery.saved")
+mkdir -p -- "${kept_dirs[@]}"
 
-# bin/aurgen runs modes under errexit, so a failing find aborts clean there.
+# bin/aurgen runs modes under errexit.
 # errexit is ignored inside an if condition, so take the status first.
 ( set -e; mode_clean ) >/dev/null
 clean_status=$?
@@ -154,10 +158,13 @@ if (( clean_status != 0 )); then
     echo "mode_clean failed under errexit"
     exit 1
 fi
-if [[ -e "$AUR_DIR/example-1.0" ]]; then
+if [[ -e "$AUR_DIR/example-1.0" || -e "$AUR_DIR/src/example-1.1rc2" ]]; then
     echo "mode_clean left a build directory behind"
     exit 1
 fi
+for dir in "${kept_dirs[@]}"; do
+    [[ -d "$dir" ]] || { echo "mode_clean removed $dir"; exit 1; }
+done
 
 if [[ -e "$AUR_DIR/dry-run" ]]; then
     echo "mode_clean left the dry-run output behind"

@@ -78,10 +78,61 @@ cleanup() {
     fi
 }
 
+# makepkg extracts sources under src/. Older builds also unpacked next to the recipe.
+_clean_build_dirs() (
+    local LC_ALL=C published clone_root subdir slashes root dir protected
+    local depth="${MAXDEPTH:-5}"
+    local lib_dir="${LIB_INSTALL_DIR:-$(dirname -- "${BASH_SOURCE[0]}")/..}"
+    # shellcheck disable=SC1091
+    . "$lib_dir/config.sh" || return 1
+    # shellcheck disable=SC1091
+    . "$lib_dir/aur-integration.sh" || return 1
+    load_aur_integration_config >/dev/null || return 1
+    clone_root=$(realpath -m -- "$AUR_REPO_DIR") || return 1
+    published=$(realpath -e -- "$AUR_DIR") || return 1
+
+    local -a dirs=("$published/lint")
+    if [[ ! "$depth" =~ ^[0-9]+$ ]]; then
+        err "[clean] Invalid search depth '$depth'."
+        return 1
+    fi
+    for subdir in '' /src /dry-run /dry-run/src; do
+        # A child of this directory is one level deeper than its slash count.
+        slashes="${subdir//[^\/]/}"
+        (( ${#slashes} < 10#$depth )) || continue
+        root="$published$subdir"
+        [[ -d "$root" && ! -L "$root" && ! -e "$root/.git" && ! -L "$root/.git" ]] || continue
+        # aur/ itself can serve as the clone parent alongside build outputs.
+        if [[ "$clone_root" == "$published/"* && ( "$root" == "$clone_root" || "$root" == "$clone_root/"* ) ]]; then
+            continue
+        fi
+        for dir in "$root"/*; do
+            [[ ${dir##*/} =~ ^"$PKGNAME"-[0-9][A-Za-z0-9._+]*$ ]] || continue
+            dirs+=("$dir")
+        done
+    done
+
+    for dir in "${dirs[@]}"; do
+        [[ -d "$dir" && ! -L "$dir" ]] || continue
+        [[ "$clone_root" != "$dir" && "$clone_root" != "$dir/"* ]] || continue
+        # A recursive removal would also take a nested checkout or a retained backup.
+        protected=$(find "$dir" \( -name .git -o -name '.aurgen-recovery.*' -o \
+            -name '.aur-init-backup.*' -o -name '.aurgen-upload.*' \) -print -quit) || return 1
+        [[ -z "$protected" ]] || continue
+        rm -rf -- "$dir" || return 1
+    done
+)
+
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
-    local dry="$AUR_DIR/dry-run" dry_lock_fd
+    local dry="$AUR_DIR/dry-run" dry_lock_fd dir
     aurgen_validate_output_dirs "$out" "$dry" || exit 1
+    for dir in "$AUR_DIR" "$out" "$dry"; do
+        if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
+            err "[clean] Refusing to clean the Git worktree at '$dir'."
+            exit 1
+        fi
+    done
     # An aur run holds this lock while it updates PKGBUILD. Refuse while it is
     # taken, and hold it until clean ends so a run that starts meanwhile aborts.
     mkdir -p "$out"
@@ -97,6 +148,7 @@ mode_clean() {
         exit 1
     fi
     warn "[clean] Removing generated files and directories..."
+    _clean_build_dirs || exit 1
     cleanup
     rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
@@ -107,9 +159,7 @@ mode_clean() {
         "$dry/.SRCINFO" "$dry/.SRCINFO.prev" \
         "$dry/${PKGNAME}-"*.tar.gz "$dry/${PKGNAME}-"*.tar.gz.sig \
         "$dry/${PKGNAME}-"*.tar.gz.asc "$dry"/*.pkg.tar.* "$dry"/*.install
-    find "$AUR_DIR" -maxdepth "${MAXDEPTH:-5}" -type d -name "${PKGNAME}-*" -prune -exec rm -r {} +  # -prune: never descend into a removed dir. MAXDEPTH defaults to 5
     rm -f "$GOLDEN_DIR"/PKGBUILD.*.golden
-    rm -rf "$AUR_DIR/lint"
     rm -f -- "$dry/.aurgen.lock"
     rmdir --ignore-fail-on-non-empty "$dry"
     exec {dry_lock_fd}>&-

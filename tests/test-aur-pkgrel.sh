@@ -21,8 +21,8 @@ unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL
     PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache" GNUPGHOME="$tmp/gnupg"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
 
 fail() {
@@ -250,26 +250,43 @@ flock -u 9
 exec 9>&-
 grep -F -q "An aur run holds $AUR_DIR/.aurgen.lock" "$tmp/clean-held.err" || fail "mode_clean did not name the held lock" "$tmp/clean-held.err"
 [[ -e "$AUR_DIR/.aurgen.lock" ]] || fail "mode_clean removed a held .aurgen.lock"
+
+# The configured clone parent can overlap makepkg's source directory.
+clone_parent="$AUR_DIR/src"
+git_clone="$clone_parent/demo-git"
+mkdir -p "$clone_parent/demo-1.0" "$AUR_DIR/dry-run/demo-1.0"
+printf 'aur_integration:\n  aur_repo_dir: aur/src\n' >| "$AUR_DIR/aurgen.install.yaml"
+git clone -q --local "$repo" "$git_clone"
+git -C "$git_clone" -c user.name=Tester -c user.email=t@example.com commit -q --allow-empty -m 'Unpushed change'
+unpushed=$(git -C "$git_clone" rev-parse HEAD)
+linked_tree="$AUR_DIR/demo-2.0/linked"
+git -C "$git_clone" worktree add -q --detach "$linked_tree" HEAD
+
 # While clean runs it holds the lock, so an aur run started meanwhile aborts.
-# find runs after the other deletions; the lock file must still be there.
+# The lock file must still be there when clean tries to remove the dry-run directory.
 (
     cleanup() { echo "cleanup ran"; flock -n "$AUR_DIR/.aurgen.lock" true && echo "lock free during clean"; :; }
-    find() { echo "find ran"; [[ -e "$AUR_DIR/.aurgen.lock" ]] || echo "lock removed before the last deletion"; command find "$@"; }
-    mode_clean
+    rmdir() { echo "rmdir ran"; [[ -e "$AUR_DIR/.aurgen.lock" ]] || echo "lock removed before the last deletion"; command rmdir "$@"; }
+    MAXDEPTH=1 LIB_INSTALL_DIR="$ROOT/lib" mode_clean
 ) >"$tmp/clean-during.out" 2>&1
 # The probes print only on a violation, so first prove both wrappers ran.
 grep -F -q "cleanup ran" "$tmp/clean-during.out" || fail "mode_clean never called cleanup" "$tmp/clean-during.out"
-grep -F -q "find ran" "$tmp/clean-during.out" || fail "mode_clean never called find" "$tmp/clean-during.out"
+grep -F -q "rmdir ran" "$tmp/clean-during.out" || fail "mode_clean never called rmdir" "$tmp/clean-during.out"
 if grep -F -q "lock free during clean" "$tmp/clean-during.out"; then
     fail "mode_clean released the lock before it finished" "$tmp/clean-during.out"
 fi
 if grep -F -q "lock removed before the last deletion" "$tmp/clean-during.out"; then
     fail "mode_clean removed the lock file before its other deletions" "$tmp/clean-during.out"
 fi
-mode_clean >/dev/null
+[[ -d "$AUR_DIR/dry-run/demo-1.0" ]] || fail "mode_clean removed a build below MAXDEPTH=1"
+LIB_INSTALL_DIR="$ROOT/lib" mode_clean >/dev/null
 if [[ -e "$AUR_DIR/.aurgen.lock" ]]; then
     fail "mode_clean left .aurgen.lock in place"
 fi
+[[ ! -e "$AUR_DIR/dry-run" ]] || fail "mode_clean left the dry-run build behind"
+[[ -d "$clone_parent/demo-1.0" ]] || fail "mode_clean removed a directory in the configured clone parent"
+[[ -d "$git_clone/.git" && "$(git -C "$git_clone" rev-parse HEAD)" == "$unpushed" ]] || fail "mode_clean lost the clone's unpushed commit"
+[[ -f "$linked_tree/.git" && "$(git -C "$linked_tree" rev-parse HEAD)" == "$unpushed" ]] || fail "mode_clean removed a linked Git worktree"
 
 write_pkgbuild "$PKGBUILD0" 1.0.0 1
 write_pkgbuild "$PKGBUILD" 1.0.0 "3 # rebuild"
