@@ -11,6 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-release-tarball.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
@@ -26,7 +27,7 @@ fail() {
 }
 
 repo="$tmp/repo"
-mkdir -p "$repo"
+mkdir -p "$repo" "$HOME"
 git -C "$repo" init -q
 git -C "$repo" config user.email "t@example.com"
 git -C "$repo" config user.name "t"
@@ -89,6 +90,28 @@ fi
 if [[ "$(cat "$extract/café.txt")" != "cafe" ]]; then
     fail "extracted non-ASCII path is not the tagged content" "$extract/café.txt"
 fi
+
+(
+    dest="$tmp/failed-archives"
+    mkdir "$dest"
+    cp -- "$out1" "$dest/previous.tar.gz"
+    _AURGEN_RUN_ARTIFACTS=()
+    gzip() { cat >/dev/null; printf 'partial archive\n'; return 1; }
+    for archive in "$dest/new.tar.gz" "$dest/previous.tar.gz"; do
+        if aur_create_tarball v1.0.0 "$archive"; then
+            fail "a failed compressor should fail the archive"
+        fi
+    done
+    [[ ! -e "$dest/new.tar.gz" ]] || fail "a failed compressor left a partial release archive"
+    unset -f gzip
+    mv() { return 1; }
+    if aur_create_tarball HEAD "$dest/previous.tar.gz"; then
+        fail "a failed rename should fail the archive"
+    fi
+    cmp -s "$out1" "$dest/previous.tar.gz" || fail "archive failure changed the previous release archive"
+    [[ -z "$(find "$dest" -mindepth 1 ! -name previous.tar.gz -print -quit)" ]] || fail "archive failure left a file behind"
+    (( ${#_AURGEN_RUN_ARTIFACTS[@]} == 0 )) || fail "a failed archive was registered for recovery"
+) || exit 1
 
 filter_pkgbuild_sources() { cat >/dev/null; }
 empty="$tmp/empty.tar.gz"

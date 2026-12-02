@@ -676,7 +676,8 @@ cat >| "$art_stub/gpg" <<'EOF'
 [[ "$1" == --detach-sign ]] || exit 1
 while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
 [[ "$1" == --output ]] || exit 1
-printf 'signature bytes\n' >| "$2"
+printf 'signature bytes\n' >| "$2" || exit 1
+exit "${STUB_GPG_SIGN_RC:-0}"
 EOF
 cat >| "$art_stub/gh" <<'EOF'
 #!/bin/bash
@@ -772,6 +773,20 @@ fi
     done
     (( ${#_AURGEN_RUN_ARTIFACTS[@]} == 0 )) || fail "pre-existing tarball/sig should keep _AURGEN_RUN_ARTIFACTS empty, got (${_AURGEN_RUN_ARTIFACTS[*]})"
     [[ -f "$art_tarball" && -f "$art_sig" ]] || fail "pre-existing tarball or signature did not survive failed in-process mode_aur"
+
+    export PATH="$art_stub:$PATH" dry_run=0 GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 STUB_GPG_SIGN_RC=1
+    for existing in 1 0; do
+        (( existing )) || rm -f -- "$art_sig"
+        before=$(ls -A -- "$OUT_DIR")
+        if run_aur "$tmp/inproc-sign.err"; then
+            fail "mode_aur should fail when GPG writes bytes and exits unsuccessfully"
+        fi
+        grep -Fq "Failed to create GPG signature: $art_sig" "$tmp/inproc-sign.err" || fail "mode_aur did not reach the signing failure"
+        [[ "$(ls -A -- "$OUT_DIR")" == "$before" ]] || fail "signing failure left a partial signature or temporary sibling"
+        if (( existing )); then
+            cmp -s "$art_sig" <(printf 'pre-existing-sig\n') || fail "signing failure changed the previous signature"
+        fi
+    done
 ) || exit 1
 
 # Repeated dry runs with no AUR clone and no published aur/PKGBUILD must not count their

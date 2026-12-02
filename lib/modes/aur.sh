@@ -85,11 +85,34 @@ aur_pkgbuild_unchanged() {
     cmp -s "$published_install" "$install_src" || return 1
 }
 
+# The writer takes its output path first. Recovery owns only newly installed paths.
+aurgen_write_artifact() {
+    local destination="$1" writer="$2" existed=0
+    shift 2
+    [[ -e "$destination" || -L "$destination" ]] && existed=1
+    (
+        local staged
+        staged=$(mktemp -- "$(dirname -- "$destination")/.aurgen-artifact.XXXXXX") || exit 1
+        trap 'rm -f -- "$staged"' EXIT
+        "$writer" "$staged" "$@" || exit $?
+        mv -fT -- "$staged" "$destination" || exit $?
+        trap - EXIT
+    ) || return $?
+    if (( ! existed )); then
+        # shellcheck disable=SC2034 # Read by _aurgen_on_mode_exit in bin/aurgen
+        declare -ga _AURGEN_RUN_ARTIFACTS
+        _AURGEN_RUN_ARTIFACTS+=("$destination")
+    fi
+}
+
 # Flat archive of one git ref. A release build() does not cd into a prefix directory,
 # and the published asset must be that ref, not the working tree.
 aur_create_tarball() {
-    local ref="$1"
-    local out="$2"
+    aurgen_write_artifact "$2" _aur_write_tarball "$1"
+}
+
+_aur_write_tarball() {
+    local out="$1" ref="$2"
     (
         set -euo pipefail
         unset CI
@@ -872,6 +895,14 @@ _aur_resolve_release_tag() {
     fi
 }
 
+_aur_sign_tarball() {
+    local signature="$1" tarball="$2"
+    # Let GPG overwrite the private file reserved by mktemp.
+    local -a gpg_args=(--detach-sign --yes)
+    [[ -n "$GPG_ARMOR_OPT" ]] && gpg_args+=("$GPG_ARMOR_OPT")
+    gpg "${gpg_args[@]}" -u "$GPG_KEY_ID" --output "$signature" "$tarball" && [[ -s "$signature" ]]
+}
+
 # Dynamic scope contract with mode_aur: reads out, repo_name, TARBALL;
 # sets RELEASE_COMMIT, RELEASE_TAG and TARBALL_URL in mode_aur.
 _aur_prepare_release_archive() {
@@ -902,38 +933,22 @@ _aur_prepare_release_archive() {
         log "[aur] Using commit date (epoch \"$COMMIT_EPOCH\") of \"$git_ref_label\" for tarball mtime."
     fi
     # Called from a condition, errexit is off; never sign or upload a tarball that was not made.
-    # Record only a path that was not already there. A failed run removes those paths
-    # and must not delete a tarball or signature this run did not create.
-    local tarball_path="$out/$TARBALL" tarball_existed=0
-    [[ -e "$tarball_path" ]] && tarball_existed=1
+    local tarball_path="$out/$TARBALL"
     aur_create_tarball "$GIT_REF" "$tarball_path" || { err "[aur] Failed to create $tarball_path from $git_ref_label"; exit 1; }
     log "Created $tarball_path using $git_ref_label with reproducible mtime."
-    if (( ! tarball_existed )); then
-        # shellcheck disable=SC2034 # Read by _aurgen_on_mode_exit in bin/aurgen
-        declare -ga _AURGEN_RUN_ARTIFACTS
-        _AURGEN_RUN_ARTIFACTS+=("$tarball_path")
-    fi
     cd "$PROJECT_ROOT" || exit 1
 
     set_signature_ext
     : "${ascii_armor:=0}"
     log "[aur] Using $( [[ $ascii_armor -eq 1 ]] && printf '%s' 'ASCII-armored signatures (.asc)' || printf '%s' 'binary signatures (.sig)' )"
     local sig_path="$out/$TARBALL$SIGNATURE_EXT"
-    if [[ ! -e "$sig_path" ]]; then
-        # shellcheck disable=SC2034 # Read by _aurgen_on_mode_exit in bin/aurgen
-        declare -ga _AURGEN_RUN_ARTIFACTS
-        _AURGEN_RUN_ARTIFACTS+=("$sig_path")
-    fi
 
     : "${dry_run:=0}"
     if (( dry_run )); then
-        touch "$sig_path" || exit 1
+        [[ -f "$sig_path" ]] || aurgen_write_artifact "$sig_path" touch || exit 1
         log "[aur] (dry run) Created dummy signature file: $sig_path"
     else
-        local -a gpg_args=(--detach-sign)
-        [[ -n "$GPG_ARMOR_OPT" ]] && gpg_args+=("$GPG_ARMOR_OPT")
-        gpg_args+=(-u "$GPG_KEY_ID" --output "$sig_path" "$tarball_path")
-        if ! gpg "${gpg_args[@]}" || [[ ! -s "$sig_path" ]]; then
+        if ! aurgen_write_artifact "$sig_path" _aur_sign_tarball "$tarball_path"; then
             err "[aur] Failed to create GPG signature: $sig_path"
             exit 1
         fi

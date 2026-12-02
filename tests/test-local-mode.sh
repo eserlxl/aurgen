@@ -11,6 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
@@ -33,7 +34,7 @@ fail() {
 }
 
 stub="$tmp/bin"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME"
 printf '#!/bin/bash\nexit 1\n' > "$stub/updpkgsums"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
 chmod +x "$stub/updpkgsums" "$stub/makepkg"
@@ -259,12 +260,26 @@ grep -qx 'café.txt' "$tmp/list" || fail "directory replacing tracked file tarba
 
 prepare_repo "$tmp/tarfail" '    true'
 mkdir -p "$tmp/tarfail-tmp"
-printf '#!/bin/bash\nexit 1\n' >| "$stub/tar"
+cat >| "$stub/tar" <<'EOF'
+#!/bin/bash
+printf 'partial archive\n' >| "$2"
+exit 1
+EOF
 chmod +x "$stub/tar"
 hash -r
 if TMPDIR="$tmp/tarfail-tmp" run_local; then
     fail "tar failure should stop mode_local"
 fi
+tarball="$AUR_DIR/demo-1.0.0.tar.gz"
+[[ ! -e "$tarball" ]] || fail "tar failure left a partial local archive"
+good_tarball="$tmp/archive/aur/demo-1.0.0.tar.gz"
+cp -- "$good_tarball" "$tarball"
+if TMPDIR="$tmp/tarfail-tmp" run_local; then
+    fail "tar failure should stop mode_local when an archive already exists"
+fi
+cmp -s "$good_tarball" "$tarball" || fail "tar failure changed the previous local archive"
+[[ -z "$(find "$AUR_DIR" -mindepth 1 ! -name PKGBUILD.0 ! -name .aurgen.lock ! -name "${tarball##*/}" -print -quit)" ]] ||
+    fail "tar failure left a temporary sibling"
 if compgen -G "$tmp/tarfail-tmp/*" > /dev/null; then
     fail "tar failure should remove the temporary file list"
 fi

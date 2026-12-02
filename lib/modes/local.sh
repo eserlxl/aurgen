@@ -16,6 +16,18 @@ fi
 
 init_error_trap
 
+if ! declare -F aurgen_write_artifact >/dev/null; then
+    # shellcheck source=/dev/null
+    source "$(dirname -- "${BASH_SOURCE[0]}")/aur.sh" || return 1
+fi
+
+_local_write_tarball() (
+    set -euo pipefail
+    unset CI
+    trap '' ERR
+    tar czf "$@"
+)
+
 mode_local() {
     log "${SILVER}[local] Build and install from local tarball.${RESET}"
     
@@ -119,26 +131,14 @@ mode_local() {
             exit 1
         fi
     fi
-    # A failed run removes only a tarball this run created (see _aurgen_on_mode_exit).
-    local tarball_existed=0
-    [[ -e "$out/$TARBALL" ]] && tarball_existed=1
-    (
-        set -euo pipefail
-        unset CI
-        trap '' ERR
-        tar czf "$out/$TARBALL" "$ARCHIVE_MTIME" "${prefix_args[@]}" -C "$PROJECT_ROOT" --verbatim-files-from -T "$list_file"
-    ) || tar_status=$?
+    aurgen_write_artifact "$out/$TARBALL" _local_write_tarball "$ARCHIVE_MTIME" "${prefix_args[@]}" \
+        -C "$PROJECT_ROOT" --verbatim-files-from -T "$list_file" || tar_status=$?
     rm -f -- "$list_file"
     if ((tar_status != 0)); then
         exec {lock_fd}>&-
         exit "$tar_status"
     fi
     log "Created $out/$TARBALL using filtered file list and reproducible mtime."
-    if (( ! tarball_existed )); then
-        # shellcheck disable=SC2034 # Read by _aurgen_on_mode_exit in bin/aurgen
-        declare -ga _AURGEN_RUN_ARTIFACTS
-        _AURGEN_RUN_ARTIFACTS+=("$out/$TARBALL")
-    fi
     
     cd "$PROJECT_ROOT" || { exec {lock_fd}>&-; exit 1; }
     
