@@ -6,169 +6,259 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
+# Both upload tests use the same on-disk model of a GitHub release.
+install_release_gh() {
+    cat >| "$1" <<'EOF'
+#!/bin/bash
+set -eu
+printf '%s\n' "$*" >> "$GH_LOG"
+if [[ "$1 $2" == "auth status" ]]; then
+    exit "${GH_AUTH_FAIL:-0}"
+fi
+[[ "$1" == release ]] || exit 1
+action="$2" tag="$3"
+release="$GH_STATE/$tag"
+shift 3
+repo="" fields="" query="" draft=false clobber=0 pattern="" output=""
+files=()
+while (( $# )); do
+    case "$1" in
+        --repo) repo="$2"; shift 2 ;;
+        --json) fields="$2"; shift 2 ;;
+        --draft) draft=true; shift ;;
+        --clobber) clobber=1; shift ;;
+        --pattern) pattern="$2"; shift 2 ;;
+        --output) output="$2"; shift 2 ;;
+        --notes-file) cp -- "$2" "$GH_LOG.notes"; shift 2 ;;
+        -q) query="$2"; shift 2 ;;
+        --title|--target) shift 2 ;;
+        --generate-notes|--yes) shift ;;
+        -*) exit 2 ;;
+        *) files+=("$1"); shift ;;
+    esac
+done
+[[ "$repo" == example/demo ]] || { echo "Expected --repo example/demo" >&2; exit 2; }
+case "$action" in
+    view)
+        if [[ -n "$fields" && -n "${GH_JSON_FAIL_FROM:-}" ]]; then
+            count=0
+            [[ ! -f "$GH_STATE/json.count" ]] || read -r count < "$GH_STATE/json.count"
+            echo "$((count + 1))" > "$GH_STATE/json.count"
+            (( count + 1 < GH_JSON_FAIL_FROM )) || exit 1
+        fi
+        [[ -d "$release/assets" ]] || exit 1
+        if [[ "$fields" == *isDraft* ]]; then cat "$release/draft"; fi
+        if [[ "$fields" == *assets* ]]; then
+            for file in "$release/assets/"*; do
+                [[ -f "$file" ]] || continue
+                name="${file##*/}"
+                state=uploaded
+                [[ ! -e "$release/$name.starter" ]] || state=starter
+                if [[ "$query" == *'@tsv'* ]]; then
+                    printf '%s\t%s\n' "$name" "$state"
+                else
+                    echo "$name"
+                fi
+            done
+        fi
+        ;;
+    create|upload)
+        if [[ "$action" == create ]]; then
+            [[ ! -d "$release" ]] || exit 1
+            mkdir -p "$release/assets"
+            # gh stages all file arguments in a draft and discards it on failure.
+            echo true > "$release/draft"
+            if [[ "$draft" == false ]] && (( ${#files[@]} )); then
+                trap 'if (( $? )) && [[ "${GH_FAIL_DRAFT_CLEANUP:-0}" == 0 ]]; then rm -r -- "$release"; fi' EXIT
+            fi
+        fi
+        [[ -d "$release/assets" ]] || exit 1
+        echo "$tag" >> "$GH_LOG.actions"
+        for file in "${files[@]}"; do
+            name="${file##*/}"
+            echo "$name" >> "$GH_LOG.actions"
+            if [[ "$name" == "${GH_CONCURRENT_ASSET:-}" ]]; then cp -- "$file" "$release/assets/$name"; fi
+            if [[ -f "$release/assets/$name" ]]; then
+                (( clobber )) || exit 1
+                rm -f -- "$release/assets/$name" "$release/$name.starter"
+            fi
+            # A failed clobber can remove the original and leave an incomplete asset.
+            if [[ "$name" == "${GH_FAIL_UPLOAD:-}" && ! -e "$GH_STATE/upload-failed" ]]; then
+                touch "$GH_STATE/upload-failed" "$release/assets/$name" "$release/$name.starter"
+                echo "Upload failed for $name" >&2
+                exit 1
+            fi
+            if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_FAIL_RESTORE:-}" ]]; then exit 1; fi
+            cp -- "$file" "$release/assets/$name"
+            if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_LOSE_RESTORE_REPLY:-}" ]]; then exit 1; fi
+        done
+        if [[ "$action" == create ]]; then echo "$draft" > "$release/draft"; fi
+        ;;
+    download)
+        [[ -f "$release/assets/$pattern" && "$pattern" != "${GH_FAIL_DOWNLOAD:-}" ]] || exit 1
+        if [[ "$output" == - ]]; then
+            cat "$release/assets/$pattern"
+        else
+            cp -- "$release/assets/$pattern" "$output"
+        fi
+        ;;
+    delete-asset)
+        rm -- "$release/assets/${files[0]}"
+        rm -f -- "$release/${files[0]}.starter"
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$1"
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-upload.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-
-unset AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
-export color_enabled=0
-export DEBUG_LEVEL=0
-
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export TMPDIR="$tmp/tmp" GH_STATE="$tmp/remote" GH_LOG="$tmp/gh.log"
+export AUR_DIR="$tmp/local" PROJECT_ROOT="$tmp" RELEASE_TAG=1.0.0 GH_USER=example
+export TARBALL=demo-1.0.0.tar.gz
+export TARBALL_URL="https://github.com/example/demo/releases/download/$RELEASE_TAG/$TARBALL"
+export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log" color_enabled=0 DEBUG_LEVEL=0
+unset OUT_DIR AURGEN_RELEASE_NOTES_FILE AURGEN_OVERWRITE_ASSETS AURGEN_JSON ascii_armor
 stub="$tmp/bin"
-mkdir -p "$stub"
-cat > "$stub/gh" << 'EOF'
-#!/bin/bash
-if [[ "$1 $2" == "release create" ]]; then
-    printf '%s\n' "$*" >> "$GH_ARGV_LOG"
-    exit 0
-fi
-if [[ "$1 $2" == "release view" ]]; then
-    exit "${GH_VIEW_RC:-0}"
-fi
-if [[ "$1 $2" == "release upload" ]]; then
-    printf '%s\n' "$4" >> "${GH_UPLOAD_LOG:-/dev/null}"
-    # GH_UPLOAD_FAIL_SIG fails only the signature, so the tarball upload succeeds first.
-    if [[ -n "${GH_UPLOAD_FAIL_SIG:-}" ]]; then
-        for arg in "$@"; do
-            [[ "$arg" == *.sig ]] && exit 1
-        done
-        exit 0
-    fi
-    exit "${GH_UPLOAD_RC:-1}"
-fi
-exit 0
-EOF
-chmod +x "$stub/gh"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$AUR_DIR" "$GH_STATE"
+install_release_gh "$stub/gh"
+printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+chmod +x "$stub/curl"
+sig="$TARBALL.sig"
+printf 'new archive\n' > "$AUR_DIR/$TARBALL"
+printf 'new signature\n' > "$AUR_DIR/$sig"
+remote="$GH_STATE/$RELEASE_TAG"
+assets="$remote/assets"
 
-: >| "$tmp/err.log"
-: >| "$tmp/out.log"
+fail() {
+    echo "$1" >&2
+    cat "$tmp/upload.err" "$GH_LOG" >&2
+    exit 1
+}
+
+reset_release() {
+    rm -rf -- "$remote"
+    rm -f -- "$GH_STATE/upload-failed" "$GH_STATE/json.count"
+    if [[ "${1:-}" == existing ]]; then
+        mkdir -p "$assets"
+        echo false > "$remote/draft"
+        echo unrelated > "$assets/other.zip"
+    fi
+}
 
 run_upload() {
+    : > "$GH_LOG"
     (
+        cd "$tmp" || exit 1
         export PATH="$stub:$PATH"
-        export AURGEN_ERROR_LOG="$tmp/err.log"
-        export AURGEN_LOG="$tmp/out.log"
-        export color_enabled=0
-        export DEBUG_LEVEL=0
         export asset_exists=0
-        export RELEASE_TAG=1.0.0
-        export TARBALL=demo-1.0.0.tar.gz
-        export TARBALL_URL="https://example.invalid/demo-1.0.0.tar.gz"
-        export AUR_DIR="$tmp"
-        export GH_USER=example
+        [[ ! -f "$assets/$TARBALL" ]] || asset_exists=1
         # shellcheck source=../lib/helpers.sh
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
         aur_upload_assets demo
-    ) >| "$1" 2>| "$2" < /dev/null
+    ) > "$tmp/upload.out" 2> "$tmp/upload.err" < /dev/null
 }
 
-export GH_ARGV_LOG="$tmp/gh-create.log"
-: >| "$GH_ARGV_LOG"
-export GH_VIEW_RC=0
-export GH_UPLOAD_RC=1
-fail_status=0
-run_upload "$tmp/fail.out" "$tmp/fail.err" || fail_status=$?
-if [[ "$fail_status" -eq 0 ]]; then
-    echo "failed release upload returned 0"
-    exit 1
-fi
-if grep -F -q 'Asset(s) uploaded.' "$tmp/fail.out" "$tmp/fail.err"; then
-    echo "success line printed after failed upload"
-    exit 1
-fi
-# The upload's own error, not the ERR trap, must stop the run.
-if ! grep -F -q '[aur] Failed to upload "demo-1.0.0.tar.gz" to GitHub release' "$tmp/fail.err" || grep -F -q '[FATAL]' "$tmp/fail.err"; then
-    echo "failed tarball upload was not reported by aur_upload_assets"
-    cat "$tmp/fail.err"
-    exit 1
-fi
+expect_upload_failure() {
+    if run_upload; then fail "upload unexpectedly succeeded"; fi
+    if grep -Eq 'Asset\(s\) (uploaded|overwritten)\.|\[FATAL\]' "$tmp/upload.out" "$tmp/upload.err"; then
+        fail "failed upload reported success or triggered the ERR trap"
+    fi
+}
 
-export GH_UPLOAD_RC=0
-export GH_UPLOAD_LOG="$tmp/gh-upload.log"
-: >| "$GH_UPLOAD_LOG"
-ok_status=0
-run_upload "$tmp/ok.out" "$tmp/ok.err" || ok_status=$?
-if [[ "$ok_status" -ne 0 ]]; then
-    echo "successful release upload returned $ok_status"
-    cat "$tmp/ok.err"
-    exit 1
-fi
-if ! grep -F -q 'Asset(s) uploaded.' "$tmp/ok.out"; then
-    echo "successful release upload omitted the success line"
-    cat "$tmp/ok.out"
-    exit 1
-fi
-if ! grep -q '/demo-1\.0\.0\.tar\.gz$' "$GH_UPLOAD_LOG" || ! LC_ALL=C grep -Eq '/demo-1\.0\.0\.tar\.gz\.(sig|asc)$' "$GH_UPLOAD_LOG"; then
-    echo "existing release did not upload both the tarball and its signature"
-    cat "$GH_UPLOAD_LOG"
-    exit 1
-fi
-unset GH_UPLOAD_LOG
-if [[ -s "$GH_ARGV_LOG" ]]; then
-    echo "existing release invoked release create"
-    cat "$GH_ARGV_LOG"
-    exit 1
-fi
+reset_release existing
+GH_FAIL_UPLOAD="$TARBALL" expect_upload_failure
+grep -Fq "Failed to upload \"$TARBALL\" to GitHub release" "$tmp/upload.err" || fail "missing tarball upload error"
+[[ ! -e "$assets/$TARBALL" && ! -e "$assets/$sig" ]] || fail "failed upload left a partial asset"
 
-export GH_VIEW_RC=1
-export GH_UPLOAD_RC=0
-: >| "$GH_ARGV_LOG"
-create_status=0
-run_upload "$tmp/create.out" "$tmp/create.err" || create_status=$?
-if [[ "$create_status" -ne 0 ]]; then
-    echo "release create returned $create_status"
-    cat "$tmp/create.err"
-    exit 1
-fi
-if ! grep -F -q -- '--generate-notes' "$GH_ARGV_LOG"; then
-    echo "release create omitted --generate-notes"
-    cat "$GH_ARGV_LOG"
-    exit 1
-fi
-if grep -E -q '(^|[[:space:]])--notes([[:space:]]|$)' "$GH_ARGV_LOG"; then
-    echo "release create passed --notes"
-    cat "$GH_ARGV_LOG"
-    exit 1
-fi
+run_upload || fail "upload to existing release failed"
+cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "existing release lacks the new archive"
+cmp -s "$AUR_DIR/$sig" "$assets/$sig" || fail "existing release lacks the new signature"
+grep -Fq 'Asset(s) uploaded.' "$tmp/upload.out" || fail "successful upload omitted the success line"
+if grep -Fq 'release create' "$GH_LOG"; then fail "existing release invoked release create"; fi
 
-export GH_UPLOAD_FAIL_SIG=1
-for view_rc in 0 1; do
-    export GH_VIEW_RC="$view_rc"
-    export GH_UPLOAD_LOG="$tmp/gh-upload-sig.log"
-    : >| "$GH_UPLOAD_LOG"
-    : >| "$GH_ARGV_LOG"
-    sig_status=0
-    run_upload "$tmp/sig.out" "$tmp/sig.err" || sig_status=$?
-    if [[ "$sig_status" -eq 0 ]]; then
-        echo "failed signature upload returned 0 (release view rc $view_rc)"
-        exit 1
-    fi
-    if grep -F -q 'Asset(s) uploaded.' "$tmp/sig.out" "$tmp/sig.err"; then
-        echo "success line printed after failed signature upload (release view rc $view_rc)"
-        exit 1
-    fi
-    # The tarball went up first: uploaded to the existing release, or with release create.
-    if [[ "$view_rc" == 0 ]] && ! grep -q '/demo-1\.0\.0\.tar\.gz$' "$GH_UPLOAD_LOG"; then
-        echo "the tarball was not uploaded before the signature (release view rc 0)"
-        cat "$GH_UPLOAD_LOG"
-        exit 1
-    fi
-    if [[ "$view_rc" == 1 ]] && ! grep -q '^release create ' "$GH_ARGV_LOG"; then
-        echo "the release was not created before the signature upload (release view rc 1)"
-        exit 1
-    fi
-    # The run must fail at the signature upload itself, not at an earlier step.
-    if ! grep -E -q 'Failed to upload "[^"]*\.(sig|asc)" to GitHub release' "$tmp/sig.out" "$tmp/sig.err"; then
-        echo "failed signature upload was not the reported error (release view rc $view_rc)"
-        cat "$tmp/sig.err"
-        exit 1
-    fi
+reset_release existing
+GH_CONCURRENT_ASSET="$TARBALL" expect_upload_failure
+cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "rollback removed another publisher's identical upload"
+
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+touch "$assets/$sig" "$remote/$sig.starter"
+AURGEN_OVERWRITE_ASSETS=1 expect_upload_failure
+if grep -Fq -- '--clobber' "$GH_LOG"; then fail "started replacing assets while the signature was incomplete"; fi
+[[ "$(< "$assets/$TARBALL")" == 'old archive' && -e "$remote/$sig.starter" ]] || fail "changed assets during an incomplete upload"
+
+reset_release
+GH_JSON_FAIL_FROM=2 run_upload || fail "release creation required a second release lookup"
+grep -Eq '^release create .*--generate-notes' "$GH_LOG" || fail "release creation omitted generated notes"
+[[ "$(< "$remote/draft")" == false ]] || fail "complete draft was not published"
+cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "published release lacks the new archive"
+cmp -s "$AUR_DIR/$sig" "$assets/$sig" || fail "published release lacks the new signature"
+
+for failed in "$TARBALL" "$sig"; do
+    reset_release
+    GH_FAIL_UPLOAD="$failed" expect_upload_failure
+    grep -Fq "Upload failed for $failed" "$tmp/upload.err" || fail "missing upload error for $failed"
+    [[ ! -e "$remote" ]] || fail "failed creation left a release for $failed"
 done
-unset GH_UPLOAD_FAIL_SIG GH_UPLOAD_LOG
+run_upload || fail "could not retry after the failed draft was discarded"
+
+reset_release
+GH_FAIL_UPLOAD="$sig" GH_FAIL_DRAFT_CLEANUP=1 expect_upload_failure
+[[ "$(< "$remote/draft")" == true ]] || fail "signature upload failure exposed a partial release"
+cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "the archive was not staged in the draft"
+AURGEN_OVERWRITE_ASSETS=1 expect_upload_failure
+if grep -Eq '^release (upload|edit|create) ' "$GH_LOG"; then fail "a retry changed an existing draft"; fi
+
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+echo 'old signature' > "$assets/$sig"
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_DOWNLOAD="$sig" expect_upload_failure
+if grep -Fq 'release upload' "$GH_LOG"; then fail "started replacement before both backups were saved"; fi
+
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" expect_upload_failure
+[[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "failed overwrite did not restore both originals"
+[[ "$(< "$assets/other.zip")" == unrelated && "$(< "$remote/draft")" == false ]] || fail "rollback changed an unrelated asset or release visibility"
+
+rm -f -- "$GH_STATE/upload-failed"
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" GH_LOSE_RESTORE_REPLY="$TARBALL" expect_upload_failure
+[[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "lost response interrupted recovery"
+if grep -Fq 'Manual recovery required' "$tmp/upload.err"; then fail "reported an already restored asset after a lost response"; fi
+
+# The missing signature must still be absent after a confirmed overwrite fails.
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" expect_upload_failure
+[[ "$(< "$assets/$TARBALL")" == 'old archive' && ! -e "$assets/$sig" ]] || fail "rollback did not restore the original archive-only release"
+
+# The reverse partial pair also needs consent, and rollback must remove the new archive.
+reset_release existing
+cp -- "$AUR_DIR/$sig" "$AUR_DIR/$TARBALL.asc"
+echo 'old armored signature' > "$assets/$TARBALL.asc"
+ascii_armor=1 expect_upload_failure
+if grep -Fq 'release upload' "$GH_LOG"; then fail "replaced an existing signature without confirmation"; fi
+ascii_armor=1 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$TARBALL.asc" expect_upload_failure
+[[ ! -e "$assets/$TARBALL" && "$(< "$assets/$TARBALL.asc")" == 'old armored signature' ]] || fail "rollback did not restore the original signature-only release"
+
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+echo 'old signature' > "$assets/$sig"
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" GH_FAIL_RESTORE="$TARBALL" expect_upload_failure
+[[ "$(< "$assets/$sig")" == 'old signature' ]] || fail "an archive restoration failure prevented signature recovery"
+grep -Fq "Manual recovery required for \"$TARBALL\"" "$tmp/upload.err" || fail "missing archive recovery diagnostic"
+if grep -Fq "Manual recovery required for \"$sig\"" "$tmp/upload.err"; then fail "reported a restored asset as needing recovery"; fi
+backups=("$TMPDIR"/*/"$TARBALL")
+[[ -f "${backups[0]}" && "$(< "${backups[0]}")" == 'old archive' ]] || fail "original archive was not retained"
+grep -Fq "${backups[0]}" "$tmp/upload.err" || fail "missing original archive recovery path"
 
 # shellcheck source=../lib/helpers.sh
 source "$ROOT/lib/helpers.sh"

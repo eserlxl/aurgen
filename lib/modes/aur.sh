@@ -120,8 +120,7 @@ aur_create_tarball() {
     )
 }
 
-# A failed gh release view is treated as a missing release. Check login before
-# any create or upload so that failure names gh auth login. err returns 0, so exit.
+# Check login before any create or upload so that failure names gh auth login.
 aur_require_gh_auth() {
     if ! gh auth status --hostname github.com &>/dev/null; then
         err "[aur] gh is not logged in to github.com; run: gh auth login --hostname github.com"
@@ -129,111 +128,198 @@ aur_require_gh_auth() {
     fi
 }
 
-# err returns 0, so a failed gh release create/upload must exit or aur mode
-# continues into the success log and the CDN wait.
-# shellcheck disable=SC2154 # asset_exists, TARBALL, RELEASE_TAG, AUR_DIR, GH_USER, TARBALL_URL, and RELEASE_COMMIT are set by mode_aur
-aur_upload_assets() {
-    local repo_name="$1"
-    local asset_dir="${OUT_DIR:-$AUR_DIR}"
-    if (( asset_exists == 1 )); then
-        release_state="existing"
-        # The tarball check above does not see the signature. A missing .sig or
-        # .asc 404s for makepkg, so upload only that file before asking to replace the tarball.
-        set_signature_ext
-        # 2 means the probe failed. Uploading would pass --clobber against a
-        # signature that may already be published. err returns 0, so exit.
-        local sig_status=0
-        asset_exists "${TARBALL_URL}${SIGNATURE_EXT}" "$RELEASE_TAG" "${TARBALL}${SIGNATURE_EXT}" || sig_status=$?
-        if (( sig_status == 2 )); then
-            # shellcheck disable=SC2154 # dry_run is set by the caller; default to 0 if unset
-            : "${dry_run:=0}"
-            if (( dry_run )); then
-                warn "[aur] (dry run) GitHub could not be reached for ${TARBALL_URL}${SIGNATURE_EXT}."
-                return 0
+_aur_create_release() {
+    local repo="$1" archive="$2" signature="$3"
+    local -a target_opt=()
+    local target_commit="${RELEASE_COMMIT:-}"
+    if [[ -z "$target_commit" && -n "${PROJECT_ROOT:-}" ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "${RELEASE_TAG}^{commit}" >/dev/null 2>&1; then
+        target_commit="$(git -C "$PROJECT_ROOT" rev-parse "${RELEASE_TAG}^{commit}" 2>>"$AURGEN_ERROR_LOG")"
+    fi
+    if [[ -n "$target_commit" ]]; then
+        target_opt=(--target "$target_commit")
+    fi
+    # An explicit notes file wins, then the CHANGELOG.md section for this version.
+    local -a notes_opt=(--generate-notes)
+    local changelog_notes="" changelog_file=""
+    if [[ -n "${AURGEN_RELEASE_NOTES_FILE:-}" ]]; then
+        notes_opt=(--notes-file "$AURGEN_RELEASE_NOTES_FILE")
+    else
+        changelog_notes="$(_aur_changelog_notes "${PKGVER:-${RELEASE_TAG#v}}")"
+        if [[ -n "${changelog_notes//[[:space:]]/}" ]] && changelog_file="$(mktemp)"; then
+            printf '%s\n' "$changelog_notes" >| "$changelog_file"
+            notes_opt=(--notes-file "$changelog_file")
+            log "[aur] Using the CHANGELOG.md section for ${PKGVER:-${RELEASE_TAG#v}} as release notes."
+        fi
+    fi
+    local create_rc=0
+    # With file arguments gh creates a draft, checks every upload, then publishes.
+    gh release create "$RELEASE_TAG" "$archive" "$signature" --repo "$repo" "${target_opt[@]}" --title "$RELEASE_TAG" "${notes_opt[@]}" || create_rc=$?
+    [[ -z "$changelog_file" ]] || rm -f -- "$changelog_file"
+    (( create_rc == 0 )) || { err "[aur] Failed to create GitHub release $RELEASE_TAG with ${archive##*/} and ${signature##*/}."; exit 1; }
+}
+
+_aur_release_asset_matches() (
+    set -o pipefail
+    gh release download "$RELEASE_TAG" --repo "$1" --pattern "$2" --output - 2>>"$AURGEN_ERROR_LOG" |
+        cmp -s -- "$3" -
+)
+
+_aur_release_asset_state() (
+    set -o pipefail
+    gh release view "$RELEASE_TAG" --repo "$1" --json assets -q '.assets[] | [.name, .state] | @tsv' |
+        awk -F '\t' -v name="$2" '$1 == name { print ($2 == "" ? "unknown" : $2) }'
+)
+
+# A failed --clobber may already have deleted the old asset. Check the failed
+# upload as well as earlier uploads, and keep any originals still needed.
+_aur_restore_release_assets() {
+    local repo="$1" backup_dir="$2" asset_dir="$3" failed_asset="$4" asset state keep_backup=0
+    local -a clobber=()
+    shift 4
+    for asset in "$@"; do
+        state=$(_aur_release_asset_state "$repo" "$asset") || state=unknown
+        if [[ -f "$backup_dir/$asset" ]]; then
+            clobber=()
+            if [[ "$state" == starter ]]; then
+                clobber=(--clobber)
+            elif [[ -n "$state" ]]; then
+                _aur_release_asset_matches "$repo" "$asset" "$backup_dir/$asset" && continue
+                if _aur_release_asset_matches "$repo" "$asset" "$asset_dir/$asset"; then clobber=(--clobber); fi
             fi
+            gh release upload "$RELEASE_TAG" "$backup_dir/$asset" --repo "$repo" "${clobber[@]}" && continue
+            # GitHub may have restored the file before the response was lost.
+            _aur_release_asset_matches "$repo" "$asset" "$backup_dir/$asset" && continue
+            keep_backup=1
+            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. Restore from \"$backup_dir/$asset\"."
+        else
+            [[ -n "$state" ]] || continue
+            # A failed add may have collided with another publisher's identical archive.
+            if [[ "$state" == starter ]] || { [[ "$asset" != "$failed_asset" ]] && _aur_release_asset_matches "$repo" "$asset" "$asset_dir/$asset"; }; then
+                gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$repo" --yes && continue
+                if state=$(_aur_release_asset_state "$repo" "$asset") && [[ -z "$state" ]]; then continue; fi
+            fi
+            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. It was previously absent. Check the current asset before removing it."
+        fi
+    done
+    if (( ! keep_backup )); then rm -r -- "$backup_dir"; fi
+}
+
+_aur_upload_release_files() {
+    local repo="$1" asset_dir="$2" asset_states="$3"
+    shift 3
+    local backup_dir asset existing_names
+    local -a originals=() attempted=() clobber=()
+    existing_names=$(cut -f1 <<< "$asset_states")
+    for asset in "$@"; do
+        if grep -Fxq -- "$asset"$'\tuploaded' <<< "$asset_states"; then
+            originals+=("$asset")
+        elif grep -Fxq -- "$asset" <<< "$existing_names"; then
+            # An incomplete inventory only permits adding files without --clobber.
+            warn "[aur] Could not confirm a completed upload for \"$asset\". Keeping existing assets."
+            originals=()
+            break
+        fi
+    done
+    backup_dir=$(mktemp -d) || { err "[aur] Failed to create release backup directory."; exit 1; }
+    for asset in "${originals[@]}"; do
+        if ! gh release download "$RELEASE_TAG" --repo "$repo" --pattern "$asset" --output "$backup_dir/$asset" \
+            || [[ ! -f "$backup_dir/$asset" ]]; then
+            rm -r -- "$backup_dir"
+            err "[aur] Failed to back up \"$asset\" from $repo release $RELEASE_TAG."
+            exit 1
+        fi
+    done
+    for asset in "$@"; do
+        clobber=()
+        if [[ -f "$backup_dir/$asset" ]]; then clobber=(--clobber); fi
+        if ! gh release upload "$RELEASE_TAG" "$asset_dir/$asset" --repo "$repo" "${clobber[@]}"; then
+            err "[aur] Failed to upload \"$asset\" to GitHub release \"$RELEASE_TAG\""
+            # Without --clobber, a collision leaves the listed asset untouched.
+            if (( ${#clobber[@]} )) || ! grep -Fxq -- "$asset" <<< "$existing_names"; then
+                attempted+=("$asset")
+            fi
+            _aur_restore_release_assets "$repo" "$backup_dir" "$asset_dir" "$asset" "${attempted[@]}"
+            exit 1
+        fi
+        attempted+=("$asset")
+    done
+    rm -r -- "$backup_dir"
+}
+
+# shellcheck disable=SC2154 # mode_aur supplies the release, artifact paths and upload state
+aur_upload_assets() {
+    local repo="${GH_USER}/$1" asset_dir="${OUT_DIR:-$AUR_DIR}"
+    set_signature_ext
+    local sig_file="$TARBALL$SIGNATURE_EXT" release_info="" existing_names sig_status=1 upload_choice=n
+    local -a files=("$TARBALL" "$sig_file")
+    release_state=existing
+    # The first line gives the visibility. Each asset row gives its name and state.
+    if release_info=$(timeout 15 gh release view "$RELEASE_TAG" --repo "$repo" --json isDraft,assets -q '.isDraft, (.assets[] | [.name, .state] | @tsv)' 2>>"$AURGEN_ERROR_LOG"); then
+        if [[ "${release_info%%$'\n'*}" == true ]]; then
+            err "[aur] Release $RELEASE_TAG is a draft. Complete and publish it, or remove the draft before retrying."
+            exit 1
+        fi
+        existing_names=$(cut -f1 <<< "$release_info")
+        asset_exists=0
+        if grep -Fxq -- "$TARBALL" <<< "$existing_names"; then asset_exists=1; fi
+        if grep -Fxq -- "$sig_file" <<< "$existing_names"; then sig_status=0; fi
+    elif (( asset_exists )); then
+        # The public tarball was reachable. Fall back to its public signature URL.
+        sig_status=0
+        asset_head_status "${TARBALL_URL}${SIGNATURE_EXT}" || sig_status=$?
+        if (( sig_status == 2 )); then
             err "[aur] GitHub could not be reached for ${TARBALL_URL}${SIGNATURE_EXT}."
             exit 1
         fi
-        # A signature goes up only next to a published tarball equal to the local build.
-        # With --overwrite-assets both files are replaced below, so a mismatch is fine.
-        if (( sig_status != 0 )) && (( ! ${dry_run:-0} )) && [[ "${AURGEN_OVERWRITE_ASSETS:-0}" != "1" ]]; then
-            local cmp_dir
-            cmp_dir="$(mktemp -d)" || { err "[aur] Failed to create temporary directory for asset verification."; exit 1; }
-            aur_require_published_tarball_matches "$cmp_dir"
-            rm -r -- "$cmp_dir"
-        fi
-        if (( sig_status != 0 )); then
-            aur_require_gh_auth
-            log "[aur] Uploading missing ${TARBALL}${SIGNATURE_EXT} to GitHub release ${RELEASE_TAG}..."
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL$SIGNATURE_EXT" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL$SIGNATURE_EXT\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            assets_uploaded=1
-            sig_only_uploaded=1
-            uploaded_assets=("${TARBALL}${SIGNATURE_EXT}")
-        fi
-        warn "[aur] Asset already exists at $TARBALL_URL."
-        # shellcheck disable=SC2154 # upload_choice is set by prompt helper; default to 'n' if unset
-        : "${upload_choice:=n}"
-        if [[ "${AURGEN_OVERWRITE_ASSETS:-0}" == "1" ]]; then
+        release_info="$TARBALL"$'\tuploaded'
+        if (( sig_status == 0 )); then release_info+=$'\n'"$sig_file"$'\tuploaded'; fi
+    else
+        release_state=created
+    fi
+
+    if (( asset_exists || sig_status == 0 )); then
+        local existing_url="$TARBALL_URL"
+        if (( ! asset_exists )); then existing_url+="$SIGNATURE_EXT"; fi
+        warn "[aur] Asset already exists at $existing_url."
+        if [[ "${AURGEN_OVERWRITE_ASSETS:-0}" == 1 ]]; then
             log "[aur] Overwrite requested (--overwrite-assets / AURGEN_OVERWRITE_ASSETS=1); replacing existing asset without prompting."
-            upload_choice="y"
+            upload_choice=y
         else
             prompt "Asset already exists. Do you want to overwrite it by uploading again? [y/N] " upload_choice n
         fi
-        if [[ "$upload_choice" =~ ^[Yy]$ ]]; then
-            aur_require_gh_auth
-            set_signature_ext
-            log "[aur] Overwriting ${TARBALL} and ${TARBALL}${SIGNATURE_EXT} on GitHub release ${RELEASE_TAG}..."
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL$SIGNATURE_EXT" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL$SIGNATURE_EXT\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            log "[aur] Asset(s) overwritten."
-            assets_uploaded=1
-            sig_only_uploaded=0
-            uploaded_assets=("$TARBALL" "${TARBALL}${SIGNATURE_EXT}")
-        else
+        if [[ "$upload_choice" == [Yy] ]]; then
+            log "[aur] Overwriting $TARBALL and $sig_file on GitHub release $RELEASE_TAG..."
+        elif (( ! asset_exists )); then
+            err "[aur] Release $RELEASE_TAG has $sig_file without $TARBALL. Rerun with --overwrite-assets to replace the pair."
+            exit 1
+        elif (( sig_status == 0 )); then
             log "[aur] Skipped uploading; using existing asset."
+            return 0
+        else
+            local cmp_dir
+            cmp_dir=$(mktemp -d) || { err "[aur] Failed to create temporary directory for asset verification."; exit 1; }
+            aur_require_published_tarball_matches "$cmp_dir"
+            rm -r -- "$cmp_dir"
+            files=("$sig_file")
+            log "[aur] Uploading missing $sig_file to GitHub release $RELEASE_TAG..."
         fi
     else
-        aur_require_gh_auth
-        warn "[aur] Asset is missing and must be uploaded to GitHub releases for the process to continue."
-        set_signature_ext
-        log "[aur] Uploading ${TARBALL} and ${TARBALL}${SIGNATURE_EXT} to GitHub release ${RELEASE_TAG}..."
-        # Check if the release exists, create if missing
-        if ! gh release view "$RELEASE_TAG" --repo "${GH_USER}/${repo_name}" &>/dev/null; then
-            log "[aur] Release $RELEASE_TAG does not exist. Creating it before uploading assets."
-            local -a target_opt=()
-            local target_commit="${RELEASE_COMMIT:-}"
-            if [[ -z "$target_commit" && -n "${PROJECT_ROOT:-}" ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "${RELEASE_TAG}^{commit}" >/dev/null 2>&1; then
-                target_commit="$(git -C "$PROJECT_ROOT" rev-parse "${RELEASE_TAG}^{commit}" 2>>"$AURGEN_ERROR_LOG")"
-            fi
-            if [[ -n "$target_commit" ]]; then
-                target_opt=(--target "$target_commit")
-            fi
-            # An explicit notes file wins, then the CHANGELOG.md section for this version.
-            local -a notes_opt=(--generate-notes)
-            local changelog_notes="" changelog_file=""
-            if [[ -n "${AURGEN_RELEASE_NOTES_FILE:-}" ]]; then
-                notes_opt=(--notes-file "$AURGEN_RELEASE_NOTES_FILE")
-            else
-                changelog_notes="$(_aur_changelog_notes "${PKGVER:-${RELEASE_TAG#v}}")"
-                if [[ -n "${changelog_notes//[[:space:]]/}" ]] && changelog_file="$(mktemp)"; then
-                    printf '%s\n' "$changelog_notes" >| "$changelog_file"
-                    notes_opt=(--notes-file "$changelog_file")
-                    log "[aur] Using the CHANGELOG.md section for ${PKGVER:-${RELEASE_TAG#v}} as release notes."
-                fi
-            fi
-            local create_rc=0
-            gh release create "$RELEASE_TAG" "$asset_dir/$TARBALL" --repo "${GH_USER}/${repo_name}" "${target_opt[@]}" --title "$RELEASE_TAG" "${notes_opt[@]}" || create_rc=$?
-            [[ -z "$changelog_file" ]] || rm -f -- "$changelog_file"
-            (( create_rc == 0 )) || { err "[aur] Failed to create GitHub release $RELEASE_TAG"; exit 1; }
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL$SIGNATURE_EXT" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL$SIGNATURE_EXT\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            release_state="created"
-            uploaded_assets=("$TARBALL" "${TARBALL}${SIGNATURE_EXT}")
-        else
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            gh release upload "$RELEASE_TAG" "$asset_dir/$TARBALL$SIGNATURE_EXT" --repo "${GH_USER}/${repo_name}" --clobber || { err "[aur] Failed to upload \"$TARBALL$SIGNATURE_EXT\" to GitHub release \"$RELEASE_TAG\""; exit 1; }
-            release_state="existing"
-            uploaded_assets=("$TARBALL" "${TARBALL}${SIGNATURE_EXT}")
-        fi
+        log "[aur] Uploading $TARBALL and $sig_file to GitHub release $RELEASE_TAG..."
+    fi
+
+    aur_require_gh_auth
+    if [[ "$release_state" == created ]]; then
+        _aur_create_release "$repo" "$asset_dir/$TARBALL" "$asset_dir/$sig_file"
+    else
+        _aur_upload_release_files "$repo" "$asset_dir" "$release_info" "${files[@]}"
+    fi
+    assets_uploaded=1
+    sig_only_uploaded=0
+    if (( ${#files[@]} == 1 )); then sig_only_uploaded=1; fi
+    uploaded_assets=("${files[@]}")
+    if [[ "$upload_choice" == [Yy] ]]; then
+        log "[aur] Asset(s) overwritten."
+    else
         log "[aur] Asset(s) uploaded."
     fi
 }

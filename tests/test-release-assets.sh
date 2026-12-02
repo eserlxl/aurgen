@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    GPG_LOG GPG_LIST_FPR GPG_SIGN_RESULT CURL_LOG \
+    GPG_LOG GPG_LIST_FPR GPG_SIGN_RESULT CURL_LOG CURL_SERVE_DIR AURGEN_RELEASE_NOTES_FILE \
     AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
@@ -61,8 +61,7 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
-# HEAD probes answer CURL_STATUS. A download (-o FILE) is served from CURL_SERVE_DIR,
-# the run's aur/, so an existing release holds the same bytes as the local build.
+# HEAD probes answer CURL_STATUS. Downloads use the public release's stored bytes.
 cat > "$stub/curl" << 'EOF'
 #!/bin/bash
 [[ -n "${CURL_LOG:-}" ]] && printf '%s\n' "$*" >> "$CURL_LOG"
@@ -77,10 +76,16 @@ while (( $# > 0 )); do
     esac
 done
 if [[ -n "$out" ]]; then
-    src="${CURL_SERVE_DIR:-}/${url##*/}"
-    [[ -n "${CURL_SERVE_DIR:-}" && -f "$src" ]] || exit 22
-    cp -f "$src" "$out"
-    exit 0
+    tag_url="${url%/*}"
+    release="$GH_STATE/${tag_url##*/}"
+    if [[ -n "${CURL_SERVE_DIR:-}" ]]; then
+        src="$CURL_SERVE_DIR/${url##*/}"
+    else
+        [[ -f "$release/draft" && "$(< "$release/draft")" == false ]] || exit 22
+        src="$release/assets/${url##*/}"
+    fi
+    [[ -f "$src" ]] || exit 22
+    exec cp -f -- "$src" "$out"
 fi
 exit "${CURL_STATUS:-22}"
 EOF
@@ -175,6 +180,7 @@ git -C "$repo" config user.name "t"
 printf 'x\n' > "$repo/payload.txt"
 git -C "$repo" add payload.txt
 git -C "$repo" commit -q -m init || fail "test repo commit failed"
+printf 'package:\n  name: demo\n  description: demo\n' > "$repo/aur/aurgen.install.yaml"
 cat > "$repo/aur/PKGBUILD.0" << 'EOF'
 pkgname=demo
 pkgver=1.0.0
@@ -192,82 +198,21 @@ export GH_LOG="$tmp/gh.log"
 export GH_STATE="$tmp/gh-state"
 mkdir -p "$GH_STATE"
 
-cat > "$stub/gh" << 'EOF'
-#!/bin/bash
-# Keep a copy of a --notes-file, which aur deletes after the release is created.
-prev=""
-for arg in "$@"; do
-    [[ "$prev" == --notes-file && -f "$arg" ]] && cp -f -- "$arg" "${GH_LOG}.notes"
-    prev="$arg"
-done
-printf '%s\n' "$*" >> "$GH_LOG"
-action="${2:-}"
-tag="${3:-}"
-case "$1 $action" in
-    "release view"|"release upload"|"release create")
-        args=("$@")
-        repo=""
-        for (( i=3; i<${#args[@]}; i++ )); do
-            if [[ "${args[i]}" == --repo ]]; then
-                repo="${args[i+1]:-}"
-            fi
-        done
-        if [[ "$repo" != example/demo ]]; then
-            echo "Expected --repo example/demo" >&2
-            exit 2
-        fi
-        ;;
-esac
-case "$1 $action" in
-    "auth status")
-        if [[ "${GH_AUTH_FAIL:-0}" == 1 ]]; then
-            exit 1
-        fi
-        exit 0
-        ;;
-    "release view")
-        if [[ "$*" == *"--json"* ]]; then
-            if [[ -n "${GH_JSON_FAIL_FROM:-}" ]]; then
-                json_n=0
-                if [[ -f "$GH_STATE/json.count" ]]; then
-                    json_n=$(cat "$GH_STATE/json.count")
-                fi
-                json_n=$((json_n + 1))
-                printf '%s\n' "$json_n" > "$GH_STATE/json.count"
-                if (( json_n >= GH_JSON_FAIL_FROM )); then
-                    exit 1
-                fi
-            fi
-            if [[ -f "$GH_STATE/$tag.assets" ]]; then
-                cat "$GH_STATE/$tag.assets"
-                exit 0
-            fi
-            exit 1
-        fi
-        if [[ -f "$GH_STATE/$tag.exists" ]]; then
-            exit 0
-        fi
-        exit 1
-        ;;
-    "release upload"|"release create")
-        printf '%s\n' "$tag" >> "$GH_LOG.actions"
-        for arg in "${@:4}"; do
-            if [[ -f "$arg" ]]; then
-                basename "$arg" >> "$GH_LOG.actions"
-            fi
-        done
-        exit 0
-        ;;
-esac
-exit 1
-EOF
-chmod +x "$stub/gh"
+# shellcheck source=test-aur-upload.sh
+source "$ROOT/tests/test-aur-upload.sh"
+install_release_gh "$stub/gh"
 
 mark_release() {
-    local tag="$1"
-    local assets="$2"
-    touch "$GH_STATE/$tag.exists"
-    printf '%s\n' "$assets" > "$GH_STATE/$tag.assets"
+    local tag="$1" assets="$2" name
+    mkdir -p "$GH_STATE/$tag/assets"
+    echo false > "$GH_STATE/$tag/draft"
+    while IFS= read -r name; do
+        if [[ -f "$repo/aur/$name" ]]; then
+            cp -- "$repo/aur/$name" "$GH_STATE/$tag/assets/$name"
+        else
+            echo "$name" > "$GH_STATE/$tag/assets/$name"
+        fi
+    done <<< "$assets"
 }
 
 run_aur() {
@@ -277,7 +222,6 @@ run_aur() {
         set +u
         export PATH="${RUN_PATH:-$stub:$PATH}"
         export PROJECT_ROOT="$repo"
-        export CURL_SERVE_DIR="${CURL_SERVE_DIR:-$repo/aur}"
         export AUR_DIR="$repo/aur"
         export PKGBUILD0="$repo/aur/PKGBUILD.0"
         export PKGBUILD="$repo/aur/PKGBUILD"
@@ -309,7 +253,7 @@ source_tag() {
 }
 
 checked_tag() {
-    awk '/--json/ { print $3 }' "$GH_LOG" | sort -u
+    awk '/^release view .*--json/ { print $3 }' "$GH_LOG" | sort -u
 }
 
 assert_same_tag() {
@@ -333,12 +277,12 @@ assert_same_tag() {
         if [[ "$got_upload" != "$expect" ]]; then
             fail "$label: upload tag should be $expect, got ${got_upload:-<none>}" "$GH_LOG.actions"
         fi
-        if ! grep -qx 'demo-1.0.0.tar.gz' "$GH_LOG.actions"; then
-            fail "$label: upload should include demo-1.0.0.tar.gz" "$GH_LOG.actions"
-        fi
-        if ! grep -qx 'demo-1.0.0.tar.gz.sig' "$GH_LOG.actions"; then
-            fail "$label: upload should include demo-1.0.0.tar.gz.sig" "$GH_LOG.actions"
-        fi
+        [[ "$(< "$GH_STATE/$expect/draft")" == false ]] || fail "$label: release should be public" "$GH_LOG"
+        local asset
+        for asset in demo-1.0.0.tar.gz demo-1.0.0.tar.gz.sig; do
+            grep -Fxq -- "$asset" "$GH_LOG.actions" || fail "$label: upload should include $asset" "$GH_LOG.actions"
+            cmp -s "$repo/aur/$asset" "$GH_STATE/$expect/assets/$asset" || fail "$label: incorrect published $asset" "$GH_LOG"
+        done
     elif [[ -s "$GH_LOG.actions" ]]; then
         fail "$label: existing asset should not upload" "$GH_LOG.actions"
     fi
@@ -599,7 +543,7 @@ for dir in "${path_dirs[@]}"; do
     done
 done
 
-if ! CURL_STATUS=0 RUN_PATH="$nogh" run_aur; then
+if ! CURL_STATUS=0 CURL_SERVE_DIR="$repo/aur" RUN_PATH="$nogh" run_aur; then
     fail "an asset uploaded by hand should be enough without gh" "$tmp/aur.err"
 fi
 if ! grep -q 'releases/download/[^/]*/demo-1.0.0.tar.gz"' "$repo/aur/PKGBUILD"; then
@@ -789,14 +733,11 @@ assert data["dry_run"] is False, data
 PY
 
 # Rerun against the existing release reports "existing" and an empty uploaded list.
-rm -rf "$GH_STATE"
-mkdir -p "$GH_STATE"
-mark_release "v1.0.0" $'demo-1.0.0.tar.gz\ndemo-1.0.0.tar.gz.sig'
 if ! (
     cd "$repo" || exit 1
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
-    export GPG_KEY_ID="$signing_key" CURL_SERVE_DIR="$repo/aur"
+    export GPG_KEY_ID="$signing_key"
     "$ROOT/bin/aurgen" --json --no-wait aur
 ) >"$tmp/json-existing.out" 2>"$tmp/json-existing.err" < /dev/null; then
     fail "CLI --json --no-wait aur (existing release) failed" "$tmp/json-existing.err"
