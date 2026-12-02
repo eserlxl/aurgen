@@ -11,11 +11,13 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache"
+export XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
 stub="$tmp/bin"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME"
 printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
 chmod +x "$stub/gh"
 
@@ -109,6 +111,17 @@ fi
 
 repo="$(new_repo make-copy)"
 printf 'all:\n\t@true\n' > "$repo/Makefile"
+cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+libraries:
+  source: lib
+  destination: usr/lib/demo
+  permissions: read-only
+  exclude: [skip]
+EOF
 if ! run_gen "$repo"; then
     echo "gen_pkgbuild0 failed for make-copy"
     cat "$tmp/gen.err"
@@ -127,17 +140,36 @@ if grep -F -q 'make install' "$pkgbuild"; then
     exit 1
 fi
 
-# copy_tree installs files at any depth below its source, and still applies excludes.
+# A copy root may link to a directory inside the extracted project.
 deep="$tmp/deep"
-mkdir -p "$deep/src/a/b/c/d/e" "$deep/src/skip" "$deep/pkg"
+sibling="$tmp/deep-sibling"
+mkdir -p "$deep/src/a/b/c/d/e" "$deep/src/skip" "$deep/pkg" "$sibling"
 printf 'x\n' > "$deep/src/a/b/c/d/e/six.sh"
 printf 'x\n' > "$deep/src/skip/no.sh"
-sed -n '/^copy_tree() {$/,/^}$/p' "$pkgbuild" > "$deep/copy_tree.sh"
-if ! (cd "$deep" && pkgdir="$deep/pkg" bash -c 'source ./copy_tree.sh; copy_tree src usr/lib/demo 644 skip') 2>"$tmp/deep.err"; then
-    fail "copy_tree failed" "$tmp/deep.err"
+printf 'outside\n' > "$sibling/outside"
+ln -s ../../deep-sibling "$deep/src/alias"
+ln -s src "$deep/lib"
+run_package() (
+    cd "$deep" || exit 1
+    # shellcheck disable=SC1090
+    source "$pkgbuild" || exit 1
+    pkgdir="$1" package
+)
+if ! run_package "$deep/pkg" 2>"$tmp/deep.err"; then
+    fail "package failed for an in-project copy root" "$tmp/deep.err"
 fi
 [[ -f "$deep/pkg/usr/lib/demo/a/b/c/d/e/six.sh" ]] || fail "copy_tree left out a file six levels deep"
 [[ ! -e "$deep/pkg/usr/lib/demo/skip/no.sh" ]] || fail "copy_tree ignored its exclude"
+[[ "$(readlink "$deep/pkg/usr/lib/demo/alias")" == ../../deep-sibling ]] || fail "copy_tree changed a leaf symlink"
+
+# A sibling with the same path prefix is outside the project. The later lib rule must not mask the failure.
+mkdir -p "$tmp/rejected"
+ln -s ../deep-sibling "$deep/bin"
+if run_package "$tmp/rejected" 2>"$tmp/rejected.err"; then
+    fail "package accepted a copy root linked to a sibling directory"
+fi
+[[ ! -e "$tmp/rejected/usr/bin/outside" ]] || fail "package copied a file from the sibling directory"
+[[ ! -e "$tmp/rejected/usr/lib/demo" ]] || fail "package continued after rejecting a copy root"
 
 repo="$(new_repo make-unsafe)"
 printf 'all:\n\t@true\ninstall:\n\t@true\n' > "$repo/Makefile"

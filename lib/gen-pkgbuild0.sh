@@ -749,6 +749,7 @@ _pkgbuild0_emit_package() {
             rm -f "$PKGBUILD0"
             return 1
         fi
+        # A separate status check preserves errexit inside copy_tree when makepkg enables it.
         copy_calls+="$({
             printf '    copy_tree "%s" "%s" "%s"' "$src_dir" "$dest_dir" "$permissions"
             if [[ -n "$excludes" ]]; then
@@ -760,7 +761,7 @@ _pkgbuild0_emit_package() {
                     printf ' %s' "$(pkgbuild_squote "$pattern")"
                 done
             fi
-        })"$'\n'
+        })"$'\n    copy_status=$?\n    (( copy_status == 0 )) || return "$copy_status"\n'
     done
 
     # Generate package() function based on build system.
@@ -773,8 +774,14 @@ copy_tree() {
     shift 3
     [[ -d "$src" ]] || return 0
 
-    local abs_src
-    abs_src="$(realpath "$src" 2>/dev/null)" || return 0
+    local rel_src
+    # realpath prints an absolute path for a source outside --relative-base.
+    IFS= read -r -d '' rel_src < <(realpath -ez --relative-base="$project_root" -- "$src") || return 1
+    if [[ "$rel_src" == /* ]]; then
+        printf 'Copy source %s resolves outside the project to %s\n' "$src" "$rel_src" >&2
+        return 1
+    fi
+    local abs_src="${project_root%/}/$rel_src"
 
     # Patterns stay find arguments so install-YAML metacharacters are not executed.
     local -a find_cmd=(find "$abs_src" \( -type f -o -type l \))
@@ -808,7 +815,7 @@ EOF
     if [[ "$source_kind" == "release" ]]; then
         printf '    # Note: Tarball is created without subdirectory prefix, so no cd needed\n' >> "$PKGBUILD0"
     else
-        write_source_cd "$source_kind" "$archive_repo" >> "$PKGBUILD0"
+        printf '%s || return 1\n' "$(write_source_cd "$source_kind" "$archive_repo")" >> "$PKGBUILD0"
     fi
     # The loop installs the first existing name. When the license id came from a
     # later file (an earlier one is a pointer or another license), try that file first.
@@ -848,7 +855,13 @@ EOF
             "${license_names[*]}" >> "$PKGBUILD0"
     fi
     if [[ -n "$copy_calls" ]]; then
-        printf '\n    # Copy sections based on configuration\n%s' "$copy_calls" >> "$PKGBUILD0"
+        cat >> "$PKGBUILD0" <<'EOF'
+
+    # Copy sections based on configuration
+    local project_root copy_status
+    IFS= read -r -d '' project_root < <(realpath -ez .) || return 1
+EOF
+        printf '%s' "$copy_calls" >> "$PKGBUILD0"
     fi
 
     # Add build system specific installation
