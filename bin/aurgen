@@ -803,11 +803,11 @@ case "$MODE" in
         # descriptor stays open through --deploy and any EXIT recovery.
         exec {mode_lock_fd}>&"$cli_lock_fd" || exit 1
         _AURGEN_LOCK_FD="$mode_lock_fd" "mode_$MODE" || exit $?
+        if [[ "$MODE" != aur ]] && (( ! dry_run )); then
+            aur_save_install_baseline "$OUT_DIR" || exit 1
+        fi
         if (( deploy )); then
             mode_aur_deploy || exit 1
-        fi
-        if (( ! dry_run )); then
-            aur_save_install_baseline "$OUT_DIR" || exit 1
         fi
         ;;
     aur-init)

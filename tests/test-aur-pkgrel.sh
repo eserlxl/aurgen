@@ -714,18 +714,18 @@ run_artifact_aur() {
         cd "$art_repo" || exit 1
         env -u PKG_SOURCE -u AURGEN_KEEP_PREV -u AUR_DIR -u OUT_DIR -u PROJECT_ROOT \
             -u PKGBUILD -u PKGBUILD0 -u SRCINFO -u LIB_INSTALL_DIR -u PKGNAME -u GH_USER \
-            -u REPO_NAME -u DRY_RUN \
+            -u REPO_NAME -u AURGEN_CHROOT_DIR \
             PATH="$art_stub:$PATH" \
+            GIT_ALLOW_PROTOCOL=file \
             DRY_RUN=0 \
             GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 \
             AURGEN_LOG="$tmp/$name.log" \
             AURGEN_ERROR_LOG="$tmp/$name.errlog" \
-            "$@" \
-            "$ROOT/bin/aurgen" -n --no-wait aur
+            "$ROOT/bin/aurgen" -n --no-wait aur "$@"
     ) >|"$tmp/$name.out" 2>|"$tmp/$name.err"
 }
 
-if run_artifact_aur artifact-fail STUB_PRINTSRCINFO_RC=1; then
+if STUB_PRINTSRCINFO_RC=1 run_artifact_aur artifact-fail; then
     cat "$tmp/artifact-fail.out" "$tmp/artifact-fail.err"
     fail "aur run should fail when .SRCINFO generation fails after the archive"
 fi
@@ -749,7 +749,7 @@ cmp -s "$art_repo/aur/.SRCINFO" <(printf 'previous srcinfo\n') || fail "failed a
 cmp -s "$art_kept" <(printf 'keep\n') || fail "failed aur run removed a tarball it did not create"
 cmp -s "$art_kept_sig" <(printf 'keep-sig\n') || fail "failed aur run removed a signature it did not create"
 
-if ! run_artifact_aur artifact-ok STUB_PRINTSRCINFO_RC=0; then
+if ! STUB_PRINTSRCINFO_RC=0 run_artifact_aur artifact-ok; then
     cat "$tmp/artifact-ok.out" "$tmp/artifact-ok.err"
     fail "successful aur run failed"
 fi
@@ -772,10 +772,10 @@ check_hook_pkgrel() {
     [[ "$rel" == "$expected" ]] || fail "$reason should give pkgrel $expected, got $rel"
 }
 printf '\n' >> "$art_hook"
-run_artifact_aur hook-preview DRY_RUN=1 _AURGEN_OFFLINE_DRY_RUN=1 || { cat "$tmp/hook-preview.err"; fail "scriptlet preview failed"; }
+_AURGEN_OFFLINE_DRY_RUN=1 run_artifact_aur hook-preview --dry-run || { cat "$tmp/hook-preview.err"; fail "scriptlet preview failed"; }
 got=$(pkgrel_of "$art_repo/aur/dry-run/PKGBUILD")
 [[ "$got" == 2 ]] || fail "previewing a hook edit should bump pkgrel 1 to 2, got $got"
-if run_artifact_aur hook-fail STUB_RELEASE_CREATE_RC=1; then
+if STUB_RELEASE_CREATE_RC=1 run_artifact_aur hook-fail; then
     fail "aur run with a failed release creation should fail"
 fi
 grep -Fq 'Failed to create GitHub release' "$tmp/hook-fail.err" || fail "hook test did not reach release creation"
@@ -784,6 +784,28 @@ check_hook_pkgrel 1 "restoring the hook after a failed run"
 printf '\n' >> "$art_hook"
 check_hook_pkgrel 2 "changing only the hook"
 check_hook_pkgrel 2 "repeating a successful run with the same hook"
+
+# Use a local tag for the archive source so --build-only can run offline.
+git -C "$art_repo" tag v1.0.0
+git -C "$art_repo" config "url.$art_repo.insteadOf" "https://github.com/example/artifactkeep.git"
+printf '  source: archive\n' >> "$art_repo/aur/aurgen.install.yaml"
+check_hook_pkgrel 3 "switching to the tag archive"
+
+# The empty makepkg output fails package listing or deploy validation after the recipe is final.
+check_hook_retry() {
+    local option="$1" expected="$2" failure="$3" rel
+    printf '\n' >> "$art_hook"
+    if run_artifact_aur hook-fail "$option"; then
+        fail "aur $option should fail after preparing the recipe"
+    fi
+    grep -Fq "$failure" "$tmp/hook-fail.err" || { cat "$tmp/hook-fail.err"; fail "aur $option missed the expected failure"; }
+    rel=$(pkgrel_of "$art_repo/aur/PKGBUILD")
+    [[ "$rel" == "$expected" ]] || fail "aur $option should retain pkgrel $expected, got $rel"
+    check_hook_pkgrel "$expected" "retrying after aur $option failed"
+}
+check_hook_retry --build-only 4 'makepkg --packagelist returned no packages'
+check_hook_retry --deploy 5 '[aur-deploy] Could not regenerate .SRCINFO'
+
 sed -i 's/^pkgrel=.*/pkgrel=7/' "$art_repo/aur/PKGBUILD"
 check_hook_pkgrel 8 "a hook baseline saved for a different recipe"
 

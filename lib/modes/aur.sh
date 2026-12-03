@@ -119,7 +119,7 @@ aurgen_write_artifact() {
     fi
 }
 
-# Called under the CLI output lock after a successful packaging run.
+# Record the finished recipe and hook together under the output lock.
 aur_save_install_baseline() {
     local dir="$1" install_file hashes baseline="$1/.aurgen-install.sha256"
     install_file=$(pkgbuild_install_file "$dir/PKGBUILD") || return 1
@@ -1572,6 +1572,9 @@ mode_aur() {
         _aur_publish_release_assets _aur_prepare_recipe || { _aur_release_lock; return 1; }
     else
         _aur_prepare_recipe || { _aur_release_lock; return 1; }
+    fi
+    if (( ! dry_run )); then
+        aur_save_install_baseline "$out" || { _aur_release_lock; return 1; }
     fi
     # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
     _AURGEN_ARTIFACTS_COMMITTED=1
