@@ -213,6 +213,10 @@ check_pkgbuild go
     # Main packages produce a runnable command. Libraries produce an archive.
     # shellcheck disable=SC2329 # Called by the generated build().
     go() {
+        if [[ "$*" == 'list -e -f {{.Name}} .' ]]; then
+            printf '%s\n' "${go_packages[@]}" | awk -v root="$module" '$2 == root { print $1 }'
+            return
+        fi
         [[ $# == 4 ]] || return 1
         case "$1" in
             list)
@@ -248,6 +252,10 @@ check_pkgbuild go
 
     module=example.com/demo
     go_packages=("main $module")
+    check_go_install testpkg "$module"
+    go_packages=("main $module/cmd/helper")
+    check_go_install testpkg "$module/cmd/helper"
+    go_packages+=("main $module")
     check_go_install testpkg "$module"
     go_packages=("demo $module" "main $module/cmd/tool")
     check_go_install testpkg-git "$module/cmd/tool"

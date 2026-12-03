@@ -681,11 +681,17 @@ EOB
                 cat >> "$PKGBUILD0" <<'EOB'
     local packages name import_path
     local -a main_packages=()
-    packages=$(go list -f '{{.Name}} {{.ImportPath}}' ./...) || return 1
-    while IFS=' ' read -r name import_path; do
-        [[ "$name" == main ]] || continue
-        main_packages+=("$import_path")
-    done <<< "$packages"
+    # With -e, a module root without Go files yields an empty name.
+    name=$(go list -e -f '{{.Name}}' .) || return 1
+    if [[ "$name" == main ]]; then
+        main_packages=(.)
+    else
+        packages=$(go list -f '{{.Name}} {{.ImportPath}}' ./...) || return 1
+        while IFS=' ' read -r name import_path; do
+            [[ "$name" == main ]] || continue
+            main_packages+=("$import_path")
+        done <<< "$packages"
+    fi
     if (( ${#main_packages[@]} == 0 )); then
         echo 'No Go main package found' >&2
         return 1
