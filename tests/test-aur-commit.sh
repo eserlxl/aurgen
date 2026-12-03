@@ -47,6 +47,13 @@ case "${args[0]}" in
     diff)
         exit "$GIT_DIFF_STATUS"
         ;;
+    ls-files)
+        if [[ "${args[1]:-}" == -v ]]; then
+            for path in "${args[@]:4}"; do
+                [[ ! -e "$2/$path" ]] || printf 'H %s\0' "$path"
+            done
+        fi
+        ;;
     status)
         case "${GIT_STATUS_STATE:-clean}" in
             staged) printf 'M  PKGBUILD\n' ;;
@@ -1071,10 +1078,9 @@ fi
     seed_clone_markers || exit 1
 
     assert_collision() (
-        local copied=0
-        cp() { copied=1; return 1; }
+        cp() { echo "unexpected copy" >&2; return 1; }
         if dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/collision.err" \
-            || (( copied )) || ! grep -Fq -- "$clone/$1" "$tmp/collision.err"; then
+            || grep -Fq 'unexpected copy' "$tmp/collision.err" || ! grep -Fq -- "$clone/$1" "$tmp/collision.err"; then
             echo "deploy did not reject $1 before the first copy"
             cat "$tmp/collision.err"
             return 1
@@ -1087,7 +1093,9 @@ fi
     ln -s "$target" "$clone/linked" || exit 1
     ln -s "$tmp/absent" "$clone/dangling" || exit 1
     printf 'tracked\n' > "$clone/note1.txt"
-    git -C "$clone" add PKGBUILD linked dangling note1.txt || exit 1
+    printf 'old scriptlet\n' > "$clone/old.install"
+    chmod +x "$clone/PKGBUILD" || exit 1
+    git -C "$clone" add PKGBUILD linked dangling note1.txt old.install || exit 1
     git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
         -c commit.gpgsign=false commit -qm baseline || exit 1
     assert_collision .SRCINFO || exit 1
@@ -1112,9 +1120,30 @@ fi
         exit 1
     fi
 
-    # Removing the exact collision should allow deploy even with the matching note present.
     rm -- "$clone/$scriptlet" || exit 1
+    # Status hides both the edited recipe and the edited scriptlet scheduled for removal.
+    for flag in assume-unchanged skip-worktree; do
+        name=PKGBUILD
+        [[ "$flag" == skip-worktree ]] && name=old.install
+        git -C "$clone" update-index "--$flag" -- "$name" || exit 1
+        printf 'private edit\n' >| "$clone/$name"
+        assert_collision "$name" || exit 1
+        grep -Fxq 'private edit' "$clone/$name" || { echo "deploy lost the $flag edit to $name"; exit 1; }
+        git -C "$clone" update-index "--no-$flag" -- "$name" || exit 1
+        git -C "$clone" restore -- "$name" || exit 1
+    done
+
+    ln -- "$clone/PKGBUILD" "$tmp/recipe-peer" || exit 1
+    chmod +x "$tmp/$scriptlet" || exit 1
     dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null || exit 1
+    if ! git -C "$clone" show HEAD^:PKGBUILD | cmp -s - "$tmp/recipe-peer"; then
+        echo "deploy changed the external hard link to PKGBUILD"
+        exit 1
+    fi
+    if ! cmp -s "$PKGBUILD" "$clone/PKGBUILD" || [[ ! -x "$clone/PKGBUILD" || ! -x "$clone/$scriptlet" ]]; then
+        echo "deploy did not copy PKGBUILD and preserve the executable modes"
+        exit 1
+    fi
     if ! git -C "$clone" show "HEAD:$scriptlet" | cmp -s - "$tmp/$scriptlet" \
         || [[ "$(<"$clone/note2.txt")" != 'keep note' || "$(git -C "$clone" ls-files --others -- note2.txt)" != note2.txt ]]; then
         echo "deploy failed to copy the install file and preserve the unrelated untracked note"
@@ -1255,8 +1284,34 @@ fi
     done
 
     rm -f -- "$clone/.git/hooks/pre-commit" || exit 1
+    for failure in partial collision; do
+        if (
+            cp() {
+                if [[ "${*: -2:1}" == "$SRCINFO" ]]; then
+                    if [[ "$failure" == partial ]]; then
+                        printf 'partial metadata\n' >| "${!#}"
+                        return 1
+                    fi
+                    # An untracked file arrives after deploy has checked the index.
+                    printf 'local metadata\n' > "$clone/.SRCINFO" || return 1
+                fi
+                command cp "$@"
+            }
+            dry_run=0 deploy_to_aur "$PKGNAME"
+        ) >/dev/null 2>|"$tmp/copy.err" || ! grep -Fq 'Failed to copy .SRCINFO' "$tmp/copy.err"; then
+            echo "deploy did not report the .SRCINFO copy failure ($failure)"
+            exit 1
+        fi
+        if [[ "$failure" == collision ]]; then
+            cmp -s -- "$clone/.SRCINFO" <(printf 'local metadata\n') || { echo "deploy lost the new local .SRCINFO"; exit 1; }
+            rm -- "$clone/.SRCINFO" || exit 1
+        fi
+        repo_status=$(git -C "$clone" status --porcelain --untracked-files=all) || exit 1
+        [[ -z "$repo_status" ]] || { echo ".SRCINFO copy failure left files in the clone: $repo_status"; exit 1; }
+    done
+
     if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/first-hook2.out" 2>|"$tmp/first-hook2.err"; then
-        echo "first deploy after removing the hook failed"
+        echo "first deploy after the .SRCINFO copy failures failed"
         cat "$tmp/first-hook2.err"
         exit 1
     fi

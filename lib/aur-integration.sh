@@ -821,6 +821,32 @@ aur_upstream_contained() {
     return "$status"
 }
 
+# Publish the completed inode without writing through a clone file or its hard links.
+_aur_copy_clone_artifact() (
+    local src="$1" dest="$2" tracked="$3" staged
+    staged=$(mktemp -- "${dest%/*}/.aurgen-deploy.XXXXXX") || return 1
+    trap 'rm -f -- "$staged"' EXIT
+    if (( tracked )); then
+        cp -T -- "$src" "$staged" || return 1
+        chmod --reference="$dest" -- "$staged" || return 1
+    else
+        # Let cp create the file with the source permissions and the caller's umask.
+        cp -T --remove-destination -- "$src" "$staged" || return 1
+    fi
+
+    # Claim a vacant name atomically. cp -n can also succeed when it skips a collision.
+    if cp --link -nT -- "$staged" "$dest" 2>>"${AURGEN_ERROR_LOG:-/dev/null}" && [[ ! -L "$dest" && "$dest" -ef "$staged" ]]; then
+        return 0
+    fi
+    if (( tracked )); then
+        mv -fT -- "$staged" "$dest" || return 1
+    else
+        # Filesystems without hard links can still publish a new file by rename.
+        _aur_move_if_absent "$staged" "$dest" || return 1
+    fi
+    trap - EXIT
+)
+
 # Roll back copied or staged files after the initial PKGBUILD copy succeeds.
 # Usage: _aur_rollback_clone_staging <repo> <stage_count> <stage_file>... <new_file>...
 _aur_rollback_clone_staging() {
@@ -928,7 +954,12 @@ _aur_deploy_to_repo() {
     commit_msg="${commit_msg//\{pkgrel\}/"$src_pkgrel"}"
     commit_msg="${commit_msg//\{epoch\}/"$src_epoch"}"
 
-    local -a stage_files=(PKGBUILD .SRCINFO "${install_files[@]}")
+    local -a stage_files=(PKGBUILD .SRCINFO)
+    local -a stage_sources=("$PKGBUILD" "$srcinfo_src")
+    for install_file in "${install_files[@]}"; do
+        stage_files+=("$install_file")
+        stage_sources+=("${install_sources[$install_file]}")
+    done
 
     if (( ! dry_run )); then
         if ! check_aur_repo_exists "$pkgname"; then
@@ -970,16 +1001,31 @@ _aur_deploy_to_repo() {
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
     # Check the whole set before diffing or copying. An ignored file can hold local work too.
-    local name dest
+    local name dest entry i
+    local -A existing=()
+    if (( ! dry_run )); then
+        local -a index_entries
+        mapfile -d '' -t index_entries < <(
+            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" ls-files -v -z -- "${stage_files[@]}" "${stale_files[@]}"
+        )
+        wait "$!" || return 1
+        for entry in "${index_entries[@]}"; do
+            name="${entry:2}"
+            # H is an ordinary tracked entry. h, S and s can hide local edits from status.
+            if [[ "$entry" != 'H '* ]]; then
+                err "[aur-integration] Refusing to change $aur_repo_path/$name: check its assume-unchanged or skip-worktree flag"
+                return 1
+            fi
+            existing["$name"]=1
+        done
+    fi
     for name in "${stage_files[@]}"; do
         dest="$aur_repo_path/$name"
         if ! _aur_safe_clone_artifact "$dest"; then
             err "[aur-integration] Refusing to use symlink or non-regular file $dest"
             return 1
         fi
-        # :0: looks up the exact name in the index, even if it contains a wildcard.
-        if (( ! dry_run )) && [[ -e "$dest" ]] \
-            && ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
+        if (( ! dry_run )) && [[ -e "$dest" && -z "${existing[$name]:-}" ]]; then
             err "[aur-integration] Refusing to overwrite untracked file $dest"
             return 1
         fi
@@ -988,12 +1034,9 @@ _aur_deploy_to_repo() {
     # Preview only. The copy, commit, and push below must not run.
     if (( dry_run )); then
         local preview_name preview_src preview_dest preview_status
-        for preview_name in "${stage_files[@]}"; do
-            case "$preview_name" in
-                PKGBUILD) preview_src="$PKGBUILD" ;;
-                .SRCINFO) preview_src="$srcinfo_src" ;;
-                *) preview_src="${install_sources[$preview_name]}" ;;
-            esac
+        for i in "${!stage_files[@]}"; do
+            preview_name="${stage_files[i]}"
+            preview_src="${stage_sources[i]}"
             preview_dest="$aur_repo_path/$preview_name"
             if [[ ! -f "$preview_dest" ]]; then
                 printf 'new file: %s\n' "$preview_name"
@@ -1033,30 +1076,19 @@ _aur_deploy_to_repo() {
         return 1
     fi
 
-    local had_pre_pkgbuild=0 had_pre_srcinfo=0
-    [[ -e "$aur_repo_path/PKGBUILD" ]] && had_pre_pkgbuild=1
-    [[ -e "$aur_repo_path/.SRCINFO" ]] && had_pre_srcinfo=1
     local -a newly_created=()
-
-    # Copy PKGBUILD and .SRCINFO. errexit is off: mode_aur_deploy calls this
-    # function inside if, so a failed cp must be checked here.
-    if ! cp -T -- "$PKGBUILD" "$aur_repo_path/PKGBUILD"; then
-        err "[aur-integration] Failed to copy PKGBUILD to $aur_repo_path"
-        return 1
-    fi
-    (( ! had_pre_pkgbuild )) && newly_created+=(PKGBUILD)
-    if ! cp -T -- "$srcinfo_src" "$aur_repo_path/.SRCINFO"; then
-        _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
-        err "[aur-integration] Failed to copy .SRCINFO to $aur_repo_path"
-        return 1
-    fi
-    (( ! had_pre_srcinfo )) && newly_created+=(.SRCINFO)
-    for install_file in "${install_files[@]}"; do
-        [[ -e "$aur_repo_path/$install_file" ]] || newly_created+=("$install_file")
-        if ! cp -T -- "${install_sources[$install_file]}" "$aur_repo_path/$install_file"; then
-            _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
-            err "[aur-integration] Failed to copy $install_file to $aur_repo_path"
+    for i in "${!stage_files[@]}"; do
+        name="${stage_files[i]}"
+        if ! _aur_copy_clone_artifact "${stage_sources[i]}" "$aur_repo_path/$name" "${existing[$name]:-0}"; then
+            if (( i > 0 )); then
+                _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
+            fi
+            err "[aur-integration] Failed to copy $name to $aur_repo_path"
             return 1
+        fi
+        if [[ -z "${existing[$name]:-}" ]]; then
+            newly_created+=("$name")
+            existing["$name"]=1
         fi
     done
     
