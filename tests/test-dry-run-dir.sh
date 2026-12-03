@@ -32,10 +32,10 @@ fail() {
 stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nif [[ "${1:-}" == --printsrcinfo ]]; then\n    printf "pkgbase = tmpcleaner\\n"\nfi\nexit 0\n' > "$stub/makepkg"
-printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums"
-printf '#!/bin/bash\nexit 0\n' > "$stub/curl"
-printf '#!/bin/bash\nexit 0\n' > "$stub/gh"
-chmod +x "$stub/makepkg" "$stub/updpkgsums" "$stub/curl" "$stub/gh"
+for tool in updpkgsums curl gh gpg jq namcap; do
+    printf '#!/bin/bash\nexit 0\n' > "$stub/$tool"
+done
+chmod +x "$stub"/*
 
 repo="$tmp/repo"
 mkdir -p "$repo"
@@ -60,11 +60,11 @@ export PATH="$stub:$PATH"
 export XDG_STATE_HOME="$tmp/state"
 mkdir -p "$XDG_STATE_HOME"
 
-run_dry() {
+run_aurgen() {
     local name="$1"
     shift
     if ! (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >"$tmp/$name.out" 2>"$tmp/$name.err"; then
-        fail "dry-run $name failed" "$tmp/$name.err"
+        fail "aurgen $* failed" "$tmp/$name.err"
     fi
 }
 
@@ -109,8 +109,13 @@ expect_unsafe_dir() {
         fail "aurgen $* accepted the linked output directory $dir"
     fi
     grep -Fq "output directory '$dir'" "$tmp/unsafe.out" || fail "aurgen $* did not identify $dir" "$tmp/unsafe.out"
+}
+
+expect_unsafe_init_dir() {
+    local dir="$1"
+    expect_unsafe_dir "$@"
     [[ ! -e "$repo/aur/.gitignore" && ! -e "$repo/aur/.aurgen.lock" && ! -e "$dir/.aurgen.lock" ]] ||
-        fail "aurgen $* wrote an ignore file or lock before rejecting $dir"
+        fail "aurgen wrote an ignore file or lock before rejecting $dir"
 }
 
 outside="$tmp/repo-sibling"
@@ -118,14 +123,14 @@ mkdir "$outside"
 printf 'external scriptlet\n' > "$outside/sentinel.install"
 for target in . "$outside"; do
     ln -s -- "$target" "$repo/aur/dry-run"
-    expect_unsafe_dir "$repo/aur/dry-run" --dry-run local
-    expect_unsafe_dir "$repo/aur/dry-run" clean
+    expect_unsafe_init_dir "$repo/aur/dry-run" --dry-run local
+    expect_unsafe_init_dir "$repo/aur/dry-run" clean
     assert_published_files
     rm -- "$repo/aur/dry-run"
 done
 mv -- "$repo/aur" "$tmp/published"
 ln -s -- "$outside" "$repo/aur"
-expect_unsafe_dir "$repo/aur" --dry-run local
+expect_unsafe_init_dir "$repo/aur" --dry-run local
 [[ ! -e "$outside/dry-run" ]] || fail "initialization created a scratch directory outside the project"
 cmp -s <(printf 'external scriptlet\n') "$outside/sentinel.install" || fail "external scriptlet changed"
 rm -- "$repo/aur"
@@ -133,9 +138,9 @@ mv -- "$tmp/published" "$repo/aur"
 
 mkdir -p "$repo/aur/dry-run"
 printf 'post_install() { :; }\n' > "$repo/aur/dry-run/stale.install"
-run_dry local --dry-run local
+run_aurgen local --dry-run local
 assert_published
-run_dry git --dry-run git
+run_aurgen git --dry-run git
 assert_published
 
 # Test mode initialization must not create or mutate templates or .gitattributes.
@@ -168,7 +173,7 @@ printf 'stale-stamp\n' > "$repo/aur/.PKGBUILD.0.stamp"
 cp "$repo/aur/PKGBUILD.0" "$tmp/PKGBUILD0.stale"
 rm -rf "$repo/aur/dry-run"
 
-run_dry stale --dry-run local
+run_aurgen stale --dry-run local
 cmp -s "$tmp/PKGBUILD0.stale" "$repo/aur/PKGBUILD.0" || fail "dry-run modified stale aur/PKGBUILD.0"
 [[ ! -e "$repo/aur/PKGBUILD.0.bak" ]] || fail "dry-run wrote aur/PKGBUILD.0.bak"
 [[ "$(<"$repo/aur/.PKGBUILD.0.stamp")" == "stale-stamp" ]] || fail "dry-run overwrote aur/.PKGBUILD.0.stamp"
@@ -180,22 +185,82 @@ grep -qF 'pkgname=linux-tmpcleaner' "$repo/aur/dry-run/PKGBUILD.0" || fail "stal
 
 # Cleanup keeps the scriptlet PKGBUILD.0 names even with an inline comment on install=.
 cl_dir="$tmp/cleanup-comment"
-mkdir -p "$cl_dir/aur/dry-run" "$cl_dir/aur/test"
+cl_reports="$cl_dir/reports"
+mkdir -p "$cl_dir/aur/dry-run" "$cl_reports"
 printf "pkgname=demo\npkgver=1\npkgrel=1\ninstall='keep.install' # scriptlet\n" >| "$cl_dir/aur/dry-run/PKGBUILD.0"
 printf 'keep\n' >| "$cl_dir/aur/dry-run/keep.install"
 printf 'stale\n' >| "$cl_dir/aur/dry-run/stale.install"
+for name in test-aur-1.log test-local-2.log test-aur-1-notes.log; do
+    printf 'prior output\n' > "$cl_reports/$name"
+done
+ln -s -- "$cl_dir" "$tmp/linked-cleanup"
 if ! (
     export AUR_DIR="$cl_dir/aur" OUT_DIR="$cl_dir/aur/dry-run" PKGBUILD0="$cl_dir/aur/dry-run/PKGBUILD.0"
-    export PKGBUILD="$cl_dir/aur/dry-run/PKGBUILD" SRCINFO="$cl_dir/aur/dry-run/.SRCINFO" TEST_DIR="$cl_dir/aur/test"
+    export PKGBUILD="$cl_dir/aur/dry-run/PKGBUILD" SRCINFO="$cl_dir/aur/dry-run/.SRCINFO" TEST_DIR="$cl_reports"
     export PKGNAME=demo PROJECT_ROOT="$cl_dir" AURGEN_ERROR_LOG="$tmp/cl.err" color_enabled=0 dry_run=1
     # shellcheck source=../lib/helpers.sh
     source "$ROOT/lib/helpers.sh"
     # shellcheck source=../lib/modes/clean.sh
     source "$ROOT/lib/modes/clean.sh"
-    cleanup
+    if TEST_DIR="$tmp/linked-cleanup/reports" cleanup; then
+        fail "cleanup accepted a report directory below a symlink"
+    fi
+    [[ -f "$cl_reports/test-aur-1.log" ]] || fail "cleanup removed a report through a symlink"
+    AURGEN_LOG="$cl_reports/test-local-2.log" cleanup
 ) >"$tmp/cl.out" 2>&1; then
     fail "cleanup failed in the comment case" "$tmp/cl.out"
 fi
 [[ -f "$cl_dir/aur/dry-run/keep.install" ]] || fail "cleanup removed the scriptlet named by install= with a comment"
 [[ ! -e "$cl_dir/aur/dry-run/stale.install" ]] || fail "cleanup kept a stale scriptlet in the comment case"
+[[ ! -e "$cl_reports/test-aur-1.log" ]] || fail "cleanup kept a legacy child report in the caller's report directory"
+for name in test-local-2.log test-aur-1-notes.log; do
+    grep -Fxq 'prior output' "$cl_reports/$name" || fail "cleanup removed $name from the caller's report directory"
+done
+
+# Standalone modes also validate the caller's paths before creating any reports.
+for mode in test golden; do
+    if (
+        cd "$repo" || exit 1
+        unset PROJECT_ROOT
+        export AUR_DIR="$repo/aur" TEST_DIR="$tmp/new-reports" GOLDEN_DIR="$tmp/linked-cleanup/reports"
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=/dev/null
+        source "$ROOT/lib/modes/$mode.sh"
+        "mode_$mode"
+    ) >"$tmp/sourced.out" 2>&1; then
+        fail "sourced $mode accepted a golden directory below a symlink"
+    fi
+    grep -Fq "output directory '$tmp/linked-cleanup/reports'" "$tmp/sourced.out" || fail "sourced $mode did not identify the unsafe directory" "$tmp/sourced.out"
+    [[ ! -e "$tmp/new-reports" ]] || fail "sourced $mode created reports before validating the golden directory"
+done
+
+# Even files named like generated outputs are off limits through a directory symlink.
+for name in test-local.log diff-aur.log PKGBUILD.local.golden; do
+    printf 'external %s\n' "$name" > "$outside/$name"
+done
+cp -a -- "$outside" "$tmp/expected-outside" || exit 1
+export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+for dir in golden test; do
+    ln -s -- "$outside" "$repo/aur/$dir" || exit 1
+    expect_unsafe_dir "$repo/aur/$dir" clean
+    expect_unsafe_dir "$repo/aur/$dir" test
+    if [[ "$dir" == golden ]]; then
+        expect_unsafe_dir "$repo/aur/$dir" golden
+    else
+        # Golden's children run cleanup, and staging and publishing must stay inside aur/golden.
+        mkdir -- "$repo/aur/golden" || exit 1
+        ln -s -- "$outside/test-local.log" "$repo/aur/golden/PKGBUILD.local.golden.tmp" || exit 1
+        ln -s -- "$outside" "$repo/aur/golden/PKGBUILD.aur.golden" || exit 1
+        run_aurgen golden golden
+    fi
+    diff -r -- "$tmp/expected-outside" "$outside" || fail "aurgen changed files through aur/$dir"
+    assert_published_files
+    rm -- "$repo/aur/$dir"
+done
+
+printf 'project golden\n' > "$repo/aur/golden/PKGBUILD.notes.golden"
+run_aurgen clean clean
+[[ ! -e "$repo/aur/golden/PKGBUILD.local.golden" ]] || fail "clean kept the generated local golden"
+grep -Fxq 'project golden' "$repo/aur/golden/PKGBUILD.notes.golden" || fail "clean removed an unrelated golden"
 

@@ -16,14 +16,54 @@ fi
 
 init_error_trap
 
+_aurgen_validate_physical_dirs() {
+    local dir physical requested
+    for dir in "$@"; do
+        physical=$(command -p realpath -m -- "$dir") || return 1
+        requested=$(command -p realpath -ms -- "$dir") || return 1
+        if [[ -L "$dir" || "$physical" != "$requested" || ( -e "$dir" && ! -d "$dir" ) ]] || aurgen_is_git_root "$dir"; then
+            err "[aurgen] Unsafe report output directory '$dir'. Expected a non-symlink directory."
+            return 1
+        fi
+    done
+}
+
+aurgen_validate_report_dirs() {
+    if [[ -n "${PROJECT_ROOT:-}" ]]; then
+        aurgen_validate_output_dirs "$@"
+    else
+        # Sourced callers can supply physical output directories without aurgen_init.
+        _aurgen_validate_physical_dirs "$AUR_DIR" "$@"
+    fi
+}
+
+_clean_test_report() {
+    local report="$1"
+    [[ -f "$report" && ! -L "$report" ]] || return 0
+    [[ "$report" -ef "${AURGEN_LOG:-}" || "$report" -ef "${AURGEN_ERROR_LOG:-}" ]] && return 0
+    rm -f -- "$report"
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
     # Snapshot the files the next run is about to replace.
     # aurgen test sets AURGEN_KEEP_PREV so later cleanups keep that first snapshot.
     # OUT_DIR is aur/dry-run during a dry run, so published files stay put.
-    local out="${OUT_DIR:-$AUR_DIR}"
+    local out="${OUT_DIR:-$AUR_DIR}" test_dir="${1:-${TEST_DIR:-}}"
     aurgen_validate_output_dirs "$out" || return 1
+    # Older standalone callers use a dedicated directory for timestamped logs.
+    # Only completed run manifests identify reports in the shared test root.
+    if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -d "$test_dir" && ! "$test_dir" -ef "$AUR_DIR/test" ]]; then
+        local report
+        _aurgen_validate_physical_dirs "$test_dir" || return 1
+        if [[ ! -e "$test_dir/.aurgen-reports" && ! -L "$test_dir/.aurgen-reports" ]]; then
+            for report in "$test_dir"/test-*-*.log; do
+                [[ "${report##*/}" =~ ^test-(local|aur|git)-[0-9]+\.log$ ]] || continue
+                _clean_test_report "$report" || return 1
+            done
+        fi
+    fi
     if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -f "$out/PKGBUILD" ]]; then
         cp -f "$out/PKGBUILD" "$out/PKGBUILD.prev"
     fi
@@ -32,12 +72,6 @@ cleanup() {
         cp -f "$out/.SRCINFO" "$out/.SRCINFO.prev"
     fi
     rm -f "$out/.SRCINFO"
-    # Remove any test or diff logs
-    # Inside aurgen test (AURGEN_KEEP_PREV=1) a child run writes into these logs.
-    if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
-        rm -f "$TEST_DIR"/test-*.log
-        rm -f "$TEST_DIR"/diff-*.log
-    fi
     # Remove any generated tarballs and signatures
     rm -f "$out/${PKGNAME}-"*.tar.gz
     rm -f "$out/${PKGNAME}-"*.tar.gz.sig
@@ -57,6 +91,22 @@ cleanup() {
             rm -f -- "$f"
         done
     fi
+}
+
+_clean_test_reports() {
+    local test_dir="$1" dir manifest name
+    for dir in "$test_dir"/run.????????; do
+        manifest="$dir/.aurgen-reports"
+        [[ -d "$dir" && ! -L "$dir" && -f "$manifest" && ! -L "$manifest" ]] || continue
+        [[ "$manifest" -ef "${AURGEN_LOG:-}" || "$manifest" -ef "${AURGEN_ERROR_LOG:-}" ]] && continue
+        aurgen_is_git_root "$dir" && continue
+        while IFS= read -r name; do
+            [[ "$name" != */* && ( "$name" == test-*.log || "$name" == diff-*.log ) ]] || continue
+            _clean_test_report "$dir/$name" || return 1
+        done < "$manifest" || return 1
+        rm -f -- "$manifest" || return 1
+        rmdir --ignore-fail-on-non-empty -- "$dir" || return 1
+    done
 }
 
 _clean_is_candidate_dir() {
@@ -143,7 +193,8 @@ _clean_build_dirs() (
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
     local dry="$AUR_DIR/dry-run" dry_lock_fd
-    aurgen_validate_output_dirs "$out" "$dry" || exit 1
+    local test_dir="$AUR_DIR/test" golden_dir="$AUR_DIR/golden"
+    aurgen_validate_output_dirs "$out" "$dry" "$test_dir" "$golden_dir" || exit 1
     # An aur run holds this lock while it updates PKGBUILD. Refuse while it is
     # taken, and hold it until clean ends so a run that starts meanwhile aborts.
     mkdir -p "$out"
@@ -160,7 +211,8 @@ mode_clean() {
     fi
     warn "[clean] Removing generated files and directories..."
     _clean_build_dirs || exit 1
-    cleanup
+    _clean_test_reports "$test_dir" || exit 1
+    cleanup "$test_dir"
     rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
     # the directory is removed when nothing else is left in it.
@@ -170,7 +222,7 @@ mode_clean() {
         "$dry/.SRCINFO" "$dry/.SRCINFO.prev" \
         "$dry/${PKGNAME}-"*.tar.gz "$dry/${PKGNAME}-"*.tar.gz.sig \
         "$dry/${PKGNAME}-"*.tar.gz.asc "$dry"/*.pkg.tar.* "$dry"/*.install
-    rm -f "$GOLDEN_DIR"/PKGBUILD.*.golden
+    rm -f -- "$golden_dir"/PKGBUILD.{local,aur,git}.golden
     rm -f -- "$dry/.aurgen.lock"
     rmdir --ignore-fail-on-non-empty "$dry"
     exec {dry_lock_fd}>&-

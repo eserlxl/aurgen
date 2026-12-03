@@ -16,6 +16,11 @@ fi
 
 init_error_trap
 
+if ! declare -F aurgen_validate_report_dirs >/dev/null; then
+    # shellcheck source=/dev/null
+    source "${BASH_SOURCE[0]%/*}/clean.sh" || return 1
+fi
+
 test_namcap_pkgbuild() {
     namcap_report "$1"
 }
@@ -36,11 +41,19 @@ _test_print_json() {
 }
 
 mode_test() {
+    local report_dir relative_dir diff_file
+    local -a reports=()
+    aurgen_validate_report_dirs "$TEST_DIR" "$GOLDEN_DIR" || exit 1
+    # Sourced callers can name a fresh directory for their reports. Claim it
+    # exclusively; an existing directory (and aur/test itself) is shared.
+    relative_dir=$(command -p realpath -m --relative-to="$AUR_DIR" -- "$TEST_DIR") || exit 1
+    if [[ "$relative_dir" != test ]] && mkdir -m 700 -- "$TEST_DIR" 2>/dev/null; then
+        report_dir="$TEST_DIR"
+    else
+        mkdir -p -- "$TEST_DIR" || exit 1
+        report_dir=$(command -p mktemp -d -- "$TEST_DIR/run.XXXXXXXX") || exit 1
+    fi
     log "${SILVER}[test] Running all modes in dry-run mode to check for errors.${RESET}"
-    mkdir -p "$TEST_DIR"
-    debug "[test] Cleaning up old test logs..."
-    rm -f "$TEST_DIR"/*.log
-    debug "[test] Old test logs removed."
     TEST_ERRORS=0
     namcap_available=0
     if command -v namcap >/dev/null 2>&1; then
@@ -51,7 +64,7 @@ mode_test() {
         hint namcap test
     fi
     # Child --dry-run runs write aur/dry-run/. Published files stay in aur/.
-    # AURGEN_KEEP_PREV keeps those children from deleting this mode's logs.
+    # Keep the existing .prev snapshots throughout the test.
     export AURGEN_KEEP_PREV=1
     # The children skip GitHub probes, so the gate does not depend on network or gh login.
     # golden sets the same marker, so both see the same pkgdesc and release tag.
@@ -67,18 +80,21 @@ mode_test() {
         if [[ -f "$GOLDEN_FILE" ]]; then
             golden_status="mismatched"
         fi
-        TEST_LOG_FILE="$TEST_DIR/test-$test_mode-$(date +%s).log"
+        TEST_LOG_FILE="$report_dir/test-$test_mode.log"
+        reports+=("$TEST_LOG_FILE")
         _old_ci=${CI:-}
         export CI=1
         # Golden files hold the test key; a caller's GPG_KEY_ID would reach validpgpkeys.
-        if GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$AURGEN_BIN" --dry-run "$test_mode" >| "$TEST_LOG_FILE" 2>&1; then
+        if GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$AURGEN_BIN" --dry-run "$test_mode" > "$TEST_LOG_FILE" 2>&1; then
             log "${GREEN}[test] ✓ $test_mode mode passed${RESET}"
             # --- Begin golden PKGBUILD diff ---
             GENERATED_PKG="$AUR_DIR/dry-run/PKGBUILD"
             if [[ -f "$GOLDEN_FILE" ]]; then
-                if ! diff -u <(tail -n +2 "$GOLDEN_FILE") "$GENERATED_PKG" > "$TEST_DIR/diff-$test_mode.log"; then
-                    err "[test] ✗ $test_mode PKGBUILD does not match golden file! See \"$TEST_DIR/diff-$test_mode.log\""
-                    cat "$TEST_DIR/diff-$test_mode.log" >&2
+                diff_file="$report_dir/diff-$test_mode.log"
+                reports+=("$diff_file")
+                if ! diff -u <(tail -n +2 "$GOLDEN_FILE") "$GENERATED_PKG" > "$diff_file"; then
+                    err "[test] ✗ $test_mode PKGBUILD does not match golden file! See \"$diff_file\""
+                    cat "$diff_file" >&2
                     TEST_ERRORS=$((TEST_ERRORS + 1))
                 else
                     golden_status="matched"
@@ -138,7 +154,8 @@ mode_test() {
     )
     for invalid_args_str in "${INVALID_ARGS_LIST[@]}"; do
         read -r -a invalid_args <<< "$invalid_args_str"
-        TEST_LOG_FILE="$TEST_DIR/test-invalid-$(echo "$invalid_args_str" | tr ' /' '__').log"
+        TEST_LOG_FILE="$report_dir/test-invalid-$(echo "$invalid_args_str" | tr ' /' '__').log"
+        reports+=("$TEST_LOG_FILE")
         debug "[test] Testing invalid args: $invalid_args_str"
         if "$AURGEN_BIN" "${invalid_args[@]}" >"$TEST_LOG_FILE" 2>&1; then
             err "[test] ✗ Invalid args '$invalid_args_str' did NOT fail as expected!"
@@ -150,6 +167,9 @@ mode_test() {
         cat -- "$TEST_LOG_FILE" >> "$AURGEN_LOG"
         debug "[test] Log for invalid args '$invalid_args_str': $TEST_LOG_FILE"
     done
+    # Only a finished run's reports are eligible for aurgen clean.
+    printf '%s\n' "${reports[@]##*/}" > "$report_dir/.reports.tmp" || exit 1
+    mv -T -- "$report_dir/.reports.tmp" "$report_dir/.aurgen-reports" || exit 1
     if (( ${AURGEN_JSON:-0} )); then
         local test_ok_json="false"
         (( TEST_ERRORS == 0 )) && test_ok_json="true"

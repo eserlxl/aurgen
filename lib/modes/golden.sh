@@ -16,6 +16,11 @@ fi
 
 init_error_trap
 
+if ! declare -F aurgen_validate_report_dirs >/dev/null; then
+    # shellcheck source=/dev/null
+    source "${BASH_SOURCE[0]%/*}/clean.sh" || return 1
+fi
+
 # Put the published aur/PKGBUILD and .SRCINFO back after mode_golden's children ran.
 _golden_restore_published() {
     local dir="${_GOLDEN_PUBLISHED:-}" published_file restore_failed=0
@@ -29,6 +34,7 @@ _golden_restore_published() {
         err "[golden] Restore incomplete. Published files retained in $dir."
         exit 1
     fi
+    rm -f -- "$dir/PKGBUILD.golden"
     rmdir -- "$dir" 2>/dev/null || true
     _GOLDEN_PUBLISHED=""
 }
@@ -38,20 +44,21 @@ mode_golden() {
         err "[golden] golden has no dry run: it regenerates the files in aur/golden/"
         exit 1
     fi
+    aurgen_validate_report_dirs "$GOLDEN_DIR" || exit 1
     extract_pkgbuild_data || exit 1
 
     log "${YELLOW}[golden] Regenerating golden PKGBUILD files in $GOLDEN_DIR.${RESET}"
     GOLDEN_MODES=(local aur git)
-    mkdir -p "$GOLDEN_DIR"
+    mkdir -p -- "$GOLDEN_DIR" || exit 1
     any_failed=0
     # No clean here: each golden comes from a --dry-run child that writes only aur/dry-run/,
     # and a real clean would delete the published aur/PKGBUILD, .SRCINFO and their .prev copies.
     # A mode that fails below keeps its previous golden because nothing removes it.
     # A dry-run aur child would read the published aur/PKGBUILD as the previous version and
     # bump pkgrel, so the published files sit in a temp dir while the children run.
-    _GOLDEN_PUBLISHED="$(mktemp -d)" || exit 1
+    _GOLDEN_PUBLISHED="$(mktemp -d -- "$GOLDEN_DIR/.aurgen-golden.XXXXXXXX")" || exit 1
     trap _golden_restore_published EXIT
-    local published_file
+    local published_file staged="$_GOLDEN_PUBLISHED/PKGBUILD.golden"
     for published_file in PKGBUILD .SRCINFO; do
         if [[ -f "$AUR_DIR/$published_file" ]]; then
             mv -- "$AUR_DIR/$published_file" "$_GOLDEN_PUBLISHED/$published_file" || exit 1
@@ -67,22 +74,20 @@ mode_golden() {
         if "$AURGEN_BIN" --dry-run "$mode" 1>>"$AURGEN_LOG" 2>>"$AURGEN_ERROR_LOG"; then
             GOLDEN_FILE="$GOLDEN_DIR/PKGBUILD.$mode.golden"
             # The --dry-run child writes its PKGBUILD under aur/dry-run/, not to $PKGBUILD.
-            echo "# This is a golden file for test comparison only. Do not use for actual builds or releases." >| "$GOLDEN_FILE.tmp"
-            cat "$AUR_DIR/dry-run/PKGBUILD" >> "$GOLDEN_FILE.tmp"
+            echo "# This is a golden file for test comparison only. Do not use for actual builds or releases." > "$staged" || exit 1
+            cat "$AUR_DIR/dry-run/PKGBUILD" >> "$staged" || exit 1
             # Say what regenerating changed, so a moved golden is visible without git diff.
-            if [[ ! -f "$GOLDEN_FILE" ]]; then
-                printf 'Created %s\n' "$GOLDEN_FILE"
-            elif cmp -s "$GOLDEN_FILE" "$GOLDEN_FILE.tmp"; then
+            if [[ -f "$GOLDEN_FILE" ]] && cmp -s "$GOLDEN_FILE" "$staged"; then
                 printf 'Unchanged %s\n' "$GOLDEN_FILE"
+                rm -f -- "$staged" || exit 1
             else
-                printf 'Changed %s:\n' "$GOLDEN_FILE"
-                diff -u "$GOLDEN_FILE" "$GOLDEN_FILE.tmp" || true
-            fi
-            # An unchanged golden keeps its file (and mtime).
-            if [[ -f "$GOLDEN_FILE" ]] && cmp -s "$GOLDEN_FILE" "$GOLDEN_FILE.tmp"; then
-                rm -f -- "$GOLDEN_FILE.tmp"
-            else
-                mv "$GOLDEN_FILE.tmp" "$GOLDEN_FILE"
+                if [[ -f "$GOLDEN_FILE" ]]; then
+                    printf 'Changed %s:\n' "$GOLDEN_FILE"
+                    diff -u "$GOLDEN_FILE" "$staged" || true
+                else
+                    printf 'Created %s\n' "$GOLDEN_FILE"
+                fi
+                mv -fT -- "$staged" "$GOLDEN_FILE" || exit 1
             fi
         else
             err "${YELLOW}[golden]${RED} Failed to generate PKGBUILD for $mode. Golden file not updated.${RESET}"

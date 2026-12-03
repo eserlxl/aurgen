@@ -1064,9 +1064,18 @@ if [[ "${FAIL_GIT_MODE:-0}" == "1" ]] && grep -Fq -- 'pkgname=demo-git' PKGBUILD
 fi
 exit 0
 EOF
-for tool in updpkgsums gpg jq namcap; do
+for tool in updpkgsums gpg jq; do
     printf '#!/bin/bash\nexit 0\n' >| "$test_json_stub/$tool"
 done
+cat > "$test_json_stub/namcap" <<'EOF'
+#!/bin/bash
+# The first test still needs its local report, but its dry-run child has released the build lock.
+if [[ -n "${SECOND_TEST_LOG:-}" && ! -e "$SECOND_TEST_LOG" ]]; then
+    "$AURGEN_BIN" clean >/dev/null 2>>"$AURGEN_ERROR_LOG" || exit 1
+    AURGEN_LOG="$SECOND_TEST_LOG" SECOND_TEST_LOG='' "$AURGEN_BIN" --json test >/dev/null 2>>"$AURGEN_ERROR_LOG" || exit 1
+fi
+printf 'namcap for %s\n' "$AURGEN_LOG"
+EOF
 # test and golden mark their dry-run children offline: any gh or curl call is recorded and fails.
 test_json_probe="$tmp/test-json-network-probe.called"
 for tool in gh curl; do
@@ -1074,23 +1083,46 @@ for tool in gh curl; do
 done
 chmod +x "$test_json_stub"/*
 
-printf 'prior output\n' > "$tmp/test-run.log"
+test_reports="$lint_json_repo/aur/test"
+mkdir -p -- "$test_reports" || exit 1
+explicit_log="$test_reports/test-local-1.log"
+printf 'prior output\n' > "$explicit_log"
 if ! (
     cd "$lint_json_repo" || exit 1
     git config user.email "t@example.com"
     git config user.name "t"
     git config commit.gpgsign false
     git commit -q -m init
-    AURGEN_LOG=../test-run.log AURGEN_ERROR_LOG='' PATH="$test_json_stub:$PATH" "$ROOT/bin/aurgen" --json test
+    AURGEN_LOG=aur/test/test-local-1.log AURGEN_ERROR_LOG='' SECOND_TEST_LOG="$tmp/second-test.log" \
+        PATH="$test_json_stub:$PATH" "$ROOT/bin/aurgen" --json test
 ) >|"$tmp/test-json-ok.out" 2>|"$tmp/test-json-ok.err"; then
     fail "--json test failed when all stubbed modes succeeded" "$tmp/test-json-ok.err"
 fi
 [[ ! -e "$test_json_probe" ]] || fail "--json test ran gh or curl in its dry-run children" "$test_json_probe"
-for mode in local aur git; do
-    grep -Fxq "Running in \"$mode\" mode" "$tmp/test-run.log" || fail "test report lost $mode child output"
+for run_log in "$explicit_log" "$tmp/second-test.log"; do
+    report=$(grep -Fxl "namcap for $run_log" "$test_reports"/run.*/test-local.log) || fail "missing local report for $run_log"
+    report_dir=${report%/*}
+    [[ "$(stat -c %a "$report_dir")" == 700 ]] || fail "report directory is not private: $report_dir"
+    for mode in local aur git; do
+        grep -Fxq "Running in \"$mode\" mode" "$run_log" || fail "test report lost $mode child output" "$run_log"
+        report="$report_dir/test-$mode.log"
+        [[ "$(grep -F 'namcap for ' "$report")" == "namcap for $run_log" ]] || fail "overlapping tests mixed their $mode reports" "$report"
+    done
+    grep -Fq 'Failed to parse options.' "$report_dir/test-invalid--0.log" || fail "missing invalid argument report in $report_dir"
+    grep -Fxq 'Error: Failed to parse options.' "$run_log" || fail "test report lost invalid argument diagnostics"
 done
-grep -Fxq 'Error: Failed to parse options.' "$tmp/test-run.log" || fail "test report lost invalid argument diagnostics"
-grep -Fxq 'prior output' "$tmp/test-run.log" || fail "test truncated its explicit output log"
+grep -Fxq 'prior output' "$explicit_log" || fail "test truncated its explicit output log"
+
+# Also keep unrelated files and explicit destinations inside a completed run's directory.
+printf 'operator notes\n' > "$report_dir/test-notes.log"
+if ! (cd "$lint_json_repo" && AURGEN_ERROR_LOG="$report_dir/test-aur.log" "$ROOT/bin/aurgen" clean) >|"$tmp/clean-reports.out" 2>&1; then
+    fail "clean failed on completed test reports" "$tmp/clean-reports.out"
+fi
+[[ ! -e "$report_dir/test-local.log" && ! -e "$report_dir/test-invalid--0.log" ]] || fail "clean kept a completed child report"
+grep -Fxq "namcap for $tmp/second-test.log" "$report_dir/test-aur.log" || fail "clean removed its explicit error log"
+grep -Fxq 'operator notes' "$report_dir/test-notes.log" || fail "clean removed an unrecorded file"
+grep -Fxq 'prior output' "$explicit_log" || fail "clean removed a user log from aur/test"
+
 python3 - "$tmp/test-json-ok.out" <<'PY' || fail "--json test passing output invalid" "$tmp/test-json-ok.out"
 import json, sys
 raw = open(sys.argv[1]).read()
@@ -1159,6 +1191,8 @@ fi
 [[ ! -e "$test_json_probe" ]] || fail "--json test after golden ran gh or curl" "$test_json_probe"
 for mode in local aur git; do
     grep -Fq "$mode PKGBUILD matches golden file." "$tmp/golden-rt-test.err" || fail "--json test after golden: $mode does not match its golden" "$tmp/golden-rt-test.err"
+    diffs=("$test_reports"/run.*/"diff-$mode.log")
+    [[ -f "${diffs[0]}" && ! -e "$test_reports/diff-$mode.log" ]] || fail "missing private diff report for $mode"
 done
 python3 - "$tmp/golden-rt-test.out" <<'PY' || fail "--json test after golden output invalid" "$tmp/golden-rt-test.out"
 import json, sys
