@@ -202,7 +202,7 @@ have_tty() {
 
 # Escape a string for embedding inside JSON double quotes.
 _aurgen_json_escape() {
-    local s="$1"
+    local LC_ALL=C s="$1" control escaped
     s=${s//\\/\\\\}
     s=${s//\"/\\\"}
     s=${s//$'\b'/\\b}
@@ -210,6 +210,12 @@ _aurgen_json_escape() {
     s=${s//$'\n'/\\n}
     s=${s//$'\r'/\\r}
     s=${s//$'\t'/\\t}
+    # Use Unicode escapes for the remaining control bytes.
+    while [[ $s =~ [$'\x01'-$'\x1f'] ]]; do
+        control=${BASH_REMATCH[0]}
+        printf -v escaped '\\u%04x' "'$control"
+        s=${s//"$control"/"$escaped"}
+    done
     printf '%s' "$s"
 }
 

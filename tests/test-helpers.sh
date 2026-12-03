@@ -287,6 +287,19 @@ for bad_pkgver_decl in 'pkgver= # empty' 'pkgver="" # empty' 'pkgver=$(date) # c
     fi
 done
 
+if ! (
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    controls=$(python3 -c 'print("".join(map(chr, range(1, 32))), end="")') || exit 1
+    _aurgen_json_nullable_string "$controls" | python3 -c '
+import json, sys
+assert json.load(sys.stdin) == sys.argv[1]
+' "$controls"
+); then
+    echo "JSON encoding failed to preserve control bytes"
+    exit 1
+fi
+
 # Under --json a colored hint goes to stderr, so stdout stays one JSON document.
 (
     set +u

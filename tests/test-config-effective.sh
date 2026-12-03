@@ -215,7 +215,7 @@ grep -Fxq '  - !debug' "$tmp/meta-eff.out" || { echo "show effective missing !de
 git -C "$repo" init -q -b main
 git -C "$repo" remote add origin "https://github.com/example/demo-pkg.git"
 
-cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
+sed $'s/<ESC>/\x1b/g' > "$repo/aur/aurgen.install.yaml" <<'EOF'
 executables:
   source: bin
   destination: usr/bin
@@ -230,7 +230,7 @@ libraries:
 
 package:
   name: demo-pkg
-  description: "A demo: package"
+  description: "A demo: <ESC>[1mpackage<ESC>[0m"
   install: demo.install
   check: "makepkg -e"
   source: archive
@@ -252,6 +252,8 @@ package:
   install_messages:
     post_install:
       - "Run demo --setup"
+      - ""
+      - "See demo --help"
     pre_remove:
       - "Stopping demo"
 
@@ -287,7 +289,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
     d = json.load(fh)
 pkg = d["package"]
 assert pkg["name"] == "demo-pkg", pkg
-assert pkg["description"] == "A demo: package", pkg
+assert pkg["description"] == "A demo: \x1b[1mpackage\x1b[0m", pkg
 assert pkg["url"] is None, pkg
 assert pkg["epoch"] is None, pkg
 assert pkg["install"] == "demo.install", pkg
@@ -313,7 +315,7 @@ assert pkg["license"] == ["GPL-3.0-or-later", "MIT"], pkg
 assert pkg["post_package"] == ["echo done"], pkg
 assert pkg["prepare"] == [], pkg
 assert pkg["install_messages"] == {
-    "post_install": ["Run demo --setup"],
+    "post_install": ["Run demo --setup", "", "See demo --help"],
     "post_upgrade": [],
     "pre_remove": ["Stopping demo"],
 }, pkg["install_messages"]

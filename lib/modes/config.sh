@@ -669,7 +669,6 @@ _config_json_array() {
     local item first=1
     printf '['
     for item in "$@"; do
-        [[ -n "$item" ]] || continue
         if (( ! first )); then
             printf ', '
         fi
