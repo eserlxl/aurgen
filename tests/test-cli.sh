@@ -447,16 +447,16 @@ EOF
     grep -Fx -q "makechrootpkg $repo/aur|-c -r $tmp/chroot -- --nocheck --holdver" "$BUILD_TRACE" || fail "CLI --nocheck + AURGEN_MAKEPKG_FLAGS chroot mismatch" "$BUILD_TRACE"
     unset AURGEN_CHROOT_DIR
 
-    # --build-only must refuse install flags from AURGEN_MAKEPKG_FLAGS before makepkg runs.
-    for install_flag in --install -si; do
+    # Refuse actions that install or skip the build, including long prefixes and short clusters.
+    for flag in --install --in -si --nobuild --nob -so --noarchive --allsource --source -S \
+                --geninteg -g --verifysource --packagelist --printsrcinfo --pri --repackage -R -F \
+                --help -h --version -V; do
         : >| "$BUILD_TRACE"
-        if (cd "$repo" && AURGEN_MAKEPKG_FLAGS="$install_flag" "$ROOT/bin/aurgen" --build-only local) >|"$tmp/build-install-flag.out" 2>|"$tmp/build-install-flag.err"; then
-            fail "--build-only local accepted AURGEN_MAKEPKG_FLAGS=$install_flag" "$tmp/build-install-flag.out"
+        if (cd "$repo" && AURGEN_MAKEPKG_FLAGS="$flag" "$ROOT/bin/aurgen" --build-only local) >|"$tmp/build-flag.out" 2>|"$tmp/build-flag.err"; then
+            fail "--build-only local accepted AURGEN_MAKEPKG_FLAGS=$flag" "$tmp/build-flag.out"
         fi
-        grep -F -q -- "$install_flag" "$tmp/build-install-flag.err" || fail "--build-only did not name refused flag $install_flag" "$tmp/build-install-flag.err"
-        if grep -F -q -- "$install_flag" "$BUILD_TRACE"; then
-            fail "--build-only called makepkg with $install_flag" "$BUILD_TRACE"
-        fi
+        grep -F -q -- "$flag" "$tmp/build-flag.err" || fail "--build-only did not name refused flag $flag" "$tmp/build-flag.err"
+        [[ ! -s "$BUILD_TRACE" ]] || fail "--build-only ran a command before refusing $flag" "$BUILD_TRACE"
     done
     : >| "$BUILD_TRACE"
     run_in_repo "build-only-plain-nocheck" env AURGEN_MAKEPKG_FLAGS="--nocheck" "$ROOT/bin/aurgen" --build-only local

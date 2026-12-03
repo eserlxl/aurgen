@@ -43,11 +43,11 @@ export BUILT="$tmp/PKGDEST dir/demo-1.0-1-any.pkg.tar.zst"
 export SPLIT="$tmp/PKGDEST dir/demo-docs-1.0-1-any.pkg.tar.zst"
 export PKGNAME=demo
 export color_enabled=0
-export dry_run=0
+export dry_run=0 build_only=0
 export DEBUG_LEVEL=0
 : >| "$AURGEN_LOG"
 : >| "$AURGEN_ERROR_LOG"
-unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS nocheck AURGEN_NOCHECK
+unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS OMIT_SPLIT NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS nocheck AURGEN_NOCHECK
 
 # shellcheck source=../lib/helpers.sh
 source "$ROOT/lib/helpers.sh"
@@ -60,7 +60,9 @@ if (( ${BUILD_STATUS:-0} )); then
     exit "$BUILD_STATUS"
 fi
 printf 'pkg\n' >| "$BUILT"
-printf 'pkg\n' >| "$SPLIT"
+if [[ ${OMIT_SPLIT:-0} != 1 ]]; then
+    printf 'pkg\n' >| "$SPLIT"
+fi
 EOF
 cat >| "$stub/makepkg" <<'EOF'
 #!/bin/bash
@@ -156,8 +158,14 @@ grep -F 'makepkg --packagelist failed' "$tmp/err" >/dev/null || fail "package li
 
 mv "$stub/namcap" "$tmp/namcap"
 reset_trace
-run_local || fail "chroot build without namcap failed"
-[[ -s "$CHROOT_TRACE" && ! -s "$MAKEPKG_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "chroot without namcap must not install"
+build_only=1 run_local || fail "build-only chroot without namcap failed"
+[[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '--packagelist' && ! -s "$PACMAN_TRACE" ]] || fail "chroot without namcap must build and list packages"
+
+rm -f "$SPLIT"
+if build_only=1 OMIT_SPLIT=1 run_local; then
+    fail "chroot build-only accepted a missing split package without namcap"
+fi
+grep -Fq -- "$SPLIT" "$tmp/err" || fail "missing chroot split package was not named"
 
 reset_trace
 unset AURGEN_CHROOT_DIR
@@ -195,8 +203,8 @@ nocheck=1 AURGEN_MAKEPKG_FLAGS="--cleanbuild --noconfirm" run_local || fail "hos
 [[ "$(cat "$MAKEPKG_TRACE")" == $'-sf --nocheck --cleanbuild --noconfirm\n--packagelist\n-i --noconfirm' ]] || fail "host -sf/-i flags mismatch: $(cat "$MAKEPKG_TRACE")"
 
 reset_trace
-build_only=1 nocheck=1 AURGEN_MAKEPKG_FLAGS="--noconfirm" run_local || fail "build-only host with flags failed"
-[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf --nocheck --noconfirm\n--packagelist' ]] || fail "build-only must forward flags without -i: $(cat "$MAKEPKG_TRACE")"
+build_only=1 nocheck=1 AURGEN_MAKEPKG_FLAGS="--noconfirm -pPKGBUILD-local" run_local || fail "build-only host with flags failed"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf --nocheck --noconfirm -pPKGBUILD-local\n--packagelist --nocheck --noconfirm -pPKGBUILD-local' ]] || fail "build-only must use the same flags to build and list packages: $(cat "$MAKEPKG_TRACE")"
 
 reset_trace
 AURGEN_MAKEPKG_FLAGS="--cleanbuild" run_local || fail "host without --noconfirm failed"

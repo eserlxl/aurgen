@@ -18,7 +18,9 @@ fail() {
 }
 
 stub="$tmp/bin"
-mkdir -p "$stub"
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 trace="$tmp/makepkg-args"
 
 export PATH="$stub:$PATH"
@@ -28,7 +30,7 @@ export color_enabled=0
 export DEBUG_LEVEL=0
 export PKGNAME=demo
 export dry_run=0 build_only=0
-unset AURGEN_CHROOT_DIR AURGEN_NOCHECK nocheck AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+unset AURGEN_CHROOT_DIR AURGEN_NOCHECK nocheck AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS TEST_LOG_FILE TEST_ERRORS
 : > "$AURGEN_ERROR_LOG"
 : > "$AURGEN_LOG"
 : > "$trace"
@@ -37,6 +39,8 @@ mkdir -p "$pkgdest"
 built="$pkgdest/${PKGNAME}-1.0-1-any.pkg.tar.zst"
 stale="$tmp/${PKGNAME}-0.9-1-any.pkg.tar.zst"
 printf 'old\n' > "$stale"
+split="$pkgdest/demo-docs-1.0-1-any.pkg.tar.zst"
+export PACKAGE_LIST="$built"
 : > "$tmp/namcap-args"
 
 # shellcheck source=../lib/colors.sh
@@ -52,7 +56,7 @@ printf '%s\\n' "\$*" >> "$trace"
 if [[ "\$1" == "-sf" ]]; then
     printf 'pkg\\n' > "$built"
 elif [[ "\$1" == "--packagelist" ]]; then
-    printf '%s\\n' "$built"
+    printf '%s\\n' "\$PACKAGE_LIST"
 fi
 exit 0
 EOF
@@ -118,6 +122,11 @@ fi
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only should check only the listed package"
 grep -F ' W: ' "$tmp/build-w.out" >/dev/null || fail "build-only W: line was not shown"
 
+if PACKAGE_LIST="$built"$'\n'"$split" build_only=1 install_pkg local >|"$tmp/partial.out" 2>|"$tmp/partial.err"; then
+    fail "build-only accepted a missing split package"
+fi
+grep -Fq -- "$split" "$tmp/partial.err" || fail "missing split package was not named"
+
 # A namcap that crashes prints no finding line; the package was not checked.
 cat > "$stub/namcap" <<'EOF'
 #!/bin/bash
@@ -141,4 +150,9 @@ rm -f "$built"
 if ! PATH="$stub" build_only=1 install_pkg local >|"$tmp/build-no-namcap.out" 2>|"$tmp/build-no-namcap.err"; then
     fail "build-only should succeed without namcap"
 fi
-[[ "$(cat "$trace")" == '-sf' && -f "$built" ]] || fail "build-only without namcap should only build with makepkg -sf"
+[[ "$(cat "$trace")" == $'-sf\n--packagelist' && -f "$built" ]] || fail "build-only without namcap should build and list packages"
+
+if PATH="$stub" PACKAGE_LIST='' build_only=1 install_pkg local >|"$tmp/empty.out" 2>|"$tmp/empty.err"; then
+    fail "build-only accepted an empty package list without namcap"
+fi
+grep -Fq -- '--packagelist returned no packages' "$tmp/empty.err" || fail "empty package list was not reported"

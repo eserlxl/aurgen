@@ -599,10 +599,24 @@ namcap_report() {
         return 1
     fi
 }
+_makepkg_flag_conflicts_with_build_only() {
+    local flag="$1" action
+    if [[ "$flag" == --* ]]; then
+        # makepkg accepts unambiguous prefixes of long options.
+        for action in --allsource --geninteg --help --install --noarchive --nobuild \
+                      --packagelist --printsrcinfo --repackage --source --verifysource --version; do
+            [[ "$action" == "$flag"* ]] && return 0
+        done
+        return 1
+    fi
+    # Short options can be clustered. After -D or -p the remainder is an argument.
+    [[ "${flag%%[Dp]*}" == *[FghioRSV]* ]]
+}
+
 _validate_and_collect_makepkg_flags() {
     local -n _target="$1"
     _target=()
-    local f existing duplicate install_flag
+    local f existing duplicate
     if [[ "${nocheck:-0}" == 1 || "${AURGEN_NOCHECK:-0}" == 1 ]]; then
         _target+=(--nocheck)
     fi
@@ -620,18 +634,9 @@ _validate_and_collect_makepkg_flags() {
             err "[install_pkg] Invalid AURGEN_MAKEPKG_FLAGS token: $f"
             return 1
         fi
-        # makepkg installs for --install (or an abbreviation of it) and for any short cluster that contains i (-i, -si).
-        if [[ "${build_only:-0}" == 1 ]]; then
-            case "$f" in
-                --in|--ins|--inst|--insta|--instal|--install) install_flag=1 ;;
-                --*) install_flag=0 ;;
-                *i*) install_flag=1 ;;
-                *) install_flag=0 ;;
-            esac
-            if (( install_flag )); then
-                err "[install_pkg] --build-only refuses AURGEN_MAKEPKG_FLAGS token: $f"
-                return 1
-            fi
+        if [[ "${build_only:-0}" == 1 ]] && _makepkg_flag_conflicts_with_build_only "$f"; then
+            err "[install_pkg] --build-only refuses AURGEN_MAKEPKG_FLAGS token: $f"
+            return 1
         fi
         duplicate=0
         for existing in ${_target[@]+"${_target[@]}"}; do
@@ -744,10 +749,6 @@ install_pkg() {
                 else
                     makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
                 fi
-                if ! command -v namcap >/dev/null 2>&1; then
-                    _install_pkg_next_command "$orig_mode"
-                    return 0
-                fi
             elif [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
                 warn "[install_pkg] Running makepkg -sif for local install."
                 # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
@@ -756,39 +757,41 @@ install_pkg() {
                 return 0
             else
                 if [[ "${build_only:-0}" == 1 ]]; then
-                    warn "[install_pkg] --build-only: running makepkg -s and namcap, installing nothing."
+                    warn "[install_pkg] --build-only: running makepkg -sf."
                 else
                     warn "[install_pkg] Running makepkg -s, namcap, then makepkg -i."
                 fi
                 makepkg -sf ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
-                if ! command -v namcap >/dev/null 2>&1; then
-                    _install_pkg_next_command "$orig_mode"
-                    return 0
-                fi
             fi
             # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
             # stale package left in the build directory is not checked.
-            local list pkg failed=0 found=0
-            local -a pkgs=()
-            list=$(makepkg --packagelist) || {
+            local list pkg failed=0
+            local -a list_flags=(--packagelist) pkgs=()
+            if [[ "${build_only:-0}" == 1 ]]; then
+                # Options such as -p and -D also determine which outputs to list.
+                list_flags+=("${extra_build_flags[@]}")
+            fi
+            list=$(makepkg "${list_flags[@]}") || {
                 err "[install_pkg] makepkg --packagelist failed."
                 return 1
             }
-            mapfile -t pkgs <<< "$list"
-            for pkg in "${pkgs[@]}"; do
-                [[ -n "$pkg" && -e "$pkg" ]] || continue
-                found=1
-                if ! namcap_report "$pkg"; then
-                    failed=1
+            while IFS= read -r pkg; do
+                [[ -n "$pkg" ]] || continue
+                if [[ ! -f "$pkg" ]]; then
+                    err "[install_pkg] Missing expected package file: $pkg"
+                    return 1
                 fi
-            done
-            if (( found == 0 )); then
-                # shellcheck disable=SC2154 # PKGNAME is set by init.sh
-                err "[install_pkg] makepkg built no ${PKGNAME}-*.pkg.tar.* package."
+                pkgs+=("$pkg")
+            done <<< "$list"
+            if (( ${#pkgs[@]} == 0 )); then
+                err "[install_pkg] makepkg --packagelist returned no packages."
                 return 1
             fi
-            if (( failed )); then
-                return 1
+            if command -v namcap >/dev/null 2>&1; then
+                for pkg in "${pkgs[@]}"; do
+                    namcap_report "$pkg" || failed=1
+                done
+                (( failed == 0 )) || return 1
             fi
             if [[ -n "${AURGEN_CHROOT_DIR:-}" || "${build_only:-0}" == 1 ]]; then
                 _install_pkg_next_command "$orig_mode"
