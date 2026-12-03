@@ -43,11 +43,13 @@ mode_aur_init() {
 _aur_init_package() {
     local aur_name="$1"
     local aur_repo_path="$AUR_REPO_DIR/$aur_name"
+    local git_entry="$aur_repo_path/.git"
     local -a init_args=("$aur_name")
     local collision=0 prompt_msg="" reinit_choice
 
-    # Check if AUR repository or a colliding non-git path already exists
-    if check_aur_repo_exists "$aur_name"; then
+    # Skip the Git probe for obvious collisions, including an empty .git directory.
+    if [[ -f "$git_entry" || -e "$git_entry/HEAD" || -L "$git_entry/HEAD" ]] \
+        && check_aur_repo_exists "$aur_name"; then
         warn "[aur-init] AUR repository already exists for $aur_name"
         prompt_msg="Do you want to reinitialize it? This will replace the existing repository. [y/N] "
     elif [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then

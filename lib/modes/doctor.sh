@@ -510,10 +510,10 @@ _doctor_check_signing() {
     local aur_repo_path="${AUR_REPO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur}/$aur_pkg_name"
     if [[ ! -e "$aur_repo_path" && ! -L "$aur_repo_path" ]]; then
         _doctor_emit INFO "AUR clone" "not initialized ($aur_repo_path); run 'aurgen aur-init' before 'aurgen aur-deploy'"
-    elif [[ ! -d "$aur_repo_path" || ! -d "$aur_repo_path/.git" ]]; then
+    elif [[ ! -e "$aur_repo_path/.git" && ! -L "$aur_repo_path/.git" ]]; then
         _doctor_emit FAIL "AUR clone" "non-git path blocks clone location: $aur_repo_path"
         _doctor_hint "Move or remove $aur_repo_path, then run 'aurgen aur-init'"
-    elif ! git -C "$aur_repo_path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    elif ! aur_is_clone_root "$aur_repo_path"; then
         _doctor_emit FAIL "AUR clone" "broken git repository at $aur_repo_path"
         _doctor_hint "Reinitialize or inspect $aur_repo_path with 'aurgen aur-init'"
     else

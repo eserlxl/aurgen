@@ -160,6 +160,14 @@ parse_aur_integration_config() {
     debug "[aur-integration]   AUR_COMMIT_MESSAGE: $AUR_COMMIT_MESSAGE"
 }
 
+# --show-cdup prints an empty line at the root. --show-toplevel requires a worktree.
+aur_is_clone_root() {
+    local paths
+    [[ -e "$1/.git" ]] || return 1
+    paths=$(git -C "$1" rev-parse --show-cdup --show-toplevel 2>/dev/null) || return 1
+    [[ -z "${paths%%$'\n'*}" ]]
+}
+
 # Check if AUR repository exists for the package
 # Usage: check_aur_repo_exists <pkgname>
 # Returns: 0 if exists, 1 if not
@@ -167,7 +175,7 @@ check_aur_repo_exists() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     
-    if [[ -d "$aur_repo_path" && -d "$aur_repo_path/.git" ]]; then
+    if aur_is_clone_root "$aur_repo_path"; then
         debug "[aur-integration] AUR repository exists: $aur_repo_path"
         return 0
     else
@@ -487,7 +495,7 @@ aur_validate_local_sources() {
         if [[ "$value" != /* && "$value" != */ && "$path" != .. && "$path" != ../* ]]; then
             type="${planned[$path]-}"
             if [[ -z "$type" ]]; then
-                if [[ ! -d "$repo/.git" ]] || ! type=$(git -C "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
+                if ! aur_is_clone_root "$repo" || ! type=$(git -C "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
                     err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
                     return 1
                 fi
@@ -559,7 +567,7 @@ aur_stale_install_files() {
     local aur_repo_path="$1" install_file="$2" srcinfo="${3:-}"
     local line value name metadata_hook=""
     local -a pathspecs=(':(top,glob)*.install')
-    if [[ ! -d "$aur_repo_path/.git" ]]; then
+    if ! aur_is_clone_root "$aur_repo_path"; then
         return 0
     fi
     if [[ -n "$srcinfo" ]]; then
@@ -1778,16 +1786,16 @@ rollback_aur_repo() {
 _aur_rollback_repo() (
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
-    if [[ ! -d "$aur_repo_path/.git" ]]; then
-        err "[aur-integration] AUR repository does not exist: $aur_repo_path"
-        return 1
-    fi
     # git -C still honors repository variables exported by the caller.
     local git_local_vars git_var
     git_local_vars=$(git rev-parse --local-env-vars) || return 1
     while IFS= read -r git_var; do
         unset -v "$git_var" || return 1
     done <<< "$git_local_vars"
+    if ! aur_is_clone_root "$aur_repo_path"; then
+        err "[aur-integration] AUR repository does not exist: $aur_repo_path"
+        return 1
+    fi
     aur_clone_unlocked "$aur_repo_path" || return 1
 
     local upstream="" upstream_short=""

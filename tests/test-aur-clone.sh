@@ -225,7 +225,17 @@ fi
 
 dry="$AUR_REPO_DIR/drypkg"
 referenced=(split.install 'common "hook".install' arch.install)
-prepare_clone "$dry" old.install "${referenced[@]}"
+prepare_clone "$tmp/drypkg-main" old.install "${referenced[@]}"
+git -C "$tmp/drypkg-main" worktree add -q --track -b drypkg "$dry" master
+if ! (
+    aur_web_version() { :; }
+    AUR_REPO_DIR="$AUR_REPO_DIR/." PKGBUILD="" SRCINFO="" get_aur_status drypkg
+) >|"$tmp/worktree-status.out" 2>&1; then
+    echo "status failed on a clean linked worktree"
+    cat "$tmp/worktree-status.out"
+    exit 1
+fi
+
 cat >| "$PKGBUILD" << 'EOF'
 pkgbase=drypkg
 pkgname=(drypkg drypkg-tools drypkg-docs)
@@ -316,6 +326,13 @@ if git -C "$dry" cat-file -e HEAD:old.install 2>/dev/null; then
     exit 1
 fi
 
+if ! GIT_DIR="$clone/.git" GIT_WORK_TREE="$clone" dry_run=1 rollback_aur_repo drypkg >|"$tmp/rollback.out" 2>&1 \
+    || ! grep -Fq 'Would reset 1 unpushed commit(s) to master' "$tmp/rollback.out"; then
+    echo "rollback missed the linked worktree's unpushed commit"
+    cat "$tmp/rollback.out"
+    exit 1
+fi
+
 # Atomic reinit backup/restore and non-git collision protection
 cat > "$stub/ssh" << 'EOF'
 #!/bin/bash
@@ -327,6 +344,16 @@ chmod +x "$stub/ssh"
 export PATH="$stub:$saved_path"
 export LIB_INSTALL_DIR="$ROOT/lib"
 export SILVER="" RESET="" YELLOW="" PKGNAME="demopkg"
+
+if ! (
+    # shellcheck source=../lib/modes/aur-init.sh
+    source "$ROOT/lib/modes/aur-init.sh"
+    SRCINFO="$split_srcinfo" dry_run=0 mode_aur_init </dev/null
+) >|"$tmp/worktree-init.out" 2>&1 || ! grep -Fq 'Skipping initialization - repository already exists' "$tmp/worktree-init.out"; then
+    echo "aur-init did not recognize the existing linked worktree"
+    cat "$tmp/worktree-init.out"
+    exit 1
+fi
 
 # 1) init_aur_repo refuses an existing path before invoking git clone
 : >| "$GIT_CLONE_LOG"
@@ -537,7 +564,18 @@ if [[ -s "$GIT_CLONE_LOG" || ! -d "$clone/.git" || "$(cat "$clone/marker.txt")" 
     exit 1
 fi
 
+# Git can discover the enclosing checkout through the broken .git directory.
+git init -q "$AUR_REPO_DIR"
 mkdir -p "$AUR_REPO_DIR/broken-git/.git"
+if check_aur_repo_exists broken-git; then
+    echo "recognized a broken .git directory as an AUR clone"
+    exit 1
+fi
+git init -q --bare "$AUR_REPO_DIR/bare-pkg/.git"
+if check_aur_repo_exists bare-pkg; then
+    echo "recognized a bare Git repository as an AUR worktree"
+    exit 1
+fi
 : >| "$GIT_CLONE_LOG"
 if init_aur_repo broken-git >|"$tmp/broken-fail.out" 2>|"$tmp/broken-fail.err"; then
     echo "init_aur_repo unexpectedly succeeded on broken .git dir"

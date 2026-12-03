@@ -396,16 +396,18 @@ grep -Eq '\[WARN\][[:space:]]+AUR artifacts:[[:space:]]+aur/PKGBUILD exists with
 grep -Fq "# dirty" "$ready_clone/PKGBUILD" || fail "doctor mutated dirty AUR clone"
 rm -f "$ready_repo/aur/PKGBUILD"
 
-# Broken .git directory
+# A broken .git directory inside another checkout
 rm -rf "$ready_clone"
+git init -q "${ready_clone%/*}"
 mkdir -p "$ready_clone/.git"
+printf 'ref: refs/heads/master\n' > "$ready_clone/.git/HEAD"
 if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/broken.out" 2>|"$tmp/broken.err"; then
     fail "doctor should fail on broken .git clone directory" "$tmp/broken.out"
 fi
 grep -Eq '\[FAIL\][[:space:]]+AUR clone:[[:space:]]+broken git repository' "$tmp/broken.out" || fail "doctor missing broken git repository FAIL" "$tmp/broken.out"
 grep -Fq "aurgen aur-init" "$tmp/broken.out" || fail "doctor missing aur-init hint for broken clone" "$tmp/broken.out"
 
-# Colliding non-git path
+# A plain subdirectory of the enclosing checkout
 rm -rf "$ready_clone"
 mkdir -p "$ready_clone"
 printf 'stray\n' > "$ready_clone/notes.txt"
@@ -416,21 +418,13 @@ grep -Eq '\[FAIL\][[:space:]]+AUR clone:[[:space:]]+non-git path blocks clone lo
 grep -Fq "aurgen aur-init" "$tmp/collide.out" || fail "doctor missing aur-init hint for collision" "$tmp/collide.out"
 [[ -f "$ready_clone/notes.txt" ]] || fail "doctor deleted colliding path contents"
 
-# .SRCINFO pkgbase (-git package) selects the matching AUR clone path
+# .SRCINFO pkgbase (-git package) selects the matching linked AUR worktree
 rm -rf "$ready_clone"
-aur_git_upstream="$tmp/aur-git-upstream.git"
-git init --bare -q "$aur_git_upstream"
 git_clone="$XDG_DATA_HOME/aurgen/aur/ready-demo-git"
-mkdir -p "$git_clone"
-git -C "$git_clone" init -q
+git clone -q -b master "$aur_upstream" "$tmp/aur-main"
+git -C "$tmp/aur-main" worktree add -q --track -b ready-demo-git "$git_clone" origin/master
 git -C "$git_clone" config user.name "Tester"
 git -C "$git_clone" config user.email "test@example.com"
-git -C "$git_clone" branch -M master
-git -C "$git_clone" remote add origin "$aur_git_upstream"
-printf 'pkgname=ready-demo-git\n' > "$git_clone/PKGBUILD"
-git -C "$git_clone" add PKGBUILD
-git -C "$git_clone" commit -q -m "initial git aur"
-git -C "$git_clone" push -q -u origin master
 printf 'pkgname=ready-demo-git\npkgrel=2\n' > "$git_clone/PKGBUILD"
 git -C "$git_clone" commit -q -am "local git deploy commit"
 printf 'pkgbase = ready-demo-git\n\tpkgname = ready-demo-git\n' > "$ready_repo/aur/.SRCINFO"
@@ -440,7 +434,7 @@ fi
 grep -Fq "ready-demo-git (1 unpushed commit(s))" "$tmp/git-ahead.out" || fail "doctor did not resolve -git clone via aur/.SRCINFO" "$tmp/git-ahead.out"
 grep -Fq "aurgen aur-deploy --rollback" "$tmp/git-ahead.out" || fail "doctor missing --rollback hint for -git clone" "$tmp/git-ahead.out"
 
-rm -rf "$git_clone"
+git -C "$tmp/aur-main" worktree remove "$git_clone"
 mkdir -p "$git_clone/.git"
 if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/git-broken.out" 2>|"$tmp/git-broken.err"; then
     fail "doctor should fail on broken -git clone selected by aur/.SRCINFO" "$tmp/git-broken.out"
