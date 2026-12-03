@@ -20,7 +20,7 @@ export XDG_CACHE_HOME="$tmp/cache"
 export GNUPGHOME="$tmp/gnupg"
 export AURGEN_LOG="$tmp/aurgen.log"
 export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
 
@@ -31,6 +31,7 @@ chmod +x "$stub/gh"
 export PATH="$stub:$PATH"
 
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_KEEP_PREV RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE MAXDEPTH \
+    GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 export PROJECT_ROOT="$tmp"
@@ -144,11 +145,43 @@ printf 'dry example\n' > "$AUR_DIR/dry-run/aurgen.install.yaml.example"
 : > "$AUR_DIR/dry-run/example-1.0.0.tar.gz.sig"
 # An idle dry-run lock goes with the rest, so aur/dry-run disappears.
 : > "$AUR_DIR/dry-run/.aurgen.lock"
-# Legacy builds can contain another directory with the same name.
-mkdir -p "$AUR_DIR/example-1.0/sub/example-1.0" "$AUR_DIR/src/example-1.1rc2" "$AUR_DIR/dry-run/example-1.0"
+# Exercise the ownership records through the normal makepkg build path.
+build_dirs() (
+    local -x OUT_DIR="$1" PKGVER="$2"
+    shift 2
+    local -a sources=("$@")
+    cd "$OUT_DIR" || exit 1
+    makepkg() {
+        case "$1" in
+            -sf) mkdir -p -- "${sources[@]}" && : >| build.pkg.tar.zst ;;
+            --packagelist) printf '%s\n' "$PWD/build.pkg.tar.zst" ;;
+            *) return 1 ;;
+        esac
+    }
+    namcap() { :; }
+    dry_run=0 build_only=1 AURGEN_CHROOT_DIR='' AURGEN_MAKEPKG_FLAGS='' install_pkg local >/dev/null
+)
 kept_dirs=("$AUR_DIR/example-notes/example-1.0" "$AUR_DIR/example-1.0-notes"
-    "$AUR_DIR/.aurgen-recovery.saved/example-1.0" "$AUR_DIR/example-2.0/.aurgen-recovery.saved")
-mkdir -p -- "${kept_dirs[@]}"
+    "$AUR_DIR/.aurgen-recovery.saved/example-1.0" "$AUR_DIR/example-2026.notes")
+mkdir -p -- "${kept_dirs[@]}" || exit 1
+printf 'project notes\n' > "$AUR_DIR/example-2026.notes/notes"
+build_dirs "$AUR_DIR" 2026.notes example-2026.notes src/example-2026.notes || exit 1
+build_dirs "$AUR_DIR" 1.0 example-1.0/sub/example-1.0 src/example-1.0/vendor || exit 1
+build_dirs "$AUR_DIR" 1.1rc2 example-1.1rc2 src/example-1.1rc2 || exit 1
+build_dirs "$AUR_DIR" 2.0 example-2.0/.aurgen-recovery.saved || exit 1
+PKGNAME=example-addon build_dirs "$AUR_DIR" 1.0 example-addon-1.0 || exit 1
+build_dirs "$AUR_DIR/dry-run" 1.0 example-1.0 || exit 1
+mv -- "$AUR_DIR/example-1.1rc2" "$tmp/old-build" || exit 1
+mkdir -- "$AUR_DIR/example-1.1rc2" || exit 1
+kept_dirs+=("$AUR_DIR/example-1.1rc2" "$AUR_DIR/example-2.0/.aurgen-recovery.saved" "$AUR_DIR/example-addon-1.0")
+
+bare="$AUR_DIR/src/example-1.0/vendor/local mirror"
+git init -q --bare "$bare" || exit 1
+blob=$(git -C "$bare" hash-object -w --stdin <<< 'retained object') || exit 1
+git -C "$bare" update-ref refs/tags/saved "$blob" || exit 1
+mkdir -p "$AUR_DIR/lint/sub" || exit 1
+printf 'report\n' > "$AUR_DIR/lint/sub/tool.shellcheck.txt"
+printf 'project notes\n' > "$AUR_DIR/lint/notes"
 
 # bin/aurgen runs modes under errexit.
 # errexit is ignored inside an if condition, so take the status first.
@@ -158,13 +191,23 @@ if (( clean_status != 0 )); then
     echo "mode_clean failed under errexit"
     exit 1
 fi
-if [[ -e "$AUR_DIR/example-1.0" || -e "$AUR_DIR/src/example-1.1rc2" ]]; then
+if [[ -e "$AUR_DIR/example-1.0" || -e "$AUR_DIR/src/example-1.1rc2" || -e "$AUR_DIR/src/example-2026.notes" ]]; then
     echo "mode_clean left a build directory behind"
     exit 1
 fi
 for dir in "${kept_dirs[@]}"; do
     [[ -d "$dir" ]] || { echo "mode_clean removed $dir"; exit 1; }
 done
+if ! cmp -s "$AUR_DIR/example-2026.notes/notes" <(printf 'project notes\n') ||
+    [[ "$(git -C "$bare" rev-parse --verify refs/tags/saved)" != "$blob" ]] ||
+    ! git -C "$bare" cat-file -e "$blob"; then
+    echo "mode_clean damaged project notes or the nested bare repository"
+    exit 1
+fi
+if [[ -e "$AUR_DIR/lint/sub" ]] || ! cmp -s "$AUR_DIR/lint/notes" <(printf 'project notes\n'); then
+    echo "mode_clean failed to remove only the generated lint reports"
+    exit 1
+fi
 
 if [[ -e "$AUR_DIR/dry-run" ]]; then
     echo "mode_clean left the dry-run output behind"
@@ -206,6 +249,24 @@ fi
 
 if [[ -e "$AUR_DIR/PKGBUILD.prev" || -e "$AUR_DIR/.SRCINFO.prev" ]]; then
     echo "mode_clean left .prev files behind"
+    exit 1
+fi
+
+# Older previews can leave an empty release directory without a build record.
+preview="$AUR_DIR/dry-run"
+mkdir -p "$preview/example-0.8" "$preview/example-0.9" "$preview/example-2026.notes" "$AUR_DIR/example-0.8" || exit 1
+printf 'preview notes\n' > "$preview/example-0.9/notes"
+build_dirs "$preview" 0.7 example-0.7 || exit 1
+mv -- "$preview/example-0.7" "$tmp/old-preview" || exit 1
+mkdir -- "$preview/example-0.7" || exit 1
+(mode_clean) >/dev/null || exit 1
+if [[ -e "$preview/example-0.8" ]]; then
+    echo "mode_clean left the empty legacy preview behind"
+    exit 1
+fi
+if [[ ! -d "$preview/example-0.7" || ! -d "$preview/example-2026.notes" || ! -d "$AUR_DIR/example-0.8" ]] ||
+    ! cmp -s "$preview/example-0.9/notes" <(printf 'preview notes\n'); then
+    echo "mode_clean removed unrelated directories or notes while pruning the preview"
     exit 1
 fi
 
@@ -475,5 +536,18 @@ if (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" golden </dev/nul
 fi
 if ! grep -Fq "Another process is already updating PKGBUILD" "$tmp/rotated.err"; then
     echo "golden did not reject the detached output lock"
+    exit 1
+fi
+
+# A recognized legacy ignore file in a checkout must survive the CLI's initialization.
+git init -q "$rec_repo/aur" || exit 1
+printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml' >| "$rec_repo/aur/.gitignore"
+if (cd "$rec_repo" && "$ROOT/bin/aurgen" clean </dev/null) >|"$tmp/nested-clean.out" 2>&1; then
+    echo "clean accepted a checkout as the output directory"
+    exit 1
+fi
+if ! grep -Fq "Git repository at '$rec_repo/aur'" "$tmp/nested-clean.out" ||
+    ! cmp -s "$rec_repo/aur/.gitignore" <(printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml'); then
+    echo "clean failed to reject the checkout before initializing its .gitignore"
     exit 1
 fi

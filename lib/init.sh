@@ -171,11 +171,6 @@ aurgen_init() {
     fi
     local ignore_file=""
     if _init_needs_aur_dir "$AUR_DIR"; then
-        # Library callers can initialize without sourcing the CLI's modes first.
-        if ! declare -F aurgen_validate_output_dirs >/dev/null; then
-            # shellcheck source=../lib/modes/clean.sh
-            . "$LIB_INSTALL_DIR/modes/clean.sh"
-        fi
         aurgen_validate_output_dirs "$AUR_DIR/dry-run" || exit 1
         if ! mkdir -p "$AUR_DIR" 2>/dev/null; then
             err "[aurgen] Cannot create $AUR_DIR"

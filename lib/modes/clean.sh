@@ -16,25 +16,6 @@ fi
 
 init_error_trap
 
-# Resolve missing output directories too, so a first run can check them before mkdir.
-aurgen_validate_output_dirs() {
-    local project published dir resolved
-    project=$(realpath -e -- "$PROJECT_ROOT") || return 1
-    published=$(realpath -m -- "$AUR_DIR") || return 1
-    if [[ -L "$AUR_DIR" || "$published" != "${project%/}/aur" || ( -e "$AUR_DIR" && ! -d "$AUR_DIR" ) ]]; then
-        err "[aurgen] Unsafe published output directory '$AUR_DIR'. Expected a non-symlink directory at '${project%/}/aur'."
-        return 1
-    fi
-    for dir in "$@"; do
-        [[ "$dir" == "$AUR_DIR" ]] && continue
-        resolved=$(realpath -m -- "$dir") || return 1
-        if [[ -L "$dir" || "$resolved" != "$published/"* || ( -e "$dir" && ! -d "$dir" ) ]]; then
-            err "[aurgen] Unsafe scratch output directory '$dir'. Expected a non-symlink directory below '$AUR_DIR'."
-            return 1
-        fi
-    done
-}
-
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -78,61 +59,91 @@ cleanup() {
     fi
 }
 
-# makepkg extracts sources under src/. Older builds also unpacked next to the recipe.
+_clean_is_candidate_dir() {
+    local dir="$1" clone_root="$2"
+    [[ -d "$dir" && ! -L "$dir" && "$clone_root" != "$dir" && "$clone_root" != "$dir/"* ]]
+}
+
+# A recursive cleanup must leave the entire tree if it holds a repository or backup.
+_clean_remove_dir() {
+    local dir="$1" clone_root="$2" recorded="${3:-}" protected id
+    _clean_is_candidate_dir "$dir" "$clone_root" || return 0
+    if [[ -n "$recorded" ]]; then
+        id=$(aurgen_build_dir_id "$dir") || return 1
+        [[ "$id" == "$recorded" ]] || return 0
+    fi
+    # shellcheck disable=SC2016 # The child shell receives the HEAD path as $1.
+    protected=$(find "$dir" \( -name .git -o -name '.aurgen-recovery.*' -o \
+        -name '.aur-init-backup.*' -o -name '.aurgen-upload.*' -o \
+        \( -name HEAD -exec /bin/sh -c 'test -d "${1%/*}/objects" && test -d "${1%/*}/refs"' sh {} \; \) \) \
+        -print -quit) || return 1
+    [[ -z "$protected" ]] || return 0
+    if [[ -n "$recorded" ]]; then
+        # The directory may have been replaced during the recursive scan.
+        id=$(aurgen_build_dir_id "$dir") || return 1
+        [[ "$id" == "$recorded" ]] || return 0
+        rm -rf -- "$dir"
+    else
+        find "$dir" -depth \( -type f \( -name '*.shellcheck.txt' -o -name '*.bashn.txt' \) -o -type d -empty \) -delete
+    fi
+}
+
+# makepkg extracts sources under src/. Some recipes also unpack beside the PKGBUILD.
 _clean_build_dirs() (
-    local LC_ALL=C published clone_root subdir slashes root dir protected
+    local LC_ALL=C published clone_root subdir slashes root dir prefix record recorded version
     local depth="${MAXDEPTH:-5}"
     local lib_dir="${LIB_INSTALL_DIR:-$(dirname -- "${BASH_SOURCE[0]}")/..}"
     # shellcheck disable=SC1091
     . "$lib_dir/config.sh" || return 1
     # shellcheck disable=SC1091
     . "$lib_dir/aur-integration.sh" || return 1
+    _aur_validate_package_name "$PKGNAME" || return 1
     load_aur_integration_config >/dev/null || return 1
     clone_root=$(realpath -m -- "$AUR_REPO_DIR") || return 1
     published=$(realpath -e -- "$AUR_DIR") || return 1
 
-    local -a dirs=("$published/lint")
     if [[ ! "$depth" =~ ^[0-9]+$ ]]; then
         err "[clean] Invalid search depth '$depth'."
         return 1
     fi
+    _clean_remove_dir "$published/lint" "$clone_root" || return 1
     for subdir in '' /src /dry-run /dry-run/src; do
         # A child of this directory is one level deeper than its slash count.
         slashes="${subdir//[^\/]/}"
         (( ${#slashes} < 10#$depth )) || continue
         root="$published$subdir"
-        [[ -d "$root" && ! -L "$root" && ! -e "$root/.git" && ! -L "$root/.git" ]] || continue
+        if [[ -L "$root" ]] || aurgen_is_git_root "$root"; then
+            continue
+        fi
         # aur/ itself can serve as the clone parent alongside build outputs.
         if [[ "$clone_root" == "$published/"* && ( "$root" == "$clone_root" || "$root" == "$clone_root/"* ) ]]; then
             continue
         fi
-        for dir in "$root"/*; do
-            [[ ${dir##*/} =~ ^"$PKGNAME"-[0-9][A-Za-z0-9._+]*$ ]] || continue
-            dirs+=("$dir")
+        prefix=$(aurgen_build_record_prefix "${root%/src}" "$root")
+        for record in "$prefix"*; do
+            recorded=$(aurgen_read_build_record "$record") || continue
+            dir="$root/$PKGNAME-${record#"$prefix"}"
+            _clean_remove_dir "$dir" "$clone_root" "$recorded" || return 1
+            [[ -d "$dir" && ! -L "$dir" ]] && continue
+            rm -f -- "$record" || return 1
         done
-    done
-
-    for dir in "${dirs[@]}"; do
-        [[ -d "$dir" && ! -L "$dir" ]] || continue
-        [[ "$clone_root" != "$dir" && "$clone_root" != "$dir/"* ]] || continue
-        # A recursive removal would also take a nested checkout or a retained backup.
-        protected=$(find "$dir" \( -name .git -o -name '.aurgen-recovery.*' -o \
-            -name '.aur-init-backup.*' -o -name '.aurgen-upload.*' \) -print -quit) || return 1
-        [[ -z "$protected" ]] || continue
-        rm -rf -- "$dir" || return 1
+        # Old previews may leave empty numeric release directories without a record.
+        # rmdir checks emptiness at removal time.
+        [[ "$subdir" == /dry-run ]] || continue
+        for dir in "$root/$PKGNAME-"[0-9]*; do
+            version=${dir#"$root/$PKGNAME-"}
+            [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
+            [[ ! -e "$prefix$version" && ! -L "$prefix$version" ]] || continue
+            _clean_is_candidate_dir "$dir" "$clone_root" || continue
+            rmdir --ignore-fail-on-non-empty -- "$dir" || return 1
+        done
     done
 )
 
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
-    local dry="$AUR_DIR/dry-run" dry_lock_fd dir
+    local dry="$AUR_DIR/dry-run" dry_lock_fd
     aurgen_validate_output_dirs "$out" "$dry" || exit 1
-    for dir in "$AUR_DIR" "$out" "$dry"; do
-        if [[ -e "$dir/.git" || -L "$dir/.git" ]]; then
-            err "[clean] Refusing to clean the Git worktree at '$dir'."
-            exit 1
-        fi
-    done
     # An aur run holds this lock while it updates PKGBUILD. Refuse while it is
     # taken, and hold it until clean ends so a run that starts meanwhile aborts.
     mkdir -p "$out"

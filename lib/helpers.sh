@@ -146,6 +146,33 @@ aurgen_lock_output() {
     flock -n "$fd" && [[ "$path" -ef "/proc/self/fd/$fd" ]]
 }
 
+aurgen_is_git_root() {
+    [[ -e "$1/.git" || -L "$1/.git" || ( -f "$1/HEAD" && -d "$1/objects" && -d "$1/refs" ) ]]
+}
+
+# Resolve missing output directories too, so initialization can check them before mkdir.
+aurgen_validate_output_dirs() {
+    local project published dir resolved
+    project=$(realpath -e -- "$PROJECT_ROOT") || return 1
+    published=$(realpath -m -- "$AUR_DIR") || return 1
+    if [[ -L "$AUR_DIR" || "$published" != "${project%/}/aur" || ( -e "$AUR_DIR" && ! -d "$AUR_DIR" ) ]]; then
+        err "[aurgen] Unsafe published output directory '$AUR_DIR'. Expected a non-symlink directory at '${project%/}/aur'."
+        return 1
+    fi
+    for dir in "$AUR_DIR" "$@"; do
+        if aurgen_is_git_root "$dir"; then
+            err "[aurgen] Refusing to use the Git repository at '$dir' as an output directory."
+            return 1
+        fi
+        [[ "$dir" == "$AUR_DIR" ]] && continue
+        resolved=$(realpath -m -- "$dir") || return 1
+        if [[ -L "$dir" || "$resolved" != "$published/"* || ( -e "$dir" && ! -d "$dir" ) ]]; then
+            err "[aurgen] Unsafe scratch output directory '$dir'. Expected a non-symlink directory below '$AUR_DIR'."
+            return 1
+        fi
+    done
+}
+
 require() {
     local missing=()
     local mode="${AURGEN_MODE:-}"
@@ -740,6 +767,68 @@ _makepkg_is_optional_debug_package() {
     [[ "$name" == "${pkgbase}-debug" ]]
 }
 
+# Keep ownership records beside the recipe, outside the extracted sources.
+aurgen_build_record_prefix() {
+    local out="$1" parent="$2" scope=root
+    [[ "$parent" != "$out" ]] && scope=src
+    printf '%s/.aurgen-build.%s.%s=' "$out" "$scope" "$PKGNAME"
+}
+
+aurgen_build_dir_id() {
+    local id
+    id=$(LC_ALL=C TZ=UTC0 stat -c 'aurgen %d:%i:%w' -- "$1") || return 1
+    # On filesystems without birth times, a changed directory needs fresh evidence.
+    if [[ "$id" == *:- ]]; then
+        LC_ALL=C TZ=UTC0 stat -c 'aurgen %d:%i:%z' -- "$1"
+    else
+        printf '%s\n' "$id"
+    fi
+}
+
+aurgen_read_build_record() {
+    local id
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    id=$(<"$1") || return 1
+    [[ "$id" =~ ^aurgen\ [0-9]+:[0-9]+:[0-9] && "$id" != *$'\n'* ]] || return 1
+    printf '%s\n' "$id"
+}
+
+# Only claim a directory first created by this build, or one we already own.
+_run_package_build() {
+    local out="${OUT_DIR:-${AUR_DIR:-}}" name="${PKGNAME:-}-${PKGVER:-}" parent dir record recorded id tmp status=0
+    local -a parents=()
+    if [[ -n "$out" && "$out" -ef . && ! -L "$out" && -n "${PKGNAME:-}" && -n "${PKGVER:-}" && "$name" != */* ]]; then
+        out=$(pwd -P) || return 1
+        for parent in "$out" "$out/src"; do
+            [[ ! -L "$parent" ]] || continue
+            dir="$parent/$name"
+            if [[ -e "$dir" || -L "$dir" ]]; then
+                record="$(aurgen_build_record_prefix "$out" "$parent")$PKGVER"
+                [[ -d "$dir" && ! -L "$dir" ]] || continue
+                recorded=$(aurgen_read_build_record "$record") || continue
+                id=$(aurgen_build_dir_id "$dir") || return 1
+                [[ "$recorded" == "$id" ]] || continue
+            fi
+            parents+=("$parent")
+        done
+    fi
+    "$@" || status=$?
+    for parent in "${parents[@]}"; do
+        dir="$parent/$name"
+        [[ ! -L "$out" && ! -L "$parent" && -d "$dir" && ! -L "$dir" ]] || continue
+        record="$(aurgen_build_record_prefix "$out" "$parent")$PKGVER"
+        if [[ -e "$record" || -L "$record" ]]; then
+            aurgen_read_build_record "$record" >/dev/null || continue
+        fi
+        tmp=$(mktemp -- "$out/.aurgen-build.XXXXXX") || return 1
+        if ! aurgen_build_dir_id "$dir" >| "$tmp" || ! mv -fT -- "$tmp" "$record"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+    done
+    return "$status"
+}
+
 install_pkg() {
     local mode="$1"
     local orig_mode="$mode"
@@ -768,14 +857,14 @@ install_pkg() {
                 fi
                 warn "[install_pkg] Building in chroot: $AURGEN_CHROOT_DIR"
                 if (( ${#extra_build_flags[@]} > 0 )); then
-                    makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
+                    _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
                 else
-                    makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+                    _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
                 fi
             elif [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
                 warn "[install_pkg] Running makepkg -sif for local install."
                 # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
-                makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
+                _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
                 _install_pkg_next_command "$orig_mode"
                 return 0
             else
@@ -784,7 +873,7 @@ install_pkg() {
                 else
                     warn "[install_pkg] Running makepkg -s, namcap, then makepkg -i."
                 fi
-                makepkg -sf ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
+                _run_package_build makepkg -sf ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
             fi
             # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
             # stale package left in the build directory is not checked.
