@@ -22,14 +22,7 @@ LIB_DIR="$SCRIPT_DIR/../lib"
 
 # Source libraries
 # shellcheck source=/dev/null
-source "$LIB_DIR/expand-mapping.sh"
-
-# Configuration
-TEMP_DIR="${TMPDIR:-/tmp}/aurgen-mapping"
-WORKFLOW_LOG="$TEMP_DIR/workflow.log"
-
-# Create temp directory
-mkdir -p "$TEMP_DIR"
+source "$LIB_DIR/expand-mapping.sh" --defer-workspace || exit 1
 
 # Log function
 log_workflow() {
@@ -138,8 +131,10 @@ check_updates() {
 
 # Run expansion step
 run_expansion() {
-    log_workflow "Starting mapping expansion..."
-    expand_tool_mapping
+    start_mapping_update || return 1
+    WORKFLOW_LOG="$TEMP_DIR/workflow.log"
+    log_workflow "Starting mapping expansion..." || return 1
+    expand_tool_mapping || return 1
     log_workflow "Mapping expansion completed."
 }
 
@@ -166,7 +161,7 @@ run_workflow() {
     echo
     echo "Step 1: Expanding mappings..."
     echo "----------------------------"
-    run_expansion
+    run_expansion || return 1
     
     # Step 2: Show final statistics
     echo
@@ -181,7 +176,7 @@ run_workflow() {
     echo
     echo "Files created:"
     echo "  - Workflow log: $WORKFLOW_LOG"
-    echo "  - Expansion files: $TEMP_DIR/expanded-mapping.txt"
+    echo "  - Expansion files: $MAPPING_OUTPUT"
     echo
     echo "Backups created:"
     echo "  - Expansion backup: $TEMP_DIR/tool-mapping.sh.backup"
@@ -192,7 +187,7 @@ run_workflow() {
     echo "  3. Commit the changes: git add lib/tool-mapping.sh && git commit -m 'Update tool mapping'"
     echo
     echo "To restore from backup:"
-    echo "  cp $TEMP_DIR/tool-mapping.sh.backup lib/tool-mapping.sh"
+    printf '  cp -- %q %q\n' "$TEMP_DIR/tool-mapping.sh.backup" "$LIB_DIR/tool-mapping.sh"
 }
 
 # Main function

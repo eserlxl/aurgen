@@ -6,12 +6,12 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-# --dry-run must not rewrite lib/tool-mapping.sh.
+# Exercise mapping updates in temporary checkouts.
 
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-update-mapping.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-update-mapping.XXXXXX")" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 fail() {
@@ -24,20 +24,24 @@ fail() {
 
 repo="$tmp/repo"
 stub="$tmp/bin"
-mkdir -p "$repo" "$stub"
-cp -a "$ROOT/scripts" "$repo/scripts"
-cp -a "$ROOT/lib" "$repo/lib"
+export HOME="$tmp/home" TMPDIR="$tmp"
+export XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache"
+export XDG_DATA_HOME="$HOME/data" XDG_STATE_HOME="$HOME/state"
+export PATH="$stub:$PATH"
+mkdir -p "$repo/scripts" "$repo/lib" "$stub" "$HOME"
+cp -p "$ROOT/scripts/update-mapping" "$repo/scripts/"
+cp -p "$ROOT/lib/"{expand-mapping,tool-mapping}.sh "$repo/lib/"
 
-# A real expand queries packages. Stubs keep that off the host if dry-run regresses.
+# Supply package ownership data for the temporary checkouts.
 cat > "$stub/pacman" << 'EOF'
 #!/bin/bash
-printf '/usr/bin/%s is owned by core/dryrun-pkg 1.0-1\n' "${2##*/}"
+printf '/usr/bin/%s is owned by core/%s 1.0-1\n' "${2##*/}" "${TEST_OWNER:-dryrun-pkg}"
 EOF
 cat > "$stub/expac" << 'EOF'
 #!/bin/bash
 printf 'dryrun-pkg\n'
 EOF
-# The expand path also queries the AUR RPC.
+# Reject network requests during expansion.
 cat > "$stub/curl" << 'EOF'
 #!/bin/bash
 echo "curl stub: $*" >&2
@@ -49,19 +53,9 @@ mapping="$repo/lib/tool-mapping.sh"
 before="$tmp/before"
 cp "$mapping" "$before"
 
-shared="/tmp/aurgen-mapping"
-shared_before=0
-if [[ -e "$shared" ]]; then
-    shared_before=1
-fi
-export TMPDIR="$tmp"
-
 run_dry() {
     local command="$1"
-    if ! (
-        export PATH="$stub:$PATH"
-        "$repo/scripts/update-mapping" --dry-run "$command"
-    ) >"$tmp/out" 2>"$tmp/err"; then
+    if ! "$repo/scripts/update-mapping" --dry-run "$command" >"$tmp/out" 2>"$tmp/err"; then
         fail "dry-run $command failed" "$tmp/err"
     fi
     if ! grep -q 'DRY RUN' "$tmp/out"; then
@@ -120,13 +114,6 @@ if grep -E -qi 'Clean unnecessary|AUR, and system' "$tmp/dry-wf"; then
 fi
 grep -Fq 'Apply new mappings to lib/tool-mapping.sh' "$tmp/dry-wf" || fail "dry-run workflow did not describe applying mappings" "$tmp/dry-wf"
 
-shared_after=0
-if [[ -e "$shared" ]]; then
-    shared_after=1
-fi
-if [[ "$shared_before" -ne "$shared_after" ]]; then
-    fail "test changed /tmp/aurgen-mapping"
-fi
 if [[ ! -d "$tmp/aurgen-mapping" ]]; then
     fail "mapping scratch is missing from the test temp dir"
 fi
@@ -136,6 +123,50 @@ case "$scratch" in
     "$root_tmp"/*) ;;
     *) fail "mapping scratch is outside the trapped dir" ;;
 esac
+[[ -z "$(ls -A "$scratch")" ]] || fail "read-only commands left files in the scratch root"
+
+# Two checkouts share TMPDIR but have different original mappings and package owners.
+declare -A writers
+for command in workflow expand; do
+    checkout="$tmp/$command"
+    cp -a "$repo" "$checkout"
+    cat >| "$checkout/lib/tool-mapping.sh" <<EOF
+map_tool_to_package() {
+    case "\$1" in
+        checkout) echo "$command" ;;
+        *) echo "\$1" ;;
+    esac
+}
+EOF
+    chmod 751 "$checkout/lib/tool-mapping.sh"
+    ln "$checkout/lib/tool-mapping.sh" "$checkout/original"
+    TEST_OWNER="$command" "$checkout/scripts/update-mapping" "$command" >"$checkout/out" 2>&1 &
+    writers[$command]=$!
+done
+failed=
+for command in workflow expand; do
+    wait "${writers[$command]}" || failed="$command"
+done
+[[ -z "$failed" ]] || fail "concurrent $failed failed" "$tmp/$failed/out"
+
+for command in workflow expand; do
+    checkout="$tmp/$command"
+    live="$checkout/lib/tool-mapping.sh"
+    backup=$(sed -n 's/^.*Backup saved to: //p' "$checkout/out")
+    run_dir=${backup%/*}
+    [[ ${run_dir%/*} -ef "$scratch" && $(stat -c %a "$run_dir") == 700 ]] ||
+        fail "$command did not report a private directory under $scratch" "$checkout/out"
+    cmp -s "$checkout/original" "$backup" || fail "$command lost its original backup"
+    [[ -s "$run_dir/workflow.log" && -s "$run_dir/analysis.log" ]] || fail "$command lost its logs"
+    grep -Fxq "getopt:$command" "$run_dir/expanded-mapping.txt" || fail "$command lost its expansion"
+    [[ ! "$live" -ef "$checkout/original" ]] || fail "$command rewrote the live inode"
+    [[ $(stat -c %a "$live") == 751 ]] || fail "$command changed the library permissions"
+    for tool in checkout getopt; do
+        got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$live" "$tool") ||
+            fail "could not use the $command library"
+        [[ "$got" == "$command" ]] || fail "$command mapped $tool to [$got]"
+    done
+done
 
 # bootctl and kernel-install ship in systemd and ukify in systemd-ukify; Arch has no systemd-boot.
 for pair in bootctl:systemd kernel-install:systemd ukify:systemd-ukify; do
@@ -175,6 +206,7 @@ EOF
     sed -i '/^[[:space:]]*\*)[[:space:]]*echo/i\        existing-i) echo "orig-i" ;;\n        EXISTING-I) echo "ORIG-I" ;;' "$mapping"
     if ! HOME="$tmp/tr-home" TMPDIR="$tmp/tr-tmp" LC_ALL="$tr_loc" bash -c '
         source "$1/scripts/update-mapping" --dry-run expand || exit 1
+        start_mapping_update || exit 1
         printf "%s\n" "aurgen-i:pkg-i" "aurgen-I:pkg-I" >| "$MAPPING_OUTPUT"
         apply_expanded_mapping
     ' _ "$repo" >| "$tmp/tr.out" 2>&1; then
@@ -247,23 +279,59 @@ fi
 grep -qx '  Total mappings: 0' "$tmp/empty-stats" || fail "empty mapping file did not report Total mappings: 0" "$tmp/empty-stats"
 
 # analyze_arch_packages maps 7z to 7zip and contains no duplicate entries.
-if ! (
+if ! dedup_list=$(
     export TMPDIR="$tmp/dedup-tmp"
     mkdir -p "$TMPDIR"
     # shellcheck source=/dev/null
     source "$repo/lib/expand-mapping.sh" || exit 1
     : >| "$MAPPING_OUTPUT"
-    analyze_arch_packages
-) >|"$tmp/dedup.out" 2>&1; then
+    analyze_arch_packages >| "$tmp/dedup.out" 2>&1 || exit 1
+    printf '%s\n' "$MAPPING_OUTPUT"
+); then
     fail "analyze_arch_packages failed" "$tmp/dedup.out"
 fi
-dedup_list="$tmp/dedup-tmp/aurgen-mapping/expanded-mapping.txt"
 grep -Fxq '7z:7zip' "$dedup_list" || fail "analyze_arch_packages did not map 7z to 7zip" "$dedup_list"
 if grep -Fq 'p7zip' "$dedup_list"; then
     fail "analyze_arch_packages still maps 7z to p7zip" "$dedup_list"
 fi
 dups="$(sort "$dedup_list" | uniq -d)"
 [[ -z "$dups" ]] || fail "analyze_arch_packages still emits duplicate entries: $dups"
+
+# Interrupt the install copy or give the syntax check an incomplete library.
+cp "$tmp/expand/original" "$mapping"
+if ! (
+    # shellcheck source=/dev/null
+    source "$repo/lib/expand-mapping.sh" || exit 1
+    live="$repo/lib/tool-mapping.sh"
+    printf '%s\n' 'new-tool:new-package' >| "$MAPPING_OUTPUT"
+    cp() {
+        local src=${*: -2:1} dest=${!#}
+        if [[ $src == */new-tool-mapping.sh ]]; then
+            printf 'map_tool_to_package() {\n' >| "$dest"
+            if [[ $fault == interrupted ]]; then
+                kill -TERM "$BASHPID"
+            fi
+        else
+            command cp "$@"
+        fi
+    }
+    previous_backup=
+    for fault in interrupted invalid; do
+        if apply_expanded_mapping; then
+            fail "applied an $fault copy"
+        fi
+        cmp -s "$tmp/expand/original" "$live" || fail "an $fault copy damaged the live library"
+        backup="$TEMP_DIR/tool-mapping.sh.backup"
+        [[ $backup != "$previous_backup" ]] || fail "retry reused the previous recovery copy"
+        cmp -s "$live" "$backup" || fail "an $fault copy lost its backup"
+        previous_backup="$backup"
+        if compgen -G "$repo/lib/.tool-mapping.sh.*" >/dev/null; then
+            fail "an $fault copy left a staged library in the checkout"
+        fi
+    done
+) >| "$tmp/fault.out" 2>&1; then
+    fail "failed install or retry damaged the checkout" "$tmp/fault.out"
+fi
 
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"

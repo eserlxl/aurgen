@@ -16,24 +16,38 @@ fi
 set -euo pipefail
 
 # Source tool mapping functions
+LIB_DIR=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")") || return 1
 # shellcheck source=/dev/null
-source "$(dirname "${BASH_SOURCE[0]}")/tool-mapping.sh"
+source "$LIB_DIR/tool-mapping.sh" || return 1
 
 # Configuration
-TEMP_DIR="${TMPDIR:-/tmp}/aurgen-mapping"
-MAPPING_OUTPUT="$TEMP_DIR/expanded-mapping.txt"
-ANALYSIS_LOG="$TEMP_DIR/analysis.log"
-LIB_DIR="$(dirname "${BASH_SOURCE[0]}")"
+MAPPING_ROOT="${TMPDIR:-/tmp}/aurgen-mapping"
 
-# Create temp directory. The path is fixed (expand and apply share it), so a
-# directory another user planted, or a symlink, must not be written through.
-# Create first, then check what is there: checking first leaves a race.
-mkdir -m 700 "$TEMP_DIR" 2>/dev/null || true
-if [[ -L "$TEMP_DIR" || ! -d "$TEMP_DIR" || ! -O "$TEMP_DIR" ]]; then
-    echo "[expand-mapping] $TEMP_DIR is a symlink or not a directory you own; remove it or set TMPDIR" >&2
+# Create the shared root first, then check what is there before using it.
+mkdir -m 700 -- "$MAPPING_ROOT" 2>/dev/null || true
+if [[ -L "$MAPPING_ROOT" || ! -d "$MAPPING_ROOT" || ! -O "$MAPPING_ROOT" ]]; then
+    echo "[expand-mapping] $MAPPING_ROOT is a symlink or not a directory you own; remove it or set TMPDIR" >&2
     return 1
 fi
-chmod 700 "$TEMP_DIR"
+chmod 700 -- "$MAPPING_ROOT" || return 1
+MAPPING_ROOT=$(realpath -e -- "$MAPPING_ROOT") || return 1
+
+start_mapping_update() {
+    local run_dir
+    run_dir=$(mktemp -d -- "$MAPPING_ROOT/update.XXXXXX") || return 1
+    if (( $# )); then
+        cp -- "$1" "$run_dir/expanded-mapping.txt" || return 1
+    fi
+    TEMP_DIR="$run_dir"
+    MAPPING_OUTPUT="$TEMP_DIR/expanded-mapping.txt"
+    ANALYSIS_LOG="$TEMP_DIR/analysis.log"
+}
+
+# Direct callers can fill MAPPING_OUTPUT before applying. The CLI opens a
+# workspace only after it has selected a writing command.
+if [[ ${1:-} != --defer-workspace ]]; then
+    start_mapping_update || return 1
+fi
 
 # Log function
 log_analysis() {
@@ -42,7 +56,7 @@ log_analysis() {
 
 # Analyze Arch Linux packages for common tools
 analyze_arch_packages() {
-    log_analysis "Analyzing Arch Linux packages..."
+    log_analysis "Analyzing Arch Linux packages..." || return 1
     
     # Common development tools and their packages
     local common_tools=(
@@ -260,7 +274,7 @@ analyze_arch_packages() {
     
     # Write to output file
     for tool_mapping in "${common_tools[@]}"; do
-        echo "$tool_mapping" >> "$MAPPING_OUTPUT"
+        echo "$tool_mapping" >> "$MAPPING_OUTPUT" || return 1
     done
     
     log_analysis "Added ${#common_tools[@]} common tool mappings"
@@ -269,7 +283,7 @@ analyze_arch_packages() {
 # Analyze system packages for provides
 analyze_system_provides() {
     local -x LC_ALL=C LANGUAGE=C
-    log_analysis "Analyzing system packages for provides..."
+    log_analysis "Analyzing system packages for provides..." || return 1
     
     # Get packages that provide common tools
     local provides_mappings=()
@@ -294,7 +308,7 @@ analyze_system_provides() {
     
     # Write to output file
     for mapping in "${provides_mappings[@]}"; do
-        echo "$mapping" >> "$MAPPING_OUTPUT"
+        echo "$mapping" >> "$MAPPING_OUTPUT" || return 1
     done
     
     log_analysis "Added ${#provides_mappings[@]} system provides mappings"
@@ -303,22 +317,25 @@ analyze_system_provides() {
 # Generate expanded mapping
 generate_expanded_mapping() {
     local -x LC_ALL=C LANGUAGE=C
-    log_analysis "Generating expanded mapping..."
+    if [[ -z ${MAPPING_OUTPUT:-} || -e "$MAPPING_OUTPUT" || -e "$ANALYSIS_LOG" ]]; then
+        start_mapping_update || return 1
+    fi
+    log_analysis "Generating expanded mapping..." || return 1
     
     # Clear output file
-    true > "$MAPPING_OUTPUT"
+    : > "$MAPPING_OUTPUT" || return 1
     
     # Run all analyses
-    analyze_arch_packages
-    analyze_system_provides
+    analyze_arch_packages || return 1
+    analyze_system_provides || return 1
     
     # Sort and deduplicate
-    sort -u "$MAPPING_OUTPUT" -o "$MAPPING_OUTPUT"
+    sort -u "$MAPPING_OUTPUT" -o "$MAPPING_OUTPUT" || return 1
     
     # Count results
     local count
-    count=$(wc -l < "$MAPPING_OUTPUT")
-    log_analysis "Generated $count unique tool mappings"
+    count=$(wc -l < "$MAPPING_OUTPUT") || return 1
+    log_analysis "Generated $count unique tool mappings" || return 1
     
     echo "Expanded mapping saved to: $MAPPING_OUTPUT"
     echo "Analysis log saved to: $ANALYSIS_LOG"
@@ -328,11 +345,15 @@ generate_expanded_mapping() {
 apply_expanded_mapping() {
     local -x LC_ALL=C LANGUAGE=C
     local tool_mapping_file="$LIB_DIR/tool-mapping.sh"
+    # A direct caller can apply the same input again. Keep the first recovery copy.
+    if [[ -e "$TEMP_DIR/tool-mapping.sh.backup" ]]; then
+        start_mapping_update "$MAPPING_OUTPUT" || return 1
+    fi
     local backup_file="$TEMP_DIR/tool-mapping.sh.backup"
     local new_mapping_file="$TEMP_DIR/new-tool-mapping.sh"
     
     # Create backup
-    cp "$tool_mapping_file" "$backup_file"
+    cp --preserve=mode -- "$tool_mapping_file" "$backup_file" || return 1
     
     # Read existing mappings
     local existing_mappings=()
@@ -347,7 +368,7 @@ apply_expanded_mapping() {
                 existing_mappings+=("$tool:$package")
             fi
         fi
-    done < "$tool_mapping_file"
+    done < "$backup_file" || return 1
     
     # Read new mappings
     local new_mappings=()
@@ -357,7 +378,7 @@ apply_expanded_mapping() {
             local package="${BASH_REMATCH[2]}"
             new_mappings+=("$tool:$package")
         fi
-    done < "$MAPPING_OUTPUT"
+    done < "$MAPPING_OUTPUT" || return 1
     
     # Merge mappings (existing mappings are preserved)
     local merged_mappings=()
@@ -389,11 +410,13 @@ apply_expanded_mapping() {
     
     # Sort mappings by tool name
     if (( ${#merged_mappings[@]} > 0 )); then
-        mapfile -t merged_mappings < <(printf '%s\n' "${merged_mappings[@]}" | sort)
+        local sorted_mappings
+        sorted_mappings=$(printf '%s\n' "${merged_mappings[@]}" | sort) || return 1
+        mapfile -t merged_mappings <<< "$sorted_mappings"
     fi
     
     # Generate new tool-mapping.sh
-    cat > "$new_mapping_file" << 'EOF'
+    cat > "$new_mapping_file" << 'EOF' || return 1
 #!/bin/bash
 # Tool to package mapping for Arch Linux
 # Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
@@ -425,11 +448,11 @@ EOF
     for mapping in "${merged_mappings[@]}"; do
         local tool="${mapping%:*}"
         local package="${mapping#*:}"
-        echo "        $tool) echo \"$package\" ;;" >> "$new_mapping_file"
+        echo "        $tool) echo \"$package\" ;;" >> "$new_mapping_file" || return 1
     done
     
     # Add default case
-    cat >> "$new_mapping_file" << 'EOF'
+    cat >> "$new_mapping_file" << 'EOF' || return 1
         
         # Default: return the tool name as-is if no mapping exists
         *) echo "$tool" ;;
@@ -449,8 +472,23 @@ EOF
     echo "  Total mappings after merge: $merged_count"
     echo "  Added mappings: $added_count"
     
-    # Apply the new mapping file
-    cp "$new_mapping_file" "$tool_mapping_file"
+    # Prepare a sibling, then let the updating shell commit the rename.
+    local staged
+    staged=$(
+        local sibling
+        sibling=$(mktemp -- "$LIB_DIR/.tool-mapping.sh.XXXXXX") || exit 1
+        trap 'rm -f -- "$sibling"' EXIT
+        trap 'exit 1' HUP INT TERM PIPE
+        cp -- "$new_mapping_file" "$sibling" >&2 &&
+            bash -n -- "$sibling" >&2 &&
+            chmod --reference="$tool_mapping_file" -- "$sibling" >&2 &&
+            printf '%s\n' "$sibling" &&
+            trap - EXIT
+    ) || return 1
+    if ! mv -fT -- "$staged" "$tool_mapping_file"; then
+        rm -f -- "$staged"
+        return 1
+    fi
     echo "✅ Updated lib/tool-mapping.sh with $added_count new mappings"
     echo "📁 Backup saved to: $backup_file"
 }
@@ -458,10 +496,10 @@ EOF
 # Main function
 expand_tool_mapping() {
     echo "Starting tool mapping expansion..."
-    generate_expanded_mapping
+    generate_expanded_mapping || return 1
     
     # Apply the expanded mapping to tool-mapping.sh
-    apply_expanded_mapping
+    apply_expanded_mapping || return 1
     
     echo "Done! Tool mapping has been updated."
-} 
+}
