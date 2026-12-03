@@ -74,6 +74,10 @@ case "$1" in
         fi
         printf '%s\n' "$BUILT" "$SPLIT"
         ;;
+    --printsrcinfo)
+        [[ " $* " == *' -pPKGBUILD-local '* ]] || exit 99
+        printf 'pkgbase = chroot-base\npkgname = demo\n'
+        ;;
     -sf|-sif)
         printf 'pkg\n' >| "$BUILT"
         printf 'pkg\n' >| "$SPLIT"
@@ -158,8 +162,9 @@ grep -F 'makepkg --packagelist failed' "$tmp/err" >/dev/null || fail "package li
 
 mv "$stub/namcap" "$tmp/namcap"
 reset_trace
-build_only=1 run_local || fail "build-only chroot without namcap failed"
-[[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '--packagelist' && ! -s "$PACMAN_TRACE" ]] || fail "chroot without namcap must build and list packages"
+SPLIT="${BUILT%/*}/chroot-base-debug-1.0-1-any.pkg.tar.zst" OMIT_SPLIT=1 \
+    build_only=1 AURGEN_MAKEPKG_FLAGS=-pPKGBUILD-local run_local || fail "build-only chroot without debug symbols failed"
+[[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'--packagelist -pPKGBUILD-local\n--printsrcinfo -pPKGBUILD-local' && ! -s "$PACMAN_TRACE" ]] || fail "chroot without namcap must check outputs from the selected PKGBUILD"
 
 rm -f "$SPLIT"
 if build_only=1 OMIT_SPLIT=1 run_local; then

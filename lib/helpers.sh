@@ -723,6 +723,23 @@ _install_pkg_next_command() {
     fi
 }
 
+# makepkg lists <pkgbase>-debug even when stripping finds no debug symbols.
+_makepkg_is_optional_debug_package() {
+    local filename="${1##*/}" metadata line pkgbase=""
+    shift
+    # The final three hyphen-separated fields are pkgver, pkgrel and arch.
+    [[ "$filename" =~ ^(.+-debug)-[^-]+-[^-]+-[^-]+$ ]] || return 1
+    local name="${BASH_REMATCH[1]}"
+    metadata=$(makepkg --printsrcinfo "$@") || return 1
+    while IFS= read -r line; do
+        case "$line" in
+            "pkgbase = "*) pkgbase="${line#pkgbase = }" ;;
+            "pkgname = $name") return 1 ;; # Explicit split packages are required.
+        esac
+    done <<< "$metadata"
+    [[ "$name" == "${pkgbase}-debug" ]]
+}
+
 install_pkg() {
     local mode="$1"
     local orig_mode="$mode"
@@ -772,18 +789,21 @@ install_pkg() {
             # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
             # stale package left in the build directory is not checked.
             local list pkg failed=0
-            local -a list_flags=(--packagelist) pkgs=()
+            local -a list_flags=() pkgs=()
             if [[ "${build_only:-0}" == 1 ]]; then
                 # Options such as -p and -D also determine which outputs to list.
-                list_flags+=("${extra_build_flags[@]}")
+                list_flags=("${extra_build_flags[@]}")
             fi
-            list=$(makepkg "${list_flags[@]}") || {
+            list=$(makepkg --packagelist "${list_flags[@]}") || {
                 err "[install_pkg] makepkg --packagelist failed."
                 return 1
             }
             while IFS= read -r pkg; do
                 [[ -n "$pkg" ]] || continue
                 if [[ ! -f "$pkg" ]]; then
+                    if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" "${list_flags[@]}"; then
+                        continue
+                    fi
                     err "[install_pkg] Missing expected package file: $pkg"
                     return 1
                 fi

@@ -39,8 +39,9 @@ mkdir -p "$pkgdest"
 built="$pkgdest/${PKGNAME}-1.0-1-any.pkg.tar.zst"
 stale="$tmp/${PKGNAME}-0.9-1-any.pkg.tar.zst"
 printf 'old\n' > "$stale"
-split="$pkgdest/demo-docs-1.0-1-any.pkg.tar.zst"
+debug_pkg="$pkgdest/demo-suite-debug-1.0-1-any.pkg.tar.zst"
 export PACKAGE_LIST="$built"
+export PACKAGE_SRCINFO=$'pkgbase = demo-suite\npkgname = demo'
 : > "$tmp/namcap-args"
 
 # shellcheck source=../lib/colors.sh
@@ -57,6 +58,8 @@ if [[ "\$1" == "-sf" ]]; then
     printf 'pkg\\n' > "$built"
 elif [[ "\$1" == "--packagelist" ]]; then
     printf '%s\\n' "\$PACKAGE_LIST"
+elif [[ "\$1" == "--printsrcinfo" ]]; then
+    printf '%s\\n' "\$PACKAGE_SRCINFO"
 fi
 exit 0
 EOF
@@ -102,11 +105,13 @@ chmod +x "$stub/namcap"
 : > "$tmp/namcap-args"
 rm -f "$built"
 
+# The split base differs from the built package and has no debug symbols.
+PACKAGE_LIST="$built"$'\n'"$debug_pkg"
 if ! install_pkg local >"$tmp/w.out" 2>"$tmp/w.err"; then
-    fail "W: findings should still install"
+    fail "W: findings and an unbuilt debug package should still allow install"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist\n-i' ]] || fail "W: case should build, list, then install"
-[[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "namcap should see only the listed package"
+[[ "$(cat "$trace")" == $'-sf\n--packagelist\n--printsrcinfo\n-i' ]] || fail "W: case should build, list, then install"
+[[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "namcap should see only the built package"
 grep -F ' W: ' "$tmp/w.out" >/dev/null || fail "W: line was not shown"
 if grep -F ' E: ' "$tmp/w.out" "$tmp/w.err" >/dev/null; then
     fail "W-only namcap output should not report an error"
@@ -118,14 +123,25 @@ rm -f "$built"
 if ! build_only=1 install_pkg local >|"$tmp/build-w.out" 2>|"$tmp/build-w.err"; then
     fail "W: findings should allow build-only to succeed"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist' ]] || fail "build-only should build and list without installing"
-[[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only should check only the listed package"
+[[ "$(cat "$trace")" == $'-sf\n--packagelist\n--printsrcinfo' ]] || fail "build-only should build and list without installing"
+[[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only should check only the built package"
 grep -F ' W: ' "$tmp/build-w.out" >/dev/null || fail "build-only W: line was not shown"
 
-if PACKAGE_LIST="$built"$'\n'"$split" build_only=1 install_pkg local >|"$tmp/partial.out" 2>|"$tmp/partial.err"; then
-    fail "build-only accepted a missing split package"
-fi
-grep -Fq -- "$split" "$tmp/partial.err" || fail "missing split package was not named"
+printf 'pkg\n' > "$debug_pkg"
+: >| "$tmp/namcap-args"
+build_only=1 install_pkg local >|"$tmp/debug.out" 2>|"$tmp/debug.err" || fail "built debug package failed"
+[[ "$(cat "$tmp/namcap-args")" == "$PACKAGE_LIST" ]] || fail "namcap should check the built debug package"
+rm -f "$debug_pkg"
+PACKAGE_LIST="$built"
+
+for name in demo-docs demo-debug demo-suite-debug-tools demo-suite-debug; do
+    split="$pkgdest/$name-1.0-1-any.pkg.tar.zst"
+    if PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = $name" \
+        build_only=1 install_pkg local >|"$tmp/partial.out" 2>|"$tmp/partial.err"; then
+        fail "build-only accepted a missing split package: $name"
+    fi
+    grep -Fq -- "Missing expected package file: $split" "$tmp/partial.err" || fail "missing split package was not named"
+done
 
 # A namcap that crashes prints no finding line; the package was not checked.
 cat > "$stub/namcap" <<'EOF'
