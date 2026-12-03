@@ -360,7 +360,7 @@ fi
 
 # Both deploy entry points must still hold the output lock when copying to the clone.
 export STUB_CLONE="$tmp/clones/rec-demo"
-git init -q -b master "$STUB_CLONE" || exit 1
+GIT_ALLOW_PROTOCOL='file' git clone -q --local "$rec_repo" "$STUB_CLONE" || exit 1
 printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n  git_user_name: Tester\n  git_user_email: test@example.com\n' "$tmp/clones" >> "$rec_repo/aur/aurgen.install.yaml"
 export STUB_HELPER_FIFO="$tmp/deploy-helper"
 mkfifo "$STUB_HELPER_FIFO" || exit 1
@@ -432,7 +432,34 @@ for contended_mode in aur local golden aur-deploy; do
         exit 1
     fi
 done
+
+# Simulate the cleanup window with an unpushed commit and an edit in the release clone.
+GIT_ALLOW_PROTOCOL='file' git clone -q --local "$STUB_CLONE" "$STUB_CLONE-git" || exit 1
+release_head=$(git -C "$STUB_CLONE" rev-parse HEAD) || exit 1
+if [[ ! "$(git -C "$STUB_CLONE" rev-list --count '@{u}..HEAD')" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected an unpushed deploy in the release clone"
+    exit 1
+fi
+printf 'pending release edit\n' >> "$STUB_CLONE/PKGBUILD"
+printf 'pending git edit\n' >> "$STUB_CLONE-git/PKGBUILD"
+rm -- "$rec_repo/aur/.SRCINFO"
+rollback() (
+    cd "$rec_repo" || exit 1
+    GIT_ALLOW_PROTOCOL=file PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" aur-deploy --rollback </dev/null
+)
+if rollback >|"$tmp/rollback.out" 2>&1 || ! grep -Fq 'Another process is already updating PKGBUILD' "$tmp/rollback.out"; then
+    echo "Rollback did not report contention while .SRCINFO was absent"
+    cat "$tmp/rollback.out"
+    exit 1
+fi
+printf 'pkgbase = rec-demo-git\n' >| "$rec_repo/aur/.SRCINFO"
 exec {cli_lock_fd}>&-
+rollback >|"$tmp/rollback.out" 2>&1 || { cat "$tmp/rollback.out"; exit 1; }
+if [[ "$(git -C "$STUB_CLONE" rev-parse HEAD)" != "$release_head" ]] || ! grep -Fxq 'pending release edit' "$STUB_CLONE/PKGBUILD"; then
+    echo "Rollback discarded pending work in the release clone"
+    exit 1
+fi
+git -C "$STUB_CLONE-git" diff --quiet HEAD -- PKGBUILD || { echo "Rollback left the -git clone's pending edit"; exit 1; }
 
 # Simulate clean replacing the lock path after the contender opened its fd.
 cat >| "$rec_stub/flock" <<'STUB'

@@ -172,8 +172,36 @@ if ! grep -F -q "[aur-init] Dry run: would clone https://aur.archlinux.org/demop
     exit 1
 fi
 
-# A bad pkgbase takes precedence over both the valid pkgname and PKGNAME.
+# shellcheck source=../lib/modes/aur-deploy.sh
+source "$ROOT/lib/modes/aur-deploy.sh"
+
+# Simulate generation holding the published lock between removing and writing .SRCINFO.
+export SRCINFO="$AUR_DIR/.SRCINFO"
+unset OUT_DIR PKGBUILD _AURGEN_LOCK_FD
+cat >>"$stub_lib/aur-integration.sh" <<'STUB'
+_aur_rollback_repo() {
+    if flock -n "$AUR_DIR/.aurgen.lock" true || flock -n "$AUR_REPO_DIR/.aurgen-locks/$1" true; then
+        echo "Rollback reached $1 without holding both locks" >&2
+        return 1
+    fi
+    printf '%s\n' "$1" >|"$tmp/rollback.arg"
+}
+STUB
+exec {generation_fd}>>"$AUR_DIR/.aurgen.lock"
+flock -n "$generation_fd" || exit 1
+for dry_run in 0 1; do
+    AURGEN_ROLLBACK=1 assert_name_error 'Another process is already updating PKGBUILD' mode_aur_deploy
+done
+printf 'pkgbase = demopkg-git\n' >|"$SRCINFO"
+exec {generation_fd}>&-
 export dry_run=0
+AURGEN_ROLLBACK=1 mode_aur_deploy || exit 1
+if [[ "$(<"$tmp/rollback.arg")" != demopkg-git ]]; then
+    echo "Direct rollback selected the wrong clone after generation"
+    exit 1
+fi
+
+# A bad pkgbase takes precedence over both the valid pkgname and PKGNAME.
 export SRCINFO="$tmp/traversal.SRCINFO"
 export PKGBUILD="$tmp/PKGBUILD"
 : > "$PKGBUILD"
@@ -185,8 +213,6 @@ check_aur_repo_exists() { echo "lookup $1" >> "$tmp/clone.calls"; return 1; }
 rollback_aur_repo() { echo "rollback $1" >> "$tmp/clone.calls"; return 1; }
 deploy_to_aur() { echo "deploy $1" >> "$tmp/clone.calls"; return 1; }
 STUB
-# shellcheck source=../lib/modes/aur-deploy.sh
-source "$ROOT/lib/modes/aur-deploy.sh"
 # shellcheck source=../lib/modes/aur.sh
 source "$ROOT/lib/modes/aur.sh"
 makepkg() { printf 'pkgbase = Bad\n'; }

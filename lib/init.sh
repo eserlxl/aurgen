@@ -199,8 +199,8 @@ aurgen_init() {
     case "${AURGEN_MODE:-}" in
         local|aur|git|golden) lock_output=1 ;;
         aur-deploy)
-            # A real deployment regenerates the published .SRCINFO before copying it.
-            lock_output=$(( ! ${dry_run:-0} && ! ${AURGEN_ROLLBACK:-0} ))
+            # Deploy regenerates .SRCINFO. Rollback uses its published name to select the clone.
+            lock_output=$(( ! ${dry_run:-0} || ${AURGEN_ROLLBACK:-0} ))
             ;;
     esac
     if (( lock_output )); then
