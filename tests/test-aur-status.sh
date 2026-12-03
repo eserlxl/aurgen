@@ -100,8 +100,10 @@ write_srcinfo() {
     printf 'pkgbase = demopkg\n\tpkgver = %s\n\tpkgrel = %s\n' "$pkgver" "$pkgrel" >|"$path"
 }
 
-export SRCINFO="$tmp/generated/.SRCINFO" PKGBUILD="$tmp/generated/PKGBUILD" AUR_DIR="$tmp/aur-source"
-mkdir -p "$tmp/generated" "$AUR_DIR"
+export PROJECT_ROOT="$tmp/project" LIB_INSTALL_DIR="$ROOT/lib"
+generated="$PROJECT_ROOT/generated"
+export SRCINFO="$generated/.SRCINFO" PKGBUILD="$generated/PKGBUILD" AUR_DIR="$PROJECT_ROOT/aur"
+mkdir -p "$generated" "$AUR_DIR"
 cp "$repo/PKGBUILD" "$PKGBUILD"
 write_srcinfo "$SRCINFO" "1.2.3" "1"
 write_srcinfo "$repo/.SRCINFO" "1.2.3" "1"
@@ -120,8 +122,8 @@ printf "pkgname=demopkg\ninstall='demopkg.install'\n" >|"$PKGBUILD"
 cp "$PKGBUILD" "$repo/PKGBUILD"
 printf 'pkgname = demopkg\n\tinstall = demopkg.install\npkgname = demopkg-extra\n\tinstall = extra.install\n' >> "$SRCINFO"
 cp "$SRCINFO" "$repo/.SRCINFO"
-printf 'post_install() { :; }\n' >|"$tmp/generated/demopkg.install"
-cp "$tmp/generated/demopkg.install" "$repo/demopkg.install"
+printf 'post_install() { :; }\n' >|"$generated/demopkg.install"
+cp "$generated/demopkg.install" "$repo/demopkg.install"
 cp "$repo/demopkg.install" "$AUR_DIR/extra.install"
 cp "$AUR_DIR/extra.install" "$repo/extra.install"
 
@@ -134,11 +136,11 @@ for scriptlet_case in unchanged changed missing-clone missing-source fallback mi
             scriptlet_want=0
             scriptlet_verdict='up to date'
             ;;
-        changed) printf 'post_install() { echo changed; }\n' >|"$tmp/generated/demopkg.install" ;;
+        changed) printf 'post_install() { echo changed; }\n' >|"$generated/demopkg.install" ;;
         missing-clone) rm "$repo/demopkg.install" ;;
         missing-source)
-            cp "$tmp/generated/demopkg.install" "$repo/demopkg.install"
-            rm "$tmp/generated/demopkg.install"
+            cp "$generated/demopkg.install" "$repo/demopkg.install"
+            rm "$generated/demopkg.install"
             ;;
         fallback)
             cp "$repo/demopkg.install" "$AUR_DIR/demopkg.install"
@@ -159,9 +161,26 @@ grep -Fq 'Diff (extra.install): missing in AUR clone' "$tmp/scriptlet-missing-sp
     echo "--diff missed the split-package install scriptlet"
     exit 1
 }
+cp "$AUR_DIR/extra.install" "$repo/extra.install"
+# A linked .SRCINFO must also be skipped when status reads the clone version.
+write_srcinfo "$tmp/external" external-content-marker 1
+for path in "$AUR_DIR/extra.install" "$repo/PKGBUILD" "$repo/.SRCINFO" "$repo/extra.install" "$repo/demopkg.install"; do
+    mv -- "$path" "$tmp/saved-artifact"
+    target="$tmp/external"
+    # Comparing through this link would incorrectly report an up-to-date clone.
+    [[ "$path" != "$repo/demopkg.install" ]] || target="$AUR_DIR/demopkg.install"
+    ln -s -- "$target" "$path"
+    status_rc=0
+    AURGEN_STATUS_DIFF=1 get_aur_status demopkg >|"$tmp/unsafe.out" 2>&1 || status_rc=$?
+    if (( status_rc != 3 )) || ! grep -Fq -- "$path" "$tmp/unsafe.out" || grep -Fq 'external-content-marker' "$tmp/unsafe.out"; then
+        echo "status --diff did not safely reject $path"
+        exit 1
+    fi
+    mv -fT -- "$tmp/saved-artifact" "$path"
+done
 printf 'pkgname=demopkg\n' >|"$PKGBUILD"
 cp "$PKGBUILD" "$repo/PKGBUILD"
-unset PKGBUILD AUR_DIR
+unset PKGBUILD AUR_DIR PROJECT_ROOT
 write_srcinfo "$SRCINFO" "1.2.3" "1"
 write_srcinfo "$repo/.SRCINFO" "1.2.3" "1"
 

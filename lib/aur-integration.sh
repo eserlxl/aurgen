@@ -498,18 +498,61 @@ _aur_srcinfo_install_files() {
     done
 }
 
+_aur_resolve_install_source() {
+    local path="$1" project="$2" preview_file="${4:-}" target
+    local -n _resolved_source="$3"
+    if IFS= read -r -d '' target < <(realpath -eqz -- "$path") && [[ -f "$target" ]] \
+        && [[ "$target" == "${project%/}/"* || ( "$target" == "$preview_file" && ! -L "$path" ) ]]; then
+        _resolved_source="$target"
+        return 0
+    fi
+    err "[aur-integration] install file must resolve to a regular file within the project: $path"
+    return 1
+}
+
 # Generated scriptlets live beside PKGBUILD. Hand-written ones can remain in AUR_DIR.
 _aur_install_sources() {
-    local srcinfo="$1" pkgbuild_src="$2" dir name
+    local srcinfo="$1" pkgbuild_src="$2" dir project name path resolved
+    local preview_dir="" recipe_dir preview_file
     local -n _names="$3" _sources="$4"
     _aur_srcinfo_install_files "$srcinfo" "$3" "$pkgbuild_src" || return 1
+    (( ${#_names[@]} )) || return 0
     dir=$(dirname -- "$pkgbuild_src") || return 1
+    # Direct library callers can omit PROJECT_ROOT when the recipe directory is the project.
+    IFS= read -r -d '' project < <(realpath -ez -- "${PROJECT_ROOT:-$dir}") || return 1
+    if [[ "${5:-}" == preview && -n "${OUT_DIR:-}" ]]; then
+        # A caller may preview a hook generated in a separate OUT_DIR. Keep links
+        # unresolved here so only the exact output file can match outside the project.
+        IFS= read -r -d '' preview_dir < <(realpath -msz -- "$OUT_DIR") || return 1
+        IFS= read -r -d '' recipe_dir < <(realpath -msz -- "$dir") || return 1
+        [[ "$recipe_dir" == "$preview_dir" ]] || preview_dir=""
+    fi
     for name in "${_names[@]}"; do
-        _sources["$name"]="$dir/$name"
-        if [[ ! -f "$dir/$name" && -n "${AUR_DIR:-}" ]]; then
-            _sources["$name"]="$AUR_DIR/$name"
+        path="$dir/$name"
+        preview_file="${preview_dir:+${preview_dir%/}/$name}"
+        if [[ ! -e "$path" && ! -L "$path" && -n "${AUR_DIR:-}" ]]; then
+            path="$AUR_DIR/$name"
+            preview_file=""
+        elif [[ -n "${AUR_DIR:-}" && "$dir" != "$AUR_DIR" && "$dir" -ef "${OUT_DIR:-}" && -f "$AUR_DIR/$name" ]]; then
+            # copy_install_for_makepkg may already have copied the hand-written hook into OUT_DIR.
+            _aur_resolve_install_source "$AUR_DIR/$name" "$project" resolved || return 1
         fi
+        if [[ ! -e "$path" && ! -L "$path" ]]; then
+            if [[ "${5:-}" == allow-missing ]]; then
+                _sources["$name"]=""
+                continue
+            fi
+            err "[aur-integration] install file not found: $path"
+            return 1
+        fi
+        _aur_resolve_install_source "$path" "$project" resolved "$preview_file" || return 1
+        _sources["$name"]="$resolved"
     done
+}
+
+# A missing clone artifact is a new file on deploy. Existing entries must be regular files.
+_aur_safe_clone_artifact() {
+    [[ ! -L "$1" && ( ! -e "$1" || -f "$1" ) ]]
 }
 
 # AUR clone name. pkgbase wins (git mode stores the -git name there); else pkgname.
@@ -852,16 +895,11 @@ _aur_deploy_to_repo() {
         return 1
     fi
 
-    local install_file
+    local install_file source_mode=deploy
     local -a install_files=()
     local -A install_sources=()
-    _aur_install_sources "$srcinfo_src" "$PKGBUILD" install_files install_sources || return 1
-    for install_file in "${install_files[@]}"; do
-        if [[ ! -f "${install_sources[$install_file]}" ]]; then
-            err "[aur-integration] install file not found: ${install_sources[$install_file]}"
-            return 1
-        fi
-    done
+    (( dry_run )) && source_mode=preview
+    _aur_install_sources "$srcinfo_src" "$PKGBUILD" install_files install_sources "$source_mode" || return 1
 
     # aur-deploy does not set PKGVER; the commit message version is
     # pkgver-pkgrel from .SRCINFO. A caller that already exported PKGVER (the
@@ -931,6 +969,22 @@ _aur_deploy_to_repo() {
     wait "$!" || return 1  # mapfile only reports whether it read the list.
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
+    # Check the whole set before diffing or copying. An ignored file can hold local work too.
+    local name dest
+    for name in "${stage_files[@]}"; do
+        dest="$aur_repo_path/$name"
+        if ! _aur_safe_clone_artifact "$dest"; then
+            err "[aur-integration] Refusing to use symlink or non-regular file $dest"
+            return 1
+        fi
+        # :0: looks up the exact name in the index, even if it contains a wildcard.
+        if (( ! dry_run )) && [[ -e "$dest" ]] \
+            && ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
+            err "[aur-integration] Refusing to overwrite untracked file $dest"
+            return 1
+        fi
+    done
+
     # Preview only. The copy, commit, and push below must not run.
     if (( dry_run )); then
         local preview_name preview_src preview_dest preview_status
@@ -978,22 +1032,6 @@ _aur_deploy_to_repo() {
         err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $aur_repo_path config user.name ... && git -C $aur_repo_path config user.email ..."
         return 1
     fi
-
-    # Check the whole copy set before writing. An ignored file can hold local work too.
-    local name dest
-    for name in "${stage_files[@]}"; do
-        dest="$aur_repo_path/$name"
-        [[ -e "$dest" || -L "$dest" ]] || continue
-        if [[ -L "$dest" || ! -f "$dest" ]]; then
-            err "[aur-integration] Refusing to overwrite symlink or non-regular file $dest"
-            return 1
-        fi
-        # :0: looks up the exact name in the index, even if it contains a wildcard.
-        if ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
-            err "[aur-integration] Refusing to overwrite untracked file $dest"
-            return 1
-        fi
-    done
 
     local had_pre_pkgbuild=0 had_pre_srcinfo=0
     [[ -e "$aur_repo_path/PKGBUILD" ]] && had_pre_pkgbuild=1
@@ -1500,20 +1538,23 @@ _aur_st_fetch_github() {
 
 _aur_print_file_diff() {
     local label="$1" left="$2" right="$3"
-    if [[ ! -f "$left" && ! -f "$right" ]]; then
+    if ! _aur_safe_clone_artifact "$left"; then
+        echo "Diff ($label): refusing to read symlink or non-regular file in AUR clone ($left)"
+        return 0
+    elif [[ ! -f "$left" && ! -f "$right" ]]; then
         echo "Diff ($label): missing in both AUR clone and generated artifacts"
         return 0
     elif [[ ! -f "$left" ]]; then
         echo "Diff ($label): missing in AUR clone ($left)"
         return 0
     elif [[ ! -f "$right" ]]; then
-        echo "Diff ($label): missing generated artifact ($right)"
+        echo "Diff ($label): missing generated artifact${right:+ ($right)}"
         return 0
-    elif cmp -s "$left" "$right"; then
+    elif cmp -s -- "$left" "$right"; then
         echo "Diff ($label): identical"
         return 0
     fi
-    diff -u "$left" "$right" || true
+    diff -u -- "$left" "$right" || true
 }
 
 _aur_st_version() {
@@ -1532,12 +1573,13 @@ _aur_st_inspect_deployment() {
     [[ -n "${PKGBUILD:-}" || -n "${SRCINFO:-}" ]] || return 0
     local pkgbuild_src="${PKGBUILD:-$(dirname -- "$SRCINFO")/PKGBUILD}"
     local srcinfo="${SRCINFO:-$(dirname -- "$pkgbuild_src")/.SRCINFO}"
-    [[ -f "$pkgbuild_src" || -f "$srcinfo" || -f "$repo/PKGBUILD" || -f "$repo/.SRCINFO" ]] || return 0
+    [[ -f "$pkgbuild_src" || -f "$srcinfo" || -L "$repo/PKGBUILD" || -e "$repo/PKGBUILD" \
+        || -L "$repo/.SRCINFO" || -e "$repo/.SRCINFO" ]] || return 0
 
     AUR_ST_FILES=(PKGBUILD .SRCINFO)
     AUR_ST_SOURCES=([PKGBUILD]="$pkgbuild_src" [.SRCINFO]="$srcinfo")
     [[ -f "$srcinfo" ]] || srcinfo=""
-    if _aur_install_sources "$srcinfo" "$pkgbuild_src" install_files AUR_ST_SOURCES; then
+    if _aur_install_sources "$srcinfo" "$pkgbuild_src" install_files AUR_ST_SOURCES allow-missing; then
         AUR_ST_FILES+=("${install_files[@]}")
         # Only the incoming metadata lists every scriptlet or source the clone must keep.
         if [[ -n "$srcinfo" ]]; then
@@ -1551,6 +1593,13 @@ _aur_st_inspect_deployment() {
     for name in "${AUR_ST_FILES[@]}"; do
         src="${AUR_ST_SOURCES[$name]}"
         dest="$repo/$name"
+        if ! _aur_safe_clone_artifact "$dest"; then
+            details+="${details:+, }symlink or non-regular file in AUR clone: $name"
+            continue
+        fi
+        if [[ "$name" == .SRCINFO ]]; then
+            AUR_ST_AUR_VER=$(_aur_st_version "$dest") || AUR_ST_AUR_VER=""
+        fi
         if [[ -f "$src" && -f "$dest" ]]; then
             cmp -s -- "$src" "$dest" && continue
             case "$name" in
@@ -1574,7 +1623,6 @@ _aur_st_inspect_deployment() {
     done
 
     AUR_ST_GEN_VER=$(_aur_st_version "$srcinfo") || AUR_ST_GEN_VER=""
-    AUR_ST_AUR_VER=$(_aur_st_version "$repo/.SRCINFO") || AUR_ST_AUR_VER=""
     if [[ -n "$details" ]]; then
         AUR_ST_VERDICT="deploy pending; $details"
     elif [[ -n "$AUR_ST_GEN_VER" && -n "$AUR_ST_AUR_VER" && "$AUR_ST_GEN_VER" != "$AUR_ST_AUR_VER" ]]; then

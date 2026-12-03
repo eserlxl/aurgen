@@ -116,7 +116,8 @@ if [[ "$push_url" != "ssh://aur@aur.archlinux.org/demopkg.git" ]]; then
 fi
 
 export PATH="$saved_path"
-export AUR_DIR="$tmp/aurdir"
+export PROJECT_ROOT="$tmp/project"
+export AUR_DIR="$PROJECT_ROOT/aur"
 mkdir -p "$AUR_DIR"
 cat > "$AUR_DIR/aurgen.install.yaml" << EOF
 aur_integration:
@@ -134,8 +135,8 @@ if [[ "$AUR_REPO_DIR" != "$tmp/clones" || "$AUR_AUTO_PUSH" != "false" ]]; then
     exit 1
 fi
 
-export PKGBUILD="$tmp/PKGBUILD"
-export SRCINFO="$tmp/.SRCINFO"
+export PKGBUILD="$PROJECT_ROOT/PKGBUILD"
+export SRCINFO="$PROJECT_ROOT/.SRCINFO"
 base_fields=$'pkgbase = demopkg\n\tpkgver = 1.2.3\n\tpkgrel = 1'
 
 prepare_clone() {
@@ -157,7 +158,7 @@ prepare_clone() {
 clone="$AUR_REPO_DIR/demopkg"
 old_hook='old "hook".install'
 prepare_clone "$clone" "$old_hook"
-printf 'new scriptlet\n' >| "$tmp/new.install"
+printf 'new scriptlet\n' >| "$PROJECT_ROOT/new.install"
 printf "pkgname=demopkg\npkgver=1.2.3\npkgrel=1\ninstall='new.install'\n" >| "$PKGBUILD"
 # A direct deploy can receive just the pkgbase section alongside the recipe.
 printf '%s\n' "$base_fields" >| "$SRCINFO"
@@ -291,7 +292,7 @@ pkgname = drypkg-tools
 pkgname = drypkg-docs
 	install = split.install
 EOF
-printf 'post_install() { echo base; }\n' > "$tmp/drypkg.install"
+printf 'post_install() { echo base; }\n' > "$PROJECT_ROOT/drypkg.install"
 before="$(git -C "$dry" rev-parse HEAD)"
 before_status="$(git -C "$dry" status --porcelain)"
 for preview in 1 0; do
@@ -303,6 +304,71 @@ for preview in 1 0; do
     fi
 done
 printf 'post_install() { echo split; }\n' > "$AUR_DIR/split.install"
+mkdir "$tmp/project-other"
+outside_hook="$tmp/project-other/scriptlet"
+printf 'external hook contents\n' > "$outside_hook"
+hooks=("$PROJECT_ROOT/drypkg.install" "$AUR_DIR/split.install")
+for hook in "${hooks[@]}"; do
+    saved_hook="$PROJECT_ROOT/${hook##*/}.source"
+    mv -- "$hook" "$saved_hook"
+    ln -s -- "$outside_hook" "$hook"
+    for preview in 1 0; do
+        if dry_run="$preview" deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/deploy.out" 2>&1 \
+            || ! grep -Fq -- "$hook" "$tmp/deploy.out" || grep -Fq 'external hook contents' "$tmp/deploy.out"; then
+            echo "deploy did not safely reject $hook (dry_run=$preview)"
+            exit 1
+        fi
+    done
+    # The same hook may link to a regular file elsewhere in the project.
+    ln -sfn -- "$saved_hook" "$hook"
+done
+
+deploy_from_output() {
+    OUT_DIR="$1" PKGBUILD="$1/PKGBUILD" deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/deploy.out" 2>&1
+}
+
+# A library caller can generate the hook beside its recipe in a separate OUT_DIR.
+preview_dir="${outside_hook%/*}"
+cp -- "$PKGBUILD" "$preview_dir/PKGBUILD"
+printf 'generated output hook\n' > "$preview_dir/drypkg.install"
+if ! dry_run=1 deploy_from_output "$preview_dir" || ! grep -Fxq '+generated output hook' "$tmp/deploy.out"; then
+    echo "preview missed the generated hook in OUT_DIR"
+    exit 1
+fi
+if dry_run=0 deploy_from_output "$preview_dir" || ! grep -Fq -- "$preview_dir/drypkg.install" "$tmp/deploy.out"; then
+    echo "deploy did not reject the out-of-project hook before staging"
+    exit 1
+fi
+ln -sf -- "$outside_hook" "$preview_dir/drypkg.install"
+if dry_run=1 deploy_from_output "$preview_dir" || ! grep -Fq -- "$preview_dir/drypkg.install" "$tmp/deploy.out" \
+    || grep -Fq 'external hook contents' "$tmp/deploy.out"; then
+    echo "preview followed a hook link to another file in the separate OUT_DIR"
+    exit 1
+fi
+
+# A dry-run recipe can already have a regular copy of the hand-written hook.
+preview_dir="$AUR_DIR/dry-run"
+mkdir "$preview_dir"
+cp -- "$PKGBUILD" "$preview_dir/PKGBUILD"
+printf 'external hook contents\n' > "$preview_dir/drypkg.install"
+ln -s -- "$outside_hook" "$AUR_DIR/drypkg.install"
+if dry_run=1 deploy_from_output "$preview_dir" \
+    || ! grep -Fq -- "$AUR_DIR/drypkg.install" "$tmp/deploy.out" || grep -Fq 'external hook contents' "$tmp/deploy.out"; then
+    echo "preview accepted a copy of an external hand-written hook"
+    exit 1
+fi
+rm -- "$AUR_DIR/drypkg.install"
+
+for name in PKGBUILD .SRCINFO drypkg.install; do
+    ln -s -- "$outside_hook" "$dry/$name"
+    if dry_run=1 deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/dry.out" 2>&1 \
+        || ! grep -Fq -- "$dry/$name" "$tmp/dry.out" || grep -Fq 'external hook contents' "$tmp/dry.out"; then
+        echo "preview did not safely reject the clone symlink $name"
+        exit 1
+    fi
+    rm -- "$dry/$name"
+done
+
 if ! dry_run=1 AUR_PREVIEW_SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/dry.out" 2>|"$tmp/dry.err"; then
     echo "dry-run deploy failed"
     cat "$tmp/dry.err"
@@ -313,7 +379,7 @@ if [[ "$(grep '^deleted file: ' "$tmp/dry.out")" != 'deleted file: old.install' 
     cat "$tmp/dry.out"
     exit 1
 fi
-for hook in "$tmp/drypkg.install" "$AUR_DIR/split.install"; do
+for hook in "${hooks[@]}"; do
     if [[ "$(grep -Fxc "+$(<"$hook")" "$tmp/dry.out")" != 1 ]]; then
         echo "dry-run did not preview $hook exactly once"
         cat "$tmp/dry.out"
@@ -323,7 +389,7 @@ done
 after="$(git -C "$dry" rev-parse HEAD)"
 after_status="$(git -C "$dry" status --porcelain)"
 if [[ "$before" != "$after" || "$before_status" != "$after_status" || ! -f "$dry/old.install" ]]; then
-    echo "dry-run changed the clone"
+    echo "rejected deploy or preview changed the clone"
     exit 1
 fi
 if ! SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
@@ -331,7 +397,7 @@ if ! SRCINFO="$split_srcinfo" deploy_to_aur drypkg >|"$tmp/deploy.out" 2>|"$tmp/
     cat "$tmp/deploy.err"
     exit 1
 fi
-for hook in "$tmp/drypkg.install" "$AUR_DIR/split.install"; do
+for hook in "${hooks[@]}"; do
     if ! git -C "$dry" show "HEAD:${hook##*/}" | cmp -s - "$hook"; then
         echo "split-package deploy did not commit the contents of $hook"
         exit 1
