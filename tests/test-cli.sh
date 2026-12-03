@@ -37,11 +37,12 @@ export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
 # bin/aurgen creates its state dir and aur mode reads the AUR clone dir; keep both in tmp.
 export XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
+export XDG_CACHE_HOME="$tmp/cache"
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export GNUPGHOME="$tmp/gnupg"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
 unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
     AURGEN_CHROOT_DIR AURGEN_CONFIG_FILE AURGEN_MAKEPKG_FLAGS AURGEN_NOCHECK AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK AURGEN_CONFIG_ACTION \
@@ -49,6 +50,44 @@ unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT ALLOW_DIRTY SOURCE_DATE_EPOCH nocheck build_only COLOR NO_COLOR CI DEBUG_LEVEL \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+
+# The FIFO keeps both CLI runs active after they open their logs in the same state home.
+(
+    unset AURGEN_LOG AURGEN_ERROR_LOG
+    export LOG_BARRIER="$tmp/log-barrier"
+    mkfifo "$LOG_BARRIER" || exit 1
+    shellcheck() {
+        local project="${PWD##*/}"
+        if [[ "$project" == project-one ]]; then
+            printf 'ready\n' > "$LOG_BARRIER"
+        else
+            read -r _ < "$LOG_BARRIER"
+        fi
+        printf 'output from %s\n' "$project" >> "$AURGEN_LOG"
+        printf 'error from %s\n' "$project" >> "$AURGEN_ERROR_LOG"
+    }
+    export -f shellcheck
+    pids=()
+    for project in project-one project-two; do
+        git init -q "$tmp/$project" || exit 1
+        git -C "$tmp/$project" remote add origin "https://github.com/example/$project.git" || exit 1
+        printf '#!/bin/bash\n:\n' > "$tmp/$project/check.sh"
+        git -C "$tmp/$project" add check.sh || exit 1
+        (cd "$tmp/$project" && timeout 15 "$ROOT/bin/aurgen" lint) > /dev/null 2> "$tmp/$project.err" &
+        pids+=("$!")
+    done
+    failed=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || failed=1
+    done
+    (( failed == 0 )) || fail "overlapping lint run failed"
+    for project in project-one project-two; do
+        out_log=$(sed -n 's/^\[aurgen\] Output log at //p' "$tmp/$project.err")
+        err_log=$(sed -n 's/^\[aurgen\] Error log at //p' "$tmp/$project.err")
+        [[ -f "$out_log" && "$(grep '^output from project-' "$out_log")" == "output from $project" ]] || fail "missing or mixed output for $project" "$out_log"
+        [[ -f "$err_log" && "$(grep '^error from project-' "$err_log")" == "error from $project" ]] || fail "missing or mixed errors for $project" "$err_log"
+    done
+) || exit 1
 
 expect_parse_error() {
     local name="$1"
@@ -639,7 +678,7 @@ fi
 if grep -F -q '(local only)' "$tmp/help.out" || ! grep -E -q '^  --build-only .*local, aur, git' "$tmp/help.out"; then
     fail "--help does not advertise --build-only for local, aur, git" "$tmp/help.out"
 fi
-# A dry run writes scratch files and truncates the logs, so --help must not promise "no changes".
+# A dry run writes preview files and logs, so --help must not promise "no changes".
 if grep -F -q 'no changes, for testing' "$tmp/help.out" || ! grep -E -q '^  -d, --dry-run .*aur/dry-run/' "$tmp/help.out"; then
     fail "--help still says --dry-run makes no changes, or does not name aur/dry-run/" "$tmp/help.out"
 fi
@@ -1005,17 +1044,23 @@ for tool in gh curl; do
 done
 chmod +x "$test_json_stub"/*
 
+printf 'prior output\n' > "$tmp/test-run.log"
 if ! (
     cd "$lint_json_repo" || exit 1
     git config user.email "t@example.com"
     git config user.name "t"
     git config commit.gpgsign false
     git commit -q -m init
-    PATH="$test_json_stub:$PATH" "$ROOT/bin/aurgen" --json test
+    AURGEN_LOG=../test-run.log AURGEN_ERROR_LOG='' PATH="$test_json_stub:$PATH" "$ROOT/bin/aurgen" --json test
 ) >|"$tmp/test-json-ok.out" 2>|"$tmp/test-json-ok.err"; then
     fail "--json test failed when all stubbed modes succeeded" "$tmp/test-json-ok.err"
 fi
 [[ ! -e "$test_json_probe" ]] || fail "--json test ran gh or curl in its dry-run children" "$test_json_probe"
+for mode in local aur git; do
+    grep -Fxq "Running in \"$mode\" mode" "$tmp/test-run.log" || fail "test report lost $mode child output"
+done
+grep -Fxq 'Error: Failed to parse options.' "$tmp/test-run.log" || fail "test report lost invalid argument diagnostics"
+grep -Fxq 'prior output' "$tmp/test-run.log" || fail "test truncated its explicit output log"
 python3 - "$tmp/test-json-ok.out" <<'PY' || fail "--json test passing output invalid" "$tmp/test-json-ok.out"
 import json, sys
 raw = open(sys.argv[1]).read()

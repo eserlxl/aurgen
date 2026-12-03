@@ -246,6 +246,7 @@ aurgen --json test   # Machine-readable JSON test summary on stdout
 **What it does:**
 - Dry-runs local, aur, and git, then checks that invalid arguments are rejected
 - Child dry runs write generated files to `aur/dry-run/`; `AURGEN_KEEP_PREV=1` preserves test logs and skips creating `PKGBUILD.prev`
+- Saves each child's combined output under `aur/test/` and appends it to the run's output log
 - Compares each generated PKGBUILD with `aur/golden/PKGBUILD.<mode>.golden` when that file exists
 - When namcap is installed, namcap E: findings fail the run and W: findings are shown
 
@@ -276,6 +277,7 @@ aurgen golden
 **What it does:**
 - Regenerates reference PKGBUILD files in `aur/golden`
 - Reports each one as `Created`, `Unchanged`, or `Changed` followed by a unified diff of the old and new golden
+- Collects stdout and stderr from every child in the run's output and error logs, including children that fail
 - Ensures test accuracy
 
 **Use case:** Update test fixtures after changes
@@ -351,7 +353,7 @@ What a dry run leaves alone:
 What it still writes:
 - Preview files under `aur/dry-run/`. On a first run with an `aur/PKGBUILD` and no config, the import goes to `aur/dry-run/aurgen.install.yaml` instead of `aur/aurgen.install.yaml`.
 - `aur/` and `aur/.gitignore`, created at startup if missing. This is general startup behavior for every mode except `aur-status`, `doctor`, the read-only `config` actions, and a writing `config` action whose `-c` / `AURGEN_CONFIG_FILE` points outside `aur/`; it is not something only a dry run does.
-- The state logs: every invocation, a dry run included, creates `${XDG_STATE_HOME:-$HOME/.local/state}/aurgen` and truncates `aurgen.log` and `aurgen-error.log` there (or the files `AURGEN_LOG` and `AURGEN_ERROR_LOG` name). Copy them aside before re-running after a failure.
+- By default, each run keeps `aurgen.log` and `aurgen-error.log` in its own `run.*` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/aurgen`. When either log uses a default destination, AURGen prints both paths on stderr at startup. Those paths remain readable after later runs.
 
 `clean`, `golden` and the config actions that write (`generate`, `edit`, `reset`, `import`, `init`) have no dry run: with `--dry-run` or `DRY_RUN=1` they stop with an error and exit 1.
 
@@ -624,8 +626,7 @@ The value is a 40-hex fingerprint or a hex suffix of one (16 characters or more)
 - `AURGEN_LIB_DIR`: Set custom library directory path
 - `COLOR`: `1` or `0` forces color on or off, after `--no-color` and `CI` are applied. Output that is not a terminal stays plain, and `NO_COLOR` still turns color off. Any other non-empty value exits with status `1` (`Invalid COLOR`)
 - `GH_USER`: GitHub owner to use instead of the one read from the `url` in `PKGBUILD.0`
-- `AURGEN_LOG`: Set custom log file path
-- `AURGEN_ERROR_LOG`: Set custom error log file path
+- `AURGEN_LOG` and `AURGEN_ERROR_LOG` override the output and error log paths independently. AURGen and its children append to these files. Relative paths start in the directory where you invoked AURGen.
 - `MAXDEPTH`: Positive integer search depth for lint and clean (default 5)
 - `DEBUG_LEVEL`: Set to `1` or higher to enable debug logging (defaults to `1` in development mode and `0` in release mode)
 

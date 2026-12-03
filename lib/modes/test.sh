@@ -103,6 +103,7 @@ mode_test() {
         else
             unset CI
         fi
+        cat -- "$TEST_LOG_FILE" >> "$AURGEN_LOG"
         debug "[test] Log for $test_mode: $TEST_LOG_FILE"
         local mode_ok_json="true"
         if (( TEST_ERRORS > mode_errors_before )); then
@@ -146,6 +147,7 @@ mode_test() {
         else
             log "${GREEN}[test] ✓ Invalid args '$invalid_args_str' failed as expected.${RESET}"
         fi
+        cat -- "$TEST_LOG_FILE" >> "$AURGEN_LOG"
         debug "[test] Log for invalid args '$invalid_args_str': $TEST_LOG_FILE"
     done
     if (( ${AURGEN_JSON:-0} )); then

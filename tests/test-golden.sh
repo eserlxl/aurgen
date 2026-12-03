@@ -12,6 +12,10 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+export GOLDEN_TEST_CLI="$ROOT/bin/aurgen"
 printf '%s\n' 'pkgver=1.0.0' > "$tmp/PKGBUILD.0"
 : > "$tmp/out.log"
 : > "$tmp/err.log"
@@ -19,6 +23,10 @@ printf '%s\n' 'pkgver=1.0.0' > "$tmp/PKGBUILD.0"
 cat > "$tmp/aurgen" <<'EOF'
 #!/bin/bash
 mode="${2:-$1}"
+# Exercise real child startup while stubbing package generation.
+"$GOLDEN_TEST_CLI" --version >/dev/null || exit 1
+printf 'stdout from %s\n' "$mode"
+printf 'stderr from %s\n' "$mode" >&2
 printf '%s %s\n' "$mode" "${_AURGEN_OFFLINE_DRY_RUN-unset}" >> "$AUR_DIR/../marker.log"
 # mode_golden must run each generation as a dry run.
 if [[ "$mode" != clean && "$1" != --dry-run ]]; then
@@ -74,6 +82,10 @@ for f in PKGBUILD .SRCINFO PKGBUILD.prev; do printf 'published %s\n' "$f" >| "$A
 status=0
 unset _AURGEN_OFFLINE_DRY_RUN
 ( mode_golden ) >| "$tmp/golden1.out" || status=$?
+for mode in local aur git; do
+    grep -Fxq "stdout from $mode" "$AURGEN_LOG" || { echo "missing golden stdout from $mode"; exit 1; }
+    grep -Fxq "stderr from $mode" "$AURGEN_ERROR_LOG" || { echo "missing golden stderr from $mode"; exit 1; }
+done
 # Every dry-run child runs offline (no gh or curl), the same way aurgen test runs them.
 [[ "$(cat "$tmp/marker.log")" == $'local 1\naur 1\ngit 1' ]] || { echo "golden children did not get _AURGEN_OFFLINE_DRY_RUN=1"; cat "$tmp/marker.log"; exit 1; }
 [[ "$(cat "$GOLDEN_DIR/PKGBUILD.git.golden")" == "old git golden" ]] || exit 1

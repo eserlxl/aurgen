@@ -98,7 +98,7 @@ mode_golden() {
     if [[ $any_failed -eq 0 ]]; then
         log "${YELLOW}[golden]${GREEN} ✓ All golden files regenerated.${RESET}"
     else
-        warn "${YELLOW}[golden] Some golden files failed to update. Check logs for details.${RESET}"
+        warn "${YELLOW}[golden] Some golden files failed to update. See $AURGEN_LOG and $AURGEN_ERROR_LOG.${RESET}"
         exit 1
     fi
     exit 0
