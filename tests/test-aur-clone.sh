@@ -245,9 +245,10 @@ if ! git -C "$clone" cat-file -e HEAD:nested/kept.install 2>/dev/null; then
 fi
 
 dry="$AUR_REPO_DIR/drypkg"
+dry_main="$AUR_REPO_DIR/drypkg-main"
 referenced=(split.install 'common "hook".install' arch.install)
-prepare_clone "$tmp/drypkg-main" old.install "${referenced[@]}"
-git -C "$tmp/drypkg-main" worktree add -q --track -b drypkg "$dry" master
+prepare_clone "$dry_main" old.install "${referenced[@]}"
+git -C "$dry_main" worktree add -q --track -b drypkg "$dry" master
 if ! (
     aur_web_version() { :; }
     AUR_REPO_DIR="$AUR_REPO_DIR/." PKGBUILD="" SRCINFO="" get_aur_status drypkg
@@ -375,6 +376,48 @@ if ! (
     cat "$tmp/worktree-init.out"
     exit 1
 fi
+
+# Reinitializing either checkout must preserve both commits and branch registrations.
+registrations=$(git -C "$dry_main" worktree list --porcelain) || exit 1
+main_head=$(git -C "$dry_main" rev-parse HEAD) || exit 1
+linked_head=$(git -C "$dry" rev-parse HEAD) || exit 1
+: >| "$GIT_CLONE_LOG"
+for pkg in drypkg drypkg-main; do
+    if init_aur_repo "$pkg" replace >|"$tmp/worktree-init.out" 2>&1; then
+        echo "reinitialized $pkg while it shared its Git repository"
+        exit 1
+    fi
+    if ! grep -Fq 'worktree' "$tmp/worktree-init.out" || [[ -s "$GIT_CLONE_LOG" ]]; then
+        echo "reinitialization did not refuse $pkg before cloning"
+        cat "$tmp/worktree-init.out"
+        exit 1
+    fi
+    if [[ "$(git -C "$dry" rev-parse 'HEAD^{commit}')" != "$linked_head" ||
+          "$(git -C "$dry_main" rev-parse 'HEAD^{commit}')" != "$main_head" ||
+          "$(git -C "$dry_main" worktree list --porcelain)" != "$registrations" ]]; then
+        echo "reinitializing $pkg changed a commit or worktree registration"
+        exit 1
+    fi
+done
+
+# A worktree registered during the replacement clone must also survive publication.
+(
+    sibling="$tmp/late-worktree"
+    source_head=$(git -C "$source_repo" rev-parse HEAD) || exit 1
+    git() {
+        if [[ "$1" == clone ]]; then
+            command git -C "$source_repo" worktree add -q -b late "$sibling" || return 1
+        fi
+        command git "$@"
+    }
+    if AUR_REPO_DIR="$tmp" init_aur_repo source replace >|"$tmp/worktree-init.out" 2>&1 \
+        || ! grep -Fq 'registered Git worktree' "$tmp/worktree-init.out" \
+        || [[ "$(git -C "$sibling" rev-parse 'HEAD^{commit}')" != "$source_head" ]]; then
+        echo "reinitialization missed a worktree registered during cloning"
+        cat "$tmp/worktree-init.out"
+        exit 1
+    fi
+) || exit 1
 
 # 1) init_aur_repo refuses an existing path before invoking git clone
 : >| "$GIT_CLONE_LOG"

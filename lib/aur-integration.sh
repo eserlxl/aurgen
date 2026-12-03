@@ -192,6 +192,13 @@ aur_is_clone_root() {
     [[ -z "${paths%%$'\n'*}" ]]
 }
 
+# Git lists the main worktree and every linked worktree, including prunable ones.
+_aur_is_only_worktree() {
+    local count
+    count=$(_aur_clone_git "$1" worktree list --porcelain -z | LC_ALL=C grep -zc '^worktree ') || return 1
+    [[ "$count" == 1 ]]
+}
+
 # Check if AUR repository exists for the package
 # Usage: check_aur_repo_exists <pkgname>
 # Returns: 0 if exists, 1 if not
@@ -336,6 +343,13 @@ _aur_move_if_absent() {
     mv -nT -- "$1" "$2" 2>>"${AURGEN_ERROR_LOG:-/dev/null}" && [[ ! -e "$1" && ! -L "$1" ]]
 }
 
+_aur_check_replacement_worktrees() {
+    if aur_is_clone_root "$1" && ! _aur_is_only_worktree "$1"; then
+        err "[aur-init] Refusing to replace $1 unless it is the only registered Git worktree"
+        return 1
+    fi
+}
+
 # Initialize new AUR repository
 # Usage: init_aur_repo <pkgname> [replace]
 init_aur_repo() {
@@ -348,7 +362,9 @@ _aur_init_repo() (
     
     log "[aur-integration] Initializing AUR repository: $aur_repo_path"
 
-    if [[ "${2:-}" != replace && ( -e "$aur_repo_path" || -L "$aur_repo_path" ) ]]; then
+    if [[ "${2:-}" == replace ]]; then
+        _aur_check_replacement_worktrees "$aur_repo_path" || return 1
+    elif [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
         err "[aur-integration] Destination already exists at $aur_repo_path; move/remove it or run 'aurgen aur-init' to reinitialize"
         return 1
     fi
@@ -370,6 +386,8 @@ _aur_init_repo() (
     # Keep the confirmed original in place until its replacement is ready.
     local backup_parent="" backup_path=""
     if [[ "${2:-}" == replace ]]; then
+        # A sibling may have been registered while the replacement was cloning.
+        _aur_check_replacement_worktrees "$aur_repo_path" || return 1
         if ! backup_parent=$(mktemp -d -- "$AUR_REPO_DIR/.aur-init-backup.XXXXXX"); then
             err "[aur-init] Failed to create backup staging directory in $AUR_REPO_DIR"
             return 1
@@ -763,6 +781,27 @@ _aur_rollback_clone_staging() {
     fi
 }
 
+_aur_commit() {
+    local repo="$1" message="$2"
+    if [[ -n "$AUR_GIT_USER_NAME" || -n "$AUR_GIT_USER_EMAIL" ]] && ! _aur_is_only_worktree "$repo"; then
+        # The repository config belongs to every worktree. Scope overrides to this commit.
+        if [[ -n "$AUR_GIT_USER_NAME" ]]; then
+            local -x GIT_AUTHOR_NAME="$AUR_GIT_USER_NAME" GIT_COMMITTER_NAME="$AUR_GIT_USER_NAME"
+        fi
+        if [[ -n "$AUR_GIT_USER_EMAIL" ]]; then
+            local -x GIT_AUTHOR_EMAIL="$AUR_GIT_USER_EMAIL" GIT_COMMITTER_EMAIL="$AUR_GIT_USER_EMAIL"
+        fi
+    else
+        if [[ -n "$AUR_GIT_USER_NAME" ]]; then
+            _aur_clone_git "$repo" config user.name "$AUR_GIT_USER_NAME" || return 1
+        fi
+        if [[ -n "$AUR_GIT_USER_EMAIL" ]]; then
+            _aur_clone_git "$repo" config user.email "$AUR_GIT_USER_EMAIL" || return 1
+        fi
+    fi
+    _aur_clone_git "$repo" commit -m "$message"
+}
+
 # Usage: deploy_to_aur <pkgname> [srcinfo]
 deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
@@ -894,7 +933,7 @@ _aur_deploy_to_repo() {
     
     # A commit with no identity fails after the copy and git add. Refuse first.
     # The override, when set, is the identity; otherwise the clone's config
-    # (local, then global) supplies it. The write of the override stays below.
+    # (local, then global) supplies it.
     local git_name git_email
     git_name="$AUR_GIT_USER_NAME"
     git_email="$AUR_GIT_USER_EMAIL"
@@ -970,21 +1009,13 @@ _aur_deploy_to_repo() {
         fi
     done
     
-    # Configure git user if specified
-    if [[ -n "$AUR_GIT_USER_NAME" ]]; then
-        _aur_clone_git "$aur_repo_path" config user.name "$AUR_GIT_USER_NAME"
-    fi
-    if [[ -n "$AUR_GIT_USER_EMAIL" ]]; then
-        _aur_clone_git "$aur_repo_path" config user.email "$AUR_GIT_USER_EMAIL"
-    fi
-    
     if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" add -- "${stage_files[@]}"; then
         _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
         err "[aur-integration] Failed to stage files for commit"
         return 1
     fi
     
-    if ! _aur_clone_git "$aur_repo_path" commit -m "$commit_msg"; then
+    if ! _aur_commit "$aur_repo_path" "$commit_msg"; then
         # Exit 0 means the index is empty. Any other status is a real commit failure.
         if _aur_clone_git "$aur_repo_path" diff --cached --quiet; then
             warn "[aur-integration] No changes to commit (files may be identical)"

@@ -67,6 +67,10 @@ case "${args[0]}" in
         printf '%s\n' "${GIT_REV_LIST_COUNT:-0}"
         exit 0
         ;;
+    worktree)
+        printf 'worktree %s\0\0' "$2"
+        exit 0
+        ;;
     config)
         # user.name / user.email reads. A set (a third argument) succeeds.
         # Empty GIT_CONFIG_USER_* is a missing key. Unset inherits an identity
@@ -947,6 +951,38 @@ if ! grep -F -q "config user.email override@example.com" "$GIT_ARGV_LOG"; then
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
+
+# Deploys from either worktree use the override only for their own commit.
+(
+    export PATH="${PATH#"$stub:"}"
+    AUR_AUTO_PUSH=false
+    main="$tmp/identity-main/$PKGNAME"
+    linked="$tmp/identity-linked/$PKGNAME"
+    git init -q -b master "$main" || exit 1
+    git -C "$main" config user.name "Sibling Name" || exit 1
+    git -C "$main" config user.email sibling@example.com || exit 1
+    git -C "$main" commit -qm baseline --allow-empty || exit 1
+    git -C "$main" worktree add -q -b deploy "$linked" || exit 1
+
+    expected="$AUR_GIT_USER_NAME <$AUR_GIT_USER_EMAIL>"
+    for checkout in "$linked" "$main"; do
+        if ! AUR_REPO_DIR="${checkout%/*}" dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; then
+            echo "deploy from $checkout failed"
+            cat "$tmp/ident.err"
+            exit 1
+        fi
+        if [[ "$(git -C "$checkout" log -1 --format='%an <%ae>')" != "$expected" ||
+              "$(git -C "$checkout" log -1 --format='%cn <%ce>')" != "$expected" ]]; then
+            echo "deploy from $checkout used the wrong commit identity"
+            exit 1
+        fi
+        if [[ "$(git -C "$main" config user.name)" != "Sibling Name" ||
+              "$(git -C "$main" config user.email)" != sibling@example.com ]]; then
+            echo "deploy from $checkout changed the shared Git identity"
+            exit 1
+        fi
+    done
+) || exit 1
 
 # An inherited clone identity proceeds when no override is set.
 seed_clone_markers
