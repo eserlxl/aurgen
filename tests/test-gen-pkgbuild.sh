@@ -713,9 +713,9 @@ got=$(
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
     printf '%s\n' node_modules/x.sh src/a.pyc .env doc/guide.md notes.md VERSION \
-        LICENSE.md docs/LICENSE.md bin/tool lib/x.sh share/data.csv share/help/a.md | filter_pkgbuild_sources
+        LICENSE.md docs/LICENSE.md bin/tool -n -e lib/x.sh share/data.csv share/help/a.md | filter_pkgbuild_sources
 ) || { echo "filter_pkgbuild_sources failed"; exit 1; }
-if [[ "$got" != $'LICENSE.md\nbin/tool\nlib/x.sh' ]]; then
+if [[ "$got" != $'LICENSE.md\nbin/tool\n-n\n-e\nlib/x.sh' ]]; then
     echo "filter_pkgbuild_sources kept the wrong files:"
     printf '%s\n' "$got"
     exit 1

@@ -36,7 +36,8 @@ git -C "$repo" config tag.gpgsign false
 printf 'tagged\n' > "$repo/src.txt"
 printf 'readme\n' > "$repo/README.md"
 printf 'cafe\n' > "$repo/café.txt"
-git -C "$repo" add src.txt README.md café.txt
+touch "$repo/-n" "$repo/-e"
+git -C "$repo" add -- src.txt README.md café.txt -n -e
 git -C "$repo" commit -q -m init
 git -C "$repo" tag v1.0.0
 printf 'later\n' > "$repo/src.txt"
@@ -76,7 +77,9 @@ if ! cmp -s "$out1" "$out2"; then
 fi
 
 listing=$(tar -tzf "$out1")
-if [[ "$listing" != "café.txt
+if [[ "$listing" != "-e
+-n
+café.txt
 src.txt" ]]; then
     fail "tarball should be the flat filtered tag, got: ${listing}"
 fi
@@ -169,7 +172,7 @@ if ! PATH="$archive_bin" TAR_OPTIONS=--exclude=starX.txt aur_create_tarball v2.0
 fi
 # Published assets are compared byte for byte, including Git's headers, modes and timestamps.
 git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 -- \
-    :colon.txt 'quote"q.txt' 'star*.txt' tools/ignored tools/link tools/version outer/ignored/file |
+    -e -n :colon.txt 'quote"q.txt' 'star*.txt' tools/ignored tools/link tools/version outer/ignored/file |
     gzip -n | cmp - "$names" || fail "archive differs from Git's literal selection"
 
 (

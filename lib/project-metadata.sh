@@ -139,12 +139,12 @@ filter_pkgbuild_sources() {
             continue
         fi
         for name in "${LICENSE_FILE_NAMES[@]}"; do
-            [[ "$file" == "$name" ]] && { echo "$file"; continue 2; }
+            [[ "$file" == "$name" ]] && { printf '%s\n' "$file"; continue 2; }
         done
         case "$file" in
             LICENSE-*|COPYING-*|LICENCE-*)
                 if (( pattern_licenses )) && [[ "$file" != */* ]]; then
-                    echo "$file"
+                    printf '%s\n' "$file"
                     continue
                 fi
                 ;;
@@ -173,7 +173,7 @@ filter_pkgbuild_sources() {
         case "$file" in
             VERSION|version|VERSION.txt|version.txt) continue ;;
         esac
-        echo "$file"
+        printf '%s\n' "$file"
     done
 }
 
