@@ -52,6 +52,20 @@ unset RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
+(
+    cd "$tmp" || exit 1
+    umask 022
+    export XDG_STATE_HOME="$tmp/explicit-state"
+    "$ROOT/bin/aurgen" --version >/dev/null || fail "could not open external logs"
+    [[ ! -e "$XDG_STATE_HOME/aurgen" ]] || fail "external logs created an unused state directory"
+
+    export AURGEN_LOG=explicit-state/aurgen/output.log AURGEN_ERROR_LOG="$XDG_STATE_HOME/aurgen/error.log"
+    "$ROOT/bin/aurgen" --version >/dev/null || fail "could not open explicit logs in a fresh state directory"
+    [[ -f "$AURGEN_LOG" && -f "$AURGEN_ERROR_LOG" ]] || fail "missing explicit log files"
+    [[ "$(stat -c %a "$XDG_STATE_HOME/aurgen")" == 700 ]] || fail "explicit logs need a private state directory"
+    [[ -z "$(find "$XDG_STATE_HOME/aurgen" -maxdepth 1 -name 'run.*' -print -quit)" ]] || fail "explicit logs allocated a run directory"
+) || exit 1
+
 # The FIFO keeps both CLI runs active after they open their logs in the same state home.
 (
     unset AURGEN_LOG AURGEN_ERROR_LOG

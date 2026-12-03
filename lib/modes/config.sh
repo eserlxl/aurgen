@@ -236,6 +236,12 @@ _config_validate_file() {
     )
 }
 
+# Run logs and configuration recovery share this private directory.
+aurgen_ensure_state_dir() {
+    # shellcheck disable=SC2174 # Only the aurgen directory needs the explicit mode.
+    mkdir -p -m 0700 -- "$1" && chmod 00700 -- "$1"
+}
+
 _config_edit_file() {
     local config_file="$1"
     if [[ "${AURGEN_NON_INTERACTIVE:-0}" == "1" ]]; then
@@ -300,7 +306,7 @@ _config_edit_file() {
     else
         recovery_src="$backup_file"
     fi
-    if [[ -n "$recovery_src" && -f "$recovery_src" ]] && mkdir -p "$state_dir" 2>/dev/null; then
+    if [[ -n "$recovery_src" && -f "$recovery_src" ]] && aurgen_ensure_state_dir "$state_dir" 2>/dev/null; then
         recovery_path="$state_dir/${base_name}.recovery.${stamp}.${BASHPID:-$$}"
         if cp -p -- "$recovery_src" "$recovery_path" 2>/dev/null; then
             warn "[config] Saved configuration recovery backup to: $recovery_path" >&2

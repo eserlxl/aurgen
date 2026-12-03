@@ -20,7 +20,7 @@ export GNUPGHOME="$tmp/gnupg"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 mkdir -m 700 "$GNUPGHOME"
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
+unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
     AURGEN_CONFIG_FILE AURGEN_NOCHECK AURGEN_NON_INTERACTIVE nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 # PKGBUILD.0 generation asks gh for the repo description; never reach GitHub.
 mkdir -p "$tmp/bin"
@@ -872,8 +872,14 @@ if [[ -e "$edit_rec_dir/repo/custom/new-abort.yaml" ]]; then
     exit 1
 fi
 
-# Case 3: modified invalid config fails validation and writes recovery backup in XDG_STATE_HOME/aurgen.
-if (cd "$edit_rec_dir/repo" && XDG_STATE_HOME="$edit_rec_dir/state" PATH="$edit_rec_dir/bin:$PATH" EDITOR=bad-editor "$ROOT/bin/aurgen" -n -c custom/app.yaml config edit </dev/null) >|"$tmp/erec-bad.out" 2>|"$tmp/erec-bad.err"; then
+# Case 3: an invalid edit with external logs still saves a private recovery backup.
+if (
+    cd "$edit_rec_dir/repo" || exit 1
+    umask 022
+    export XDG_STATE_HOME="$edit_rec_dir/state-bad"
+    export AURGEN_LOG="$tmp/erec.log" AURGEN_ERROR_LOG="$tmp/erec-error.log"
+    PATH="$edit_rec_dir/bin:$PATH" EDITOR=bad-editor "$ROOT/bin/aurgen" -n -c custom/app.yaml config edit </dev/null
+) >|"$tmp/erec-bad.out" 2>|"$tmp/erec-bad.err"; then
     echo "config edit accepted invalid aur_integration.auto_push edit"
     exit 1
 fi
@@ -882,9 +888,13 @@ if ! grep -Fq 'Saved configuration recovery backup to:' "$tmp/erec-bad.err"; the
     cat "$tmp/erec-bad.err"
     exit 1
 fi
-rec_count=$(find "$edit_rec_dir/state/aurgen" -maxdepth 1 -type f -name 'app.yaml.recovery.*' | wc -l)
-if (( rec_count < 1 )); then
-    echo "config edit did not create recovery backup file in XDG_STATE_HOME/aurgen"
+rec_files=("$edit_rec_dir/state-bad/aurgen"/app.yaml.recovery.*)
+if [[ ! -f "${rec_files[0]}" || "$(cat "${rec_files[0]}")" != "$orig_cfg" ]]; then
+    echo "config edit did not save the pre-edit configuration in XDG_STATE_HOME/aurgen"
+    exit 1
+fi
+if [[ "$(stat -c %a "$edit_rec_dir/state-bad/aurgen")" != 700 ]]; then
+    echo "config edit recovery directory must have mode 0700"
     exit 1
 fi
 if ! grep -Fq 'auto_push: maybe' "$edit_rec_dir/repo/custom/app.yaml"; then
