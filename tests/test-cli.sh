@@ -41,10 +41,11 @@ export XDG_CACHE_HOME="$tmp/cache"
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
 export GNUPGHOME="$tmp/gnupg"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
+unset RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG \
     AURGEN_CHROOT_DIR AURGEN_CONFIG_FILE AURGEN_MAKEPKG_FLAGS AURGEN_NOCHECK AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK AURGEN_CONFIG_ACTION \
     GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT ALLOW_DIRTY SOURCE_DATE_EPOCH nocheck build_only COLOR NO_COLOR CI DEBUG_LEVEL \
@@ -131,9 +132,17 @@ printf '#!/bin/bash\nprintf ok\n' > "$repo/ok.sh"
 chmod +x "$repo/ok.sh"
 git -C "$repo" add ok.sh
 git -C "$repo" commit -q -m init
-git -C "$repo" remote add origin "https://github.com/example/demo.git"
 
-# Exercise runner startup with a single child and a disposable caller checkout.
+# Exercise the runner and a standalone tag fixture from a disposable caller checkout.
+caller_origin="$tmp/caller-origin.git"
+git init -q --bare "$caller_origin" || exit 1
+git -C "$repo" remote add origin "$caller_origin" || exit 1
+caller_state() {
+    sha256sum "$repo/.git/index" "$repo/.git/config" "$repo/.git/HEAD" "$caller_origin/config" "$caller_origin/HEAD" || return 1
+    git -C "$repo" for-each-ref || return 1
+    git -C "$caller_origin" for-each-ref
+}
+before=$(caller_state) || exit 1
 runner_dir="$tmp/runner"
 mkdir -p "$runner_dir"
 cp "$ROOT/tests/run.sh" "$runner_dir/run.sh" || fail "could not copy the test runner"
@@ -146,9 +155,16 @@ cd -P "$TMPDIR/fixture"
 [[ "$(git rev-parse --path-format=absolute --git-path objects)" == "$PWD/.git/objects" ]]
 [[ "$(git config --bool commit.gpgsign)" == false && "$(git config --bool tag.gpgsign)" == false ]]
 EOF
-GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_COMMON_DIR="$repo/.git" \
-    GIT_INDEX_FILE="$repo/.git/index" GIT_OBJECT_DIRECTORY="$repo/.git/objects" \
+(
+    cd "$repo" || exit 1
+    export GIT_DIR="$repo/.git" GIT_WORK_TREE="$repo" GIT_COMMON_DIR="$repo/.git"
+    export GIT_INDEX_FILE="$repo/.git/index" GIT_OBJECT_DIRECTORY="$repo/.git/objects"
     bash "$runner_dir/run.sh" >"$tmp/runner.out" 2>&1 || fail "runner did not isolate its child's Git fixture" "$tmp/runner.out"
+    GIT_ALLOW_PROTOCOL=none bash "$ROOT/tests/test-remote-tag.sh" >"$tmp/tag-fixture.out" 2>&1 || fail "standalone tag fixture failed" "$tmp/tag-fixture.out"
+) || exit 1
+after=$(caller_state) || exit 1
+[[ "$after" == "$before" ]] || fail "Git fixtures changed the caller's index, configuration, refs or origin"
+git -C "$repo" remote set-url origin "https://github.com/example/demo.git" || exit 1
 
 stub="$tmp/bin"
 mkdir -p "$stub"

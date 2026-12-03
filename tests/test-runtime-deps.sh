@@ -16,9 +16,8 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-runtime-deps.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_CACHE_HOME="$tmp/cache"
 export XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
-# Scratch-repo commits must never sign with the user's key (commit.gpgsign in ~/.gitconfig).
-export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
-export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 
 fail() {
@@ -1501,6 +1500,11 @@ chmod +x "$stub_bwrap/bwrap"
 # Copy rules and make install must both see the packaged working-tree files.
 (
     set -e
+    # A standalone test started by Make can inherit an include and recipe flags.
+    export MAKEFILES="$tmp/caller.mk" MAKEFLAGS=-n GNUMAKEFLAGS=-t
+    printf '$(file >%s,loaded)\n' "$tmp/makefile-loaded" > "$MAKEFILES"
+    # shellcheck source=fixture-env.sh
+    source "$ROOT/tests/fixture-env.sh"
     export PROJECT_ROOT="$tmp/repo-packaged" LIB_INSTALL_DIR="$ROOT/lib"
     export AUR_DIR="$PROJECT_ROOT/aur" PATH="$stub_bwrap:$stub:$PATH" TMPDIR="$tmp"
     export AURGEN_ERROR_LOG="$tmp/packaged.err" AURGEN_MODE=test color_enabled=0
@@ -1534,6 +1538,7 @@ install:
 MAKE
     git add Makefile
     packaged_deps="$(detect_runtime_deps)"
+    [[ ! -e "$tmp/makefile-loaded" ]] || fail "make loaded the caller's makefile"
     [[ "${packaged_deps% }" == 'bash curl sed' ]] || fail "make install produced unexpected dependencies ($packaged_deps)"
 ) >"$tmp/packaged.out" 2>&1
 packaged_status=$?
