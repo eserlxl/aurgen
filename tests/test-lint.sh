@@ -305,3 +305,22 @@ printf 'post_install() {\n    if true; then\n}\n' >| "$dr_repo/aur/dry-run/demo.
 if run_mode_lint "$dr_repo" "$tmp/nosc" >"$tmp/dr-bad.out" 2>"$tmp/dr-bad.err"; then
     fail "mode_lint missed a broken scriptlet named only by aur/dry-run/PKGBUILD.0" "$tmp/dr-bad.out"
 fi
+
+# The CI ShellCheck step skips an empty index and passes a spaced filename as one argument.
+(
+    cd "$empty_repo" || exit 1
+    export GIT_INDEX_FILE="$tmp/workflow-index" PATH="$tmp/stub:$PATH"
+    workflow_cmd="$(sed -n 's/^[[:space:]]*run: \(git ls-files .*\)$/\1/p' "$ROOT/.github/workflows/shellcheck.yml")"
+    cat >| "$tmp/stub/shellcheck" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$#" "$@"
+EOF
+
+    args="$(bash -o pipefail -c "$workflow_cmd")" || fail "ShellCheck workflow failed on an empty index"
+    [[ -z "$args" ]] || fail "ShellCheck workflow invoked shellcheck on an empty index"
+
+    printf '#!/bin/bash\n' >| 'two words.sh'
+    git add -- 'two words.sh' || fail "could not stage the spaced filename"
+    args="$(bash -o pipefail -c "$workflow_cmd")" || fail "ShellCheck workflow failed on the spaced filename"
+    [[ "$args" == $'2\n--\ntwo words.sh' ]] || fail "unexpected ShellCheck arguments [$args]"
+) || exit 1
