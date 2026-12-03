@@ -52,11 +52,11 @@ if [[ "$*" == *--verify* ]]; then
     # git writes the signed payload to stdin; leaving it unread makes git's write fail
     # with EPIPE now and then, and verify-tag then reports a bad signature.
     cat >/dev/null
-    fpr="$TAG_SIGNER"
+    subkey=FEDCBA9876543210FEDCBA9876543210FEDCBA98
     printf '%s\n' \
         '[GNUPG:] NEWSIG' \
-        "[GNUPG:] GOODSIG ${fpr:24} Test <t@example.com>" \
-        "[GNUPG:] VALIDSIG ${fpr} 1700000000 1700000000 0 4 0 22 10 00 ${fpr}" \
+        "[GNUPG:] GOODSIG ${subkey:24} Test <t@example.com>" \
+        "[GNUPG:] VALIDSIG ${subkey} 1700000000 1700000000 0 4 0 22 10 00 ${TAG_SIGNER}" \
         '[GNUPG:] TRUST_ULTIMATE 0 pgp'
     exit 0
 fi

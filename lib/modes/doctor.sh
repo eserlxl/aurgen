@@ -368,12 +368,15 @@ _doctor_check_signing() {
     local source_kind="${PKG_SOURCE:-release}"
     # archive and signed-tag build from the version tag; release creates its own.
     if [[ "$source_kind" == archive || "$source_kind" == signed-tag ]]; then
-        local tag_pkgver="" release_tag=""
+        local tag_pkgver="" release_tag="" tag_oid="" verify_rc=0
         IFS=$'\t' read -r _ tag_pkgver < <(detect_project_version "$PROJECT_ROOT")
-        if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${tag_pkgver}" >/dev/null 2>&1; then
+        if tag_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${tag_pkgver}" 2>/dev/null); then
             release_tag="v${tag_pkgver}"
-        elif git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${tag_pkgver}" >/dev/null 2>&1; then
+        elif tag_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${tag_pkgver}" 2>/dev/null); then
             release_tag="${tag_pkgver}"
+        fi
+        if [[ -n "$release_tag" && "$source_kind" == signed-tag ]]; then
+            aur_verify_tag_object "$tag_oid" >/dev/null || verify_rc=$?
         fi
         if [[ -z "$release_tag" ]]; then
             _doctor_emit WARN "Release tag" "no local tag v${tag_pkgver} (package.source=$source_kind builds from it)"
@@ -382,14 +385,12 @@ _doctor_check_signing() {
             else
                 _doctor_hint "Create a tag: git tag -a v${tag_pkgver} -m 'v${tag_pkgver}'"
             fi
-        elif [[ "$source_kind" == signed-tag ]] && {
-            # The same test as aur mode's _aur_verify_signed_tag: a tag object with a PGP
-            # signature, not a lightweight tag on a signed commit or an SSH-signed tag.
-            [[ "$(git -C "$PROJECT_ROOT" cat-file -t "refs/tags/$release_tag" 2>/dev/null)" != tag ]] ||
-                ! git -C "$PROJECT_ROOT" cat-file -p "refs/tags/$release_tag" 2>/dev/null | grep -q 'BEGIN PGP SIGNATURE'
-        }; then
+        elif (( verify_rc == 2 )); then
             _doctor_emit FAIL "Release tag" "$release_tag is not signed (package.source=signed-tag needs a signed tag)"
             _doctor_hint "Replace it with a signed tag: git tag -d $release_tag && git tag -s $release_tag -m '$release_tag'"
+        elif (( verify_rc != 0 )); then
+            _doctor_emit FAIL "Release tag" "$release_tag signature verification failed"
+            _doctor_hint "Run git verify-tag refs/tags/$release_tag with the signer's public key in your local keyring"
         else
             _doctor_emit PASS "Release tag" "$release_tag"
             # archive and signed-tag download the tag from GitHub, so it must be pushed.

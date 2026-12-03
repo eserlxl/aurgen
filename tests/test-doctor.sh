@@ -76,6 +76,18 @@ if [[ "$1" == --detach-sign ]]; then
     printf 'signature bytes\n' >| "$2"
     exit
 fi
+if [[ "$*" == *--verify* && -n "${DOCTOR_TAG_STATUS:-}" ]]; then
+    cat >/dev/null
+    fpr=0123456789ABCDEF0123456789ABCDEF01234567
+    printf '[GNUPG:] NEWSIG\n'
+    if [[ "$DOCTOR_TAG_STATUS" != VALIDSIG ]]; then
+        printf '[GNUPG:] %s %s\n' "$DOCTOR_TAG_STATUS" "${fpr: -16}"
+        exit 1
+    fi
+    printf '[GNUPG:] GOODSIG %s Tester\n' "${fpr: -16}"
+    printf '[GNUPG:] VALIDSIG %s 2025-01-01 1735689600 0 4 0 1 10 00 %s\n' "$fpr" "$fpr"
+    exit 0
+fi
 if [[ "$*" == *"--list-secret-keys"* ]]; then
     if [[ -n "${DOCTOR_TEST_GPG_FPR:-}" ]]; then
         printf 'sec:u:4096:1:%s:1700000000:::u:::scESC:\n' "${DOCTOR_TEST_GPG_FPR: -16}"
@@ -713,6 +725,41 @@ light_rc=0
 (cd "$tag_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/tag-light.out" 2>|"$tmp/tag-light.err" || light_rc=$?
 (( light_rc != 0 )) || fail "doctor exited 0 with a lightweight tag for signed-tag" "$tmp/tag-light.out"
 grep -Eq '\[FAIL\][[:space:]]+Release tag:.*v1\.2\.3 is not signed' "$tmp/tag-light.out" || fail "signed-tag with a lightweight tag on a signed commit should fail the release tag check" "$tmp/tag-light.out"
+
+# The tag has an armor marker in every case. Git gets the verdict from the local GPG stub.
+git -C "$tag_repo" tag -f -a v1.2.3 -F - >/dev/null <<'EOF' || fail "could not create signed-tag fixture"
+v1.2.3
+
+-----BEGIN PGP SIGNATURE-----
+
+ZmFrZQ==
+-----END PGP SIGNATURE-----
+EOF
+for tag_status in BADSIG NO_PUBKEY VALIDSIG; do
+    expected_rc=1 expected_level=FAIL
+    if [[ "$tag_status" == VALIDSIG ]]; then
+        expected_rc=0 expected_level=PASS
+    fi
+    text_rc=0 json_rc=0
+    (cd "$tag_repo" && DOCTOR_TAG_STATUS="$tag_status" GIT_ALLOW_PROTOCOL=file PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/tag-verify.out" 2>|"$tmp/tag-verify.err" || text_rc=$?
+    (( text_rc == expected_rc )) || fail "doctor exited $text_rc for $tag_status" "$tmp/tag-verify.out"
+    grep -Eq "\\[$expected_level\\][[:space:]]+Release tag:[[:space:]]+v1\\.2\\.3" "$tmp/tag-verify.out" || fail "wrong release tag check for $tag_status" "$tmp/tag-verify.out"
+
+    (cd "$tag_repo" && DOCTOR_TAG_STATUS="$tag_status" GIT_ALLOW_PROTOCOL=file PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/tag-verify.json" 2>|"$tmp/tag-verify.err" || json_rc=$?
+    (( json_rc == expected_rc )) || fail "--json doctor exited $json_rc for $tag_status" "$tmp/tag-verify.json"
+    python3 - "$tmp/tag-verify.json" "$expected_level" <<'PY' || fail "wrong JSON report for $tag_status" "$tmp/tag-verify.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)
+level = sys.argv[2]
+checks = {check["label"]: check for check in report["checks"]}
+assert report["ready"] == (level == "PASS"), report
+assert checks["Release tag"]["level"] == level, checks
+if level == "FAIL":
+    assert "signature verification failed" in checks["Release tag"]["detail"], checks
+assert "AUR clone" in checks and "Remote tag" not in checks, checks
+PY
+done
 
 # 9. Context-aware Next: command at the end of local, git, and aur (dry-run and real run, with and without AUR clone)
 next_bin="$tmp/next-bin"

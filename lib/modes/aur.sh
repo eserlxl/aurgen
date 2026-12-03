@@ -1047,33 +1047,36 @@ aur_check_make_targets() {
     warn "[aur] Cannot resolve the source revision to verify check() Make targets."
 }
 
+# Print the verified signer fingerprint for a local tag object.
+# Return 2 if the object lacks an OpenPGP tag signature, 1 if verification fails.
+aur_verify_tag_object() {
+    local tag_oid="$1" verify_out
+    if ! git -C "$PROJECT_ROOT" cat-file tag "$tag_oid" 2>>"$AURGEN_ERROR_LOG" |
+        grep '^-----BEGIN PGP SIGNATURE-----' >/dev/null; then
+        return 2
+    fi
+    if ! verify_out="$(git -C "$PROJECT_ROOT" verify-tag --raw "$tag_oid" 2>&1)"; then
+        printf '%s\n' "$verify_out" >>"$AURGEN_ERROR_LOG"
+        return 1
+    fi
+    # VALIDSIG gives the signing fingerprint first and the primary fingerprint in field 12 when present.
+    awk '/^\[GNUPG:\] VALIDSIG / { signer = (NF >= 12 ? $12 : $3) }
+         END { if (signer !~ /^[[:xdigit:]]+$/) exit 1; print signer }' <<< "$verify_out"
+}
+
 _aur_verify_signed_tag() {
-    local signed_tag="$1" verify_out=""
+    local signed_tag="$1"
     local -n _vst_signer="$2" _vst_oid="$3"
     if ! _vst_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${signed_tag}" 2>>"$AURGEN_ERROR_LOG"); then
         err "[aur] signed-tag requires local tag ${signed_tag}"
-        exit 1
+        return 1
     fi
-    # A lightweight tag on a signed commit is not a signed tag. The signature is on the tag object.
-    if [[ "$(git -C "$PROJECT_ROOT" cat-file -t "$_vst_oid" 2>>"$AURGEN_ERROR_LOG")" != "tag" ]] \
-        || ! git -C "$PROJECT_ROOT" cat-file -p "$_vst_oid" 2>>"$AURGEN_ERROR_LOG" | grep -q 'BEGIN PGP SIGNATURE'; then
-        err "[aur] Tag ${signed_tag} is not a signed tag"
-        exit 1
-    fi
-    # makepkg accepts the key that signed the tag. Another local secret key must not be published instead.
-    verify_out="$(mktemp)"
-    if ! git -C "$PROJECT_ROOT" verify-tag --raw "$_vst_oid" >| "$verify_out" 2>&1; then
-        cat "$verify_out" >>"$AURGEN_ERROR_LOG"
-        rm -f "$verify_out"
-        err "[aur] Tag ${signed_tag} signature verification failed"
-        exit 1
-    fi
-    _vst_signer="$(awk '/\[GNUPG:\] VALIDSIG / { f = $NF } END { print f }' "$verify_out")"
-    rm -f "$verify_out"
-    if [[ -z "$_vst_signer" ]]; then
-        err "[aur] Tag ${signed_tag} signature verification failed"
-        exit 1
-    fi
+    _vst_signer="$(aur_verify_tag_object "$_vst_oid")" && return 0
+    case $? in
+        2) err "[aur] Tag ${signed_tag} is not a signed tag" ;;
+        *) err "[aur] Tag ${signed_tag} signature verification failed" ;;
+    esac
+    return 1
 }
 
 # One tag for the asset check, the upload, and the source URL. Prefer v$PKGVER when that
