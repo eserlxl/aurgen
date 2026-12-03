@@ -19,7 +19,10 @@ export XDG_STATE_HOME="$tmp/state"
 export XDG_CACHE_HOME="$tmp/cache"
 export AURGEN_LOG="$tmp/aurgen.log"
 export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+mapfile -t git_local_vars < <(git rev-parse --local-env-vars)
+wait "$!" || exit 1
+unset -v "${git_local_vars[@]}" || exit 1
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
 gh_stub="$tmp/gh-bin"
@@ -493,7 +496,8 @@ fi
     printf 'upstream patch\n' > "$upstream/fix.patch"
     git -C "$upstream" add fix.patch || exit 1
     git -C "$upstream" -c user.name=tester -c user.email=tester@example.com -c commit.gpgsign=false commit -qm patch || exit 1
-    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$upstream.insteadOf" GIT_CONFIG_VALUE_0="https://aur.archlinux.org/$PKGNAME.git"
+    export GIT_CONFIG_GLOBAL="$tmp/source.gitconfig"
+    git config --global "url.$upstream.insteadOf" "https://aur.archlinux.org/$PKGNAME.git" || exit 1
 
     printf 'pkgver=1\npkgrel=1\ninstall=new.install\nsource=(./new.install)\nsource_x86_64=(fix.patch)\n' > "$PKGBUILD"
     printf 'post_install() { :; }\n' > "$tmp/new.install"
@@ -1363,6 +1367,14 @@ EOF
     fi
 
     # Case 2: git add failure after git rm old.install restores old.install and drops new.install.
+    rb_source="$rb_dir/source"
+    "$real_git" clone -q "$rb_clone" "$rb_source" || exit 1
+    source_refs=$("$real_git" -C "$rb_source" show-ref) || exit 1
+    printf 'staged source edit\n' >| "$rb_source/PKGBUILD"
+    "$real_git" -C "$rb_source" add PKGBUILD || exit 1
+    cp "$rb_source/.git/index" "$rb_dir/source.index" || exit 1
+    printf 'unstaged source edit\n' >| "$rb_source/PKGBUILD"
+    printf 'previous fetch\n' >| "$rb_source/.git/FETCH_HEAD"
     cat > "$rb_dir/bin/git" << EOF
 #!/bin/bash
 args=("\$@")
@@ -1375,8 +1387,21 @@ fi
 exec "$real_git" "\$@"
 EOF
     chmod +x "$rb_dir/bin/git"
-    if PATH="$rb_dir/bin:$clean_path" dry_run=0 deploy_to_aur demopkg >"$rb_dir/add.out" 2>"$rb_dir/add.err"; then
-        echo "deploy_to_aur succeeded when git add failed"
+    if (
+        cd "$rb_source" || exit 1
+        export GIT_DIR="$rb_source/.git" GIT_WORK_TREE="$rb_source" GIT_INDEX_FILE="$rb_source/.git/index"
+        export GIT_COMMON_DIR="$GIT_DIR" GIT_OBJECT_DIRECTORY="$GIT_DIR/objects"
+        PATH="$rb_dir/bin:$clean_path" dry_run=0 deploy_to_aur demopkg
+    ) >"$rb_dir/add.out" 2>"$rb_dir/add.err" || ! grep -Fq 'Failed to stage files for commit' "$rb_dir/add.err"; then
+        echo "deploy from the source hook did not report the forced staging failure"
+        cat "$rb_dir/add.err"
+        exit 1
+    fi
+    if [[ "$("$real_git" -C "$rb_source" show-ref)" != "$source_refs" ||
+          "$(<"$rb_source/.git/FETCH_HEAD")" != 'previous fetch' ||
+          "$(<"$rb_source/PKGBUILD")" != 'unstaged source edit' ]] ||
+        ! cmp -s "$rb_source/.git/index" "$rb_dir/source.index"; then
+        echo "staging recovery changed the source checkout"
         exit 1
     fi
     if [[ -e "$rb_clone/new.install" ]] || [[ ! -f "$rb_clone/old.install" ]] \

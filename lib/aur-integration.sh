@@ -160,11 +160,35 @@ parse_aur_integration_config() {
     debug "[aur-integration]   AUR_COMMIT_MESSAGE: $AUR_COMMIT_MESSAGE"
 }
 
+# A hook's repository variables override git -C. Clear them only for commands on the AUR clone.
+_aur_in_clone_env() (
+    local git_local_vars git_var localvar_unset_flag=-u
+    git_local_vars=$(command git rev-parse --local-env-vars) || return 1
+    # Remove shadowed bindings too when a shell function calls the library.
+    shopt -q localvar_unset && localvar_unset_flag=-s
+    shopt -u localvar_unset
+    while IFS= read -r git_var; do
+        while declare -p "$git_var" >/dev/null 2>&1; do
+            if [[ -R "$git_var" ]]; then
+                unset -n "$git_var" || return 1
+            else
+                unset -v "$git_var" || return 1
+            fi
+        done
+    done <<< "$git_local_vars"
+    shopt "$localvar_unset_flag" localvar_unset
+    "$@"
+)
+
+_aur_clone_git() {
+    _aur_in_clone_env git -C "$@"
+}
+
 # --show-cdup prints an empty line at the root. --show-toplevel requires a worktree.
 aur_is_clone_root() {
     local paths
     [[ -e "$1/.git" ]] || return 1
-    paths=$(git -C "$1" rev-parse --show-cdup --show-toplevel 2>/dev/null) || return 1
+    paths=$(_aur_clone_git "$1" rev-parse --show-cdup --show-toplevel 2>/dev/null) || return 1
     [[ -z "${paths%%$'\n'*}" ]]
 }
 
@@ -338,7 +362,7 @@ _aur_init_repo() (
     
     # Anonymous https clone; only the push needs the ssh key. The push URL is
     # set by the clone itself, so no clone is left without it.
-    if ! git clone -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
+    if ! _aur_in_clone_env git clone -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
         "https://aur.archlinux.org/$pkgname.git" "$staging" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         err "[aur-integration] Failed to clone AUR repository for $pkgname"
         return 1
@@ -498,7 +522,7 @@ aur_validate_local_sources() {
         if [[ "$value" != /* && "$value" != */ && "$path" != .. && "$path" != ../* ]]; then
             type="${planned[$path]-}"
             if [[ -z "$type" ]]; then
-                if ! aur_is_clone_root "$repo" || ! type=$(git -C "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
+                if ! aur_is_clone_root "$repo" || ! type=$(_aur_clone_git "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
                     err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
                     return 1
                 fi
@@ -594,7 +618,7 @@ aur_stale_install_files() {
         fi
     fi
     [[ -z "$install_file" ]] || pathspecs+=(":(exclude,literal)$install_file")
-    if ! git -C "$aur_repo_path" -c core.quotePath=off ls-files "${@:4}" -- "${pathspecs[@]}"; then
+    if ! _aur_clone_git "$aur_repo_path" -c core.quotePath=off ls-files "${@:4}" -- "${pathspecs[@]}"; then
         err "[aur-integration] Failed to list install files in $aur_repo_path"
         return 1
     fi
@@ -603,9 +627,9 @@ aur_stale_install_files() {
 # Read the current branch's upstream configuration even if its tracking ref is broken.
 _aur_branch_tracking() {
     local repo="$1" format="$2" branch
-    branch=$(git -C "$repo" branch --show-current) || return 1
+    branch=$(_aur_clone_git "$repo" branch --show-current) || return 1
     if [[ -n "$branch" ]]; then
-        git -C "$repo" for-each-ref --format="$format" "refs/heads/$branch"
+        _aur_clone_git "$repo" for-each-ref --format="$format" "refs/heads/$branch"
     fi
 }
 
@@ -619,7 +643,7 @@ _aur_rev_range_count() {
     else
         range="${upstream}..HEAD"
     fi
-    git -C "$repo" rev-list --count "$range" 2>/dev/null
+    _aur_clone_git "$repo" rev-list --count "$range" 2>/dev/null
 }
 
 # Usage: aur_ahead_count <repo>
@@ -638,7 +662,7 @@ aur_behind_count() {
 # Usage: aur_index_lock <aur_repo_path>
 aur_index_lock() {
     local aur_repo_path="$1" lock=""
-    lock="$(git -C "$aur_repo_path" rev-parse --git-path index.lock 2>/dev/null)" || return 1
+    lock="$(_aur_clone_git "$aur_repo_path" rev-parse --git-path index.lock 2>/dev/null)" || return 1
     [[ -n "$lock" ]] || return 1
     [[ "$lock" == /* ]] || lock="$aur_repo_path/$lock"
     [[ -f "$lock" ]] || return 1
@@ -658,7 +682,7 @@ aur_clone_unlocked() {
 # Usage: aur_https_push_url <aur_repo_path>
 aur_https_push_url() {
     local push_url=""
-    push_url="$(git -C "$1" remote get-url --push origin 2>/dev/null || true)"
+    push_url="$(_aur_clone_git "$1" remote get-url --push origin 2>/dev/null || true)"
     [[ "$push_url" =~ ^https?://aur\.archlinux\.org/ ]] || return 1
     printf '%s\n' "$push_url"
 }
@@ -666,7 +690,7 @@ aur_https_push_url() {
 # Compare with the fetched upstream, or the cached ref when offline.
 _aur_upstream_status() {
     local repo="$1" push_enabled="$2" tracking upstream branch remotes refs
-    local -a git_cmd=(git -C "$repo")
+    local -a git_cmd=(_aur_clone_git "$repo")
     aur_apply_ssh_key git_cmd
     if ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
@@ -674,23 +698,23 @@ _aur_upstream_status() {
     tracking=$(_aur_branch_tracking "$repo" '%(upstream)') || return 2
     upstream="${tracking:-refs/remotes/origin/master}"
     # Only show-ref --exists status 2 proves that a ref is absent.
-    if git -C "$repo" show-ref --exists "$upstream" 2>/dev/null; then
-        git -C "$repo" merge-base --is-ancestor "$upstream" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
+    if _aur_clone_git "$repo" show-ref --exists "$upstream" 2>/dev/null; then
+        _aur_clone_git "$repo" merge-base --is-ancestor "$upstream" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
         return $?
     elif (( $? != 2 )); then
         return 2
     fi
 
     # A first publication can have local commits or an unborn branch.
-    if ! git -C "$repo" rev-list --count 'HEAD^{commit}' -- >/dev/null 2>&1; then
-        branch=$(git -C "$repo" symbolic-ref -q HEAD) || return 2
+    if ! _aur_clone_git "$repo" rev-list --count 'HEAD^{commit}' -- >/dev/null 2>&1; then
+        branch=$(_aur_clone_git "$repo" symbolic-ref -q HEAD) || return 2
         local branch_status=0
-        git -C "$repo" show-ref --exists "$branch" 2>/dev/null || branch_status=$?
+        _aur_clone_git "$repo" show-ref --exists "$branch" 2>/dev/null || branch_status=$?
         (( branch_status == 2 )) || return 2
     fi
 
     # A commit-only deployment can also target a local repository with no remotes.
-    if [[ "$push_enabled" == false && -z "$tracking" ]] && remotes=$(git -C "$repo" remote) && [[ -z "$remotes" ]]; then
+    if [[ "$push_enabled" == false && -z "$tracking" ]] && remotes=$(_aur_clone_git "$repo" remote) && [[ -z "$remotes" ]]; then
         return 0
     fi
     refs=$("${git_cmd[@]}" ls-remote --refs -- origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
@@ -720,18 +744,18 @@ _aur_rollback_clone_staging() {
     local -a newly_created=("$@")
     local f="" head_entry=""
 
-    if git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
-        git -C "$aur_repo_path" reset -q --hard HEAD >/dev/null 2>&1 || true
+    if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+        _aur_clone_git "$aur_repo_path" reset -q --hard HEAD >/dev/null 2>&1 || true
         for f in "${newly_created[@]}"; do
             [[ -n "$f" && -e "$aur_repo_path/$f" ]] || continue
-            if head_entry=$(GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" ls-tree --name-only HEAD -- "$f" 2>/dev/null) \
+            if head_entry=$(GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" ls-tree --name-only HEAD -- "$f" 2>/dev/null) \
                 && [[ -z "$head_entry" ]]; then
                 rm -f -- "$aur_repo_path/$f"
             fi
         done
     else
         if (( ${#staged_targets[@]} > 0 )); then
-            GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -r -q --cached --ignore-unmatch -- "${staged_targets[@]}" >/dev/null 2>&1 || true
+            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" rm -r -q --cached --ignore-unmatch -- "${staged_targets[@]}" >/dev/null 2>&1 || true
         fi
         for f in "${newly_created[@]}"; do
             [[ -n "$f" ]] && rm -f -- "$aur_repo_path/$f"
@@ -828,7 +852,7 @@ _aur_deploy_to_repo() {
         aur_clone_unlocked "$aur_repo_path" || return 1
 
         local repo_status
-        if ! repo_status=$(git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+        if ! repo_status=$(_aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
             err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes there before deploying"
             return 1
         fi
@@ -875,10 +899,10 @@ _aur_deploy_to_repo() {
     git_name="$AUR_GIT_USER_NAME"
     git_email="$AUR_GIT_USER_EMAIL"
     if [[ -z "$git_name" ]]; then
-        git_name=$(git -C "$aur_repo_path" config user.name 2>/dev/null || true)
+        git_name=$(_aur_clone_git "$aur_repo_path" config user.name 2>/dev/null || true)
     fi
     if [[ -z "$git_email" ]]; then
-        git_email=$(git -C "$aur_repo_path" config user.email 2>/dev/null || true)
+        git_email=$(_aur_clone_git "$aur_repo_path" config user.email 2>/dev/null || true)
     fi
     # git also takes the identity from its environment.
     git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
@@ -898,7 +922,7 @@ _aur_deploy_to_repo() {
             return 1
         fi
         # :0: looks up the exact name in the index, even if it contains a wildcard.
-        if ! git -C "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
+        if ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet ":0:$name" >/dev/null; then
             err "[aur-integration] Refusing to overwrite untracked file $dest"
             return 1
         fi
@@ -939,7 +963,7 @@ _aur_deploy_to_repo() {
 
     # A renamed or dropped install= file stays in the clone until it is removed.
     for stale in "${stale_files[@]}"; do
-        if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" rm -q -- "$stale"; then
+        if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" rm -q -- "$stale"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
             err "[aur-integration] Failed to remove $stale from $aur_repo_path"
             return 1
@@ -948,28 +972,28 @@ _aur_deploy_to_repo() {
     
     # Configure git user if specified
     if [[ -n "$AUR_GIT_USER_NAME" ]]; then
-        git -C "$aur_repo_path" config user.name "$AUR_GIT_USER_NAME"
+        _aur_clone_git "$aur_repo_path" config user.name "$AUR_GIT_USER_NAME"
     fi
     if [[ -n "$AUR_GIT_USER_EMAIL" ]]; then
-        git -C "$aur_repo_path" config user.email "$AUR_GIT_USER_EMAIL"
+        _aur_clone_git "$aur_repo_path" config user.email "$AUR_GIT_USER_EMAIL"
     fi
     
-    if ! GIT_LITERAL_PATHSPECS=1 git -C "$aur_repo_path" add -- "${stage_files[@]}"; then
+    if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" add -- "${stage_files[@]}"; then
         _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
         err "[aur-integration] Failed to stage files for commit"
         return 1
     fi
     
-    if ! git -C "$aur_repo_path" commit -m "$commit_msg"; then
+    if ! _aur_clone_git "$aur_repo_path" commit -m "$commit_msg"; then
         # Exit 0 means the index is empty. Any other status is a real commit failure.
-        if git -C "$aur_repo_path" diff --cached --quiet; then
+        if _aur_clone_git "$aur_repo_path" diff --cached --quiet; then
             warn "[aur-integration] No changes to commit (files may be identical)"
             # A previous deploy may have committed and then failed to push.
             if [[ "$AUR_AUTO_PUSH" == "true" ]]; then
                 local ahead="0"
                 if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
                     ahead=0
-                    if git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+                    if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
                         ahead=1
                     fi
                 fi
@@ -1016,7 +1040,7 @@ aur_push_preconditions() {
     aur_clone_unlocked "$aur_repo_path" || return 1
 
     local repo_status
-    if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 git -C "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+    if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
         err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes in $aur_repo_path, then re-run aurgen aur-push"
         return 1
     fi
@@ -1029,10 +1053,10 @@ aur_push_preconditions() {
     fi
 
     local srcinfo entry
-    if ! srcinfo=$(git -C "$aur_repo_path" cat-file blob HEAD:.SRCINFO 2>/dev/null); then
+    if ! srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob HEAD:.SRCINFO 2>/dev/null); then
         # Optional package validation allows absent metadata. A checkout-only copy cannot supply it.
         if [[ "$AUR_VALIDATE_BEFORE_PUSH" != true && ! -e "$aur_repo_path/.SRCINFO" && ! -L "$aur_repo_path/.SRCINFO" ]] \
-            && entry=$(git -C "$aur_repo_path" ls-tree --name-only HEAD -- .SRCINFO) && [[ -z "$entry" ]]; then
+            && entry=$(_aur_clone_git "$aur_repo_path" ls-tree --name-only HEAD -- .SRCINFO) && [[ -z "$entry" ]]; then
             return 0
         fi
         err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
@@ -1055,7 +1079,7 @@ _aur_preview_push_count() {
     remote=${remote:-origin}
     ref=${ref:-refs/heads/master}
 
-    local -a git_cmd=(git -C "$repo")
+    local -a git_cmd=(_aur_clone_git "$repo")
     aur_apply_ssh_key git_cmd
     if ! refs=$("${git_cmd[@]}" ls-remote --refs -- "$remote" "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
         err "[aur-push] (dry run) Cannot verify ancestry of $ref in $repo because Git could not query $remote"
@@ -1065,14 +1089,14 @@ _aur_preview_push_count() {
     tip=$(awk -F '\t' -v ref="$ref" '$2 == ref { print $1 }' <<< "$refs") || return 1
     if [[ -z "$tip" ]]; then
         # The first push of this branch publishes all of HEAD.
-        _ahead=$(git -C "$repo" rev-list --count HEAD --)
+        _ahead=$(_aur_clone_git "$repo" rev-list --count HEAD --)
         return $?
     fi
-    if counts=$(git -C "$repo" rev-list --left-right --count "$tip...HEAD" -- 2>/dev/null); then
+    if counts=$(_aur_clone_git "$repo" rev-list --left-right --count "$tip...HEAD" -- 2>/dev/null); then
         IFS=$'\t' read -r behind _ahead <<< "$counts"
         (( behind == 0 || _ahead == 0 )) && return 0
         # Missing parents in a shallow clone can look like divergence.
-        if [[ "$(git -C "$repo" rev-parse --is-shallow-repository)" == false ]]; then
+        if [[ "$(_aur_clone_git "$repo" rev-parse --is-shallow-repository)" == false ]]; then
             _aur_report_push_divergence "$repo" "$remote"
             return 1
         fi
@@ -1109,7 +1133,7 @@ _aur_push_to_repo() {
         if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
             # A fresh clone has no origin/master. A local HEAD still needs HEAD:master.
             ahead=0
-            if git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+            if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
                 ahead=1
             fi
         fi
@@ -1149,7 +1173,7 @@ _aur_push_to_repo() {
         fi
     fi
     
-    local -a git_cmd=(git -C "$aur_repo_path")
+    local -a git_cmd=(_aur_clone_git "$aur_repo_path")
     aur_apply_ssh_key git_cmd
     # A fresh clone of an empty AUR repo is on init.defaultBranch; the AUR only takes master.
     git_cmd+=(push origin HEAD:master)
@@ -1193,7 +1217,7 @@ validate_aur_repo() {
     # printsrcinfo reads the PKGBUILD, so a hand-edited .SRCINFO can still parse.
     local printed
     printed=$(mktemp)
-    if ! (cd "$aur_repo_path" && makepkg --printsrcinfo >| "$printed"); then
+    if ! (cd "$aur_repo_path" && _aur_in_clone_env makepkg --printsrcinfo >| "$printed"); then
         rm -f "$printed"
         err "[aur-integration] .SRCINFO validation failed"
         return 1
@@ -1234,7 +1258,7 @@ validate_aur_repo() {
     done
 
     # namcap's errors (W: lines stay warnings) stop the push, as in local and test mode.
-    if command -v namcap >/dev/null 2>&1 && ! namcap_report "$aur_repo_path/PKGBUILD"; then
+    if command -v namcap >/dev/null 2>&1 && ! _aur_in_clone_env namcap_report "$aur_repo_path/PKGBUILD"; then
         err "[aur-integration] namcap reported errors in $aur_repo_path/PKGBUILD"
         return 1
     fi
@@ -1543,8 +1567,8 @@ _aur_inspect_status() {
     # aur-deploy and aur-push refuse both; they do not change the exit code here.
     AUR_ST_INDEX_LOCK="$(aur_index_lock "$aur_repo_path")" || AUR_ST_INDEX_LOCK=""
     AUR_ST_HTTPS_PUSH_URL="$(aur_https_push_url "$aur_repo_path")" || AUR_ST_HTTPS_PUSH_URL=""
-    AUR_ST_GIT_STATUS=$(git -C "$aur_repo_path" status --porcelain 2>/dev/null || echo "error")
-    AUR_ST_REMOTE_STATUS=$(git -C "$aur_repo_path" status --porcelain --branch 2>/dev/null | grep '^##' || echo "error")
+    AUR_ST_GIT_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || echo "error")
+    AUR_ST_REMOTE_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain --branch 2>/dev/null | grep '^##' || echo "error")
 
     _aur_st_inspect_deployment "$aur_repo_path"
     if [[ -f "${SRCINFO:-}" ]]; then
@@ -1585,8 +1609,8 @@ _aur_inspect_status() {
         if [[ "$ahead_count" =~ ^[0-9]+$ ]] && (( ahead_count > 0 )); then
             AUR_ST_RC=3
         fi
-    elif git -C "$aur_repo_path" remote get-url origin >/dev/null 2>&1 \
-        && git -C "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+    elif _aur_clone_git "$aur_repo_path" remote get-url origin >/dev/null 2>&1 \
+        && _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
         AUR_ST_RC=3
     fi
 
@@ -1773,7 +1797,7 @@ get_aur_status() {
             printf 'Diff (%q): pending deletion from AUR clone\n' "$name"
         done
         if [[ -n "$AUR_ST_GIT_STATUS" && "$AUR_ST_GIT_STATUS" != "error" ]]; then
-            git -C "$AUR_ST_REPO_PATH" diff || true
+            _aur_clone_git "$AUR_ST_REPO_PATH" diff || true
         fi
     fi
 
@@ -1789,12 +1813,6 @@ rollback_aur_repo() {
 _aur_rollback_repo() (
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
-    # git -C still honors repository variables exported by the caller.
-    local git_local_vars git_var
-    git_local_vars=$(git rev-parse --local-env-vars) || return 1
-    while IFS= read -r git_var; do
-        unset -v "$git_var" || return 1
-    done <<< "$git_local_vars"
     if ! aur_is_clone_root "$aur_repo_path"; then
         err "[aur-integration] AUR repository does not exist: $aur_repo_path"
         return 1
@@ -1802,20 +1820,20 @@ _aur_rollback_repo() (
     aur_clone_unlocked "$aur_repo_path" || return 1
 
     local upstream="" upstream_short=""
-    if ! upstream=$(git -C "$aur_repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) \
+    if ! upstream=$(_aur_clone_git "$aur_repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) \
         || [[ -z "$upstream" ]] \
-        || ! git -C "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" >/dev/null 2>&1; then
+        || ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" >/dev/null 2>&1; then
         err "[aur-integration] No valid upstream tracking branch (@{u}) in $aur_repo_path; refusing history rollback to protect pushed commits"
         return 1
     fi
-    upstream_short=$(git -C "$aur_repo_path" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || upstream_short="$upstream"
+    upstream_short=$(_aur_clone_git "$aur_repo_path" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || upstream_short="$upstream"
 
     local ahead_count="" git_status=""
     if ! ahead_count=$(aur_ahead_count "$aur_repo_path") || [[ ! "$ahead_count" =~ ^[0-9]+$ ]]; then
         err "[aur-integration] Failed to determine unpushed commit count against $upstream_short in $aur_repo_path"
         return 1
     fi
-    if ! git_status=$(git -C "$aur_repo_path" status --porcelain 2>/dev/null); then
+    if ! git_status=$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null); then
         err "[aur-integration] Failed to inspect working tree status in $aur_repo_path"
         return 1
     fi
@@ -1839,20 +1857,20 @@ _aur_rollback_repo() (
 
     if (( ahead_count > 0 )); then
         log "[aur-integration] Resetting $ahead_count unpushed commit(s) to $upstream_short in $aur_repo_path"
-        if ! git -C "$aur_repo_path" reset --hard "$upstream" >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" reset --hard "$upstream" >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to reset $aur_repo_path to $upstream_short"
             return 1
         fi
     elif [[ -n "$git_status" ]]; then
         log "[aur-integration] Discarding uncommitted working tree changes in $aur_repo_path"
-        if ! git -C "$aur_repo_path" reset --hard HEAD >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" reset --hard HEAD >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to reset working tree in $aur_repo_path"
             return 1
         fi
     fi
 
     if [[ -n "$git_status" ]]; then
-        if ! git -C "$aur_repo_path" clean -fd >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" clean -fd >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to remove untracked files in $aur_repo_path"
             return 1
         fi

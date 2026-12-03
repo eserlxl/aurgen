@@ -24,6 +24,9 @@ export XDG_CACHE_HOME="$tmp/cache"
 export GIT_CONFIG_GLOBAL="$tmp/gitconfig"
 export GIT_CONFIG_SYSTEM=/dev/null
 export GIT_ALLOW_PROTOCOL=file
+mapfile -t git_local_vars < <(git rev-parse --local-env-vars)
+wait "$!" || exit 1
+unset -v "${git_local_vars[@]}" || exit 1
 export AURGEN_ERROR_LOG="$tmp/err.log"
 export color_enabled=0
 export DEBUG_LEVEL=0
@@ -85,7 +88,7 @@ source "$ROOT/lib/aur-integration.sh"
 
 export PATH="$stub:$saved_path"
 export AUR_REPO_DIR="$tmp/aur"
-if ! init_aur_repo demopkg >|"$tmp/init.out" 2>|"$tmp/init.err"; then
+if ! GIT_DIR="$bare" init_aur_repo demopkg >|"$tmp/init.out" 2>|"$tmp/init.err"; then
     echo "init_aur_repo failed"
     cat "$tmp/init.err"
     exit 1
@@ -165,9 +168,27 @@ if ! dry_run=1 deploy_to_aur demopkg >|"$tmp/deploy.out" 2>&1 \
     exit 1
 fi
 printf '%s\n' $'\tinstall = new.install' '' 'pkgname = demopkg' >> "$SRCINFO"
-if ! deploy_to_aur demopkg >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
-    echo "deploy failed"
+
+# A deploy launched by a source hook must fetch, commit and push from the AUR clone.
+source_repo="$tmp/source"
+prepare_clone "$source_repo" source.install
+deploy_remote="$tmp/deploy.git"
+git clone -q --bare "$clone" "$deploy_remote"
+git -C "$clone" remote add origin "$deploy_remote"
+if ! (
+    cd "$source_repo" || exit 1
+    export GIT_DIR="$source_repo/.git" GIT_WORK_TREE="$source_repo" GIT_INDEX_FILE="$source_repo/.git/index"
+    export GIT_COMMON_DIR="$GIT_DIR" GIT_OBJECT_DIRECTORY="$GIT_DIR/objects"
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=remote.origin.pushurl GIT_CONFIG_VALUE_0="$source_repo"
+    AUR_AUTO_PUSH=true deploy_to_aur demopkg || exit 1
+    [[ "$AUR_PUSH_SUCCEEDED" == true && "${GIT_DIR:-}" == "$source_repo/.git" ]]
+) >|"$tmp/deploy.out" 2>|"$tmp/deploy.err"; then
+    echo "deploy from the source hook failed"
     cat "$tmp/deploy.err"
+    exit 1
+fi
+if [[ "$(git -C "$deploy_remote" rev-parse refs/heads/master)" != "$(git -C "$clone" rev-parse HEAD)" ]]; then
+    echo "deploy did not push the AUR clone's commit"
     exit 1
 fi
 if git -C "$clone" cat-file -e "HEAD:$old_hook" 2>/dev/null; then
@@ -567,7 +588,7 @@ fi
 # Git can discover the enclosing checkout through the broken .git directory.
 git init -q "$AUR_REPO_DIR"
 mkdir -p "$AUR_REPO_DIR/broken-git/.git"
-if check_aur_repo_exists broken-git; then
+if GIT_DIR="$source_repo/.git" check_aur_repo_exists broken-git; then
     echo "recognized a broken .git directory as an AUR clone"
     exit 1
 fi
