@@ -30,14 +30,20 @@ aur_next_pkgrel() {
     fi
 }
 
+# Hash by content so rotating PKGBUILD to PKGBUILD.prev preserves its digest.
+_aur_install_hashes() {
+    sha256sum < "$1" && sha256sum < "$2"
+}
+
 # 0 when the published PKGBUILD exists and the candidate, with its first pkgrel=
 # line set to pkgrel=<old_pkgrel>, is byte-identical to it (dropping
 # checksum-array and validpgpkeys lines on a dry run), and any install=
-# file matches the copy published beside that PKGBUILD. Otherwise 1.
+# file matches the saved local hashes or the copy in the AUR clone. Otherwise 1.
 aur_pkgbuild_unchanged() {
     local candidate="$1"
     local published="$2"
     local old_pkgrel="$3"
+    local install_baseline="${4:-}"
     local install_file="" install_src="" published_install=""
     [[ -f "$candidate" && -f "$published" ]] || return 1
     # shellcheck disable=SC2154 # dry_run is set by the caller; default to 0 if unset
@@ -72,7 +78,7 @@ aur_pkgbuild_unchanged() {
     else
         cmp -s "$published" <(LC_ALL=C awk -v new_pkgrel="$old_pkgrel" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$candidate") || return 1
     fi
-    install_file=$(pkgbuild_install_file "$candidate")
+    install_file=$(pkgbuild_install_file "$candidate") || return 1
     [[ -n "$install_file" ]] || return 0
     # Same lookup as deploy_to_aur: beside the candidate PKGBUILD, else $AUR_DIR.
     install_src="$(dirname "$candidate")/$install_file"
@@ -80,9 +86,17 @@ aur_pkgbuild_unchanged() {
         # shellcheck disable=SC2154 # AUR_DIR is set by the caller
         install_src="$AUR_DIR/$install_file"
     fi
-    published_install="$(dirname "$published")/$install_file"
-    [[ -f "$install_src" && -f "$published_install" ]] || return 1
-    cmp -s "$published_install" "$install_src" || return 1
+    [[ -f "$install_src" ]] || return 1
+    if [[ -n "$install_baseline" ]]; then
+        local hashes
+        [[ -f "$install_baseline" ]] || return 1
+        hashes=$(_aur_install_hashes "$published" "$install_src") || return 1
+        [[ "$hashes" == "$(<"$install_baseline")" ]]
+    else
+        published_install="$(dirname "$published")/$install_file"
+        [[ -f "$published_install" && ! "$published_install" -ef "$install_src" ]] || return 1
+        cmp -s "$published_install" "$install_src"
+    fi
 }
 
 # The writer takes its output path first. Recovery owns only newly installed paths.
@@ -103,6 +117,18 @@ aurgen_write_artifact() {
         declare -ga _AURGEN_RUN_ARTIFACTS
         _AURGEN_RUN_ARTIFACTS+=("$destination")
     fi
+}
+
+# Called under the CLI output lock after a successful packaging run.
+aur_save_install_baseline() {
+    local dir="$1" install_file hashes baseline="$1/.aurgen-install.sha256"
+    install_file=$(pkgbuild_install_file "$dir/PKGBUILD") || return 1
+    if [[ -z "$install_file" || ! -f "$dir/$install_file" ]]; then
+        rm -f -- "$baseline"
+        return
+    fi
+    hashes=$(_aur_install_hashes "$dir/PKGBUILD" "$dir/$install_file") || return 1
+    aurgen_write_artifact "$baseline" tee <<< "$hashes" >/dev/null
 }
 
 # Flat archive of one git ref. A release build() does not cd into a prefix directory,
@@ -1085,7 +1111,7 @@ _aur_prepare_release_archive() {
 }
 
 # Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
-# and published_pkgbuild (the PKGBUILD OLD_PKGREL was read from, when it is a file).
+# published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
     local pkgrel_source="local fallback" published="" published_version="" aur_name=""
     if [[ -f "$LIB_INSTALL_DIR/aur-integration.sh" ]]; then
@@ -1130,6 +1156,7 @@ _aur_resolve_published_version() {
             old_pkgrel_line=$(awk '/^[[:space:]]*pkgrel[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
             OLD_PKGREL=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgrel_line")")")
             published_pkgbuild="$published"
+            published_install_baseline="${published%/*}/.aurgen-install.sha256"
         fi
         pkgrel_source="local fallback $published (AUR unavailable or dry run)"
     fi
@@ -1323,6 +1350,8 @@ _aur_prepare_recipe() {
     if [[ "$source_kind" == "release" ]]; then
         _aur_prepare_release_sources || return 1
     else
+        # Refresh a hand-written hook left in the preview directory before comparing it.
+        copy_install_for_makepkg "$PKGBUILD" || return 1
         # An archive clears template keys. A signed tag pins its verified signer.
         write_validpgpkeys "$PKGBUILD" "$tag_signer" || return 1
         if (( ! dry_run )); then
@@ -1337,7 +1366,7 @@ _aur_prepare_recipe() {
     if [[ -n "$published_pkgbuild" && -f "$published_pkgbuild" && "$OLD_PKGVER" == "$PKGVER" && -n "$OLD_PKGREL" ]]; then
         if [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
             log "[aur] AURGEN_BUMP_PKGREL=1: bumping pkgrel although the PKGBUILD may be unchanged"
-        elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL"; then
+        elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL" "$published_install_baseline"; then
             awk -v new_pkgrel="$OLD_PKGREL" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$PKGBUILD" >| "$PKGBUILD.tmp" || return 1
             mv "$PKGBUILD.tmp" "$PKGBUILD" || return 1
             final_pkgrel="$OLD_PKGREL"
@@ -1405,7 +1434,8 @@ mode_aur() {
 
     # Dynamic scope contract across _aur_* helpers and aur_upload_assets.
     # shellcheck disable=SC2034
-    local RELEASE_COMMIT="" TARBALL_URL="" OLD_PKGVER="" OLD_PKGREL="" aur_clone="" published_pkgbuild="" asset_exists=0 assets_uploaded=0 release_state="none"
+    local RELEASE_COMMIT="" TARBALL_URL="" OLD_PKGVER="" OLD_PKGREL="" aur_clone="" \
+        published_pkgbuild="" published_install_baseline="" asset_exists=0 assets_uploaded=0 release_state="none"
     # shellcheck disable=SC2034
     local -a uploaded_assets=()
 

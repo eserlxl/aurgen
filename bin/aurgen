@@ -781,6 +781,9 @@ case "$MODE" in
         if (( deploy )); then
             mode_aur_deploy || exit 1
         fi
+        if (( ! dry_run )); then
+            aur_save_install_baseline "$OUT_DIR" || exit 1
+        fi
         ;;
     aur-init)
         status=0

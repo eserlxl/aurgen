@@ -459,6 +459,15 @@ got=$(pkgrel_of "$PKGBUILD") || exit 1
 [[ "$got" == "9" ]] || fail "an unchanged PKGBUILD.prev should keep pkgrel 9, got $got"
 grep -F -q "keeping pkgrel=9" "$tmp/aur.out" || fail "keeping the fallback pkgrel was not logged"
 
+# A recipe from before hook baselines existed has only the live scriptlet beside it.
+printf 'install=demo.install\n' >> "$PKGBUILD0"
+sed 's/^pkgrel=.*/pkgrel=9/' "$PKGBUILD0" >| "$AUR_DIR/PKGBUILD.prev"
+printf 'post_install() { :; }\n' >| "$AUR_DIR/demo.install"
+rm -f "$PKGBUILD"
+run_aur "$tmp/fallback-hook.err" || { cat "$tmp/fallback-hook.err"; fail "aur run with a legacy scriptlet failed"; }
+got=$(pkgrel_of "$PKGBUILD")
+[[ "$got" == 10 ]] || fail "a missing hook baseline should bump pkgrel 9 to 10, got $got"
+
 # Lock lifetime and contention checks across aur, local, and git modes
 (
     set -euo pipefail
@@ -652,6 +661,7 @@ art_repo="$tmp/artifact-repo"
 art_stub="$tmp/artifact-bin"
 art_tarball="$art_repo/aur/artifactkeep-1.0.0.tar.gz"
 art_sig="$art_repo/aur/artifactkeep-1.0.0.tar.gz.sig"
+art_hook="$art_repo/aur/custom.install"
 art_kept="$art_repo/aur/kept-not-ours.tar.gz"
 art_kept_sig="$art_repo/aur/kept-not-ours.tar.gz.sig"
 mkdir -p "$art_repo/aur" "$art_stub"
@@ -664,7 +674,8 @@ printf 'payload\n' >| "$art_repo/payload.txt"
 printf '1.0.0\n' >| "$art_repo/VERSION"
 git -C "$art_repo" add payload.txt VERSION
 git -C "$art_repo" commit -q -m init
-printf 'package:\n  name: artifactkeep\n  description: artifact cleanup test\n  check: false\n' >| "$art_repo/aur/aurgen.install.yaml"
+printf 'package:\n  name: artifactkeep\n  description: artifact cleanup test\n  check: false\n  install: custom.install\n' >| "$art_repo/aur/aurgen.install.yaml"
+printf 'post_install() { :; }\n' >| "$art_hook"
 printf 'previous pkgbuild\n' >| "$art_repo/aur/PKGBUILD"
 printf 'previous srcinfo\n' >| "$art_repo/aur/.SRCINFO"
 printf 'keep\n' >| "$art_kept"
@@ -682,7 +693,8 @@ EOF
 cat >| "$art_stub/gh" <<'EOF'
 #!/bin/bash
 case "${1:-} ${2:-}" in
-    "auth status"|"release create"|"release upload") exit 0 ;;
+    "auth status"|"release upload") exit 0 ;;
+    "release create") exit "${STUB_RELEASE_CREATE_RC:-0}" ;;
 esac
 exit 1
 EOF
@@ -750,6 +762,30 @@ if grep -F -q "restored previous PKGBUILD/.SRCINFO state" "$tmp/artifact-ok.out"
     cat "$tmp/artifact-ok.out" "$tmp/artifact-ok.err"
     fail "successful aur run restored packaging files"
 fi
+
+# The prior successful run saved the scriptlet at pkgrel 1. Fail after recipe
+# generation, then try both the original bytes and a one-byte edit.
+check_hook_pkgrel() {
+    local expected="$1" reason="$2" rel
+    run_artifact_aur hook || { cat "$tmp/hook.err"; fail "aur run failed while checking $reason"; }
+    rel=$(pkgrel_of "$art_repo/aur/PKGBUILD")
+    [[ "$rel" == "$expected" ]] || fail "$reason should give pkgrel $expected, got $rel"
+}
+printf '\n' >> "$art_hook"
+run_artifact_aur hook-preview DRY_RUN=1 _AURGEN_OFFLINE_DRY_RUN=1 || { cat "$tmp/hook-preview.err"; fail "scriptlet preview failed"; }
+got=$(pkgrel_of "$art_repo/aur/dry-run/PKGBUILD")
+[[ "$got" == 2 ]] || fail "previewing a hook edit should bump pkgrel 1 to 2, got $got"
+if run_artifact_aur hook-fail STUB_RELEASE_CREATE_RC=1; then
+    fail "aur run with a failed release creation should fail"
+fi
+grep -Fq 'Failed to create GitHub release' "$tmp/hook-fail.err" || fail "hook test did not reach release creation"
+printf 'post_install() { :; }\n' >| "$art_hook"
+check_hook_pkgrel 1 "restoring the hook after a failed run"
+printf '\n' >> "$art_hook"
+check_hook_pkgrel 2 "changing only the hook"
+check_hook_pkgrel 2 "repeating a successful run with the same hook"
+sed -i 's/^pkgrel=.*/pkgrel=7/' "$art_repo/aur/PKGBUILD"
+check_hook_pkgrel 8 "a hook baseline saved for a different recipe"
 
 # In-process mode_aur (bypassing startup cleanup) with $out/$TARBALL and its .sig
 # already present and a later step failing must keep both files and leave
