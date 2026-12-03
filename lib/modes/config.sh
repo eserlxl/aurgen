@@ -752,15 +752,41 @@ _config_print_detect_json() {
     printf '}\n'
 }
 
+# Check operands before CLI initialization or a direct mode_config call can touch files.
+_config_validate_args() {
+    local action="${1:-}"
+    if [[ -z "$action" ]]; then
+        echo -e "${YELLOW:-}[config] No action specified. Use 'aurgen config help' for usage information.${RESET:-}" >&2
+        return 1
+    fi
+    shift
+    case "$action" in
+        show|s|list|l)
+            action=show
+            if [[ "${1:-}" == "effective" ]]; then shift; fi
+            ;;
+        import|i)
+            if (( $# )); then shift; fi
+            ;;
+        generate|gen|g|edit|e|validate|v|reset|r|detect|init|help|h|--help|-h) ;;
+        *)
+            printf '%b[config] Unknown action: %s%b\n' "${RED:-}" "$action" "${RESET:-}" >&2
+            echo -e "${YELLOW:-}[config] Use 'aurgen config help' for usage information.${RESET:-}" >&2
+            return 1
+            ;;
+    esac
+    if (( $# )); then
+        printf "%b[ERROR] [config] Unknown argument for '%s': %s%b\n" "${RED:-}" "$action" "${1:-''}" "${RESET:-}" >&2
+        return 1
+    fi
+}
+
 # Config mode implementation
 mode_config() {
-    local action="${1:-}"
-    local config_file
+    _config_validate_args "$@" || return 1
+    local action="$1" config_file
+    shift
     config_file="$(aurgen_config_file)"
-    # Drop the action word so it is not treated as the output path.
-    if [[ $# -gt 0 ]]; then
-        shift
-    fi
 
     case "$action" in
         generate|gen|g)
@@ -774,13 +800,6 @@ mode_config() {
             _config_edit_file "$config_file" || return 1
             ;;
         show|s|list|l)
-            # A typo such as "show efective" must not silently print the raw file instead.
-            if [[ -n "${1:-}" && "$1" != "effective" ]] || (( $# > 1 )); then
-                local bad_arg="$1"
-                [[ "$1" == "effective" ]] && bad_arg="$2"
-                err "[config] Unknown argument for 'show': $bad_arg"
-                return 1
-            fi
             if [[ -n "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" ]]; then
                 err "[config] Configuration file not found: $config_file"
                 return 1
@@ -857,10 +876,6 @@ mode_config() {
             fi
             ;;
         detect)
-            if (( $# > 0 )); then
-                err "[config] Unknown argument for 'detect': $1"
-                return 1
-            fi
             if (( ${AURGEN_JSON:-0} )); then
                 _config_print_detect_json || return 1
             else
@@ -868,10 +883,6 @@ mode_config() {
             fi
             ;;
         init)
-            if (( $# > 0 )); then
-                err "[config] Unknown argument for 'init': $1"
-                return 1
-            fi
             if [[ -f "$config_file" ]]; then
                 warn "[config] Configuration file already exists: $config_file"
                 return 1
@@ -949,15 +960,6 @@ mode_config() {
             echo "Note: Configuration files are project-specific and located in the aur/ directory." >&2
             echo "      They are automatically generated when PKGBUILD.0 is created for the first time." >&2
             echo "" >&2
-            ;;
-        "")
-            echo -e "${YELLOW}[config] No action specified. Use 'aurgen config help' for usage information.${RESET}" >&2
-            return 1
-            ;;
-        *)
-            echo -e "${RED}[config] Unknown action: $action${RESET}" >&2
-            echo -e "${YELLOW}[config] Use 'aurgen config help' for usage information.${RESET}" >&2
-            return 1
             ;;
     esac
 }

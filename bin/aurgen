@@ -31,25 +31,27 @@ fi
 
 export AURGEN_VERSION AURGEN_BIN
 
-# Children inherit both destinations. Only allocate a run directory for missing defaults.
-run_log_dir=""
-if [[ -z "${AURGEN_LOG:-}" || -z "${AURGEN_ERROR_LOG:-}" ]]; then
-    AURGEN_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aurgen"
-    mkdir -p -- "$AURGEN_STATE_DIR" || exit 1
-    chmod 0700 -- "$AURGEN_STATE_DIR" || exit 1
-    run_log_dir="$(mktemp -d -- "$AURGEN_STATE_DIR/run.XXXXXXXX")" || exit 1
-    AURGEN_LOG="${AURGEN_LOG:-$run_log_dir/aurgen.log}"
-    AURGEN_ERROR_LOG="${AURGEN_ERROR_LOG:-$run_log_dir/aurgen-error.log}"
-fi
-# Modes change directories. Keep relative destinations anchored at the invocation directory.
-[[ "$AURGEN_LOG" == /* ]] || AURGEN_LOG="$PWD/$AURGEN_LOG"
-[[ "$AURGEN_ERROR_LOG" == /* ]] || AURGEN_ERROR_LOG="$PWD/$AURGEN_ERROR_LOG"
-export AURGEN_LOG AURGEN_ERROR_LOG
-: >> "$AURGEN_LOG" || exit 1
-: >> "$AURGEN_ERROR_LOG" || exit 1
-if [[ -n "$run_log_dir" ]]; then
-    printf '[aurgen] Output log at %s\n[aurgen] Error log at %s\n' "$AURGEN_LOG" "$AURGEN_ERROR_LOG" >&2
-fi
+init_run_logs() {
+    # Children inherit both destinations. Only allocate a run directory for missing defaults.
+    local run_log_dir=""
+    if [[ -z "${AURGEN_LOG:-}" || -z "${AURGEN_ERROR_LOG:-}" ]]; then
+        AURGEN_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aurgen"
+        mkdir -p -- "$AURGEN_STATE_DIR" || exit 1
+        chmod 0700 -- "$AURGEN_STATE_DIR" || exit 1
+        run_log_dir="$(mktemp -d -- "$AURGEN_STATE_DIR/run.XXXXXXXX")" || exit 1
+        AURGEN_LOG="${AURGEN_LOG:-$run_log_dir/aurgen.log}"
+        AURGEN_ERROR_LOG="${AURGEN_ERROR_LOG:-$run_log_dir/aurgen-error.log}"
+    fi
+    # Modes change directories. Keep relative destinations anchored at the invocation directory.
+    [[ "$AURGEN_LOG" == /* ]] || AURGEN_LOG="$PWD/$AURGEN_LOG"
+    [[ "$AURGEN_ERROR_LOG" == /* ]] || AURGEN_ERROR_LOG="$PWD/$AURGEN_ERROR_LOG"
+    export AURGEN_LOG AURGEN_ERROR_LOG
+    : >> "$AURGEN_LOG" || exit 1
+    : >> "$AURGEN_ERROR_LOG" || exit 1
+    if [[ -n "$run_log_dir" ]]; then
+        printf '[aurgen] Output log at %s\n[aurgen] Error log at %s\n' "$AURGEN_LOG" "$AURGEN_ERROR_LOG" >&2
+    fi
+}
 
 # Clear inherited color escapes before colors.sh loads, and validate COLOR early.
 unset RED GREEN YELLOW SILVER CYAN RESET
@@ -309,11 +311,14 @@ while true; do
             # shellcheck disable=SC2034 # Used in sourced scripts
             maxdepth="$2"; shift 2 ;;
         -h|--help)
+            init_run_logs
             help; exit 0 ;;
         -v|--version)
+            init_run_logs
             echo "aurgen version $AURGEN_VERSION"
             exit 0 ;;
         --usage)
+            init_run_logs
             usage; exit 0 ;;
         --)
             shift; break ;;
@@ -532,6 +537,10 @@ if (( status_json )); then
             ;;
     esac
 fi
+if [[ "$MODE" == "config" ]]; then
+    _config_validate_args "${CONFIG_ARGS[@]}" || exit 1
+fi
+init_run_logs
 # shellcheck disable=SC2034 # Read by lib/aur-integration.sh and lib/helpers.sh
 export AURGEN_STATUS_DIFF="$status_diff"
 # shellcheck disable=SC2034 # Read by lib/modes/aur.sh, lib/modes/aur-status.sh, lib/modes/doctor.sh, lib/modes/config.sh, lib/modes/lint.sh, lib/modes/test.sh and lib/helpers.sh

@@ -153,7 +153,8 @@ reset_config() (
     source "$ROOT/lib/helpers.sh"
     # shellcheck source=../lib/modes/config.sh
     source "$ROOT/lib/modes/config.sh"
-    mode_config reset
+    shift
+    mode_config reset "$@"
 )
 
 assert_reset_refused() {
@@ -202,6 +203,14 @@ for key in source name; do
     assert_reset_refused "$gitrepo"
     git -C "$gitrepo" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false \
         commit -q -m 'Add config fixture' || exit 1
+
+    if reset_config "$gitrepo" surplus >|"$tmp/reset-arity.out" 2>|"$tmp/reset-arity.err" ||
+        ! grep -Fq "Unknown argument for 'reset': surplus" "$tmp/reset-arity.err" ||
+        ! git -C "$gitrepo" diff --quiet -- aur/aurgen.install.yaml; then
+        echo "mode_config reset must report the extra argument and preserve the clean config"
+        cat "$tmp/reset-arity.err"
+        exit 1
+    fi
 
     if (cd "$gitrepo" && "$ROOT/bin/aurgen" -n config validate) >|"$tmp/val.out" 2>|"$tmp/val.err"; then
         echo "config validate succeeded on package.$key: $value"
@@ -738,6 +747,33 @@ executables:
 EOF
 git -C "$clean_cfg_repo" add bin/tool custom/existing.yaml
 git -C "$clean_cfg_repo" commit -q -m init
+
+# Reject the first unsupported operand before creating logs, initializing aur/ or opening an editor.
+(
+    cd "$clean_cfg_repo" || exit 1
+    unset AURGEN_LOG AURGEN_ERROR_LOG
+    export XDG_STATE_HOME="$tmp/arity-state" EDITOR="$ed_stub_dir/myeditor" EDITOR_ARGV_LOG="$tmp/arity-editor"
+    for action in reset r edit e generate gen g validate v import i show s list l detect init help h --help -h; do
+        args=("$action")
+        case "$action" in
+            import|i) args+=("$imprepo/other/PKGBUILD") ;;
+            show|list) args+=(effective) ;;
+        esac
+        if diagnostic=$("$ROOT/bin/aurgen" -n config -- "${args[@]}" 'surplus operand' 2>&1 >/dev/null); then
+            echo "config $action accepted a surplus operand"
+            exit 1
+        fi
+        if [[ "$diagnostic" != *": surplus operand"* ]]; then
+            echo "config $action did not identify the first surplus operand"
+            echo "$diagnostic"
+            exit 1
+        fi
+        if [[ -e aur || -e "$XDG_STATE_HOME" || -e "$EDITOR_ARGV_LOG" ]]; then
+            echo "config $action with surplus operands created files or opened the editor"
+            exit 1
+        fi
+    done
+) || exit 1
 
 # Run exact non-mutating and out-of-aur -c cases directly
 (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config help) >|"$tmp/clean-help.out" 2>|"$tmp/clean-help.err" || { echo "config help failed"; exit 1; }
