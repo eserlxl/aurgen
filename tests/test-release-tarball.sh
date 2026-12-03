@@ -265,15 +265,25 @@ printf 'package:\n  name: demo\n  check: false\n' > "$tag_vs_branch/aur/aurgen.i
 printf 'demo\n' > "$tag_vs_branch/README.md"
 printf 'from-tag\n' > "$tag_vs_branch/src.txt"
 git -C "$tag_vs_branch" add README.md src.txt
+submodule='vendor/tagged dependency'
+git -C "$tag_vs_branch" update-index --add --cacheinfo "160000,$(git -C "$repo" rev-parse HEAD),$submodule"
 GIT_AUTHOR_DATE="@1700000100" GIT_COMMITTER_DATE="@1700000100" \
     git -C "$tag_vs_branch" commit -q -m "tag-commit"
 git -C "$tag_vs_branch" tag v1.0.0
+git -C "$tag_vs_branch" update-index --force-remove -- "$submodule"
 printf 'from-branch\n' > "$tag_vs_branch/src.txt"
 git -C "$tag_vs_branch" add src.txt
 GIT_AUTHOR_DATE="@1700000900" GIT_COMMITTER_DATE="@1700000900" \
     git -C "$tag_vs_branch" commit -q -m "branch-commit"
 git -C "$tag_vs_branch" branch v1.0.0
 
+if run_mode_aur_repo "$tag_vs_branch" "$tmp/submodule.out" "$tmp/submodule.err"; then
+    fail "mode_aur archived a selected submodule present only in the tag"
+fi
+grep -Fq -- "$submodule" "$tmp/submodule.err" || fail "submodule refusal should name the tagged path" "$tmp/submodule.err"
+tarball="$tag_vs_branch/aur/demo-1.0.0.tar.gz"
+[[ ! -e "$tarball" && ! -e "$tarball.sig" ]] || fail "submodule refusal left a release archive or signature"
+printf '  exclude: ["%s"]\n' "$submodule" >> "$tag_vs_branch/aur/aurgen.install.yaml"
 if ! run_mode_aur_repo "$tag_vs_branch" "$tmp/tvb.out" "$tmp/tvb.err"; then
     fail "mode_aur failed when refs/tags/v1.0.0 collided with refs/heads/v1.0.0" "$tmp/tvb.err"
 fi
@@ -285,6 +295,7 @@ if ! grep -Fq '[aur] Using commit date (epoch "1700000100") of "v1.0.0" for tarb
 fi
 mkdir -p "$tmp/tvb-extract"
 tar -xzf "$tag_vs_branch/aur/demo-1.0.0.tar.gz" -C "$tmp/tvb-extract"
+[[ ! -e "$tmp/tvb-extract/$submodule" ]] || fail "release archive contains the excluded submodule"
 [[ "$(cat "$tmp/tvb-extract/src.txt")" == "from-tag" ]] || fail "mode_aur archived branch v1.0.0 instead of tag v1.0.0" "$tmp/tvb-extract/src.txt"
 [[ "$(stat -c %Y "$tmp/tvb-extract/src.txt")" == "1700000100" ]] || fail "tarball mtime did not match tag commit epoch"
 

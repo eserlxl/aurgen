@@ -85,39 +85,22 @@ mode_local() {
         prefix_args=(--transform "s,^,$source_dir/,S")
     fi
 
-    # Create tarball using filtered file list (same as aur mode).
-    # A process substitution hides git's status, so collect the list first.
-    local git_files=""
     local list_file=""
     local tar_status=0
     local -a files=()
-    # A newline in a tracked name would split it into two list lines, the second
-    # possibly a path outside the repository, so such a repository is refused.
-    if [[ "$(git -C "$PROJECT_ROOT" ls-files -z | tr -cd '\n' | wc -c)" != 0 ]]; then
-        err "[local] A tracked file name contains a newline; refusing to build the tarball."
-        exit 1
-    fi
-    # -z gives raw names; core.quotePath=false still C-quotes a quote, backslash or control byte.
-    git_files=$(set -o pipefail; git -C "$PROJECT_ROOT" ls-files -z | tr '\0' '\n') || {
-        err "[local] Failed to list project files"
+    list_file=$(mktemp) || exit 1
+    aurgen_select_archive_files local "$list_file" ls-files --stage -z || {
+        rm -f -- "$list_file"
         exit 1
     }
-    if [[ -n "$git_files" ]]; then
-        mapfile -t files < <(printf '%s\n' "$git_files" | filter_pkgbuild_sources)
-    fi
     # Drop tracked files that were deleted or replaced by a directory in the working tree.
-    local -a existing_files=()
+    mapfile -t files < "$list_file"
     local f=""
     for f in "${files[@]}"; do
         if [[ -f "$PROJECT_ROOT/$f" || -L "$PROJECT_ROOT/$f" ]]; then
-            existing_files+=("$f")
+            printf '%s\n' "$f"
         fi
-    done
-    files=("${existing_files[@]}")
-    list_file=$(mktemp)
-    if ((${#files[@]} > 0)); then
-        printf '%s\n' "${files[@]}" >| "$list_file"
-    fi
+    done >| "$list_file"
     local out="${OUT_DIR:-$AUR_DIR}"
     local lock_fd="${_AURGEN_LOCK_FD:-}"
     _AURGEN_LOCK_FD=""

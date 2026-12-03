@@ -137,6 +137,35 @@ aur_create_tarball() {
     aurgen_write_artifact "$2" _aur_write_tarball "$1"
 }
 
+# ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
+aurgen_select_archive_files() (
+    set -o pipefail
+    local mode="$1" selected="$2" submodules
+    shift 2
+    submodules=$(mktemp) || exit 1
+    trap 'rm -f -- "$submodules"' EXIT
+    git -C "$PROJECT_ROOT" "$@" |
+        LC_ALL=C awk -v RS='\0' -v mode="$mode" '
+            /\n/ {
+                print "[" mode "] A tracked file name contains a newline; refusing to build the archive." > "/dev/stderr"
+                exit 1
+            }
+            {
+                path = substr($0, index($0, "\t") + 1)
+                if ($1 == "160000") print path > "/dev/fd/3"
+                print path
+            }' 3>| "$submodules" |
+        filter_pkgbuild_sources >| "$selected" || { err "[$mode] Failed to list project files"; exit 1; }
+
+    [[ -s "$submodules" ]] || exit 0
+    LC_ALL=C awk -v mode="$mode" '
+        NR == FNR { links[$0] = 1; next }
+        $0 in links {
+            printf "[%s] Cannot archive selected submodule \"%s\".\n", mode, $0 > "/dev/stderr"
+            exit 1
+        }' "$submodules" "$selected"
+)
+
 _aur_write_tarball() {
     local out="$1" ref="$2"
     (
@@ -146,13 +175,7 @@ _aur_write_tarball() {
         local scratch typeflag
         scratch=$(mktemp -d) || exit 1
         trap 'rm -rf -- "$scratch"' EXIT
-        git -C "$PROJECT_ROOT" ls-tree -r -z --name-only "$ref" > "$scratch/tracked" || exit 1
-        # A newline in a tracked name would split it into two paths; refuse such a tree.
-        if [[ "$(tr -cd '\n' < "$scratch/tracked" | wc -c)" != 0 ]]; then
-            err "[aur] A tracked file name in $ref contains a newline; refusing to build the archive."
-            exit 1
-        fi
-        tr '\0' '\n' < "$scratch/tracked" | filter_pkgbuild_sources > "$scratch/selected" || exit 1
+        aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$ref" || exit 1
         # shellcheck disable=SC2154 # mode_aur sets this from SOURCE_DATE_EPOCH or the ref commit time
         local mtime="$ARCHIVE_MTIME"
         if [[ ! -s "$scratch/selected" ]]; then

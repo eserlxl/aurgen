@@ -258,6 +258,22 @@ if grep -q 'secret.txt' "$tmp/list"; then
 fi
 grep -qx 'café.txt' "$tmp/list" || fail "directory replacing tracked file tarball should still include café.txt"
 
+prepare_repo "$tmp/submodule" '    true'
+submodule=$'vendor/embedded\tlibrary'
+mkdir -p "$PROJECT_ROOT/$submodule"
+git -C "$PROJECT_ROOT" update-index --add --cacheinfo "160000,$(git -C "$PROJECT_ROOT" rev-parse HEAD),$submodule"
+if run_local; then
+    fail "mode_local archived a selected submodule staged only in the index"
+fi
+grep -Fq -- "$submodule" "$tmp/local.err" || fail "submodule refusal should name the staged path"
+[[ ! -e "$AUR_DIR/demo-1.0.0.tar.gz" && ! -e "$PKGBUILD" ]] || fail "submodule refusal left local package artifacts"
+(
+    filter_pkgbuild_sources() { grep -vxF -- "$submodule"; }
+    run_local
+) || fail "an excluded submodule blocked the local archive"
+list_tar "$PROJECT_ROOT" || fail "excluded submodule tar -tzf failed"
+[[ "$(<"$tmp/list")" == $'café.txt\npayload.txt' ]] || fail "unexpected local archive contents after excluding the submodule"
+
 prepare_repo "$tmp/tarfail" '    true'
 mkdir -p "$tmp/tarfail-tmp"
 cat >| "$stub/tar" <<'EOF'
