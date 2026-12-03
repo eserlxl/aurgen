@@ -801,7 +801,8 @@ grep -F -q 'No remote origin URL found' "$tmp/pf-noorigin.err" || fail "missing 
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "missing origin refusal dirtied worktree"
 
 origin_credential=synthetic-origin-token
-git -C "$preflight" remote add origin "https://fixture-user:$origin_credential@gitlab.com:8443/example/preflight@v2.git"
+origin_userinfo="${origin_credential}-user:${origin_credential}-pass"
+git -C "$preflight" remote add origin "https://$origin_userinfo@gitlab.com:8443/example/preflight@v2.git?token=${origin_credential}-query#${origin_credential}-fragment"
 for color in 0 1; do
     origin_err="$tmp/pf-gitlab-$color.err"
     # Color detection needs a terminal on stdout. Capture aurgen's stderr separately.
@@ -817,6 +818,19 @@ for color in 0 1; do
     fi
     grep -Fq 'only supports GitHub projects' "$origin_err" || fail "non-GitHub refusal missing message" "$origin_err"
     grep -Fq 'https://gitlab.com:8443/example/preflight@v2.git' "$origin_err" || fail "non-GitHub refusal missing origin URL" "$origin_err"
+done
+for url in "https://github.com/example/preflight.git#${origin_credential}-fragment" \
+    "user:$origin_credential@github.com:example/preflight.git" \
+    "hg::https://${origin_credential}-helper@gitlab.com/example/preflight.git" \
+    "custom://https://$origin_userinfo@gitlab.com/example/preflight.git" \
+    "custom::private/${origin_credential}-helper"; do
+    git -C "$preflight" remote set-url origin "$url"
+    if (cd "$preflight" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n config show effective) >|"$tmp/pf-url.out" 2>|"$tmp/pf-url.err"; then
+        fail "unsupported origin should be refused"
+    fi
+    if grep -Fq -- "$origin_credential" "$tmp/pf-url.out" "$tmp/pf-url.err"; then
+        fail "origin refusal exposed private remote data"
+    fi
 done
 [[ ! -e "$preflight/aur" ]] || fail "non-GitHub refusal created aur/"
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "non-GitHub refusal modified .gitattributes"

@@ -405,10 +405,31 @@ grep -Fq "install='rmpkg.install'" "$ri/aur/PKGBUILD.0" || fail "removing aur/ha
 rm -f "$ri/aur/PKGBUILD.0.bak"
 
 # A moved or renamed repository changes url= and the owner, so the origin URL is part of the stamp.
-"$real_git" -C "$ri" remote set-url origin "https://github.com/newowner/rmpkg.git"
+origin_credential=synthetic-origin-token
+"$real_git" -C "$ri" remote set-url origin "https://${origin_credential}-user:${origin_credential}-pass@github.com/newowner/rmpkg.git"
 run_ri_init "$tmp/ri7.err" || fail "aurgen_init failed after an origin URL change" "$tmp/ri7.err"
 [[ -f "$ri/aur/PKGBUILD.0.bak" ]] || fail "an origin URL change did not invalidate .PKGBUILD.0.stamp"
 grep -Fq "github.com/newowner/rmpkg" "$ri/aur/PKGBUILD.0" || fail "an origin URL change did not update url= in PKGBUILD.0" "$ri/aur/PKGBUILD.0"
+stamp="$ri/aur/.PKGBUILD.0.stamp"
+if grep -aFq -e "$origin_credential" -e 'github.com/newowner/rmpkg' "$stamp"; then
+    fail "the template stamp contains plaintext origin data"
+fi
+stamp_before=$(<"$stamp")
+"$real_git" -C "$ri" remote set-url origin "https://${origin_credential}-user:${origin_credential}-rotated@github.com/newowner/rmpkg.git"
+run_ri_init "$tmp/ri8.err" || fail "aurgen_init failed after rotating the origin credential" "$tmp/ri8.err"
+[[ "$(<"$stamp")" != "$stamp_before" ]] || fail "changing only the origin credential did not invalidate the stamp"
+
+# The stamp writer also accepts origins that the CLI cannot use for packaging.
+"$real_git" -C "$ri" remote set-url origin "hg::https://${origin_credential}-user@example.org/rmpkg.git?key=${origin_credential}-query#${origin_credential}-fragment"
+(
+    export PROJECT_ROOT="$ri" AUR_DIR="$ri/aur" LIB_INSTALL_DIR="$ROOT/lib"
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    pkgbuild0_input_stamp
+) >| "$stamp" || fail "could not compute the stamp for a helper origin"
+if grep -aFq -- "$origin_credential" "$stamp"; then
+    fail "the template stamp contains private helper origin data"
+fi
 
 # An unstaged edit to a tracked scanned file changes the stamp, as local mode packages it.
 ws="$tmp/worktree-stamp"

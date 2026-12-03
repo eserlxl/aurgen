@@ -470,8 +470,9 @@ pkgbuild0_input_stamp() {
     printf '%s\n' "${sum%% *}"
     printf '%s\n' "$(git -C "${PROJECT_ROOT:-.}" describe --tags --abbrev=0 "${AURGEN_VERSION_TAG_MATCH[@]}" 2>/dev/null || true)"
     printf '%s\n' "${AURGEN_VERSION:-}"
-    # url= and the release owner come from origin; a moved repository must regenerate.
-    printf '%s\n' "$(git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null || true)"
+    # Hash the full origin so every change invalidates the template without storing credentials.
+    sum=$({ git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null || true; } | sha256sum) || return 1
+    printf '%s\n' "${sum%% *}"
     if pkgbuild0_has_configured_install; then
         printf '1\n'
     else

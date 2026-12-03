@@ -252,12 +252,31 @@ grep -Fq "[FAIL] GitHub origin:" "$tmp/noorigin.out" || fail "missing no-origin 
 gitlab_repo="$tmp/gitlab-repo"
 mkdir -p "$gitlab_repo"
 git -C "$gitlab_repo" init -q -b main
-git -C "$gitlab_repo" remote add origin "$origin_credential@gitlab.com:demo.git"
+git -C "$gitlab_repo" remote add origin "$origin_credential@gitlab.com:demo.git#${origin_credential}-fragment"
 if (cd "$gitlab_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/gitlab.out" 2>|"$tmp/gitlab.err"; then
     fail "doctor should exit 1 for non-GitHub origin" "$tmp/gitlab.out"
 fi
 assert_origin_redacted "$tmp/gitlab.out" "$tmp/gitlab.err"
 grep -Fq "non-GitHub URL: gitlab.com:demo.git" "$tmp/gitlab.out" || fail "missing non-GitHub FAIL detail" "$tmp/gitlab.out"
+
+# Helper addresses may be nested URLs or private transport-specific arguments.
+check_helper_origin() {
+    git -C "$gitlab_repo" remote set-url origin "$1"
+    if (cd "$gitlab_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/helper.json" 2>|"$tmp/helper.err"; then
+        fail "doctor accepted a remote helper origin"
+    fi
+    assert_origin_redacted "$tmp/helper.json" "$tmp/helper.err"
+    python3 - "$tmp/helper.json" "$2" "$3" <<'PY' || fail "incorrect doctor details for remote helper"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    details = {check["label"]: check["detail"] for check in json.load(fh)["checks"]}
+assert details["GitHub origin"] == "non-GitHub URL: " + sys.argv[2]
+assert details["Package name"] == sys.argv[3]
+PY
+}
+check_helper_origin "hg::https://${origin_credential}-user:${origin_credential}-pass@gitlab.com/group/demo.git?token=${origin_credential}-query" \
+    'hg::https://gitlab.com/group/demo.git' demo
+check_helper_origin "custom::private/${origin_credential}-helper" '<redacted>' gitlab-repo
 [[ ! -e "$gitlab_repo/aur" ]] || fail "doctor created aur/ on non-GitHub failure"
 
 # GitHub's ssh.github.com host is a GitHub origin for doctor too.
@@ -406,10 +425,11 @@ grep -Fq "aurgen aur-deploy --rollback" "$tmp/ahead.out" || fail "doctor missing
 
 # A leftover index.lock and the anonymous https push URL make the clone not ready.
 : >| "$ready_clone/.git/index.lock"
-git -C "$ready_clone" config remote.origin.pushurl https://aur.archlinux.org/ready-demo.git
+git -C "$ready_clone" config remote.origin.pushurl "https://aur.archlinux.org/ready-demo.git?token=${origin_credential}-query"
 lock_rc=0
 (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/lock.out" 2>|"$tmp/lock.err" || lock_rc=$?
 (( lock_rc != 0 )) || fail "doctor passed a clone with an index.lock and an https push URL" "$tmp/lock.out"
+assert_origin_redacted "$tmp/lock.out" "$tmp/lock.err"
 grep -Eq '\[FAIL\][[:space:]]+AUR clone lock:.*index\.lock is left over' "$tmp/lock.out" || fail "doctor did not report the index.lock" "$tmp/lock.out"
 grep -Eq '\[FAIL\][[:space:]]+AUR push URL:[[:space:]]+https://aur\.archlinux\.org/ready-demo\.git' "$tmp/lock.out" || fail "doctor did not report the https push URL" "$tmp/lock.out"
 rm -f "$ready_clone/.git/index.lock"
@@ -804,7 +824,7 @@ fi
 exit 0
 EOF
 chmod +x "$next_bin/makepkg"
-for tool in tar gzip cmp diff flock timeout perl wc date stat touch xargs mktemp ls; do
+for tool in tar gzip cmp diff flock timeout perl wc date stat touch xargs mktemp ls sha256sum; do
     tool_path="$(command -v "$tool" || true)"
     [[ -n "$tool_path" ]] && ln -sf "$tool_path" "$next_bin/$tool"
 done

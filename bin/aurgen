@@ -592,10 +592,13 @@ fi
 
 # Enforce GitHub project requirement before side-effectful initialization
 REPO_URL=$(git config --get remote.origin.url || true)
-# The host must be github.com itself: an optional scheme and user, then the host.
-github_remote_re='^([[:alnum:]+.-]+://)?([^/@]+@)?((www|ssh)\.)?github\.com[:/][^/]+/[^/]+$'
-if [[ ! "$REPO_URL" =~ $github_remote_re ]]; then
+if ! aurgen_is_github_remote "$REPO_URL"; then
     display_url=$(aurgen_display_remote_url "$REPO_URL")
+    display_url="${display_url:-<redacted>}"
+    if aurgen_is_github_remote "$display_url"; then
+        err "Use a plain GitHub origin URL such as $display_url"
+        exit 1
+    fi
     if (( color_enabled )); then
         printf '%bAURGen only supports GitHub projects%b\n' "${RED:-}" "${RESET:-}" >&2
         printf '%b\n' "${RED:-}" >&2

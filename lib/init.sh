@@ -230,7 +230,12 @@ aurgen_init() {
         local repo_url
         repo_url="${REPO_URL:-$(git config --get remote.origin.url || true)}"
         if [[ -n "$repo_url" ]]; then
-            REPO_NAME=$(basename "${repo_url%.git}")
+            if ! aurgen_remote_has_plain_path "$repo_url"; then
+                err "[aurgen] Cannot derive package metadata from an origin with a query, fragment or remote helper."
+                exit 1
+            fi
+            repo_url=$(aurgen_display_remote_url "$repo_url")
+            REPO_NAME=$(basename -- "${repo_url%.git}")
         else
             REPO_NAME=$(basename "$git_root")
         fi

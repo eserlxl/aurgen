@@ -123,7 +123,7 @@ _doctor_check_environment() {
 
 _doctor_check_git() {
     _doctor_section "Git & Remote"
-    local repo_name="" git_name="" git_email=""
+    local display_url="" repo_path git_name="" git_email=""
     if command -v git >/dev/null 2>&1; then
         git_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
     fi
@@ -137,23 +137,22 @@ _doctor_check_git() {
         AUR_DIR="$PROJECT_ROOT/aur"
 
         repo_url=$(git -C "$PROJECT_ROOT" config --get remote.origin.url 2>/dev/null || true)
-        local github_remote_re='^([[:alnum:]+.-]+://)?([^/@]+@)?((www|ssh)\.)?github\.com[:/][^/]+/[^/]+$'
         if [[ -z "$repo_url" ]]; then
             _doctor_emit FAIL "GitHub origin" "no remote 'origin' configured"
             _doctor_hint "Run: git remote add origin https://github.com/<user>/<repo>.git"
-            repo_name="$(basename "$PROJECT_ROOT")"
         else
-            local display_url
             display_url=$(aurgen_display_remote_url "$repo_url")
-            if [[ "$repo_url" =~ $github_remote_re ]]; then
+            if aurgen_is_github_remote "$repo_url"; then
                 _doctor_emit PASS "GitHub origin" "$display_url"
+            elif aurgen_is_github_remote "$display_url"; then
+                _doctor_emit FAIL "GitHub origin" "use a plain GitHub origin URL such as $display_url"
             else
-                _doctor_emit FAIL "GitHub origin" "non-GitHub URL: $display_url"
+                _doctor_emit FAIL "GitHub origin" "non-GitHub URL: ${display_url:-<redacted>}"
                 _doctor_hint "Set origin to github.com (https://github.com/<user>/<repo>.git or git@github.com:<user>/<repo>.git)"
             fi
-            repo_name="$(basename "${display_url%.git}")"
         fi
-        REPO_NAME="$repo_name"
+        repo_path="${display_url%.git}"
+        REPO_NAME=$(basename -- "${repo_path:-$PROJECT_ROOT}")
 
         git_name=$(git -C "$PROJECT_ROOT" config --get user.name 2>/dev/null || true)
         git_email=$(git -C "$PROJECT_ROOT" config --get user.email 2>/dev/null || true)
@@ -545,7 +544,8 @@ _doctor_check_signing() {
             _doctor_hint "If no git process is running in $aur_repo_path, remove $aur_lock"
         fi
         if aur_push_url="$(aur_https_push_url "$aur_repo_path")"; then
-            _doctor_emit FAIL "AUR push URL" "$aur_push_url does not accept pushes"
+            aur_push_url=$(aurgen_display_remote_url "$aur_push_url")
+            _doctor_emit FAIL "AUR push URL" "${aur_push_url:-<redacted>} does not accept pushes"
             _doctor_hint "Run: git -C $(printf '%q' "$aur_repo_path") remote set-url --push origin ssh://aur@aur.archlinux.org/$(basename "$aur_repo_path").git"
         fi
     fi

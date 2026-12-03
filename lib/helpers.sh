@@ -314,17 +314,40 @@ version_tag_name() {
     fi
 }
 
-# Format a Git remote for diagnostics, stripping URI userinfo or an scp-style username.
+# Package metadata needs a plain repository path. Remote helpers own their address syntax.
+aurgen_remote_has_plain_path() {
+    [[ "$1" != *[?#]* && ! "$1" =~ ^[[:alnum:]+._-]+:: ]]
+}
+
+# The host must be github.com itself, optionally with its www or ssh subdomain.
+aurgen_is_github_remote() {
+    local github_remote_re='^([[:alnum:]+.-]+://([^/@]+@)?|[^/:@]+@)?((www|ssh)\.)?github\.com[:/][^/]+/[^/]+$'
+    aurgen_remote_has_plain_path "$1" && [[ "$1" =~ $github_remote_re ]]
+}
+
+# Format a Git remote for diagnostics. An opaque helper address has no display URL.
 aurgen_display_remote_url() {
-    local url="$1"
+    local url="${1%%[?#]*}" helper=""
+    # A transport can embed another scheme in its address instead of using helper::url.
+    [[ "$url" != *://*://* ]] || return 0
+    if ! aurgen_remote_has_plain_path "$url"; then
+        helper="${url%%::*}::"
+        url="${url#*::}"
+        # A helper can take a nested URI or arbitrary arguments, including credentials.
+        local nested_uri='^[[:alnum:]+.-]+://([^/[:space:]]*@)?([[:alnum:]._-]+|\[[[:xdigit:]:.]+\])(:[0-9]+)?(/[^[:space:]]*)?$'
+        [[ "$url" =~ $nested_uri ]] || return 0
+    fi
     local uri_with_user='^([[:alnum:]+.-]+://)[^/?#]*@(.*)$'
     local scp_with_user='^[^/:]+@([^/:]+[:/].*)$'
     if [[ "$url" =~ $uri_with_user ]]; then
         url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
     elif [[ "$url" =~ $scp_with_user ]]; then
         url="${BASH_REMATCH[1]}"
+    elif [[ "$url" =~ ^[^/:]+:[^/]*@ ]]; then
+        # A password before an scp-style host is ambiguous with part of its path.
+        return 0
     fi
-    printf '%s\n' "$url"
+    printf '%s%s\n' "$helper" "$url"
 }
 
 aurgen_ls_files() {
