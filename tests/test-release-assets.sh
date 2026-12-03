@@ -637,22 +637,33 @@ if ! grep -F -q 'GitHub could not be reached' "$tmp/aur.out" "$tmp/aur.err"; the
     fail "a dry run without gh should say GitHub could not be reached" "$tmp/aur.err"
 fi
 
-# Exhausting post-upload CDN availability retries in non-interactive execution aborts cleanly instead of ignoring missing assets.
+# Each post-upload probe gets a deadline, including retries after a timeout.
 mkdir -p "$tmp/fastsleep"
 printf '#!/bin/bash\nexit 0\n' >| "$tmp/fastsleep/sleep"
 chmod +x "$tmp/fastsleep/sleep"
-rm -rf "$GH_STATE"
-mkdir -p "$GH_STATE"
-mark_release "v1.0.0" "other.zip"
-if (
-    export PATH="$tmp/fastsleep:$PATH"
-    export AURGEN_NON_INTERACTIVE=1
-    RUN_NO_WAIT=0 CURL_STATUS=22 run_aur
-); then
-    fail "exhausting CDN retries in non-interactive mode unexpectedly succeeded" "$tmp/aur.err"
-fi
-grep -F -q -- 'still unavailable in non-interactive mode' "$tmp/aur.err" || fail "CDN exhaustion error missing non-interactive message" "$tmp/aur.err"
-grep -F -q -- '--no-wait' "$tmp/aur.err" || fail "CDN exhaustion error did not mention --no-wait" "$tmp/aur.err"
+
+check_cdn_retries() {
+    local existing_asset="$1" wait_url="https://github.com/example/demo/releases/download/v1.0.0/$2" curl_status="$3"
+    rm -rf "$GH_STATE"
+    mark_release "v1.0.0" "$existing_asset"
+    : >| "$CURL_LOG"
+    if RUN_PATH="$stub:$tmp/fastsleep:$PATH" AURGEN_NON_INTERACTIVE=1 RUN_NO_WAIT=0 CURL_STATUS="$curl_status" run_aur; then
+        fail "exhausting CDN retries for $wait_url unexpectedly succeeded" "$tmp/aur.err"
+    fi
+    awk -v url="$wait_url" '
+        /(^| )-I( |$)/ {
+            attempts++
+            if ($NF == url && /(^| )--max-time [1-9][0-9]*( |$)/) bounded++
+        }
+        END { exit !(attempts == 6 && bounded == attempts) }
+    ' "$CURL_LOG" || fail "expected six bounded HEAD requests for $wait_url" "$CURL_LOG"
+    grep -Fq -- "Asset $wait_url is still unavailable in non-interactive mode" "$tmp/aur.err" || fail "CDN exhaustion error missing non-interactive message" "$tmp/aur.err"
+    grep -Fq -- '--no-wait' "$tmp/aur.err" || fail "CDN exhaustion error did not mention --no-wait" "$tmp/aur.err"
+}
+
+check_cdn_retries "other.zip" "demo-1.0.0.tar.gz" 22
+check_cdn_retries "other.zip" "demo-1.0.0.tar.gz" 28
+check_cdn_retries "demo-1.0.0.tar.gz" "demo-1.0.0.tar.gz.sig" 28
 
 # Overwrite mode: AURGEN_OVERWRITE_ASSETS=1 and --overwrite-assets replace existing assets unattended (including under --non-interactive) and report accurately on --dry-run.
 rm -rf "$GH_STATE"
@@ -701,6 +712,7 @@ git -C "$repo" remote remove origin >/dev/null 2>&1 || true
 git -C "$repo" remote add origin "https://github.com/example/demo.git"
 : > "$GH_LOG"
 : > "$GH_LOG.actions"
+: >| "$CURL_LOG"
 if ! (
     cd "$repo" || exit 1
     export PATH="$stub:$PATH"
@@ -712,6 +724,9 @@ if ! (
     fail "CLI --overwrite-assets --non-interactive --no-wait aur failed" "$tmp/cli-ow.err"
 fi
 assert_same_tag "v1.0.0" 1 "CLI --overwrite-assets overrides AURGEN_OVERWRITE_ASSETS=0 and uploads replacement assets"
+if grep -Eq -- '(^| )-I( |$)' "$CURL_LOG"; then
+    fail "CLI --no-wait should skip post-upload HEAD requests" "$CURL_LOG"
+fi
 grep -F -q 'Overwrite requested (--overwrite-assets / AURGEN_OVERWRITE_ASSETS=1); replacing existing asset without prompting.' "$tmp/cli-ow.out" \
     || fail "CLI --overwrite-assets did not log overwrite notice" "$tmp/cli-ow.out"
 grep -F -q 'Uploaded to existing GitHub release v1.0.0.' "$tmp/cli-ow.err" \

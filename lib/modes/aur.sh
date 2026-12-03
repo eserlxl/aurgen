@@ -1227,7 +1227,7 @@ _aur_publish_release_assets() {
                     local -a DELAYS=(10 20 30 40 50 60)
                     for ((i=1; i<=RETRIES; i++)); do
                         DELAY=${DELAYS[$((i-1))]}
-                        if curl -I -L -f --silent "$wait_url" 1>>"$AURGEN_LOG" 2>>"$AURGEN_ERROR_LOG"; then
+                        if asset_head_status "$wait_url"; then
                             log "[aur] Asset is now available on GitHub (after $i attempt(s))."
                             if (( total_wait > 0 )); then
                                 printf '[aur] Total wait time: %s seconds.\n' "$total_wait" >&2
