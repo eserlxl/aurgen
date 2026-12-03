@@ -665,10 +665,12 @@ EOB
     executable=\$(
         set -o pipefail
         $cargo_build --message-format=json-render-diagnostics |
-            jq -ner '
+            jq -ner --arg name "\${pkgname%-git}" '
                 [inputs | select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .executable)]
                 | unique_by(.package_id, .executable)
-                | if length == 1 then .[0].executable
+                | map(select(.target.name == \$name)) as \$matches
+                | if (\$matches | length) == 1 then \$matches[0].executable
+                  elif length == 1 then .[0].executable
                   else error("Expected exactly one Cargo binary, found \(length)") end'
     ) || return 1
     # makepkg runs package() in a separate shell.

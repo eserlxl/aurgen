@@ -153,7 +153,7 @@ check_pkgbuild rust
     source ./aur/PKGBUILD.0 || exit 1
     export srcdir="$repo"
     bindir="$tmp/custom target/release"
-    mkdir -p "$bindir" || exit 1
+    mkdir -p "$bindir/other" || exit 1
 
     # shellcheck disable=SC2329 # Called by the generated build().
     cargo() {
@@ -163,28 +163,39 @@ check_pkgbuild rust
         for bin in "${bins[@]}"; do
             printf '#!/bin/sh\necho %s\n' "$bin" > "$bindir/$bin" || return 1
             chmod +x "$bindir/$bin" || return 1
-            jq -nc --arg name "$bin" --arg path "$bindir/$bin" \
+            jq -nc --arg name "${bin##*/}" --arg path "$bindir/$bin" \
                 '{reason:"compiler-artifact", package_id:"demo", target:{kind:["bin"], name:$name}, executable:$path}'
         done
         return "${cargo_status:-0}"
     }
 
-    bins=(cleaner)
-    for pkgname in linux-cleaner linux-cleaner-git; do
-        pkgdir="$tmp/$pkgname"
+    check_cargo_install() {
+        local pkgname="$1" pkgdir="$tmp/$1"
         (build) || exit 1
         (package) || exit 1
-        [[ "$("$pkgdir/usr/bin/linux-cleaner")" == cleaner ]] || exit 1
-    done
-    for count in 0 2; do
-        bins=()
-        if (( count == 2 )); then bins=(cleaner helper); fi
-        if output=$(build 2>&1) || [[ "$output" != *"Expected exactly one Cargo binary, found $count"* ]]; then
-            echo "Unexpected build result for $count Cargo binaries: $output"
+        [[ "$("$pkgdir/usr/bin/${pkgname%-git}")" == "$2" ]] || exit 1
+    }
+
+    check_cargo_error() {
+        local -a bins=("$@")
+        local output
+        if output=$(build 2>&1) || [[ "$output" != *"Expected exactly one Cargo binary, found $#"* ]]; then
+            echo "Unexpected build result for Cargo binaries ($*): $output"
             exit 1
         fi
-    done
+    }
+
     bins=(cleaner)
+    check_cargo_install linux-cleaner cleaner
+    check_cargo_install linux-cleaner-git cleaner
+    bins=(helper demo)
+    check_cargo_install demo demo
+    check_cargo_install demo-git demo
+
+    pkgname=demo
+    check_cargo_error
+    check_cargo_error cleaner helper
+    check_cargo_error demo other/demo
     set +o pipefail
     if cargo_status=1 build; then
         echo "Rust build accepted an artifact from a failed Cargo command"
