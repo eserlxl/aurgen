@@ -15,14 +15,35 @@ printf '%s\n' "$*" >> "$GH_LOG"
 if [[ "$1 $2" == "auth status" ]]; then
     exit "${GH_AUTH_FAIL:-0}"
 fi
-[[ "$1" == release ]] || exit 1
-action="$2" tag="$3"
-release="$GH_STATE/$tag"
-shift 3
+ensure_id() {
+    local file="$1" last=0
+    if [[ ! -f "$file" ]]; then
+        [[ ! -f "$GH_STATE/last-id" ]] || read -r last < "$GH_STATE/last-id"
+        echo "$((last + 1))" > "$GH_STATE/last-id"
+        cp -- "$GH_STATE/last-id" "$file"
+    fi
+    cat "$file"
+}
+
+action="" endpoint="" method=GET request_name=""
+if [[ "$1" == api ]]; then
+    shift
+else
+    [[ "$1" == release ]] || exit 1
+    action="$2" tag="$3"
+    release="$GH_STATE/$tag"
+    shift 3
+fi
 repo="" fields="" query="" draft=false clobber=0 pattern="" output=""
 files=()
 while (( $# )); do
     case "$1" in
+        https://*) endpoint="$1"; shift ;;
+        --method) method="$2"; shift 2 ;;
+        -H) shift 2 ;;
+        --input) method=POST; files+=("$2"); shift 2 ;;
+        -f) request_name="${2#name=}"; shift 2 ;;
+        --silent) shift ;;
         --repo) repo="$2"; shift 2 ;;
         --json) fields="$2"; shift 2 ;;
         --draft) draft=true; shift ;;
@@ -37,7 +58,47 @@ while (( $# )); do
         *) files+=("$1"); shift ;;
     esac
 done
-[[ "$repo" == example/demo ]] || { echo "Expected --repo example/demo" >&2; exit 2; }
+if [[ -n "$endpoint" ]]; then
+    case "$endpoint" in
+        https://uploads.github.com/repos/example/demo/releases/*/assets)
+            [[ "$method" == POST && "${files[0]##*/}" == "$request_name" ]] || exit 2
+            release_id="${endpoint%/assets}"
+            for release in "$GH_STATE"/*; do
+                [[ -f "$release/id" && "$(< "$release/id")" == "${release_id##*/}" ]] || continue
+                tag="${release##*/}" action=upload
+                break
+            done
+            ;;
+        https://api.github.com/repos/example/demo/releases/assets/*)
+            for id_file in "$GH_STATE"/*/*.id; do
+                [[ -f "$id_file" && "$(< "$id_file")" == "${endpoint##*/}" ]] || continue
+                release="${id_file%/*}"
+                name="${id_file##*/}"
+                name="${name%.id}"
+                case "$method" in
+                    DELETE)
+                        if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_REPLACE_BEFORE_DELETE:-}" ]]; then
+                            # A publisher replaces the listed asset with identical bytes at a new ID.
+                            rm -- "$id_file"
+                            ensure_id "$id_file" > "$GH_STATE/concurrent-id"
+                            exit 1
+                        fi
+                        rm -- "$release/assets/$name" "$id_file"
+                        rm -f -- "$release/$name.starter"
+                        ;;
+                    GET) [[ "$name" != "${GH_FAIL_DOWNLOAD:-}" ]] && cat "$release/assets/$name" ;;
+                    *) exit 2 ;;
+                esac
+                exit $?
+            done
+            exit 1
+            ;;
+        *) exit 2 ;;
+    esac
+elif [[ "$repo" != example/demo ]]; then
+    echo "Expected --repo example/demo" >&2
+    exit 2
+fi
 case "$action" in
     view)
         if [[ -n "$fields" && -n "${GH_JSON_FAIL_FROM:-}" ]]; then
@@ -47,14 +108,24 @@ case "$action" in
             (( count + 1 < GH_JSON_FAIL_FROM )) || exit 1
         fi
         [[ -d "$release/assets" ]] || exit 1
-        if [[ "$fields" == *isDraft* ]]; then cat "$release/draft"; fi
+        if [[ "$fields" == *databaseId* ]]; then
+            case "$(< "$release/draft")" in
+                true) echo draft; exit 0 ;;
+                false) printf 'public\t%s\n' "$(ensure_id "$release/id")" ;;
+                *) exit 1 ;;
+            esac
+        elif [[ "$fields" == *isDraft* ]]; then
+            cat "$release/draft"
+        fi
         if [[ "$fields" == *assets* ]]; then
             for file in "$release/assets/"*; do
                 [[ -f "$file" ]] || continue
                 name="${file##*/}"
                 state=uploaded
                 [[ ! -e "$release/$name.starter" ]] || state=starter
-                if [[ "$query" == *'@tsv'* ]]; then
+                if [[ "$query" == *apiUrl* ]]; then
+                    printf '%s\t%s\t%s\n' "$name" "$state" "$(ensure_id "$release/$name.id")"
+                elif [[ "$query" == *'@tsv'* ]]; then
                     printf '%s\t%s\n' "$name" "$state"
                 else
                     echo "$name"
@@ -78,19 +149,31 @@ case "$action" in
             name="${file##*/}"
             echo "$name" >> "$GH_LOG.actions"
             if [[ "$name" == "${GH_CONCURRENT_ASSET:-}" ]]; then cp -- "$file" "$release/assets/$name"; fi
+            if [[ "$name" == "${GH_CONCURRENT_STARTER:-}" ]]; then
+                echo 'other publisher' > "$release/assets/$name"
+                touch "$release/$name.starter"
+                ensure_id "$release/$name.id" > "$GH_STATE/concurrent-id"
+            fi
             if [[ -f "$release/assets/$name" ]]; then
                 (( clobber )) || exit 1
-                rm -f -- "$release/assets/$name" "$release/$name.starter"
+                rm -f -- "$release/assets/$name" "$release/$name.starter" "$release/$name.id"
             fi
-            # A failed clobber can remove the original and leave an incomplete asset.
             if [[ "$name" == "${GH_FAIL_UPLOAD:-}" && ! -e "$GH_STATE/upload-failed" ]]; then
-                touch "$GH_STATE/upload-failed" "$release/assets/$name" "$release/$name.starter"
+                touch "$GH_STATE/upload-failed"
+                if [[ "$action" == create ]]; then touch "$release/assets/$name" "$release/$name.starter"; fi
                 echo "Upload failed for $name" >&2
                 exit 1
             fi
             if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_FAIL_RESTORE:-}" ]]; then exit 1; fi
             cp -- "$file" "$release/assets/$name"
             if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_LOSE_RESTORE_REPLY:-}" ]]; then exit 1; fi
+            if [[ "$method" == POST ]]; then
+                printf '%s\t%s\n' "$name" "$(ensure_id "$release/$name.id")"
+            fi
+            if [[ "$name" == "${GH_INTERRUPT_AFTER:-}" && ! -e "$GH_STATE/interrupted" ]]; then
+                touch "$GH_STATE/interrupted"
+                kill -s "${GH_SIGNAL:-TERM}" "$PPID"
+            fi
         done
         if [[ "$action" == create ]]; then echo "$draft" > "$release/draft"; fi
         ;;
@@ -104,12 +187,16 @@ case "$action" in
         ;;
     delete-asset)
         rm -- "$release/assets/${files[0]}"
-        rm -f -- "$release/${files[0]}.starter"
+        rm -f -- "$release/${files[0]}.starter" "$release/${files[0]}.id"
         ;;
     *) exit 1 ;;
 esac
 EOF
     chmod +x "$1"
+}
+
+release_write_attempted() {
+    grep -Eq '^release (upload|create|edit|delete-asset) |^api (.* --input |--method DELETE )' "$GH_LOG"
 }
 
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
@@ -145,7 +232,7 @@ fail() {
 
 reset_release() {
     rm -rf -- "$remote"
-    rm -f -- "$GH_STATE/upload-failed" "$GH_STATE/json.count"
+    rm -f -- "$GH_STATE/upload-failed" "$GH_STATE/json.count" "$GH_STATE/interrupted"
     if [[ "${1:-}" == existing ]]; then
         mkdir -p "$assets"
         echo false > "$remote/draft"
@@ -155,6 +242,7 @@ reset_release() {
 
 run_upload() {
     : > "$GH_LOG"
+    : > "$GH_LOG.actions"
     (
         cd "$tmp" || exit 1
         export PATH="$stub:$PATH"
@@ -194,7 +282,7 @@ reset_release existing
 echo 'old archive' > "$assets/$TARBALL"
 touch "$assets/$sig" "$remote/$sig.starter"
 AURGEN_OVERWRITE_ASSETS=1 expect_upload_failure
-if grep -Fq -- '--clobber' "$GH_LOG"; then fail "started replacing assets while the signature was incomplete"; fi
+if release_write_attempted; then fail "started replacing assets while the signature was incomplete"; fi
 [[ "$(< "$assets/$TARBALL")" == 'old archive' && -e "$remote/$sig.starter" ]] || fail "changed assets during an incomplete upload"
 
 reset_release
@@ -217,13 +305,16 @@ GH_FAIL_UPLOAD="$sig" GH_FAIL_DRAFT_CLEANUP=1 expect_upload_failure
 [[ "$(< "$remote/draft")" == true ]] || fail "signature upload failure exposed a partial release"
 cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "the archive was not staged in the draft"
 AURGEN_OVERWRITE_ASSETS=1 expect_upload_failure
-if grep -Eq '^release (upload|edit|create) ' "$GH_LOG"; then fail "a retry changed an existing draft"; fi
+if release_write_attempted; then fail "a retry changed an existing draft"; fi
 
 reset_release existing
 echo 'old archive' > "$assets/$TARBALL"
 echo 'old signature' > "$assets/$sig"
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_DOWNLOAD="$sig" expect_upload_failure
-if grep -Fq 'release upload' "$GH_LOG"; then fail "started replacement before both backups were saved"; fi
+if release_write_attempted; then fail "started replacement before both backups were saved"; fi
+
+AURGEN_OVERWRITE_ASSETS=1 GH_JSON_FAIL_FROM=2 expect_upload_failure
+if release_write_attempted; then fail "started replacement after losing the public release inventory"; fi
 
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" expect_upload_failure
 [[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "failed overwrite did not restore both originals"
@@ -245,7 +336,7 @@ reset_release existing
 cp -- "$AUR_DIR/$sig" "$AUR_DIR/$TARBALL.asc"
 echo 'old armored signature' > "$assets/$TARBALL.asc"
 ascii_armor=1 expect_upload_failure
-if grep -Fq 'release upload' "$GH_LOG"; then fail "replaced an existing signature without confirmation"; fi
+if release_write_attempted; then fail "replaced an existing signature without confirmation"; fi
 ascii_armor=1 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$TARBALL.asc" expect_upload_failure
 [[ ! -e "$assets/$TARBALL" && "$(< "$assets/$TARBALL.asc")" == 'old armored signature' ]] || fail "rollback did not restore the original signature-only release"
 
@@ -259,6 +350,45 @@ if grep -Fq "Manual recovery required for \"$sig\"" "$tmp/upload.err"; then fail
 backups=("$TMPDIR"/*/"$TARBALL")
 [[ -f "${backups[0]}" && "$(< "${backups[0]}")" == 'old archive' ]] || fail "original archive was not retained"
 grep -Fq "${backups[0]}" "$tmp/upload.err" || fail "missing original archive recovery path"
+
+# gh has acknowledged the archive, but the shell has not started the signature.
+for signal in HUP INT TERM; do
+    reset_release existing
+    echo 'old archive' > "$assets/$TARBALL"
+    echo 'old signature' > "$assets/$sig"
+    AURGEN_OVERWRITE_ASSETS=1 GH_INTERRUPT_AFTER="$TARBALL" GH_SIGNAL="$signal" expect_upload_failure
+    [[ -e "$GH_STATE/interrupted" ]] || fail "$signal did not reach the upload"
+    [[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "$signal left a mixed release pair"
+    if grep -Fxq "$sig" "$GH_LOG.actions"; then fail "$signal rewrote the untouched signature"; fi
+    if grep -Fq 'Manual recovery required' "$tmp/upload.err"; then fail "$signal failed to recover an acknowledged upload"; fi
+done
+
+# After the original is deleted, a different publisher can claim the name before our POST.
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+echo 'old signature' > "$assets/$sig"
+AURGEN_OVERWRITE_ASSETS=1 GH_CONCURRENT_STARTER="$sig" expect_upload_failure
+[[ "$(< "$assets/$TARBALL")" == 'old archive' ]] || fail "a signature collision prevented archive recovery"
+[[ -f "$remote/$sig.starter" && "$(< "$assets/$sig")" == 'other publisher' \
+    && "$(< "$remote/$sig.id")" == "$(< "$GH_STATE/concurrent-id")" ]] || fail "recovery changed another publisher's starter asset"
+saved_sig=$(sed -n 's/.*Original saved at "\(.*\)"\.$/\1/p' "$tmp/upload.err")
+[[ "$saved_sig" == "$TMPDIR"/*/"$sig" && -f "$saved_sig" && "$(< "$saved_sig")" == 'old signature' \
+    && "$(< "${saved_sig%/*}/$TARBALL")" == 'old archive' ]] || fail "recovery did not retain and report both backups"
+
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+AURGEN_OVERWRITE_ASSETS=1 GH_CONCURRENT_STARTER="$sig" expect_upload_failure
+[[ -f "$remote/$sig.starter" && "$(< "$assets/$sig")" == 'other publisher' ]] || fail "recovery deleted a previously absent starter by name"
+saved_dir=$(sed -n 's/.*Recovery files are in "\(.*\)"\.$/\1/p' "$tmp/upload.err")
+[[ "$saved_dir" == "$TMPDIR"/* && "$(< "$saved_dir/$TARBALL")" == 'old archive' ]] || fail "an ambiguous add discarded the archive backup"
+
+# Replace the acknowledged archive after recovery reads its ID, just before DELETE.
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" GH_REPLACE_BEFORE_DELETE="$TARBALL" expect_upload_failure
+cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "recovery clobbered a concurrent replacement"
+[[ "$(< "$remote/$TARBALL.id")" == "$(< "$GH_STATE/concurrent-id")" ]] || fail "recovery deleted the replacement ID"
+grep -Fq "Manual recovery required for \"$TARBALL\"" "$tmp/upload.err" || fail "unreported archive replacement"
 
 # shellcheck source=../lib/helpers.sh
 source "$ROOT/lib/helpers.sh"

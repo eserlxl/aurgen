@@ -338,7 +338,7 @@ for step in source key checksums verify metadata; do
         fail "$step failure should abort the release" "$tmp/aur.out"
     fi
     grep -Fxq "injected $step failure" "$GH_LOG" || fail "did not reach $step" "$tmp/aur.err"
-    if grep -Eq '^release (create|upload) ' "$GH_LOG"; then
+    if release_write_attempted; then
         fail "$step failure reached GitHub publication" "$GH_LOG"
     fi
 done
@@ -364,7 +364,7 @@ if ! ascii_armor=1 run_aur; then
     fail "plain-tag aur run failed" "$tmp/aur.err"
 fi
 assert_same_tag "1.0.0" 1 "plain release without the tarball" .asc
-if grep -E -q 'release (upload|create) v1\.0\.0' "$GH_LOG"; then
+if grep -Fxq 'v1.0.0' "$GH_LOG.actions"; then
     fail "plain release should not upload to the v-prefixed tag" "$GH_LOG"
 fi
 
@@ -443,10 +443,10 @@ mark_release "v1.0.0" "demo-1.0.0.tar.gz"
 if ! run_aur; then
     fail "missing-signature aur run failed" "$tmp/aur.err"
 fi
-if ! grep -F 'release upload' "$GH_LOG" | grep -F -q -- 'demo-1.0.0.tar.gz.sig'; then
+if ! grep -Fxq 'demo-1.0.0.tar.gz.sig' "$GH_LOG.actions"; then
     fail "missing signature should be uploaded" "$GH_LOG"
 fi
-if grep -F 'release upload' "$GH_LOG" | grep -E -q -- 'demo-1.0.0\.tar\.gz([^.]|$)'; then
+if grep -Fxq 'demo-1.0.0.tar.gz' "$GH_LOG.actions"; then
     fail "existing tarball should not be uploaded" "$GH_LOG"
 fi
 grep -F -q 'Uploaded to existing GitHub release v1.0.0.' "$tmp/aur.err" || fail "a signature-only upload should be reported in the summary" "$tmp/aur.err"
@@ -463,7 +463,7 @@ fi
 if ! grep -F -q 'gh auth login --hostname github.com' "$tmp/aur.err"; then
     fail "unauthenticated gh should name gh auth login" "$tmp/aur.err"
 fi
-if grep -E -q 'release (upload|create)' "$GH_LOG"; then
+if release_write_attempted; then
     fail "unauthenticated gh should not create or upload" "$GH_LOG"
 fi
 if ! grep -F -q 'auth status --hostname github.com' "$GH_LOG"; then
@@ -521,7 +521,7 @@ fi
 if ! grep -F -q 'https://github.com/example/demo/releases/download/1.0.0/demo-1.0.0.tar.gz' "$tmp/aur.err"; then
     fail "an unreachable asset probe should name the asset URL" "$tmp/aur.err"
 fi
-if grep -E -q 'release (upload|create)' "$GH_LOG"; then
+if release_write_attempted; then
     fail "an unreachable asset probe should not create or upload" "$GH_LOG"
 fi
 
@@ -540,7 +540,7 @@ fi
 if grep -F -q 'Asset is missing. Would upload' "$tmp/aur.out" "$tmp/aur.err"; then
     fail "a dry run with an unreachable probe should not report that it would upload" "$tmp/aur.err"
 fi
-if grep -E -q 'release (upload|create)' "$GH_LOG"; then
+if release_write_attempted; then
     fail "a dry run with an unreachable probe should not create or upload" "$GH_LOG"
 fi
 if ! grep -q 'releases/download/[^/]*/demo-1.0.0.tar.gz"' "$repo/aur/PKGBUILD"; then
@@ -577,8 +577,21 @@ fi
 if ! grep -F -q 'https://github.com/example/demo/releases/download/v1.0.0/demo-1.0.0.tar.gz.sig' "$tmp/aur.err"; then
     fail "an unreachable signature probe should name the signature URL" "$tmp/aur.err"
 fi
-if grep -E -q 'release (upload|create)' "$GH_LOG"; then
+if release_write_attempted; then
     fail "an unreachable signature probe should not create or upload" "$GH_LOG"
+fi
+
+# The first lookup lists names even on a draft. A cached CDN response cannot
+# authorize replacement when the subsequent visibility lookup fails.
+mark_release "v1.0.0" $'demo-1.0.0.tar.gz\ndemo-1.0.0.tar.gz.sig'
+echo true > "$GH_STATE/v1.0.0/draft"
+rm -f -- "$GH_STATE/json.count"
+if GH_JSON_FAIL_FROM=2 CURL_STATUS=0 AURGEN_OVERWRITE_ASSETS=1 run_aur; then
+    fail "a failed visibility lookup allowed an overwrite" "$GH_LOG"
+fi
+grep -Fq 'without confirming that release v1.0.0 is public' "$tmp/aur.err" || fail "missing visibility error" "$tmp/aur.err"
+if release_write_attempted; then
+    fail "an unconfirmed release was modified" "$GH_LOG"
 fi
 
 # gh is optional. Without it the asset check falls back to curl: an asset uploaded

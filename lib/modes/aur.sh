@@ -254,93 +254,131 @@ _aur_create_release() {
     (( create_rc == 0 )) || { err "[aur] Failed to create GitHub release $RELEASE_TAG with ${archive##*/} and ${signature##*/}."; exit 1; }
 }
 
-_aur_release_asset_matches() (
-    set -o pipefail
-    gh release download "$RELEASE_TAG" --repo "$1" --pattern "$2" --output - 2>>"$AURGEN_ERROR_LOG" |
-        cmp -s -- "$3" -
-)
+_aur_release_inventory() {
+    GH_HOST=github.com timeout 15 gh release view "$RELEASE_TAG" --repo "$1" --json isDraft,databaseId,assets -q '
+        if .isDraft == true then "draft" elif .isDraft == false then
+            (["public", .databaseId] | @tsv),
+            (.assets[] | [.name, .state, (.apiUrl // "" | split("/") | last)] | @tsv)
+        else error("Missing release visibility") end' 2>>"$AURGEN_ERROR_LOG"
+}
 
-_aur_release_asset_state() (
-    set -o pipefail
-    gh release view "$RELEASE_TAG" --repo "$1" --json assets -q '.assets[] | [.name, .state] | @tsv' |
-        awk -F '\t' -v name="$2" '$1 == name { print ($2 == "" ? "unknown" : $2) }'
-)
+# Empty means absent. An incomplete or ambiguous match fails the lookup.
+_aur_completed_asset_id() {
+    awk -F '\t' -v name="$1" '$1 == name {
+        if (seen++ || $2 != "uploaded" || $3 !~ /^[1-9][0-9]*$/) exit 1
+        print $3
+    }' <<< "$2"
+}
 
-# A failed --clobber may already have deleted the old asset. Check the failed
-# upload as well as earlier uploads, and keep any originals still needed.
+_aur_current_asset_id() {
+    local info
+    info=$(_aur_release_inventory "$repo") && [[ -n "$release_id" && "${info%%$'\n'*}" == public$'\t'"$release_id" ]] || return 1
+    _aur_completed_asset_id "$1" "$info"
+}
+
+# The upload response is the receipt for this request. A later name or content
+# match cannot identify its publisher. Save the response before a signal can
+# interrupt the shell between gh returning and the next command.
+_aur_post_release_asset() {
+    local file="$1" receipt="$2" name id content_type=application/pgp-signature
+    if [[ -z "$upload_url" ]]; then
+        # Without IDs, gh can only add an unoccupied name.
+        GH_HOST=github.com gh release upload "$RELEASE_TAG" "$file" --repo "$repo"
+        return
+    fi
+    [[ "$file" != *.tar.gz ]] || content_type=application/gzip
+    gh api "$upload_url" --input "$file" -f "name=${file##*/}" -H "Content-Type: $content_type" \
+        -q 'if .state == "uploaded" then [.name, .id] | @tsv else error("Incomplete release asset upload") end' >| "$receipt" \
+        && IFS=$'\t' read -r name id < "$receipt" && [[ "$name" == "${file##*/}" && "$id" =~ ^[1-9][0-9]*$ ]]
+}
+
+_aur_download_release_asset() {
+    gh api "$asset_api/$1" -H 'Accept: application/octet-stream'
+}
+
+# The IDs, endpoints and backups belong to the upload subshell.
+_aur_restore_release_asset() {
+    local asset="$1" backup="$backup_dir/$1" id receipt
+    id=$(_aur_current_asset_id "$asset") || return 1
+    if [[ -n "$id" ]]; then
+        if [[ "$id" == "${originals[$asset]:-}" ]]; then return 0; fi
+        IFS= read -r receipt < "$backup.receipt" && [[ "$receipt" == "$asset"$'\t'"$id" ]] || return 1
+        if ! gh api --method DELETE "$asset_api/$id" --silent; then
+            id=$(_aur_current_asset_id "$asset") && [[ -z "$id" ]] || return 1
+        fi
+    fi
+    [[ -f "$backup" ]] || return 0
+    _aur_post_release_asset "$backup" "$backup.restored" && return 0
+    # A restore can succeed on GitHub even if the client loses its response.
+    id=$(_aur_current_asset_id "$asset") && [[ -n "$id" ]] && _aur_download_release_asset "$id" | cmp -s -- "$backup" -
+}
+
 _aur_restore_release_assets() {
-    local repo="$1" backup_dir="$2" asset_dir="$3" failed_asset="$4" asset state keep_backup=0
-    local -a clobber=()
-    shift 4
-    for asset in "$@"; do
-        state=$(_aur_release_asset_state "$repo" "$asset") || state=unknown
+    local asset keep_backup=0
+    trap '' HUP INT TERM
+    for asset in "${release_files[@]}"; do
+        [[ -f "$backup_dir/$asset.receipt" ]] || continue
+        _aur_restore_release_asset "$asset" && continue
+        keep_backup=1
         if [[ -f "$backup_dir/$asset" ]]; then
-            clobber=()
-            if [[ "$state" == starter ]]; then
-                clobber=(--clobber)
-            elif [[ -n "$state" ]]; then
-                _aur_release_asset_matches "$repo" "$asset" "$backup_dir/$asset" && continue
-                if _aur_release_asset_matches "$repo" "$asset" "$asset_dir/$asset"; then clobber=(--clobber); fi
-            fi
-            gh release upload "$RELEASE_TAG" "$backup_dir/$asset" --repo "$repo" "${clobber[@]}" && continue
-            # GitHub may have restored the file before the response was lost.
-            _aur_release_asset_matches "$repo" "$asset" "$backup_dir/$asset" && continue
-            keep_backup=1
-            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. Restore from \"$backup_dir/$asset\"."
+            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. Original saved at \"$backup_dir/$asset\"."
         else
-            [[ -n "$state" ]] || continue
-            # A failed add may have collided with another publisher's identical archive.
-            if [[ "$state" == starter ]] || { [[ "$asset" != "$failed_asset" ]] && _aur_release_asset_matches "$repo" "$asset" "$asset_dir/$asset"; }; then
-                gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$repo" --yes && continue
-                if state=$(_aur_release_asset_state "$repo" "$asset") && [[ -z "$state" ]]; then continue; fi
-            fi
-            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. It was previously absent. Check the current asset before removing it."
+            err "[aur] Manual recovery required for \"$asset\" on $repo release $RELEASE_TAG. It was previously absent. Recovery files are in \"$backup_dir\"."
         fi
     done
     if (( ! keep_backup )); then rm -r -- "$backup_dir"; fi
 }
 
-_aur_upload_release_files() {
-    local repo="$1" asset_dir="$2" asset_states="$3"
-    shift 3
-    local backup_dir asset existing_names
-    local -a originals=() attempted=() clobber=()
-    existing_names=$(cut -f1 <<< "$asset_states")
-    for asset in "$@"; do
-        if grep -Fxq -- "$asset"$'\tuploaded' <<< "$asset_states"; then
-            originals+=("$asset")
-        elif grep -Fxq -- "$asset" <<< "$existing_names"; then
-            # An incomplete inventory only permits adding files without --clobber.
-            warn "[aur] Could not confirm a completed upload for \"$asset\". Keeping existing assets."
-            originals=()
-            break
-        fi
-    done
+_aur_upload_release_files() (
+    set -o pipefail
+    local repo="$1" asset_dir="$2" asset_states="$3" release_id="$4"
+    shift 4
+    local backup_dir asset id current_id
+    local asset_api="https://api.github.com/repos/$repo/releases/assets" upload_url=""
+    local -A originals=()
+    local -a release_files=("$@")
+    if [[ -n "$release_id" ]]; then
+        upload_url="https://uploads.github.com/repos/$repo/releases/$release_id/assets"
+    fi
     backup_dir=$(mktemp -d) || { err "[aur] Failed to create release backup directory."; exit 1; }
-    for asset in "${originals[@]}"; do
-        if ! gh release download "$RELEASE_TAG" --repo "$repo" --pattern "$asset" --output "$backup_dir/$asset" \
-            || [[ ! -f "$backup_dir/$asset" ]]; then
-            rm -r -- "$backup_dir"
+    trap _aur_restore_release_assets EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    for asset in "${release_files[@]}"; do
+        [[ -n "$upload_url" ]] || break
+        if ! id=$(_aur_completed_asset_id "$asset" "$asset_states"); then
+            err "[aur] Could not confirm a completed upload for \"$asset\". Keeping existing assets."
+            exit 1
+        fi
+        [[ -n "$id" ]] || continue
+        originals[$asset]=$id
+        if ! _aur_download_release_asset "$id" > "$backup_dir/$asset"; then
             err "[aur] Failed to back up \"$asset\" from $repo release $RELEASE_TAG."
             exit 1
         fi
     done
-    for asset in "$@"; do
-        clobber=()
-        if [[ -f "$backup_dir/$asset" ]]; then clobber=(--clobber); fi
-        if ! gh release upload "$RELEASE_TAG" "$asset_dir/$asset" --repo "$repo" "${clobber[@]}"; then
-            err "[aur] Failed to upload \"$asset\" to GitHub release \"$RELEASE_TAG\""
-            # Without --clobber, a collision leaves the listed asset untouched.
-            if (( ${#clobber[@]} )) || ! grep -Fxq -- "$asset" <<< "$existing_names"; then
-                attempted+=("$asset")
+    for asset in "${release_files[@]}"; do
+        id="${originals[$asset]:-}"
+        if [[ -n "$id" ]]; then
+            if ! current_id=$(_aur_current_asset_id "$asset") || [[ "$current_id" != "$id" ]]; then
+                err "[aur] Could not confirm the original ID of \"$asset\" on public release $RELEASE_TAG before replacement."
+                exit 1
             fi
-            _aur_restore_release_assets "$repo" "$backup_dir" "$asset_dir" "$asset" "${attempted[@]}"
+        fi
+        # An empty receipt records the attempt before the first remote change.
+        : > "$backup_dir/$asset.receipt" || exit 1
+        if [[ -n "$id" ]]; then
+            gh api --method DELETE "$asset_api/$id" --silent || exit 1
+        fi
+        if ! _aur_post_release_asset "$asset_dir/$asset" "$backup_dir/$asset.receipt"; then
+            err "[aur] Failed to upload \"$asset\" to GitHub release \"$RELEASE_TAG\""
             exit 1
         fi
-        attempted+=("$asset")
     done
+    trap - EXIT
     rm -r -- "$backup_dir"
-}
+)
 
 # The optional recipe step runs after selecting the files and before the first upload.
 # shellcheck disable=SC2154 # mode_aur supplies the release, artifact paths and upload state
@@ -348,13 +386,18 @@ aur_upload_assets() {
     local repo="${GH_USER}/$1" asset_dir="${OUT_DIR:-$AUR_DIR}"
     local prepare_recipe="${2:-:}" upload_cwd="$PWD"
     set_signature_ext
-    local sig_file="$TARBALL$SIGNATURE_EXT" release_info="" existing_names sig_status=1 upload_choice=n
+    local sig_file="$TARBALL$SIGNATURE_EXT" release_info="" release_id="" existing_names sig_status=1 upload_choice=n
     local -a files=("$TARBALL" "$sig_file")
     release_state=existing
-    # The first line gives the visibility. Each asset row gives its name and state.
-    if release_info=$(timeout 15 gh release view "$RELEASE_TAG" --repo "$repo" --json isDraft,assets -q '.isDraft, (.assets[] | [.name, .state] | @tsv)' 2>>"$AURGEN_ERROR_LOG"); then
-        if [[ "${release_info%%$'\n'*}" == true ]]; then
+    if release_info=$(_aur_release_inventory "$repo"); then
+        if [[ "${release_info%%$'\n'*}" == draft ]]; then
             err "[aur] Release $RELEASE_TAG is a draft. Complete and publish it, or remove the draft before retrying."
+            exit 1
+        fi
+        if [[ "${release_info%%$'\n'*}" =~ ^public$'\t'([1-9][0-9]*)$ ]]; then
+            release_id="${BASH_REMATCH[1]}"
+        elif [[ "$release_info" == *$'\t'* ]]; then
+            err "[aur] Could not confirm the identity of release $RELEASE_TAG."
             exit 1
         fi
         existing_names=$(cut -f1 <<< "$release_info")
@@ -362,15 +405,14 @@ aur_upload_assets() {
         if grep -Fxq -- "$TARBALL" <<< "$existing_names"; then asset_exists=1; fi
         if grep -Fxq -- "$sig_file" <<< "$existing_names"; then sig_status=0; fi
     elif (( asset_exists )); then
-        # The public tarball was reachable. Fall back to its public signature URL.
+        # A name or a CDN hit can support reuse, but cannot authorize replacement.
+        release_info=""
         sig_status=0
         asset_head_status "${TARBALL_URL}${SIGNATURE_EXT}" || sig_status=$?
         if (( sig_status == 2 )); then
             err "[aur] GitHub could not be reached for ${TARBALL_URL}${SIGNATURE_EXT}."
             exit 1
         fi
-        release_info="$TARBALL"$'\tuploaded'
-        if (( sig_status == 0 )); then release_info+=$'\n'"$sig_file"$'\tuploaded'; fi
     else
         release_state=created
     fi
@@ -386,7 +428,16 @@ aur_upload_assets() {
             prompt "Asset already exists. Do you want to overwrite it by uploading again? [y/N] " upload_choice n
         fi
         if [[ "$upload_choice" == [Yy] ]]; then
-            log "[aur] Overwriting $TARBALL and $sig_file on GitHub release $RELEASE_TAG..."
+            if [[ -z "$release_info" ]]; then
+                err "[aur] Cannot overwrite assets without confirming that release $RELEASE_TAG is public."
+                exit 1
+            fi
+            if [[ -n "$release_id" ]]; then
+                log "[aur] Overwriting $TARBALL and $sig_file on GitHub release $RELEASE_TAG..."
+            else
+                warn "[aur] Release ID unavailable. Only missing assets can be uploaded."
+                upload_choice=n
+            fi
         elif (( ! asset_exists )); then
             err "[aur] Release $RELEASE_TAG has $sig_file without $TARBALL. Rerun with --overwrite-assets to replace the pair."
             exit 1
@@ -413,7 +464,7 @@ aur_upload_assets() {
         if [[ "$release_state" == created ]]; then
             _aur_create_release "$repo" "$asset_dir/$TARBALL" "$asset_dir/$sig_file"
         else
-            _aur_upload_release_files "$repo" "$asset_dir" "$release_info" "${files[@]}"
+            _aur_upload_release_files "$repo" "$asset_dir" "$release_info" "$release_id" "${files[@]}"
         fi
     ) || return 1
     assets_uploaded=1
@@ -1217,7 +1268,7 @@ _aur_resolve_published_version() {
 # sets asset_exists and assets_uploaded in mode_aur.
 _aur_publish_release_assets() {
     # 0 present, 1 missing, 2 the probe failed. An if would collapse 2 into missing
-    # and aur_upload_assets would then create or --clobber. err returns 0, so exit.
+    # and aur_upload_assets could then create a release or replace its assets. err returns 0, so exit.
     local asset_status=0 sig_only_uploaded=0 offline_probe_skip=0
     local prepare_recipe="${1:-_aur_prepare_release_sources}"
     assets_uploaded=0
