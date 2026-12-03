@@ -1271,12 +1271,18 @@ validate_config() {
 }
 
 # Get copy directories for use in PKGBUILD generation
-# Usage: get_copy_directories
+# Usage: get_copy_directories [--install-vars]
 get_copy_directories() {
     # Callers read stdout as copy rules, so every diagnostic goes to stderr.
     # Load configuration if not already loaded. Extra rules count: a file that
     # only names a directory such as data/ must not be replaced by the defaults.
+    local -a caller_install_vars=()
     if [[ -z "$COPY_RULES_BIN$COPY_RULES_LIB$COPY_RULES_ETC$COPY_RULES_SHARE$COPY_RULES_INCLUDE$COPY_RULES_LOCAL$COPY_RULES_VAR$COPY_RULES_OPT" && ${#COPY_RULES_EXTRA[@]} -eq 0 ]]; then
+        # A direct caller can supply make assignments before loading any copy rules.
+        if [[ "${1:-}" == --install-vars ]] && (( ${#PKG_INSTALL_VARS[@]} )); then
+            validate_config >&2 || return 1
+            caller_install_vars=("${PKG_INSTALL_VARS[@]}")
+        fi
         load_aurgen_config >&2 || return 1
     fi
     
@@ -1284,6 +1290,13 @@ get_copy_directories() {
     if ! validate_config >&2; then
         err "[config] Configuration validation failed" >&2
         return 1
+    fi
+
+    # Generation also needs the make assignments from this same configuration load.
+    # Validated assignments contain no spaces, so they fit on one line before the rules.
+    if [[ "${1:-}" == --install-vars ]]; then
+        local IFS=' '
+        printf '%s\n' "${caller_install_vars[*]:-${PKG_INSTALL_VARS[*]}}"
     fi
     
     # Convert to the format expected by gen-pkgbuild0.sh

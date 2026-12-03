@@ -754,8 +754,7 @@ _pkgbuild0_emit_package() {
     # Generate copy commands.
     # Destinations stay double-quoted so $pkgname still expands at package time.
     local dir_rule="" src_dir="" dest_dir="" permissions="" excludes="" pattern=""
-    local -a exclude_array=() copy_rules=()
-    mapfile -t copy_rules <<< "$1"
+    local -a exclude_array=() copy_rules=("$@")
     local copy_calls=""
     (( use_make_install )) || for dir_rule in "${copy_rules[@]}"; do
         [[ -z "$dir_rule" ]] && continue
@@ -1023,21 +1022,27 @@ _pkgbuild0_write_template() {
         PKGBUILD0="${PKGBUILD0:-$AUR_DIR/PKGBUILD.0}"
     fi
 
+    local install_config
+    install_config=$(get_copy_directories --install-vars) || return 1
+    local -a PKG_INSTALL_VARS=() copy_rules=()
+    {
+        IFS=' ' read -ra PKG_INSTALL_VARS
+        mapfile -t copy_rules
+    } <<< "$install_config"
+
     # Warn and remove existing PKGBUILD.0 if present
     if [[ -f "$PKGBUILD0" ]]; then
         echo -e "${YELLOW:-}[gen-pkgbuild0] Existing $PKGBUILD0 found. Deleting before regeneration.${RESET:-}" >&2
         rm -f "$PKGBUILD0"
     fi
 
-    local copy_rules_output
-    copy_rules_output=$(get_copy_directories) || return 1
     _pkgbuild0_resolve_metadata || return 1
     local gh_repo_url="https://github.com/${GH_USER:-}/${REPO_NAME:-$PKGNAME}"
 
     _pkgbuild0_emit_header || return 1
     _pkgbuild0_emit_depends_and_sources || return 1
     _pkgbuild0_emit_build_and_check || return 1
-    _pkgbuild0_emit_package "$copy_rules_output" || return 1
+    _pkgbuild0_emit_package "${copy_rules[@]}" || return 1
 
     if [[ "$BUILDSYS" == "none" ]]; then
         log "${GREEN:-}[gen-pkgbuild0] Generated $PKGBUILD0 for $PKGNAME (no-build project)${RESET:-}"

@@ -259,19 +259,26 @@ printf 'install:\n\t@true\n' > "$repo/Makefile"
         if "$1" >"$tmp/destdir.out" 2>"$tmp/destdir.err"; then
             fail "$1 accepted DESTDIR"
         fi
-        grep -Eq 'package\.install_vars.*DESTDIR' "$tmp/destdir.err" || fail "missing DESTDIR diagnostic from $1" "$tmp/destdir.err"
+        grep -Eq 'package\.install_vars.*DESTDIR.*reserved' "$tmp/destdir.err" || fail "missing DESTDIR diagnostic from $1" "$tmp/destdir.err"
     }
-    PKG_INSTALL_VARS=(UNITDIR=/usr/lib/systemd/system "DESTDIR=$tmp/override")
+    PKG_INSTALL_VARS=(UNITDIR=/old-units "DESTDIR=$tmp/override")
     expect_destdir_rejected validate_config
     expect_destdir_rejected gen_pkgbuild0
+    [[ ! -e "$AUR_DIR/PKGBUILD.0" ]] || fail "gen_pkgbuild0 emitted a recipe with a reserved install variable"
 
+    original=$'# Hand-edited template\n\n'
+    printf '%s' "$original" > "$AUR_DIR/PKGBUILD.0" || exit 1
     printf 'package:\n  install_vars: [%s, %s]\n' "${PKG_INSTALL_VARS[@]}" >| "$AUR_DIR/aurgen.install.yaml"
     PKG_INSTALL_VARS=()
     expect_destdir_rejected gen_pkgbuild0
-    expect_destdir_rejected load_aurgen_config
+    printf '%s' "$original" | cmp -s - "$AUR_DIR/PKGBUILD.0" || fail "rejected YAML changed the existing template"
+    [[ ! -e "$tmp/destdir-scan" ]] || fail "gen_pkgbuild0 invoked the scan with a reserved install variable"
+    (expect_destdir_rejected load_aurgen_config) || exit 1
+
+    printf 'package:\n  install_vars: [UNITDIR=/usr/lib/systemd/system]\n' >| "$AUR_DIR/aurgen.install.yaml"
+    gen_pkgbuild0 >"$tmp/gen.out" 2>"$tmp/gen.err" || fail "gen_pkgbuild0 rejected a valid UNITDIR" "$tmp/gen.err"
+    grep -Fxq -- "$expected" "$AUR_DIR/PKGBUILD.0" || fail "direct generation dropped UNITDIR" "$AUR_DIR/PKGBUILD.0"
 ) || exit 1
-[[ ! -e "$tmp/destdir-scan" ]] || fail "gen_pkgbuild0 invoked the scan with a reserved install variable"
-[[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "gen_pkgbuild0 emitted a recipe with a reserved install variable"
 
 # Turkish LC_ALL must not misparse INSTALL_DIR := in makefile_default_goal or reject UNITDIR install_vars.
 if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
