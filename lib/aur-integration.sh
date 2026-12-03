@@ -187,7 +187,7 @@ _aur_clone_git() {
 # --show-cdup prints an empty line at the root. --show-toplevel requires a worktree.
 aur_is_clone_root() {
     local paths
-    [[ -e "$1/.git" ]] || return 1
+    [[ ! -L "$1" && -e "$1/.git" ]] || return 1
     paths=$(_aur_clone_git "$1" rev-parse --show-cdup --show-toplevel 2>/dev/null) || return 1
     [[ -z "${paths%%$'\n'*}" ]]
 }
@@ -205,7 +205,8 @@ _aur_is_only_worktree() {
 check_aur_repo_exists() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
-    
+    _aur_validate_clone_target "$pkgname" || return 1
+
     if aur_is_clone_root "$aur_repo_path"; then
         debug "[aur-integration] AUR repository exists: $aur_repo_path"
         return 0
@@ -291,19 +292,27 @@ _aur_validate_package_name() {
     fi
 }
 
-# Run a clone operation in the calling shell so its results reach the caller.
-# Keep the per-package lock file even when the clone is moved or replaced.
-_aur_with_clone_lock() {
-    local read_only=0
-    if [[ "$1" == --read-only ]]; then
-        read_only=1
-        shift
-    fi
-    _aur_validate_package_name "$2" || return 1
+# Locks are per package name. Only initialization can replace a symlink itself.
+_aur_validate_clone_target() {
+    _aur_validate_package_name "$1" || return 1
     if [[ -z "$AUR_REPO_DIR" ]]; then
         err "[aur-integration] AUR repository directory is not configured"
         return 1
     fi
+    if [[ "${2:-}" != --init && -L "$AUR_REPO_DIR/$1" ]]; then
+        err "[aur-integration] Refusing to use the symlinked AUR clone at $AUR_REPO_DIR/$1"
+        return 1
+    fi
+}
+
+# Run a clone operation in the calling shell so its results reach the caller.
+# Keep the per-package lock file even when the clone is moved or replaced.
+_aur_with_clone_lock() {
+    local lock_mode=""
+    case "$1" in
+        --read-only|--init) lock_mode="$1"; shift ;;
+    esac
+    _aur_validate_clone_target "$2" "$lock_mode" || return 1
     local lock_dir="$AUR_REPO_DIR/.aurgen-locks"
     local lock_path="$lock_dir/$2"
     # A background subshell inherits the descriptor but starts a separate operation.
@@ -312,7 +321,7 @@ _aur_with_clone_lock() {
         return $?
     fi
     local _aur_clone_lock_fd _aur_clone_lock_owner="$BASHPID" rc=0
-    if (( read_only )); then
+    if [[ "$lock_mode" == --read-only ]]; then
         # Honor an existing lock without creating one for a preview.
         if [[ ! -e "$lock_path" ]]; then
             "$@"
@@ -343,6 +352,17 @@ _aur_move_if_absent() {
     mv -nT -- "$1" "$2" 2>>"${AURGEN_ERROR_LOG:-/dev/null}" && [[ ! -e "$1" && ! -L "$1" ]]
 }
 
+# stat without -L identifies the directory entry, including a dangling symlink.
+_aur_entry_identity() {
+    local identity
+    identity=$(stat -c '%d:%i' -- "$1") || return 1
+    if [[ -n "${2:-}" && "$identity" != "$2" ]]; then
+        err "[aur-init] The entry at $1 changed during reinitialization"
+        return 1
+    fi
+    printf '%s\n' "$identity"
+}
+
 _aur_check_replacement_worktrees() {
     if aur_is_clone_root "$1" && ! _aur_is_only_worktree "$1"; then
         err "[aur-init] Refusing to replace $1 unless it is the only registered Git worktree"
@@ -351,9 +371,9 @@ _aur_check_replacement_worktrees() {
 }
 
 # Initialize new AUR repository
-# Usage: init_aur_repo <pkgname> [replace]
+# Usage: init_aur_repo <pkgname> [replace [device:inode]]
 init_aur_repo() {
-    _aur_with_clone_lock _aur_init_repo "$@"
+    _aur_with_clone_lock --init _aur_init_repo "$@"
 }
 
 _aur_init_repo() (
@@ -362,9 +382,11 @@ _aur_init_repo() (
     
     log "[aur-integration] Initializing AUR repository: $aur_repo_path"
 
+    local entry_id=""
     if [[ "${2:-}" == replace ]]; then
+        entry_id=$(_aur_entry_identity "$aur_repo_path" "${3:-}") || return 1
         _aur_check_replacement_worktrees "$aur_repo_path" || return 1
-    elif [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
+    elif [[ -L "$aur_repo_path" || -e "$aur_repo_path" ]]; then
         err "[aur-integration] Destination already exists at $aur_repo_path; move/remove it or run 'aurgen aur-init' to reinitialize"
         return 1
     fi
@@ -387,6 +409,7 @@ _aur_init_repo() (
     local backup_parent="" backup_path=""
     if [[ "${2:-}" == replace ]]; then
         # A sibling may have been registered while the replacement was cloning.
+        _aur_entry_identity "$aur_repo_path" "$entry_id" >/dev/null || return 1
         _aur_check_replacement_worktrees "$aur_repo_path" || return 1
         if ! backup_parent=$(mktemp -d -- "$AUR_REPO_DIR/.aur-init-backup.XXXXXX"); then
             err "[aur-init] Failed to create backup staging directory in $AUR_REPO_DIR"
@@ -400,7 +423,9 @@ _aur_init_repo() (
             return 1
         fi
     fi
-    if ! _aur_move_if_absent "$staging" "$aur_repo_path"; then
+    # Check the entry the rename actually moved before publishing the new clone.
+    if { [[ -n "$backup_path" ]] && ! _aur_entry_identity "$backup_path" "$entry_id" >/dev/null; } ||
+        ! _aur_move_if_absent "$staging" "$aur_repo_path"; then
         err "[aur-integration] Failed to publish AUR repository at $aur_repo_path"
         if [[ -n "$backup_parent" ]]; then
             if _aur_move_if_absent "$backup_path" "$aur_repo_path"; then
@@ -413,7 +438,9 @@ _aur_init_repo() (
     fi
     trap - EXIT
     if [[ -n "$backup_parent" ]]; then
-        rm -rf -- "$backup_parent"
+        _aur_entry_identity "$backup_path" "$entry_id" >/dev/null || return 1
+        rm -rf -- "$backup_path" || return 1
+        rmdir -- "$backup_parent" || return 1
     fi
     
     log "[aur-integration] Successfully initialized AUR repository: $aur_repo_path"
@@ -807,6 +834,7 @@ deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
     AUR_PUSH_SUCCEEDED="false"
     if (( ${dry_run:-0} )); then
+        _aur_validate_clone_target "$1" || return 1
         _aur_deploy_to_repo "$1" "${2:-${AUR_PREVIEW_SRCINFO:-$SRCINFO}}"
     else
         _aur_with_clone_lock _aur_deploy_to_repo "$1" "${2:-$SRCINFO}"
@@ -1068,6 +1096,7 @@ aur_push_preconditions() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
 
+    _aur_validate_clone_target "$pkgname" || return 1
     aur_clone_unlocked "$aur_repo_path" || return 1
 
     local repo_status
@@ -1225,7 +1254,8 @@ _aur_push_to_repo() {
 validate_aur_repo() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
-    
+    _aur_validate_clone_target "$pkgname" || return 1
+
     log "[aur-integration] Validating AUR repository: $pkgname"
     
     # Check if required files exist

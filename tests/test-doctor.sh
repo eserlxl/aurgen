@@ -154,6 +154,26 @@ grep -Fxq "Next: aurgen -d local" "$tmp/ready.out" || fail "a configured ready r
 [[ ! -e "$ready_repo/aur/.gitignore" && ! -e "$ready_repo/aur/PKGBUILD.0" && ! -e "$ready_repo/aur/aurgen.install.yaml.example" ]] || fail "doctor mutated ready_repo/aur/"
 [[ -z "$(git -C "$ready_repo" status --porcelain)" ]] || fail "doctor dirtied ready_repo"
 
+# Git's setup trace records the working directories doctor actually inspected.
+unrelated="$XDG_DATA_HOME/aurgen/unrelated"
+git init -q "$unrelated" || fail "could not create unrelated repository"
+ln -s ../unrelated "$XDG_DATA_HOME/aurgen/aur/clone-alias"
+for name in ../unrelated clone-alias; do
+    printf 'package:\n  name: %s\n' "$name" >| "$tmp/clone-name.yaml"
+    : >| "$tmp/clone.trace"
+    if (cd "$ready_repo" && PATH="$base_bin" GIT_TRACE_SETUP="$tmp/clone.trace" "$ROOT/bin/aurgen" -n -c "$tmp/clone-name.yaml" doctor) >|"$tmp/clone-name.out" 2>|"$tmp/clone-name.err"; then
+        fail "doctor accepted clone name $name" "$tmp/clone-name.out"
+    fi
+    if [[ "$name" == ../unrelated ]]; then
+        grep -Eq 'AUR clone:[[:space:]]+skipped \(invalid package name\)' "$tmp/clone-name.out" || fail "doctor did not skip the traversal name" "$tmp/clone-name.out"
+    else
+        grep -Eq '\[FAIL\][[:space:]]+AUR clone:.*symlink' "$tmp/clone-name.out" || fail "doctor did not report the clone symlink" "$tmp/clone-name.out"
+    fi
+    if grep -Fq "$unrelated" "$tmp/clone.trace"; then
+        fail "doctor inspected the unrelated repository through $name" "$tmp/clone.trace"
+    fi
+done
+
 # 3. Fresh empty repo without aur/, VERSION, LICENSE, README, GPG key (exits 0 with warnings, creates no aur/)
 fresh_repo="$tmp/fresh-repo"
 mkdir -p "$fresh_repo"

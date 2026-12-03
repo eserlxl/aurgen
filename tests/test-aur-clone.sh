@@ -367,6 +367,36 @@ export PATH="$stub:$saved_path"
 export LIB_INSTALL_DIR="$ROOT/lib"
 export SILVER="" RESET="" YELLOW="" PKGNAME="demopkg"
 
+# Another package name must not grant access to a locked checkout.
+ln -s -- drypkg "$AUR_REPO_DIR/clone-alias"
+(
+    exec {held_fd}<"$AUR_REPO_DIR/.aurgen-locks/drypkg" || exit 1
+    flock -n "$held_fd" || exit 1
+    git() { printf '%s\n' "$*" >> "$tmp/alias.git"; return 1; }
+    for preview in 0 1; do
+        for operation in deploy_to_aur push_to_aur rollback_aur_repo; do
+            if dry_run="$preview" "$operation" clone-alias >|"$tmp/alias.out" 2>&1 ||
+                [[ -s "$tmp/alias.git" ]] || ! grep -Fq 'symlink' "$tmp/alias.out"; then
+                echo "$operation did not refuse the symlink before using Git (dry_run=$preview)"
+                cat "$tmp/alias.out"
+                exit 1
+            fi
+        done
+    done
+) || exit 1
+
+# A confirmed initialization can replace the link without disturbing its target.
+if ! (
+    # shellcheck source=../lib/modes/aur-init.sh
+    source "$ROOT/lib/modes/aur-init.sh"
+    have_tty() { return 0; }
+    SRCINFO="$tmp/absent.SRCINFO" PKGNAME=clone-alias dry_run=0 mode_aur_init <<< "y"
+) >|"$tmp/alias-init.out" 2>&1 || [[ -L "$AUR_REPO_DIR/clone-alias" || ! -d "$AUR_REPO_DIR/clone-alias/.git" || ! -f "$dry/.git" ]]; then
+    echo "aur-init did not replace the symlink with an independent clone"
+    cat "$tmp/alias-init.out"
+    exit 1
+fi
+
 if ! (
     # shellcheck source=../lib/modes/aur-init.sh
     source "$ROOT/lib/modes/aur-init.sh"
@@ -499,6 +529,42 @@ fi
         echo "publication changed the new destination or left its staging directory"
         exit 1
     fi
+) || exit 1
+
+# Reinitialization must preserve a directory substituted at the prompt, clone or backup rename.
+(
+    # shellcheck source=../lib/modes/aur-init.sh
+    source "$ROOT/lib/modes/aur-init.sh"
+    SRCINFO="$tmp/absent.SRCINFO"
+    dry_run=0
+    swap_entry() {
+        command mv -- "$swap_path" "$tmp/$PKGNAME-original" || return 1
+        mkdir -- "$swap_path" || return 1
+        : > "$swap_path/substitute"
+    }
+    prompt() {
+        if [[ "$swap_at" == prompt ]]; then swap_entry || return 1; fi
+        printf -v "$2" '%s' y
+    }
+    git() {
+        if [[ "$swap_at" == clone && "$1" == clone ]]; then swap_entry || return 1; fi
+        command git "$@"
+    }
+    mv() {
+        if [[ "$swap_at" == backup && "${!#}" == "$AUR_REPO_DIR"/.aur-init-backup.*/* ]]; then swap_entry || return 1; fi
+        command mv "$@"
+    }
+    for swap_at in prompt clone backup; do
+        PKGNAME="swap-$swap_at"
+        swap_path="$AUR_REPO_DIR/$PKGNAME"
+        mkdir -- "$swap_path" || exit 1
+        if mode_aur_init >|"$tmp/swap.out" 2>&1 || ! grep -Fq 'changed during reinitialization' "$tmp/swap.out" ||
+            [[ ! -f "$swap_path/substitute" || -e "$swap_path/.git" ]]; then
+            echo "aur-init did not refuse the replacement and preserve the directory substituted at $swap_at"
+            cat "$tmp/swap.out"
+            exit 1
+        fi
+    done
 ) || exit 1
 
 # 3) Confirmed aur-init reinitialization keeps the previous clone on failure

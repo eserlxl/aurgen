@@ -216,7 +216,7 @@ _doctor_check_config() {
     fi
     # shellcheck disable=SC2034 # Used by sourced metadata/config helpers
     PKGNAME="$pkgname_val"
-    if [[ "$pkgname_val" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
+    if _aur_validate_package_name "$pkgname_val" 2>/dev/null; then
         _doctor_emit PASS "Package name" "$pkgname_val"
     else
         _doctor_emit FAIL "Package name" "invalid '$pkgname_val' (expected [a-z0-9@._+-], no leading dot or hyphen)"
@@ -501,15 +501,19 @@ _doctor_check_signing() {
     local aur_pkg_name="$pkgname_val"
     if [[ -f "$AUR_DIR/.SRCINFO" ]]; then
         local srcinfo_pkg=""
-        if srcinfo_pkg="$(SRCINFO="$AUR_DIR/.SRCINFO" PKGNAME="$pkgname_val" aur_package_name 2>/dev/null)" \
-            && [[ -n "$srcinfo_pkg" && "$srcinfo_pkg" != */* && "$srcinfo_pkg" != .* ]]; then
+        if srcinfo_pkg="$(aur_package_name "$AUR_DIR/.SRCINFO" 2>/dev/null)"; then
             aur_pkg_name="$srcinfo_pkg"
         else
-            _doctor_emit WARN "AUR artifacts" "aur/.SRCINFO is missing valid pkgbase/pkgname; checking AUR clone using '$pkgname_val'"
+            _doctor_emit WARN "AUR artifacts" "aur/.SRCINFO is missing valid pkgbase/pkgname. Falling back to '$pkgname_val'."
         fi
     fi
     local aur_repo_path="${AUR_REPO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur}/$aur_pkg_name"
-    if [[ ! -e "$aur_repo_path" && ! -L "$aur_repo_path" ]]; then
+    if ! _aur_validate_package_name "$aur_pkg_name" 2>/dev/null; then
+        _doctor_emit INFO "AUR clone" "skipped (invalid package name)"
+    elif [[ -L "$aur_repo_path" ]]; then
+        _doctor_emit FAIL "AUR clone" "symlink blocks the clone location at $aur_repo_path"
+        _doctor_hint "Run 'aurgen aur-init' to replace the symlink with a clone"
+    elif [[ ! -e "$aur_repo_path" ]]; then
         _doctor_emit INFO "AUR clone" "not initialized ($aur_repo_path); run 'aurgen aur-init' before 'aurgen aur-deploy'"
     elif [[ ! -e "$aur_repo_path/.git" && ! -L "$aur_repo_path/.git" ]]; then
         _doctor_emit FAIL "AUR clone" "non-git path blocks clone location: $aur_repo_path"
@@ -519,7 +523,7 @@ _doctor_check_signing() {
         _doctor_hint "Reinitialize or inspect $aur_repo_path with 'aurgen aur-init'"
     else
         local aur_dirty="" aur_ahead=""
-        aur_dirty="$(git -C "$aur_repo_path" status --porcelain 2>/dev/null || true)"
+        aur_dirty="$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || true)"
         aur_ahead="$(aur_ahead_count "$aur_repo_path" 2>/dev/null || true)"
         if [[ -n "$aur_dirty" ]]; then
             local dirty_msg="working tree has uncommitted changes at $aur_repo_path"

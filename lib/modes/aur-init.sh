@@ -36,7 +36,7 @@ mode_aur_init() {
     if (( dry_run )); then
         _aur_init_package "$aur_name"
     else
-        _aur_with_clone_lock _aur_init_package "$aur_name"
+        _aur_with_clone_lock --init _aur_init_package "$aur_name"
     fi
 }
 
@@ -45,20 +45,21 @@ _aur_init_package() {
     local aur_repo_path="$AUR_REPO_DIR/$aur_name"
     local git_entry="$aur_repo_path/.git"
     local -a init_args=("$aur_name")
-    local collision=0 prompt_msg="" reinit_choice
 
-    # Skip the Git probe for obvious collisions, including an empty .git directory.
-    if [[ -f "$git_entry" || -e "$git_entry/HEAD" || -L "$git_entry/HEAD" ]] \
-        && check_aur_repo_exists "$aur_name"; then
-        warn "[aur-init] AUR repository already exists for $aur_name"
-        prompt_msg="Do you want to reinitialize it? This will replace the existing repository. [y/N] "
-    elif [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
-        collision=1
-        warn "[aur-init] Existing non-git path collides with AUR repository location: $aur_repo_path"
-        prompt_msg="Do you want to replace it? This will remove the existing path. [y/N] "
-    fi
+    if [[ -L "$aur_repo_path" || -e "$aur_repo_path" ]]; then
+        local entry_id collision=0 prompt_msg reinit_choice
+        entry_id=$(_aur_entry_identity "$aur_repo_path") || return 1
+        # Skip the Git probe for symlinks and obvious collisions, including an empty .git.
+        if [[ ! -L "$aur_repo_path" && ( -f "$git_entry" || -e "$git_entry/HEAD" || -L "$git_entry/HEAD" ) ]] \
+            && check_aur_repo_exists "$aur_name"; then
+            warn "[aur-init] AUR repository already exists for $aur_name"
+            prompt_msg="Do you want to reinitialize it? This will replace the existing repository. [y/N] "
+        else
+            collision=1
+            warn "[aur-init] Existing non-git path collides with AUR repository location: $aur_repo_path"
+            prompt_msg="Do you want to replace it? This will remove the existing path. [y/N] "
+        fi
 
-    if [[ -n "$prompt_msg" ]]; then
         if (( ! dry_run )) || have_tty; then
             prompt "$prompt_msg" reinit_choice n
             if [[ ! "$reinit_choice" =~ ^[Yy]$ ]]; then
@@ -73,7 +74,7 @@ _aur_init_package() {
         if (( dry_run )); then
             log "[aur-init] Dry run: would remove $aur_repo_path after confirmation"
         else
-            init_args+=(replace)
+            init_args+=(replace "$entry_id")
         fi
     fi
 
