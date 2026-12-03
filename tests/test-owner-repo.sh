@@ -73,7 +73,8 @@ package:
   url: https://github.com/docs-team/manual
 EOF
 pkgbuild="$homepage_repo/aur/dry-run/PKGBUILD"
-for override in '' release-team; do
+# An explicit owner can have the same name as the repository.
+for override in '' release-team tool; do
     if ! (
         cd "$homepage_repo" || exit 1
         GH_USER="$override" "$ROOT/bin/aurgen" -n --dry-run git
@@ -84,9 +85,9 @@ for override in '' release-team; do
     grep -Fxq "source=(\"git+https://github.com/${override:-team}/tool.git#branch=master\")" "$pkgbuild" || fail "expected git source from ${override:-team}/tool" "$pkgbuild"
 done
 
-bad="$tmp/bad"
-init_repo "$bad" "https://github.com/someone/tmux.git"
-cat > "$bad/aur/PKGBUILD.0" <<'EOF'
+fork="$tmp/fork"
+init_repo "$fork" "git@github.com:someone/tmux.git"
+cat > "$fork/aur/PKGBUILD.0" <<'EOF'
 pkgname=tmux
 pkgver=1.0.0
 pkgrel=1
@@ -96,33 +97,34 @@ url='https://github.com/tmux/tmux'
 license=('GPL-3.0-or-later')
 source=('https://github.com/tmux/tmux/archive/refs/tags/1.0.0.tar.gz')
 EOF
-rm -f "$bad/aur/.PKGBUILD.0.stamp"
 
-if (
-    cd "$bad" || exit 1
-    "$ROOT/bin/aurgen" -n --dry-run git
-) >"$tmp/bad.out" 2>"$tmp/bad.err"; then
-    fail "PKGBUILD.0 owner that disagrees with origin should be refused" "$tmp/bad.err"
-fi
-grep -F -q 'Aborting due to invalid GH_USER configuration' "$tmp/bad.err" || fail "missing GH_USER abort" "$tmp/bad.err"
+check_init_repo() {
+    local expected="$1"
+    shift
+    if ! (
+        cd "$fork" || exit 1
+        export LIB_INSTALL_DIR="$ROOT/lib" AURGEN_MODE=git dry_run=1
+        export AURGEN_LOG=/dev/null AURGEN_ERROR_LOG=/dev/null
+        export REPO_URL="https://github.com/unrelated/other.git"
+        # shellcheck source=../lib/init.sh
+        source "$ROOT/lib/init.sh"
+        aurgen_init "$@"
+        printf '%s/%s\n' "$GH_USER" "$REPO_NAME"
+    ) >"$tmp/init.out" 2>"$tmp/init.err"; then
+        fail "direct initialization of a fork failed" "$tmp/init.err"
+    fi
+    grep -Fxq "$expected" "$tmp/init.out" || fail "expected initialization to select $expected" "$tmp/init.out"
+}
 
-# An owner with shell syntax must stop before PKGBUILD lines carry it into makepkg.
-evil="$tmp/evil"
-init_repo "$evil" "https://github.com/someone/tmux.git"
-cat > "$evil/aur/PKGBUILD.0" <<'EOF'
-pkgname=tmux
-pkgver=1.0.0
-pkgrel=1
-pkgdesc='terminal multiplexer'
-arch=('x86_64')
-url='https://github.com/`touch${IFS}pwned`/tmux'
-license=('GPL-3.0-or-later')
-source=('https://github.com/tmux/tmux/archive/refs/tags/1.0.0.tar.gz')
-EOF
-rm -f "$evil/aur/.PKGBUILD.0.stamp"
-if (cd "$evil" && "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/evil.out" 2>"$tmp/evil.err"; then
-    fail "an owner with a backtick was accepted" "$tmp/evil.err"
-fi
-grep -F -q 'Invalid GitHub owner' "$tmp/evil.err" || fail "missing invalid owner error" "$tmp/evil.err"
-[[ ! -e "$evil/pwned" && ! -e "$evil/aur/pwned" && ! -e "$evil/aur/dry-run/pwned" ]] || fail "the owner's command substitution ran"
+check_init_repo someone/tmux
+check_init_repo checked/Tool '' 'https://github.com/checked/Tool.git'
+
+# Validate the selected owner for both the origin and an override.
+git -C "$fork" remote set-url origin "https://github.com/bad_owner/tmux.git" || exit 1
+for override in '' 'bad/override'; do
+    if (cd "$fork" && GH_USER="$override" "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/bad.out" 2>"$tmp/bad.err"; then
+        fail "an invalid GitHub owner was accepted" "$tmp/bad.out"
+    fi
+    grep -Fq "Invalid GitHub owner '${override:-bad_owner}'" "$tmp/bad.err" || fail "missing invalid owner error" "$tmp/bad.err"
+done
 

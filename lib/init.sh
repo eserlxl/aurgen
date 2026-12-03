@@ -121,7 +121,7 @@ _init_pkgbuild0_current() {
 
 # shellcheck disable=SC1091
 # --- Directory Setup ---
-# Always require git repo for project root
+# aurgen_init [on_output_locked [origin_url]]
 
 aurgen_init() {
     # Pin C locale so [a-z]/[A-Za-z] validation and child AWK/grep helpers keep ASCII semantics.
@@ -214,7 +214,7 @@ aurgen_init() {
     export PKGBUILD0 PKGBUILD SRCINFO GOLDEN_DIR TEST_DIR AUR_DIR OUT_DIR
 
     # Let the CLI start recovery under the output lock before template generation can replace a hook.
-    if (( lock_output && $# )); then
+    if (( lock_output )) && [[ -n "${1:-}" ]]; then
         "$1" || exit 1
     fi
 
@@ -226,9 +226,9 @@ aurgen_init() {
     # REPO_NAME keeps the remote's spelling for GitHub URLs. pkgname is
     # package.name when that is set, otherwise the lowercased repo name.
     if git_root=$(git rev-parse --show-toplevel 2>>"$AURGEN_ERROR_LOG"); then
-        # The CLI validates REPO_URL before init. Direct library callers read origin here.
+        # The CLI passes its validated origin. Direct callers default to the checkout's origin.
         local repo_url
-        repo_url="${REPO_URL:-$(git config --get remote.origin.url || true)}"
+        repo_url="${2-$(git -C "$PROJECT_ROOT" config --get remote.origin.url || true)}"
         if [[ -n "$repo_url" ]]; then
             if ! aurgen_remote_has_plain_path "$repo_url"; then
                 err "[aurgen] Cannot derive package metadata from an origin with a query, fragment or remote helper."
@@ -346,7 +346,6 @@ aurgen_init() {
             fi
         fi
 
-        # Ensure PKGBUILD.0 exists and is valid before GH_USER detection
         if (( ! use_aur_pkgbuild0 )); then
             local bak_label="PKGBUILD.0.bak"
             [[ "$target_dir" != "$AUR_DIR" ]] && bak_label="$target_dir/PKGBUILD.0.bak"
@@ -373,41 +372,18 @@ aurgen_init() {
             fi
         fi
 
-        # --- GH_USER detection and validation ---
-        local remote_owner=""
-        if [[ "$repo_url" =~ github\.com[:/]([^/]+)/[^/]+$ ]]; then
-            remote_owner="${BASH_REMATCH[1]}"
-        fi
+        # A fork can keep the upstream homepage in its recipe.
         if [[ -z "${GH_USER:-}" ]]; then
-            if [[ -n "${PKG_URL:-}" ]]; then
-                # The configured homepage can belong to a different GitHub account.
-                GH_USER="$remote_owner"
+            if aurgen_is_github_remote "$repo_url" && [[ "$repo_url" =~ github\.com[:/]([^/]+)/[^/]+$ ]]; then
+                GH_USER="${BASH_REMATCH[1]}"
             else
-                # The generator writes url= single-quoted; older PKGBUILD.0 files use double quotes.
-                GH_USER=$(awk -F/ '/^url=["\047]https:\/\/github\.com\// {print $4}' "$PKGBUILD0")
-                GH_USER="${GH_USER%[\"\']}"
-                if [[ -z "$GH_USER" ]]; then
-                    printf "[aurgen] ERROR: Could not parse GitHub user/org from PKGBUILD.0 url field.\n" >&2
-                    printf "[aurgen] Please set the url field in PKGBUILD.0 to your real GitHub repo, e.g.:\n" >&2
-                    printf '[aurgen]     url="https://github.com/<yourusername>/%s"\n' "$REPO_NAME" >&2
-                    exit 1
-                fi
+                err "[aurgen] Cannot determine the GitHub owner from remote.origin.url. Set GH_USER or configure a GitHub origin."
+                exit 1
             fi
         fi
         # GH_USER lands in double-quoted source= URLs, so only GitHub's owner characters pass.
         if ! (LC_ALL=C; [[ "$GH_USER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]); then
-            err "[aurgen] Invalid GitHub owner '$GH_USER' (letters, digits and inner hyphens only). Check GH_USER, remote.origin.url and the url field in PKGBUILD.0."
-            exit 1
-        fi
-        # Repositories such as tmux/tmux are valid. Reject the match only when
-        # origin's owner disagrees with the owner in the PKGBUILD.0 url.
-        if [[ "$GH_USER" == "$REPO_NAME" && "$remote_owner" != "$GH_USER" ]]; then
-            echo "[aurgen] ERROR: Detected GH_USER='$GH_USER' (same as the repository name). This usually means the url field in PKGBUILD.0 is wrong." >&2
-            echo "[aurgen] Please set the url field in PKGBUILD.0 to your real GitHub repo, e.g.:" >&2
-            echo "[aurgen]     url=\"https://github.com/<yourusername>/$REPO_NAME\"" >&2
-            echo "[aurgen] Detected url line:" >&2
-            grep '^url=' "$PKGBUILD0" >&2
-            err "[aurgen] Aborting due to invalid GH_USER configuration."
+            err "[aurgen] Invalid GitHub owner '$GH_USER' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
             exit 1
         fi
         declare -gr GH_USER

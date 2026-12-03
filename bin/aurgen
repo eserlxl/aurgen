@@ -754,9 +754,9 @@ _aurgen_on_output_locked() {
 }
 
 if (( status_json )); then
-    aurgen_init _aurgen_on_output_locked >&2
+    aurgen_init _aurgen_on_output_locked "$REPO_URL" >&2
 else
-    aurgen_init _aurgen_on_output_locked
+    aurgen_init _aurgen_on_output_locked "$REPO_URL"
 fi
 
 # Clean up only after initialization and preflight checks succeed.

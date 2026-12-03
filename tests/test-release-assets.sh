@@ -12,6 +12,7 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # Scratch-repo commits must never sign with the user's key (commit.gpgsign in ~/.gitconfig).
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
+export GIT_ALLOW_PROTOCOL=file
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
@@ -219,7 +220,7 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc='demo'
 arch=('x86_64')
-url='https://example.com'
+url='https://github.com/upstream/demo'
 license=('GPL-3.0-or-later')
 source=("https://example.com/demo-1.0.0.tar.gz")
 b2sums=('SKIP')
@@ -720,9 +721,9 @@ if grep -F -q 'Skipped uploading; using existing asset.' "$tmp/aur.out" || grep 
     fail "AURGEN_OVERWRITE_ASSETS=1 should not report skipped upload" "$tmp/aur.out"
 fi
 
-# End-to-end CLI invocation with --overwrite-assets --non-interactive --no-wait aur
+# Overwrite the assets in the explicitly selected owner's fork.
 git -C "$repo" remote remove origin >/dev/null 2>&1 || true
-git -C "$repo" remote add origin "https://github.com/example/demo.git"
+git -C "$repo" remote add origin "https://github.com/other-fork/demo.git" || exit 1
 : > "$GH_LOG"
 : > "$GH_LOG.actions"
 : >| "$CURL_LOG"
@@ -731,7 +732,7 @@ if ! (
     export PATH="$stub:$PATH"
     export HOME="$tmp/cli-home" XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" XDG_CONFIG_HOME="$tmp/cli-config"
     mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
-    export GPG_KEY_ID="$signing_key" AURGEN_OVERWRITE_ASSETS=0
+    export GH_USER=example GPG_KEY_ID="$signing_key" AURGEN_OVERWRITE_ASSETS=0
     "$ROOT/bin/aurgen" -n --overwrite-assets --non-interactive --no-wait aur
 ) >"$tmp/cli-ow.out" 2>"$tmp/cli-ow.err" < /dev/null; then
     fail "CLI --overwrite-assets --non-interactive --no-wait aur failed" "$tmp/cli-ow.err"
@@ -784,6 +785,7 @@ grep -E -q '^release create .*--generate-notes' "$GH_LOG" || fail "without a mat
 rm -f "$repo/CHANGELOG.md"
 
 # --json aur prints one JSON object on stdout and sends all logs to stderr.
+git -C "$repo" remote set-url origin "https://github.com/example/demo.git" || exit 1
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
 rm -f "$repo/aur/PKGBUILD" "$repo/aur/PKGBUILD.prev" "$repo/aur/.SRCINFO" "$repo/aur/.SRCINFO.prev"
@@ -797,6 +799,7 @@ if ! (
 ) >"$tmp/json-created.out" 2>"$tmp/json-created.err" < /dev/null; then
     fail "CLI --json --no-wait aur (new release) failed" "$tmp/json-created.err"
 fi
+grep -Fxq "url='https://github.com/upstream/demo'" "$repo/aur/PKGBUILD" || fail "release recipe dropped the upstream homepage" "$repo/aur/PKGBUILD"
 if grep -F -q 'Preparation complete.' "$tmp/json-created.out" || grep -F -q 'Next:' "$tmp/json-created.out"; then
     fail "--json aur leaked log lines to stdout" "$tmp/json-created.out"
 fi
