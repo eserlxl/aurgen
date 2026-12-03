@@ -21,7 +21,8 @@ export XDG_DATA_HOME="$tmp/xdg"
 export XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state"
 export XDG_CACHE_HOME="$tmp/cache"
-export AUR_DIR="$tmp/aurdir"
+export PROJECT_ROOT="$tmp/project"
+export AUR_DIR="$PROJECT_ROOT/aur"
 export AURGEN_ERROR_LOG="$tmp/err.log"
 export LIB_INSTALL_DIR="$ROOT/lib"
 export PKGNAME="demopkg"
@@ -128,13 +129,20 @@ run_probe
 expect_line "$tmp/probe.out" "AUR SSH: host key verification failed: connect once with ssh aur@aur.archlinux.org to verify the key"
 expect_argv "$base_argv"
 
-key="$tmp/aur_key"
+AUR_SSH_KEY="aur key"
+key="$PROJECT_ROOT/$AUR_SSH_KEY"
 : >| "$key"
-AUR_SSH_KEY="$key"
+cd "$AUR_DIR" || exit 1
 export SSH_STUB_MODE="ok"
 run_probe
 expect_line "$tmp/probe.out" "AUR SSH: ok"
-expect_argv $'-o\nBatchMode=yes\n-o\nConnectTimeout=10\n-o\nStrictHostKeyChecking=yes\n-i\n'"$AUR_SSH_KEY"$'\naur@aur.archlinux.org\nhelp'
+expect_argv $'-o\nBatchMode=yes\n-o\nConnectTimeout=10\n-o\nStrictHostKeyChecking=yes\n-o\nIdentitiesOnly=yes\n-i\n'"$key"$'\naur@aur.archlinux.org\nhelp'
+
+# A key found only in the caller's directory must still use the SSH configuration.
+mv -- "$key" "$AUR_DIR/"
+run_probe
+expect_argv "$base_argv"
+expect_line "$tmp/probe.out" "[aur-integration] ssh_key $AUR_SSH_KEY does not exist; using the ssh configuration"
 
 # A failed probe warns and aur-init still succeeds. git and ssh are stubs.
 export dry_run=0

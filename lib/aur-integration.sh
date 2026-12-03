@@ -193,6 +193,9 @@ aur_resolve_ssh_key() {
     _resolved=""
     [[ -n "$AUR_SSH_KEY" ]] || return 0
     local expanded="${AUR_SSH_KEY/#\~/$HOME}"
+    if [[ "$expanded" != /* ]]; then
+        expanded="${PROJECT_ROOT:-$PWD}/$expanded"
+    fi
     if [[ -f "$expanded" ]]; then
         _resolved="$expanded"
         return 0
@@ -222,7 +225,7 @@ aur_probe_ssh() {
     # StrictHostKeyChecking=yes: an ssh_config accept-new must not record the key here.
     local -a ssh_cmd=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes)
     if [[ -n "$key" ]]; then
-        ssh_cmd+=(-i "$key")
+        ssh_cmd+=(-o IdentitiesOnly=yes -i "$key")
     fi
     ssh_cmd+=(aur@aur.archlinux.org help)
 

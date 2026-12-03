@@ -12,8 +12,13 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_DATA_HOME="$tmp/data"
+export XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache"
 stub="$tmp/bin"
-mkdir -p "$stub"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 cat > "$stub/git" << 'EOF'
 #!/bin/bash
 printf '%s\n' "$@" >> "$GIT_ARGV_LOG"
@@ -44,8 +49,9 @@ touch -- "$AUR_SSH_KEY"
 
 expect_key_as_data() {
     local label="$1"
+    local key="$2"
     local expected
-    expected="core.sshCommand=ssh -o IdentitiesOnly=yes -i $(printf %q "$AUR_SSH_KEY")"
+    expected="core.sshCommand=ssh -o IdentitiesOnly=yes -i $(printf %q "$key")"
     if [[ -e "$tmp/pwned" ]]; then
         echo "$label: hostile ssh_key created $tmp/pwned"
         exit 1
@@ -82,12 +88,21 @@ if ! push_to_aur "demopkg"; then
     echo "push_to_aur failed"
     exit 1
 fi
-expect_key_as_data "push_to_aur"
+expect_key_as_data "push_to_aur" "$AUR_SSH_KEY"
 if ! grep -F -x -q -- "HEAD:master" "$GIT_ARGV_LOG"; then
     echo "push_to_aur should push HEAD:master"
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
+
+PROJECT_ROOT="$tmp/project"
+AUR_SSH_KEY="aur key"
+mkdir -p "$PROJECT_ROOT"
+: > "$PROJECT_ROOT/$AUR_SSH_KEY"
+cd "$AUR_REPO_DIR/demopkg" || exit 1
+: > "$GIT_ARGV_LOG"
+push_to_aur "demopkg"
+expect_key_as_data "push_to_aur with a relative key" "$PROJECT_ROOT/$AUR_SSH_KEY"
 
 AUR_SSH_KEY="$tmp/missing key"
 : > "$GIT_ARGV_LOG"
