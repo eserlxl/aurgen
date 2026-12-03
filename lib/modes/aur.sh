@@ -143,29 +143,53 @@ _aur_write_tarball() {
         set -euo pipefail
         unset CI
         trap '' ERR
-        local -a paths=()
-        local mtime listing
-        # Default core.quotePath C-quotes non-ASCII names, so archive pathspecs miss the path.
-        # Not a process substitution: its status is lost, and a failed listing would
-        # archive nothing and still return 0.
+        local scratch typeflag
+        scratch=$(mktemp -d) || exit 1
+        trap 'rm -rf -- "$scratch"' EXIT
+        git -C "$PROJECT_ROOT" ls-tree -r -z --name-only "$ref" > "$scratch/tracked" || exit 1
         # A newline in a tracked name would split it into two paths; refuse such a tree.
-        if [[ "$(git -C "$PROJECT_ROOT" ls-tree -r -z --name-only "$ref" | tr -cd '\n' | wc -c)" != 0 ]]; then
+        if [[ "$(tr -cd '\n' < "$scratch/tracked" | wc -c)" != 0 ]]; then
             err "[aur] A tracked file name in $ref contains a newline; refusing to build the archive."
             exit 1
         fi
-        listing=$(set -o pipefail; git -C "$PROJECT_ROOT" ls-tree -r -z --name-only "$ref" | tr '\0' '\n' | filter_pkgbuild_sources) || exit 1
-        if [[ -n "$listing" ]]; then
-            mapfile -t paths <<< "$listing"
-        fi
+        tr '\0' '\n' < "$scratch/tracked" | filter_pkgbuild_sources > "$scratch/selected" || exit 1
         # shellcheck disable=SC2154 # mode_aur sets this from SOURCE_DATE_EPOCH or the ref commit time
-        mtime="$ARCHIVE_MTIME"
-        # No pathspecs makes git archive emit the whole tree, including files the filter dropped.
-        if ((${#paths[@]} == 0)); then
+        local mtime="$ARCHIVE_MTIME"
+        if [[ ! -s "$scratch/selected" ]]; then
             tar "$mtime" -cf - --files-from=/dev/null | gzip -n >| "$out"
-        else
-            # Literal pathspecs: a name starting with ":" or holding "*?[" is a path, not magic or a glob.
-            git --literal-pathspecs -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$ref" -- "${paths[@]}" | gzip -n >| "$out"
+            exit $?
         fi
+        git -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$ref" > "$scratch/archive" || exit 1
+        # Caller-supplied tar exclusions would hide entries from the removal list.
+        unset TAR_OPTIONS
+        # Git emits gitlinks as directories and can prune a whole directory via
+        # export-ignore. Only keep parents reached through an archived directory.
+        tar --quoting-style=literal -tf "$scratch/archive" |
+            LC_ALL=C awk 'FILENAME == "-" { drop[$0] = 1; next }
+            {
+                path = $0
+                delete drop[path]
+                delete drop[path "/"]
+                while (sub(/\/[^/]+$/, "", path) && (path "/" in drop)) delete drop[path "/"]
+            }
+            END { for (path in drop) printf "%s%c", path, 0 }' - "$scratch/selected" > "$scratch/remove" || exit 1
+        if [[ ! -s "$scratch/remove" ]]; then
+            gzip -n < "$scratch/archive" >| "$out"
+            exit $?
+        fi
+        # GNU tar drops the global pax header (type 'g' at byte 156). Pass Git's
+        # header and its single payload block through, then restore its 10 KiB padding.
+        typeflag=$(head -c 157 "$scratch/archive" | tail -c 1) || exit 1
+        {
+            if [[ "$typeflag" == g ]]; then
+                head -c 1024 || exit 1
+            fi
+            tar --delete -b1 -f - --no-recursion --no-wildcards --null -T "$scratch/remove"
+        } < "$scratch/archive" | perl -pe '
+            BEGIN { $/ = \10240 }
+            $size += length($_);
+            END { print "\0" x (-$size % 10240) }
+        ' | gzip -n >| "$out"
     )
 }
 

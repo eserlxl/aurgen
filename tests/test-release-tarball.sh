@@ -136,22 +136,57 @@ if aur_create_tarball v1.0.0 "$failed"; then
 fi
 [[ ! -e "$failed" ]] || fail "a failing source filter left an archive behind"
 
-# Tracked names are passed to git archive as paths, not pathspecs: a leading ":" is not
-# magic, and "*" does not pull in a sibling the filter dropped.
+# A leading ":" and a "*" in a selected name must match literally.
 printf 'c\n' > "$repo/:colon.txt"
 printf 's\n' > "$repo/star*.txt"
 printf 'x\n' > "$repo/starX.txt"
 printf 'q\n' > "$repo/quote\"q.txt"
-git -C "$repo" add -- ':(literal):colon.txt' ':(literal)star*.txt' starX.txt 'quote"q.txt'
+mkdir -p "$repo/tools/dropped" "$repo/outer/ignored"
+printf '%s\n' 'tools/version export-subst' 'tools/ignored export-ignore' 'outer/ignored export-ignore' > "$repo/.gitattributes"
+printf '%s\n' '$Format:%H$' > "$repo/tools/version"
+chmod +x "$repo/tools/version"
+ln -s version "$repo/tools/link"
+: > "$repo/tools/ignored"
+: > "$repo/tools/dropped/file"
+: > "$repo/outer/ignored/file"
+: > "$repo/outer/dropped"
+git -C "$repo" add -- ':(literal):colon.txt' ':(literal)star*.txt' starX.txt 'quote"q.txt' .gitattributes tools outer
 git -C "$repo" commit -q -m names
 git -C "$repo" tag v2.0.0
-filter_pkgbuild_sources() { grep -v -x -e 'starX.txt' -e 'src.txt' -e 'extra.txt' -e 'README.md' -e 'café.txt'; }
+filter_pkgbuild_sources() {
+    grep -vxF -e 'starX.txt' -e 'src.txt' -e 'extra.txt' -e 'README.md' -e 'café.txt' -e '.gitattributes' \
+        -e 'tools/dropped/file' -e 'outer/dropped'
+}
 names="$tmp/names.tar.gz"
-if ! aur_create_tarball v2.0.0 "$names"; then
+# Exercise the restricted packaging PATH from test-doctor.sh and a caller's tar exclusion.
+archive_bin="$tmp/archive-bin"
+mkdir "$archive_bin"
+for cmd in awk cat dirname git grep gzip head mktemp mv perl rm tail tar tr wc; do
+    ln -s "$(command -v "$cmd")" "$archive_bin/$cmd" || exit 1
+done
+if ! PATH="$archive_bin" TAR_OPTIONS=--exclude=starX.txt aur_create_tarball v2.0.0 "$names"; then
     fail "archive with literal names failed" "$AURGEN_ERROR_LOG"
 fi
-names_listing=$(tar -tzf "$names" | LC_ALL=C sort)
-[[ "$names_listing" == $':colon.txt\nquote"q.txt\nstar*.txt' ]] || fail "literal names were not archived exactly, got: ${names_listing}"
+# Published assets are compared byte for byte, including Git's headers, modes and timestamps.
+git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 -- \
+    :colon.txt 'quote"q.txt' 'star*.txt' tools/ignored tools/link tools/version outer/ignored/file |
+    gzip -n | cmp - "$names" || fail "archive differs from Git's literal selection"
+
+(
+    # On Linux this limits argv to 128 KiB. Build the tree without populating a worktree.
+    ulimit -S -s 512 || exit 1
+    awk 'BEGIN { for (i = 0; i < 700; i++) printf "%0200d\n", i }' > "$tmp/large.paths"
+    (( $(wc -c < "$tmp/large.paths") > $(getconf ARG_MAX) )) || fail "selection fits in argv"
+    blob=$(git -C "$repo" rev-parse v1.0.0:src.txt) || exit 1
+    tree=$( { cat "$tmp/large.paths"; echo skip.txt; } |
+        sed "s/^/100644 blob $blob\t/" | git -C "$repo" mktree) || exit 1
+    filter_pkgbuild_sources() { grep -vxF skip.txt; }
+    for archive in "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz"; do
+        aur_create_tarball "$tree" "$archive" || fail "archive of oversized selection failed"
+    done
+    tar -tzf "$tmp/large-a.tar.gz" | cmp - "$tmp/large.paths" || fail "oversized selection differs in content or order"
+    cmp -s "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz" || fail "repeated oversized archives differ"
+) || exit 1
 
 # A tracked name with a newline would split into two archive paths; the archive is refused.
 nl_dir="$repo/tool"$'\n'".."
