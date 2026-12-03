@@ -467,7 +467,7 @@ aur_srcinfo_field() {
 }
 
 # Collect distinct scriptlets from the pkgbase and all split-package sections.
-# Usage: _aur_srcinfo_install_files <srcinfo> <array> [pkgbuild for a pkgbase fragment]
+# Usage: _aur_srcinfo_install_files <srcinfo> <array> [pkgbuild for incomplete metadata]
 _aur_srcinfo_install_files() {
     local -n _files="$2"
     local LC_ALL=C line name fallback_pkgbuild="${3:-}"
@@ -484,9 +484,9 @@ _aur_srcinfo_install_files() {
         _files+=("$name")
     done < "${1:-/dev/null}" || return 1
 
-    # Direct deploy callers can supply a pkgbase fragment. makepkg itself always
-    # emits a pkgname section. Status can also have just the generated PKGBUILD.
-    if [[ -n "$fallback_pkgbuild" ]] && { [[ -z "$1" ]] || aur_srcinfo_field pkgbase "$1" >/dev/null; }; then
+    # makepkg emits a pkgname section. A fragment without install or pkgname
+    # leaves the recipe as the source of the active hook.
+    if [[ -n "$fallback_pkgbuild" ]]; then
         name=$(pkgbuild_install_file "$fallback_pkgbuild") || return 1
         [[ -z "$name" ]] || _files+=("$name")
     fi
@@ -557,7 +557,8 @@ _aur_safe_clone_artifact() {
 
 # AUR clone name. pkgbase wins (git mode stores the -git name there); else pkgname.
 # An absent .SRCINFO uses PKGNAME. Preparation can also allow an empty file.
-# Usage: aur_package_name [srcinfo [allow-empty-file]]
+# Before regeneration, if-present accepts missing name fields without choosing a clone.
+# Usage: aur_package_name [srcinfo [allow-empty-file|if-present]]
 aur_package_name() {
     local LC_ALL=C
     local srcinfo="${1:-${SRCINFO:-}}" name
@@ -568,6 +569,7 @@ aur_package_name() {
         return 1
     elif ! name=$(aur_srcinfo_field pkgbase "$srcinfo" keep-empty) \
         && ! name=$(aur_srcinfo_field pkgname "$srcinfo" keep-empty); then
+        [[ "${2:-}" == if-present ]] && return 0
         if [[ "${2:-}" != allow-empty-file || -s "$srcinfo" ]]; then
             err "[aur-integration] .SRCINFO has no pkgbase or pkgname"
             return 1

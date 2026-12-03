@@ -210,6 +210,16 @@ if [[ -n "$(find "$clone" -name 'backup-*' -print)" ]]; then
     exit 1
 fi
 
+# A version-only fragment leaves the recipe's tracked hook active.
+printf 'pkgver = 1.2.3\npkgrel = 1\n' >| "$SRCINFO"
+printf 'updated scriptlet\n' >| "$PROJECT_ROOT/new.install"
+if ! deploy_to_aur demopkg >|"$tmp/deploy.out" 2>&1 \
+    || ! git -C "$clone" show HEAD:new.install | cmp -s "$PROJECT_ROOT/new.install" -; then
+    echo "Deploy with version-only metadata did not commit the active install file"
+    cat "$tmp/deploy.out"
+    exit 1
+fi
+
 # The package drops install= but still uses the former hook as a local source.
 printf 'pkgname=demopkg\npkgver=1.2.3\npkgrel=1\nsource=(new.install)\n' >| "$PKGBUILD"
 source_srcinfo="$tmp/source.SRCINFO"

@@ -42,6 +42,25 @@ mode_aur_deploy() {
     return "$status"
 }
 
+_aur_write_deploy_srcinfo() (
+    local target="$1"
+    if (( dry_run )); then
+        exec 2>>"$AURGEN_ERROR_LOG" || return 1
+    elif [[ ${SRCINFO@a} != *r* ]]; then
+        # Direct callers can redirect their generator to a working copy.
+        cp -- "$SRCINFO" "$target" || return 1
+        SRCINFO="$target" generate_srcinfo
+        return $?
+    fi
+
+    # The CLI fixes SRCINFO to the published path. Capture makepkg's output separately.
+    cd -- "$(dirname -- "$PKGBUILD")" || return 1
+    if (( ! dry_run )); then
+        copy_install_for_makepkg || return 1
+    fi
+    makepkg --printsrcinfo >| "$target"
+)
+
 _aur_deploy_package() {
     if (( ${AURGEN_ROLLBACK:-0} )); then
         log "${SILVER}[aur-deploy] Rolling back unpushed local AUR clone state.${RESET}"
@@ -68,49 +87,39 @@ _aur_deploy_package() {
         return 1
     fi
 
-    local deploy_srcinfo="$SRCINFO" deploy_name deploy_status=0
+    local deploy_srcinfo deploy_name deploy_status=0 cmp_status=0
+    local srcinfo_template="${SRCINFO}.XXXXXX" dry_run_label=""
     # shellcheck disable=SC2154 # dry_run is set by the caller; default to 0 if unset
     : "${dry_run:=0}"
+    aur_package_name "$SRCINFO" if-present >/dev/null || return 1
+    if (( dry_run )); then
+        srcinfo_template="${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX"
+        dry_run_label=" (dry run)"
+    fi
+    [[ "$srcinfo_template" == /* ]] || srcinfo_template="$PWD/$srcinfo_template"
+    deploy_srcinfo=$(mktemp -- "$srcinfo_template") || return 1
+    if ! _aur_write_deploy_srcinfo "$deploy_srcinfo" || ! deploy_name=$(aur_package_name "$deploy_srcinfo"); then
+        rm -f -- "$deploy_srcinfo"
+        err "[aur-deploy]${dry_run_label} Could not regenerate .SRCINFO from $PKGBUILD"
+        return 1
+    fi
+    cmp -s -- "$deploy_srcinfo" "$SRCINFO" || cmp_status=$?
+    if (( cmp_status > 1 )); then
+        rm -f -- "$deploy_srcinfo"
+        err "[aur-deploy] Could not compare regenerated .SRCINFO from $PKGBUILD"
+        return 1
+    fi
     if (( ! dry_run )); then
-        # Validate the current name before replacing the on-disk metadata.
-        aur_package_name "$SRCINFO" >/dev/null || return 1
-        local srcinfo_prev cmp_status
-        srcinfo_prev=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
-        if ! cp -f "$SRCINFO" "$srcinfo_prev"; then
-            rm -f "$srcinfo_prev"
+        if ! chmod --reference="$SRCINFO" -- "$deploy_srcinfo" || ! mv -fT -- "$deploy_srcinfo" "$SRCINFO"; then
+            rm -f -- "$deploy_srcinfo"
             return 1
         fi
-        # generate_srcinfo changes to the PKGBUILD directory.
-        if ! ( generate_srcinfo ) || ! deploy_name=$(aur_package_name "$deploy_srcinfo"); then
-            # Restore the previous metadata if makepkg fails or produces an invalid name.
-            err "[aur-deploy] Could not regenerate .SRCINFO from $PKGBUILD"
-            if cp -f "$srcinfo_prev" "$SRCINFO"; then
-                rm -f "$srcinfo_prev"
-            else
-                err "[aur-deploy] Could not restore .SRCINFO; the previous file is at $srcinfo_prev"
-            fi
-            return 1
-        fi
-        cmp_status=0
-        cmp -s "$srcinfo_prev" "$SRCINFO" || cmp_status=$?
-        rm -f "$srcinfo_prev"
+        deploy_srcinfo="$SRCINFO"
         if (( cmp_status == 1 )); then
             log "[aur-deploy] Regenerated .SRCINFO from $PKGBUILD"
-        elif (( cmp_status != 0 )); then
-            err "[aur-deploy] Could not compare regenerated .SRCINFO from $PKGBUILD"
-            return 1
         fi
-    else
-        deploy_srcinfo=$(mktemp "${TMPDIR:-/tmp}/aurgen-srcinfo.XXXXXX") || return 1
-        if ! (cd "$(dirname "$PKGBUILD")" && makepkg --printsrcinfo) >| "$deploy_srcinfo" 2>>"$AURGEN_ERROR_LOG" \
-            || ! deploy_name=$(aur_package_name "$deploy_srcinfo"); then
-            rm -f -- "$deploy_srcinfo"
-            err "[aur-deploy] (dry run) Could not regenerate .SRCINFO from $PKGBUILD"
-            return 1
-        fi
-        if ! cmp -s "$deploy_srcinfo" "$SRCINFO"; then
-            log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
-        fi
+    elif (( cmp_status == 1 )); then
+        log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
     fi
     
     log "[aur-deploy] Deploying package $deploy_name to AUR"

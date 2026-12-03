@@ -211,12 +211,15 @@ printf 'safe\n' >|"$tmp/victim/keep"
 cat >>"$stub_lib/aur-integration.sh" <<'STUB'
 check_aur_repo_exists() { echo "lookup $1" >> "$tmp/clone.calls"; return 1; }
 rollback_aur_repo() { echo "rollback $1" >> "$tmp/clone.calls"; return 1; }
-deploy_to_aur() { echo "deploy $1" >> "$tmp/clone.calls"; return 1; }
+deploy_to_aur() {
+    echo "deploy $1" >> "$tmp/clone.calls"
+    cmp -s "$2" "$tmp/generated.SRCINFO"
+}
 STUB
 # shellcheck source=../lib/modes/aur.sh
 source "$ROOT/lib/modes/aur.sh"
-makepkg() { printf 'pkgbase = Bad\n'; }
-generate_srcinfo() { makepkg --printsrcinfo >|"$SRCINFO"; }
+printf 'pkgbase = Bad\n' >|"$tmp/generated.SRCINFO"
+makepkg() { cat "$tmp/generated.SRCINFO"; }
 
 for mode in mode_aur_init mode_aur_status mode_aur_deploy mode_aur_push; do
     assert_name_error 'Invalid AUR package name: ../victim' "$mode"
@@ -251,6 +254,21 @@ for dry_run in 0 1; do
         exit 1
     fi
 done
+
+dry_run=0
+printf 'pkgver = 2\npkgrel = 1\n' >|"$tmp/generated.SRCINFO"
+printf 'pkgbase = \t\npkgname = demopkg\n' >|"$SRCINFO"
+assert_name_error 'Invalid AUR package name' mode_aur_deploy
+
+printf 'pkgver = 1\npkgrel = 3\n' >|"$SRCINFO"
+cp -- "$SRCINFO" "$tmp/previous.SRCINFO"
+assert_name_error '.SRCINFO has no pkgbase or pkgname' mode_aur_deploy
+makepkg() { printf 'pkgbase = partial\n'; return 1; }
+assert_name_error 'Could not regenerate .SRCINFO' mode_aur_deploy
+if ! cmp -s "$SRCINFO" "$tmp/previous.SRCINFO"; then
+    echo "Failed regeneration replaced the version-only .SRCINFO"
+    exit 1
+fi
 if [[ ! -f "$tmp/victim/keep" || "$(cat "$tmp/victim/keep")" != "safe" ]]; then
     echo "traversal name touched the sibling directory"
     exit 1
@@ -260,3 +278,24 @@ if [[ -f "$tmp/clone.calls" || -f "$tmp/git.log" ]]; then
     cat "$tmp/clone.calls" "$tmp/git.log" 2>/dev/null || true
     exit 1
 fi
+
+# The CLI keeps the published path read-only while makepkg prints the replacement.
+readonly SRCINFO
+printf '%s\n' 'pkgname=demopkg-git' 'pkgver=2' 'pkgrel=1' "arch=('any')" 'package() { :; }' >|"$PKGBUILD"
+printf 'pkgbase = demopkg-git\npkgver = 2\npkgrel = 1\npkgname = demopkg-git\n' >|"$tmp/generated.SRCINFO"
+makepkg() {
+    cat "$tmp/generated.SRCINFO"
+    cmp -s "$SRCINFO" "$tmp/previous.SRCINFO"
+}
+for previous in '' $'pkgver = 1\npkgrel = 3\n'; do
+    printf '%s' "$previous" >|"$SRCINFO"
+    cp -- "$SRCINFO" "$tmp/previous.SRCINFO"
+    : >|"$tmp/clone.calls"
+    if ! mode_aur_deploy >|"$tmp/deploy.out" 2>&1 \
+        || [[ "$(<"$tmp/clone.calls")" != 'deploy demopkg-git' ]] \
+        || ! cmp -s "$SRCINFO" "$tmp/generated.SRCINFO"; then
+        echo "Deploy did not publish the regenerated metadata over an incomplete .SRCINFO"
+        cat "$tmp/deploy.out"
+        exit 1
+    fi
+done
