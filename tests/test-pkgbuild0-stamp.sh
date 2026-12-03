@@ -154,11 +154,13 @@ scanned="$tmp/scanned"
 prepare_repo "$scanned"
 write_config "$scanned" "scanned desc"
 mkdir -p "$scanned/doc"
+attrs="$scanned/.gitattributes"
+printf '*.png binary\n' > "$attrs"
 printf '#!/bin/bash\nprintf hello\\n\n' >| "$scanned/tool script.sh"
 for file in doc/notes.txt aur/notes.txt .notes; do
     printf 'before\n' >| "$scanned/$file"
 done
-"$real_git" -C "$scanned" add -- 'tool script.sh' doc/notes.txt aur/notes.txt .notes
+"$real_git" -C "$scanned" add -- 'tool script.sh' doc/notes.txt aur/notes.txt .notes .gitattributes
 "$real_git" -C "$scanned" commit -q -m sources
 "$real_git" -C "$scanned" tag -a v1.0.0 -m v1.0.0
 run_init "$scanned" scannedfirst || fail "scanned source setup failed" "$tmp/scannedfirst.err"
@@ -179,14 +181,32 @@ run_init "$scanned" scannedsame || fail "aurgen_init with unchanged script faile
 [[ "$before" == "$(sha256sum "$scanned_pkg")" ]] || fail "unchanged script regenerated PKGBUILD.0" "$scanned_pkg"
 [[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "unchanged script wrote PKGBUILD.0.bak"
 
-# Index changes to excluded paths must not invalidate the stamp.
-for file in doc/notes.txt aur/notes.txt .notes; do
+# The archive rules follow excluded tracked paths even when the template is current.
+attrs_before=$(sha256sum "$attrs")
+printf 'before\n' > "$scanned/design.md"
+"$real_git" -C "$scanned" add -- design.md
+dry_run=1 run_init "$scanned" designpreview || fail "dry run after adding design.md failed" "$tmp/designpreview.err"
+[[ "$(sha256sum "$attrs")" == "$attrs_before" ]] || fail "dry run changed .gitattributes" "$attrs"
+run_init "$scanned" designadd || fail "aurgen_init after adding design.md failed" "$tmp/designadd.err"
+grep -Fxq '/design.md export-ignore' "$attrs" || fail "missing managed rule for design.md" "$attrs"
+[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "tracking design.md regenerated PKGBUILD.0"
+
+# Content-only edits to excluded paths keep both the template and the archive rules current.
+touch -t 200001010000 "$attrs"
+attrs_mtime=$(stat -c %y "$attrs")
+for file in design.md doc/notes.txt aur/notes.txt .notes; do
     printf 'after\n' >| "$scanned/$file"
     "$real_git" -C "$scanned" add -- "$file"
     run_init "$scanned" excluded || fail "aurgen_init after excluded file edit failed" "$tmp/excluded.err"
     [[ "$before" == "$(sha256sum "$scanned_pkg")" ]] || fail "$file edit regenerated PKGBUILD.0" "$scanned_pkg"
     [[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "$file edit wrote PKGBUILD.0.bak"
 done
+[[ "$(stat -c %y "$attrs")" == "$attrs_mtime" ]] || fail "excluded content edit rewrote .gitattributes"
+
+"$real_git" -C "$scanned" rm -q --cached -- design.md
+run_init "$scanned" designremove || fail "aurgen_init after untracking design.md failed" "$tmp/designremove.err"
+[[ "$(sha256sum "$attrs")" == "$attrs_before" ]] || fail "untracking design.md did not restore the archive rules" "$attrs"
+[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "untracking design.md regenerated PKGBUILD.0"
 
 # A staged source edit also invalidates the stamp before it is committed.
 printf '# staged source edit\n' >> "$scanned/tool script.sh"
@@ -209,14 +229,19 @@ plain="$tmp/plain"
 prepare_repo "$plain"
 write_config "$plain" "kept desc"
 run_init "$plain" plain || fail "stamp-less setup aurgen_init failed" "$tmp/plain.err"
+[[ ! -e "$plain/.gitattributes" ]] || fail "aurgen_init created .gitattributes"
 rm -f "$plain/aur/.PKGBUILD.0.stamp"
 write_config "$plain" "replaced desc"
+printf '  keep: [README.md]\n  exclude: [tool.sh]\n' >> "$plain/aur/aurgen.install.yaml"
+printf '*.png binary\n' > "$plain/.gitattributes"
 printf '#!/bin/bash\njq --version\n' >| "$plain/tool.sh"
 "$real_git" -C "$plain" add tool.sh
 run_init "$plain" nostamp || fail "aurgen_init with no stamp failed" "$tmp/nostamp.err"
 [[ "$(pkgdesc_of "$plain/aur/PKGBUILD.0")" == "pkgdesc='kept desc'" ]] || fail "stamp-less PKGBUILD.0 was regenerated" "$plain/aur/PKGBUILD.0"
 [[ ! -e "$plain/aur/PKGBUILD.0.bak" ]] || fail "stamp-less PKGBUILD.0 was backed up"
 [[ ! -e "$plain/aur/.PKGBUILD.0.stamp" ]] || fail "stamp-less PKGBUILD.0 gained a stamp"
+grep -Fxq '/README.md -export-ignore' "$plain/.gitattributes" || fail "missing package.keep override for README.md" "$plain/.gitattributes"
+grep -Fxq '/tool.sh export-ignore' "$plain/.gitattributes" || fail "missing package.exclude rule for tool.sh" "$plain/.gitattributes"
 
 # A new release tag must reach pkgver: the cached PKGBUILD.0 kept the old one.
 tagged="$tmp/tagged"

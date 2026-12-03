@@ -231,26 +231,27 @@ _gitattr_write_contents() {
 # This ensures that only filtered files are included in source tarballs and VCS-based AUR packages
 
 generate_gitattributes_from_filter() {
-    (( ${dry_run:-0} == 1 )) && return 0
+    (( ${dry_run:-0} == 0 )) || return 0
     local GITATTR_FILE="$PROJECT_ROOT/.gitattributes"
     # Only a project that keeps a .gitattributes gets it updated. Creating one would add
     # an untracked file, and export-ignore lines would strip tests from the GitHub
     # archive an archive-source PKGBUILD builds and checks.
     [[ -f "$GITATTR_FILE" ]] || return 0
     local all_files filtered_files
-    mapfile -t all_files < <(aurgen_ls_files "$PROJECT_ROOT")
-    mapfile -t filtered_files < <(aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources)
+    all_files=$(aurgen_ls_files "$PROJECT_ROOT") || return 1
+    filtered_files=$(filter_pkgbuild_sources <<< "$all_files") || return 1
     # Compute files to ignore
     declare -A kept_files=()
     local f
-    for f in "${filtered_files[@]}"; do
-        [[ -n "$f" ]] && kept_files["$f"]=1
-    done
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        kept_files["$f"]=1
+    done <<< "$filtered_files"
     local block_lines=()
     declare -A block_set=() legacy_set=()
     local line
-    for f in "${all_files[@]}"; do
-        if [[ -z "${kept_files[$f]+x}" ]]; then
+    while IFS= read -r f; do
+        if [[ -n "$f" && -z "${kept_files[$f]+x}" ]]; then
             # The unanchored form older aurgen versions wrote outside any block.
             legacy_set["$f export-ignore"]=1
             line="$(_gitattr_pattern "$f") export-ignore"
@@ -259,7 +260,7 @@ generate_gitattributes_from_filter() {
                 block_lines+=("$line")
             fi
         fi
-    done
+    done <<< "$all_files"
     # A leading slash anchors the override to the repository root, as the filter is.
     local suffix
     for f in ${PKG_KEEP[@]+"${PKG_KEEP[@]}"}; do
@@ -283,6 +284,10 @@ generate_gitattributes_from_filter() {
     first_end=$(grep -nFx -m1 -- "$end_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
     if [[ "$n_begin" != "$n_end" ]] || (( n_begin > 1 )) || (( n_begin == 1 && first_end < first_begin )); then
         echo -e "${YELLOW:-}[gitattributes] Warning: unbalanced '$begin_marker' markers in $GITATTR_FILE; leaving it unchanged.${RESET:-}" >&2
+        return 0
+    fi
+    # shellcheck disable=SC2094 # Both commands read the existing file.
+    if _gitattr_write_contents < "$GITATTR_FILE" | cmp -s -- "$GITATTR_FILE" -; then
         return 0
     fi
     local TMP_GITATTR

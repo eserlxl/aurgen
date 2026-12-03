@@ -218,7 +218,7 @@ aurgen_init() {
     declare -gr GOLDEN_DIR
     export PKGBUILD0 PKGBUILD SRCINFO GOLDEN_DIR TEST_DIR AUR_DIR OUT_DIR
 
-    # Let the CLI start recovery under the output lock before gen_pkgbuild0 can replace a hook.
+    # Let the CLI start recovery under the output lock before template generation can replace a hook.
     if (( lock_output && $# )); then
         "$1" || exit 1
     fi
@@ -329,6 +329,9 @@ aurgen_init() {
         # shellcheck source=../lib/gen-pkgbuild0.sh
         . "$LIB_INSTALL_DIR/gen-pkgbuild0.sh"
 
+        # Archive rules depend on excluded tracked paths even when the template is current.
+        generate_gitattributes_from_filter || exit 1
+
         local use_aur_pkgbuild0=0
         local target_dir="$AUR_DIR"
         local stamp_header="$AUR_DIR/PKGBUILD.HEADER"
@@ -352,7 +355,7 @@ aurgen_init() {
                     cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
                     warn "[aurgen] PKGBUILD.0 is invalid and will be regenerated. The previous file has been backed up as ${bak_label}."
                 fi
-                gen_pkgbuild0 || exit 1
+                _pkgbuild0_write_template || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
                     exit 1
@@ -362,7 +365,7 @@ aurgen_init() {
             elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
                 cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
                 warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
-                gen_pkgbuild0 || exit 1
+                _pkgbuild0_write_template || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
                     exit 1

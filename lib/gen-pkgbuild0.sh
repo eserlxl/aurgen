@@ -195,7 +195,7 @@ generate_install_scriptlet() {
 }
 
 # Resolve repository, version, description, license, source mode, GPG key, build system,
-# and dependency metadata into gen_pkgbuild0's caller locals.
+# and dependency metadata into the template writer's local variables.
 _pkgbuild0_resolve_metadata() {
     local REPO_URL _ver_src="" LICENSE_FOUND=0 select_gpg_key_status=0
     REPO_URL=$(git -C "$PROJECT_ROOT" config --get remote.origin.url || true)
@@ -991,10 +991,11 @@ EOF
 gen_pkgbuild0() {
     local -x LC_ALL=C
     _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || return 1
-    if (( ${dry_run:-0} == 0 )); then
-        generate_gitattributes_from_filter || return 1
-    fi
+    generate_gitattributes_from_filter || return 1
+    _pkgbuild0_write_template
+}
 
+_pkgbuild0_write_template() {
     local template_dir="$AUR_DIR"
     if (( ${dry_run:-0} == 1 )) && [[ -n "${OUT_DIR:-}" && "$OUT_DIR" != "$AUR_DIR" ]]; then
         template_dir="$OUT_DIR"
