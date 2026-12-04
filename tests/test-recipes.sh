@@ -49,6 +49,7 @@ generate() {
   "name": "@example/hello",
   "version": "1.2.3",
   "bin": { "hello": "cli.js" },
+  "workspaces": ["packages/*"],
   "scripts": { "prepack": "echo preparing package" }
 }
 EOF
@@ -123,26 +124,54 @@ check_pkgbuild node "depends=('nodejs')"
     # shellcheck disable=SC1091
     source ./aur/PKGBUILD.0 || exit 1
     srcdir="$tmp/node source"
-    pkgdir="$tmp/node stage"
-    mkdir -p "$srcdir" "$pkgdir" || exit 1
-    cp package.json "$srcdir/" || exit 1
-    printf '#!/usr/bin/env node\nconsole.log(require("./package.json").name)\n' > "$srcdir/cli.js"
-    chmod +x "$srcdir/cli.js" || exit 1
-
     export npm_config_cache="$XDG_CACHE_HOME/npm" npm_config_prefix="$tmp/npm-global"
     export npm_config_offline=true npm_config_audit=false npm_config_update_notifier=false
-    (cd "$srcdir" && build) || exit 1
-    (cd "$srcdir" && package) || exit 1
-    rm -rf "$srcdir" || exit 1
 
-    module='usr/lib/node_modules/@example/hello'
-    cli="$pkgdir/usr/bin/hello"
-    if [[ ! -r "$pkgdir/$module/package.json" ||
-          "$(realpath -e --relative-to="$pkgdir" "$cli")" != "$module/cli.js" ||
-          "$("$cli")" != '@example/hello' ]]; then
-        echo 'The staged npm command failed to run from its packaged module after source removal'
-        exit 1
-    fi
+    check_node_install() {
+        local name="$1" entry="$srcdir/$2"
+        local module="usr/lib/node_modules/$name" pkgdir="$tmp/node stage ${name##*/}"
+        local cli="$pkgdir/usr/bin/${name##*/}"
+        mkdir -p "$pkgdir" || exit 1
+        printf '#!/usr/bin/env node\nconsole.log(require("./package.json").name)\n' > "$entry" || exit 1
+        chmod +x "$entry" || exit 1
+        (cd "$srcdir" && build) || exit 1
+        (cd "$srcdir" && package) || exit 1
+        rm -rf "$srcdir" || exit 1
+
+        if [[ ! -r "$pkgdir/$module/package.json" ||
+              "$(realpath -e --relative-to="$pkgdir" "$cli")" != "$module/cli.js" ||
+              "$("$cli")" != "$name" ]]; then
+            echo "The staged npm command $name failed to run from its packaged module after source removal"
+            exit 1
+        fi
+    }
+
+    mkdir -p "$srcdir" || exit 1
+    cp package.json "$srcdir/" || exit 1
+    for workspace in one two; do
+        mkdir -p "$srcdir/packages/$workspace" || exit 1
+        printf '{"name":"%s","version":"1.0.0"}\n' "$workspace" > "$srcdir/packages/$workspace/package.json" || exit 1
+        printf 'workspace[]=%s\n' "$workspace" >> "$srcdir/.npmrc" || exit 1
+    done
+    check_node_install @example/hello cli.js
+
+    mkdir -p "$srcdir/packages/cli" "$srcdir/packages/other" || exit 1
+    printf '{"private":true,"workspaces":["packages/*"]}\n' > "$srcdir/package.json"
+    printf 'workspace[]=cli\n' > "$srcdir/.npmrc"
+    printf '{"name":"other","version":"1.0.0"}\n' > "$srcdir/packages/other/package.json"
+    cat > "$srcdir/packages/cli/package.json" <<'EOF'
+{
+  "name": "cli",
+  "version": "1.0.0",
+  "bin": { "cli": "cli.js" },
+  "scripts": { "build": "cp main.js cli.js" }
+}
+EOF
+    check_node_install cli packages/cli/main.js
+
+    mkdir -p "$srcdir" || exit 1
+    printf '{"name":"standalone","version":"1.0.0","bin":"cli.js"}\n' > "$srcdir/package.json"
+    check_node_install standalone cli.js
 ) || exit 1
 check_pkgbuild node 'npm pack'
 generate Cargo.toml

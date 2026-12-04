@@ -934,9 +934,23 @@ EOB
             ;;
         node)
             cat >> "$PKGBUILD0" <<'EOB'
-    local tarball
-    # Capture only the filename, even when lifecycle scripts print to stdout.
-    tarball=$(npm pack --pack-destination "$pkgdir" --no-json --foreground-scripts=false) || return 1
+    local workspace_count tarball
+    local -a pack_target=()
+    # npm returns the root name as a string and selected workspaces as a map.
+    workspace_count=$(
+        set -o pipefail
+        npm pkg get name --json | node -p '
+            const names = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            typeof names === "string" ? 0 : Object.keys(names).length'
+    ) || return 1
+    if (( workspace_count > 1 )); then
+        pack_target=("$PWD")
+    fi
+    tarball=$(npm pack "${pack_target[@]}" --pack-destination "$pkgdir" --no-json --foreground-scripts=false) || return 1
+    if [[ "$tarball" != *.tgz || "$tarball" == */* || "$tarball" == *$'\n'* || ! -f "$pkgdir/$tarball" ]]; then
+        echo 'Expected npm pack to produce a single tarball in the package directory' >&2
+        return 1
+    fi
     npm install -g --prefix "$pkgdir/usr" "$pkgdir/$tarball" || return 1
     rm -- "$pkgdir/$tarball"
 EOB
