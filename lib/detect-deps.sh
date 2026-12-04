@@ -691,12 +691,21 @@ _node_is_buildsys() {
 }
 
 _pyproject_marker_excludes_linux() {
-    local marker="${1,,}" possible=""
-    local comparison_re="^[[:space:]]*([a-z_]+)[[:space:]]*(===?|!=|~=|[<>]=?|in|not[[:space:]]+in)[[:space:]]*('[^']*'|\"[^\"]*\")"
+    local marker="${1,,}" possible="" variable literal
+    local variable_re='([a-z_]+)' literal_re="('[^']*'|\"[^\"]*\")"
+    local comparator_re='[[:space:]]*(===?|!=|~=|[<>]=?|in|not[[:space:]]+in)[[:space:]]*'
+    local comparison_re="^[[:space:]]*$variable_re$comparator_re$literal_re"
+    local reversed_re="^[[:space:]]*$literal_re$comparator_re$variable_re"
     local operator_re='^[[:space:]]*(and|or|[()])'
     while [[ "$marker" == *[![:space:]]* ]]; do
-        if [[ "$marker" =~ $comparison_re ]]; then
-            case "${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]:1:-1}" in
+        if [[ "$marker" =~ $comparison_re || "$marker" =~ $reversed_re ]]; then
+            # The platform exclusions below use equality, so operand order is immaterial.
+            if [[ "${BASH_REMATCH[1]}" == [\'\"]* ]]; then
+                variable="${BASH_REMATCH[3]}" literal="${BASH_REMATCH[1]:1:-1}"
+            else
+                variable="${BASH_REMATCH[1]}" literal="${BASH_REMATCH[3]:1:-1}"
+            fi
+            case "$variable ${BASH_REMATCH[2]} $literal" in
                 'sys_platform == win32'|'sys_platform == cygwin'|'sys_platform == darwin'|\
                 'platform_system == windows'|'platform_system == darwin'|'os_name == nt') possible+=' 0' ;;
                 *) possible+=' 1' ;; # Other comparisons may hold on Linux.

@@ -121,10 +121,11 @@ dependencies = [
   'Pillow>=10.0',
   "certifi",
   "watchdog; sys_platform == 'win32' or sys_platform == 'linux'",
-  "semantic-version; os_name == 'nt' or 'arm' in platform_machine",
+  "semantic-version; sys_platform == 'win32' or 'arm' in platform_machine",
   "unmapped-pypi-pkg >= 1.0",
   "pip; sys_platform == 'win32'",
-  "pyqt5; (sys_platform == 'linux' or os_name == 'nt') and platform_system == 'Darwin'",
+  "wxpython; sys_platform == 'win32' and 'arm' in platform_machine",
+  'pyqt5; (sys_platform == "linux" or os_name == "nt") and "Darwin" == platform_system',
 ]
 
 [project.optional-dependencies]
@@ -155,7 +156,7 @@ check_pkg_vars "$pkg"
     for dep in python python-requests python-pillow python-certifi python-watchdog python-semantic-version; do
         array_contains "$dep" "${depends[@]}" || { printf 'missing runtime depend: %s\n' "$dep"; exit 1; }
     done
-    for bad in python-unmapped-pypi-pkg python-pip python-pyqt5 python-numpy python-pytest; do
+    for bad in python-unmapped-pypi-pkg python-pip python-wxpython python-pyqt5 python-numpy python-pytest; do
         if array_contains "$bad" "${depends[@]}"; then
             printf 'unexpected runtime depend: %s\n' "$bad"
             exit 1
