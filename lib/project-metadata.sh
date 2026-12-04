@@ -123,8 +123,23 @@ pkg_path_is_excluded() {
 }
 
 # Filter files for PKGBUILD source array, applying all recommended exclusions
+# shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_pkgbuild_sources() {
-    local name pattern_licenses=1
+    local name pattern_licenses=1 gitlinks_file="${1:-}"
+    # Git lists gitlinks without a slash. Add the bare path only when the
+    # trailing slash changes a keep or exclude match for this index or tree.
+    if [[ -s "$gitlinks_file" ]]; then
+        local -a PKG_KEEP=(${PKG_KEEP[@]+"${PKG_KEEP[@]}"})
+        local -a PKG_EXCLUDE=(${PKG_EXCLUDE[@]+"${PKG_EXCLUDE[@]}"})
+        while IFS= read -r name; do
+            if pkg_path_is_kept "$name/" && ! pkg_path_is_kept "$name"; then
+                PKG_KEEP+=("$name")
+            fi
+            if pkg_path_is_excluded "$name/" && ! pkg_path_is_excluded "$name"; then
+                PKG_EXCLUDE+=("$name")
+            fi
+        done < "$gitlinks_file"
+    fi
     # LICENSE-*/COPYING-* files are the license only when no standard name exists,
     # as in detect_project_license; otherwise the usual rules apply to them.
     for name in "${LICENSE_FILE_NAMES[@]}"; do

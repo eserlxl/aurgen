@@ -140,11 +140,12 @@ aur_create_tarball() {
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" submodules
+    local mode="$1" selected="$2" scratch submodules
     shift 2
-    submodules=$(mktemp) || exit 1
-    trap 'rm -f -- "$submodules"' EXIT
-    git -C "$PROJECT_ROOT" "$@" |
+    scratch=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$scratch"' EXIT
+    submodules="$scratch/submodules"
+    if ! git -C "$PROJECT_ROOT" "$@" |
         LC_ALL=C awk -v RS='\0' -v mode="$mode" '
             /\n/ {
                 print "[" mode "] A tracked file name contains a newline; refusing to build the archive." > "/dev/stderr"
@@ -154,8 +155,11 @@ aurgen_select_archive_files() (
                 path = substr($0, index($0, "\t") + 1)
                 if ($1 == "160000") print path > "/dev/fd/3"
                 print path
-            }' 3>| "$submodules" |
-        filter_pkgbuild_sources >| "$selected" || { err "[$mode] Failed to list project files"; exit 1; }
+            }' 3>| "$submodules" > "$scratch/paths" ||
+        ! filter_pkgbuild_sources "$submodules" < "$scratch/paths" >| "$selected"; then
+        err "[$mode] Failed to list project files"
+        exit 1
+    fi
 
     [[ -s "$submodules" ]] || exit 0
     LC_ALL=C awk -v mode="$mode" '

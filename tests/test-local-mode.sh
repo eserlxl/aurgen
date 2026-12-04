@@ -262,15 +262,26 @@ prepare_repo "$tmp/submodule" '    true'
 submodule=$'vendor/embedded\tlibrary'
 mkdir -p "$PROJECT_ROOT/$submodule"
 git -C "$PROJECT_ROOT" update-index --add --cacheinfo "160000,$(git -C "$PROJECT_ROOT" rev-parse HEAD),$submodule"
-if run_local; then
-    fail "mode_local archived a selected submodule staged only in the index"
-fi
-grep -Fq -- "$submodule" "$tmp/local.err" || fail "submodule refusal should name the staged path"
-[[ ! -e "$AUR_DIR/demo-1.0.0.tar.gz" && ! -e "$PKGBUILD" ]] || fail "submodule refusal left local package artifacts"
+# shellcheck disable=SC2034 # The source filter reads PKG_KEEP and PKG_EXCLUDE.
 (
-    filter_pkgbuild_sources() { grep -vxF -- "$submodule"; }
-    run_local
-) || fail "an excluded submodule blocked the local archive"
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    assert_submodule_refused() {
+        if run_local; then
+            fail "mode_local archived a selected submodule staged only in the index"
+        fi
+        grep -Fxq -- "[local] Cannot archive selected submodule \"$submodule\"." "$tmp/local.err" || fail "submodule refusal should name the staged path"
+        [[ ! -e "$AUR_DIR/demo-1.0.0.tar.gz" && ! -e "$PKGBUILD" ]] || fail "submodule refusal left local package artifacts"
+    }
+    assert_submodule_refused
+    PKG_EXCLUDE=("$submodule/" payload.txt/)
+    for keep in "$submodule" "$submodule/"; do
+        PKG_KEEP=("$keep")
+        assert_submodule_refused
+    done
+    PKG_KEEP=()
+    run_local || fail "an excluded submodule blocked the local archive"
+) || exit 1
 list_tar "$PROJECT_ROOT" || fail "excluded submodule tar -tzf failed"
 [[ "$(<"$tmp/list")" == $'café.txt\npayload.txt' ]] || fail "unexpected local archive contents after excluding the submodule"
 

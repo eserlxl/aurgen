@@ -283,10 +283,10 @@ git -C "$tag_vs_branch" branch v1.0.0
 if run_mode_aur_repo "$tag_vs_branch" "$tmp/submodule.out" "$tmp/submodule.err"; then
     fail "mode_aur archived a selected submodule present only in the tag"
 fi
-grep -Fq -- "$submodule" "$tmp/submodule.err" || fail "submodule refusal should name the tagged path" "$tmp/submodule.err"
+grep -Fxq -- "[aur] Cannot archive selected submodule \"$submodule\"." "$tmp/submodule.err" || fail "submodule refusal should name the tagged path" "$tmp/submodule.err"
 tarball="$tag_vs_branch/aur/demo-1.0.0.tar.gz"
 [[ ! -e "$tarball" && ! -e "$tarball.sig" ]] || fail "submodule refusal left a release archive or signature"
-printf '  exclude: ["%s"]\n' "$submodule" >> "$tag_vs_branch/aur/aurgen.install.yaml"
+printf '  exclude: ["%s/"]\n' "$submodule" >> "$tag_vs_branch/aur/aurgen.install.yaml"
 if ! run_mode_aur_repo "$tag_vs_branch" "$tmp/tvb.out" "$tmp/tvb.err"; then
     fail "mode_aur failed when refs/tags/v1.0.0 collided with refs/heads/v1.0.0" "$tmp/tvb.err"
 fi
