@@ -2034,4 +2034,463 @@ fi
     exit 1
 }
 
+# Script packages must reject license-only outputs across empty copy rules and no-op post_package,
+# accept a real script or symlink staged by post_package, and still allow dependency-only metapackages.
+payload_repo="$tmp/script-payload-repo"
+mkdir -p "$payload_repo/aur"
+printf '#!/bin/sh\necho hello\n' >| "$payload_repo/hello.sh"
+chmod +x "$payload_repo/hello.sh"
+printf 'MIT License\n' >| "$payload_repo/LICENSE"
+git -C "$payload_repo" init -q
+git -C "$payload_repo" config user.email "t@example.com"
+git -C "$payload_repo" config user.name "t"
+git -C "$payload_repo" config commit.gpgsign false
+git -C "$payload_repo" remote add origin "https://github.com/testuser/payloadpkg.git"
+git -C "$payload_repo" add hello.sh LICENSE
+git -C "$payload_repo" commit -q -m init
+
+gen_payload_case() {
+    local target_repo="$1" pkg_name="$2" label="$3"
+    rm -f "$target_repo/aur/PKGBUILD.0" "$target_repo/aur/.PKGBUILD.0.stamp"
+    if ! (
+        export PATH="$stub:$PATH"
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$target_repo"
+        export AUR_DIR="$target_repo/aur"
+        declare -gr PROJECT_ROOT AUR_DIR
+        export PKGNAME="$pkg_name"
+        export AURGEN_ERROR_LOG="$tmp/err-${label}.log"
+        export AURGEN_MODE=test
+        export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export AURGEN_TEST_DESC="$label"
+        export color_enabled=0
+        set -E
+        set -o errtrace
+        trap 'echo "[FATAL] ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND" >&2' ERR
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0 || exit 1
+    ) >"$tmp/gen-${label}.out" 2>"$tmp/gen-${label}.err"; then
+        echo "gen_pkgbuild0 failed for $label"
+        cat "$tmp/gen-${label}.err"
+        exit 1
+    fi
+    if grep -Fq '[FATAL]' "$tmp/gen-${label}.err"; then
+        echo "gen_pkgbuild0 emitted [FATAL] for $label"
+        cat "$tmp/gen-${label}.err"
+        exit 1
+    fi
+    bash -n "$target_repo/aur/PKGBUILD.0" || { echo "bash -n failed for $label"; exit 1; }
+}
+
+run_payload_case() {
+    local target_repo="$1" stage_dir="$2" label="$3"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir"
+    (
+        cd "$target_repo" || exit 1
+        export srcdir="$target_repo"
+        export pkgdir="$stage_dir"
+        # shellcheck disable=SC1090
+        source "$target_repo/aur/PKGBUILD.0" || exit 1
+        package
+    ) >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
+}
+
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+executables:
+  source: commands
+  destination: usr/bin
+  permissions: executable
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-empty-copy
+if run_payload_case "$payload_repo" "$tmp/pkg-script-empty-copy" script-empty-copy; then
+    echo "script package with empty copy rules succeeded with only its license"
+    exit 1
+fi
+grep -Fq 'commands' "$tmp/pkg-script-empty-copy.err" || {
+    echo "empty copy rules error did not name copy source"
+    cat "$tmp/pkg-script-empty-copy.err"
+    exit 1
+}
+
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - ":"
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-noop-post
+if run_payload_case "$payload_repo" "$tmp/pkg-script-noop-post" script-noop-post; then
+    echo "script package with no-op post_package succeeded with only its license"
+    exit 1
+fi
+grep -Eq 'copy rule|post_package' "$tmp/pkg-script-noop-post.err" || {
+    echo "no-op post_package error missing packaging hint"
+    cat "$tmp/pkg-script-noop-post.err"
+    exit 1
+}
+
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -d "$pkgdir/usr/bin"'
+    - 'install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/COPYING"'
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-dir-and-license-post
+if run_payload_case "$payload_repo" "$tmp/pkg-script-dir-and-license-post" script-dir-and-license-post; then
+    echo "script package with only empty directories and extra license files succeeded"
+    exit 1
+fi
+
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -Dm755 hello.sh "$pkgdir/usr/bin/hello"'
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-real-post
+if ! run_payload_case "$payload_repo" "$tmp/pkg-script-real-post" script-real-post; then
+    echo "script package failed when post_package installed a real script"
+    cat "$tmp/pkg-script-real-post.err"
+    exit 1
+fi
+if [[ "$("$tmp/pkg-script-real-post/usr/bin/hello")" != hello ]]; then
+    echo "post_package did not install runnable hello script"
+    exit 1
+fi
+
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -d "$pkgdir/usr/bin"'
+    - 'ln -s /usr/lib/payloadpkg/hello "$pkgdir/usr/bin/hello"'
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-symlink-post
+if ! run_payload_case "$payload_repo" "$tmp/pkg-script-symlink-post" script-symlink-post; then
+    echo "script package failed when post_package installed a symlink payload"
+    cat "$tmp/pkg-script-symlink-post.err"
+    exit 1
+fi
+if [[ ! -L "$tmp/pkg-script-symlink-post/usr/bin/hello" || "$(readlink "$tmp/pkg-script-symlink-post/usr/bin/hello")" != "/usr/lib/payloadpkg/hello" ]]; then
+    echo "post_package symlink payload was not staged as expected"
+    exit 1
+fi
+
+mkdir -p "$payload_repo/bin"
+cp "$payload_repo/hello.sh" "$payload_repo/bin/hello"
+cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+package:
+  post_package:
+    - "false"
+YAML
+gen_payload_case "$payload_repo" payloadpkg script-failing-post
+if run_payload_case "$payload_repo" "$tmp/pkg-script-failing-post" script-failing-post; then
+    echo "staged payload check masked a failing post_package command"
+    exit 1
+fi
+
+for meta_variant in docs-license license-only no-license; do
+    meta_repo="$tmp/meta-${meta_variant}-repo"
+    mkdir -p "$meta_repo/aur" "$meta_repo/tests"
+    printf '#!/bin/sh\nexit 0\n' >| "$meta_repo/tests/smoke.sh"
+    cat >| "$meta_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  depends:
+    - bash
+    - coreutils
+YAML
+    git -C "$meta_repo" init -q
+    git -C "$meta_repo" config user.email "t@example.com"
+    git -C "$meta_repo" config user.name "t"
+    git -C "$meta_repo" config commit.gpgsign false
+    git -C "$meta_repo" remote add origin "https://github.com/testuser/metapkg.git"
+    if [[ "$meta_variant" == docs-license ]]; then
+        printf '# Meta package\n' >| "$meta_repo/README.md"
+        printf 'MIT License\n' >| "$meta_repo/LICENSE"
+        git -C "$meta_repo" add README.md LICENSE tests/smoke.sh aur/aurgen.install.yaml
+    elif [[ "$meta_variant" == license-only ]]; then
+        printf 'MIT License\n' >| "$meta_repo/LICENSE"
+        git -C "$meta_repo" add LICENSE tests/smoke.sh aur/aurgen.install.yaml
+    else
+        printf '# Meta package\n' >| "$meta_repo/README.md"
+        git -C "$meta_repo" add README.md tests/smoke.sh aur/aurgen.install.yaml
+    fi
+    git -C "$meta_repo" commit -q -m init
+    gen_payload_case "$meta_repo" metapkg "meta-${meta_variant}"
+    grep -Fxq "depends=('bash' 'coreutils')" "$meta_repo/aur/PKGBUILD.0" || {
+        echo "metapackage ($meta_variant) lost configured depends"
+        cat "$meta_repo/aur/PKGBUILD.0"
+        exit 1
+    }
+    if ! run_payload_case "$meta_repo" "$tmp/pkg-meta-${meta_variant}" "meta-${meta_variant}"; then
+        echo "intentional dependency-only metapackage ($meta_variant) failed package()"
+        cat "$tmp/pkg-meta-${meta_variant}.err"
+        exit 1
+    fi
+done
+
+# No-build (none) and non-compiling unknown projects with non-script payloads (configs, data,
+# themes, systemd units, udev rules, and completions without script extensions or shebangs)
+# must still reject license-only outputs on unmatched default copy rules or no-op post_package,
+# while passing once a copy rule or post_package installs a real payload.
+init_nonscript_repo() {
+    local target_repo="$1" pkg_name="$2"
+    mkdir -p "$target_repo/aur"
+    printf 'MIT License\n' >| "$target_repo/LICENSE"
+    git -C "$target_repo" init -q
+    git -C "$target_repo" config user.email "t@example.com"
+    git -C "$target_repo" config user.name "t"
+    git -C "$target_repo" config commit.gpgsign false
+    git -C "$target_repo" remote add origin "https://github.com/testuser/${pkg_name}.git"
+}
+
+# BUILDSYS=none: config payload
+cfg_repo="$tmp/nonscript-config-repo"
+init_nonscript_repo "$cfg_repo" cfgpkg
+printf '[main]\nenabled=true\n' >| "$cfg_repo/app.conf"
+git -C "$cfg_repo" add app.conf LICENSE
+git -C "$cfg_repo" commit -q -m init
+gen_payload_case "$cfg_repo" cfgpkg nonscript-config-empty
+grep -Fq 'Detected no-build project' "$tmp/gen-nonscript-config-empty.out" || {
+    echo "config repo did not select BUILDSYS=none"
+    cat "$tmp/gen-nonscript-config-empty.out"
+    exit 1
+}
+if run_payload_case "$cfg_repo" "$tmp/pkg-nonscript-config-empty" nonscript-config-empty; then
+    echo "no-build config package succeeded with only its license under unmatched default copy rules"
+    exit 1
+fi
+grep -Eq 'copy rule|post_package' "$tmp/pkg-nonscript-config-empty.err" || {
+    echo "config empty-payload error missing packaging hint"
+    cat "$tmp/pkg-nonscript-config-empty.err"
+    exit 1
+}
+cat >| "$cfg_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - ":"
+YAML
+gen_payload_case "$cfg_repo" cfgpkg nonscript-config-noop-post
+if run_payload_case "$cfg_repo" "$tmp/pkg-nonscript-config-noop-post" nonscript-config-noop-post; then
+    echo "no-build config package accepted a no-op post_package"
+    exit 1
+fi
+cat >| "$cfg_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -Dm644 app.conf "$pkgdir/etc/cfgpkg/app.conf"'
+YAML
+gen_payload_case "$cfg_repo" cfgpkg nonscript-config-post
+if ! run_payload_case "$cfg_repo" "$tmp/pkg-nonscript-config-post" nonscript-config-post; then
+    echo "no-build config package failed when post_package installed app.conf"
+    cat "$tmp/pkg-nonscript-config-post.err"
+    exit 1
+fi
+[[ -f "$tmp/pkg-nonscript-config-post/etc/cfgpkg/app.conf" ]] || {
+    echo "config post_package did not stage app.conf"
+    exit 1
+}
+rm -f "$cfg_repo/aur/aurgen.install.yaml"
+mkdir -p "$cfg_repo/etc"
+cp "$cfg_repo/app.conf" "$cfg_repo/etc/app.conf"
+gen_payload_case "$cfg_repo" cfgpkg nonscript-config-copy
+if ! run_payload_case "$cfg_repo" "$tmp/pkg-nonscript-config-copy" nonscript-config-copy; then
+    echo "no-build config package failed with matching default etc copy rule"
+    cat "$tmp/pkg-nonscript-config-copy.err"
+    exit 1
+fi
+[[ -f "$tmp/pkg-nonscript-config-copy/etc/cfgpkg/app.conf" ]] || {
+    echo "default etc copy rule did not stage app.conf"
+    exit 1
+}
+
+# BUILDSYS=none: data payload
+data_repo="$tmp/nonscript-data-repo"
+init_nonscript_repo "$data_repo" datapkg
+mkdir -p "$data_repo/data"
+printf '<items><item id="1"/></items>\n' >| "$data_repo/data/items.xml"
+git -C "$data_repo" add data/items.xml LICENSE
+git -C "$data_repo" commit -q -m init
+gen_payload_case "$data_repo" datapkg nonscript-data-empty
+grep -Fq 'Detected no-build project' "$tmp/gen-nonscript-data-empty.out" || {
+    echo "data repo did not select BUILDSYS=none"
+    cat "$tmp/gen-nonscript-data-empty.out"
+    exit 1
+}
+if run_payload_case "$data_repo" "$tmp/pkg-nonscript-data-empty" nonscript-data-empty; then
+    echo "no-build data package succeeded with only its license under unmatched default copy rules"
+    exit 1
+fi
+cat >| "$data_repo/aur/aurgen.install.yaml" <<'YAML'
+data:
+  source: data
+  destination: usr/share/datapkg
+  permissions: read-only
+YAML
+gen_payload_case "$data_repo" datapkg nonscript-data-copy
+if ! run_payload_case "$data_repo" "$tmp/pkg-nonscript-data-copy" nonscript-data-copy; then
+    echo "no-build data package failed with matching copy rule"
+    cat "$tmp/pkg-nonscript-data-copy.err"
+    exit 1
+fi
+[[ -f "$tmp/pkg-nonscript-data-copy/usr/share/datapkg/items.xml" ]] || {
+    echo "data copy rule did not stage items.xml"
+    exit 1
+}
+
+# Non-compiling BUILDSYS=unknown: theme, systemd unit, udev rule, and extensionless completion
+for unknown_kind in theme systemd udev completion; do
+    uk_repo="$tmp/nonscript-${unknown_kind}-repo"
+    init_nonscript_repo "$uk_repo" "${unknown_kind}pkg"
+    case "$unknown_kind" in
+        theme)
+            printf 'window { color: #111; }\n' >| "$uk_repo/gtk.css"
+            printf '[Icon Theme]\nName=Demo\n' >| "$uk_repo/index.theme"
+            git -C "$uk_repo" add gtk.css index.theme LICENSE
+            ;;
+        systemd)
+            printf '[Unit]\nDescription=Demo\n' >| "$uk_repo/demo.service"
+            git -C "$uk_repo" add demo.service LICENSE
+            ;;
+        udev)
+            printf 'ACTION=="add", SUBSYSTEM=="net", TAG+="demo"\n' >| "$uk_repo/99-demo.rules"
+            git -C "$uk_repo" add 99-demo.rules LICENSE
+            ;;
+        completion)
+            mkdir -p "$uk_repo/completions"
+            printf '#compdef demo\n_arguments "*:file:_files"\n' >| "$uk_repo/completions/_demo"
+            git -C "$uk_repo" add completions/_demo LICENSE
+            ;;
+    esac
+    git -C "$uk_repo" commit -q -m init
+    gen_payload_case "$uk_repo" "${unknown_kind}pkg" "nonscript-${unknown_kind}-empty"
+    grep -Fq 'placeholder build steps' "$tmp/gen-nonscript-${unknown_kind}-empty.err" || {
+        echo "$unknown_kind repo did not select BUILDSYS=unknown"
+        cat "$tmp/gen-nonscript-${unknown_kind}-empty.err"
+        exit 1
+    }
+    if run_payload_case "$uk_repo" "$tmp/pkg-nonscript-${unknown_kind}-empty" "nonscript-${unknown_kind}-empty"; then
+        echo "non-compiling unknown $unknown_kind package succeeded with only its license"
+        exit 1
+    fi
+    grep -Eq 'copy rule|post_package' "$tmp/pkg-nonscript-${unknown_kind}-empty.err" || {
+        echo "$unknown_kind empty-payload error missing packaging hint"
+        cat "$tmp/pkg-nonscript-${unknown_kind}-empty.err"
+        exit 1
+    }
+done
+
+# Non-compiling BUILDSYS=unknown: no-op post_package fails while real post_package/copy rule pass.
+cat >| "$tmp/nonscript-systemd-repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - ":"
+YAML
+gen_payload_case "$tmp/nonscript-systemd-repo" systemdpkg nonscript-systemd-noop-post
+if run_payload_case "$tmp/nonscript-systemd-repo" "$tmp/pkg-nonscript-systemd-noop-post" nonscript-systemd-noop-post; then
+    echo "systemd unit package accepted a no-op post_package"
+    exit 1
+fi
+cat >| "$tmp/nonscript-systemd-repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -Dm644 demo.service "$pkgdir/usr/lib/systemd/system/demo.service"'
+YAML
+gen_payload_case "$tmp/nonscript-systemd-repo" systemdpkg nonscript-systemd-post
+if ! run_payload_case "$tmp/nonscript-systemd-repo" "$tmp/pkg-nonscript-systemd-post" nonscript-systemd-post; then
+    echo "systemd unit package failed when post_package installed demo.service"
+    cat "$tmp/pkg-nonscript-systemd-post.err"
+    exit 1
+fi
+[[ -f "$tmp/pkg-nonscript-systemd-post/usr/lib/systemd/system/demo.service" ]] || {
+    echo "systemd post_package did not stage demo.service"
+    exit 1
+}
+
+cat >| "$tmp/nonscript-completion-repo/aur/aurgen.install.yaml" <<'YAML'
+completions:
+  source: completions
+  destination: usr/share/zsh/site-functions
+  permissions: read-only
+YAML
+gen_payload_case "$tmp/nonscript-completion-repo" completionpkg nonscript-completion-copy
+if ! run_payload_case "$tmp/nonscript-completion-repo" "$tmp/pkg-nonscript-completion-copy" nonscript-completion-copy; then
+    echo "completion package failed with matching copy rule"
+    cat "$tmp/pkg-nonscript-completion-copy.err"
+    exit 1
+fi
+[[ -f "$tmp/pkg-nonscript-completion-copy/usr/share/zsh/site-functions/_demo" ]] || {
+    echo "completion copy rule did not stage _demo"
+    exit 1
+}
+
+# Compiling BUILDSYS=unknown without scripts remains exempt (placeholder build/install steps).
+compile_unknown_repo="$tmp/compile-unknown-repo"
+init_nonscript_repo "$compile_unknown_repo" compunknown
+printf 'int main(void) { return 0; }\n' >| "$compile_unknown_repo/main.c"
+git -C "$compile_unknown_repo" add main.c LICENSE
+git -C "$compile_unknown_repo" commit -q -m init
+gen_payload_case "$compile_unknown_repo" compunknown compile-unknown
+grep -Fq 'placeholder build steps' "$tmp/gen-compile-unknown.err" || {
+    echo "compiling unknown repo did not select BUILDSYS=unknown"
+    cat "$tmp/gen-compile-unknown.err"
+    exit 1
+}
+if ! run_payload_case "$compile_unknown_repo" "$tmp/pkg-compile-unknown" compile-unknown; then
+    echo "compiling unknown placeholder package unexpectedly failed the empty-payload check"
+    cat "$tmp/pkg-compile-unknown.err"
+    exit 1
+fi
+
+# Doc/license-only repos with pattern license files, root docs, docs/, and tests/ stay exempt
+# across both BUILDSYS=none (README.txt/CHANGELOG.rst) and non-compiling BUILDSYS=unknown (README).
+for doc_variant in none-docs unknown-docs; do
+    doc_repo="$tmp/doc-only-${doc_variant}-repo"
+    mkdir -p "$doc_repo/aur" "$doc_repo/docs" "$doc_repo/tests"
+    printf 'MIT License\n' >| "$doc_repo/LICENSE-MIT"
+    printf 'Apache License\nVersion 2.0\n' >| "$doc_repo/LICENSE-APACHE"
+    git -C "$doc_repo" init -q
+    git -C "$doc_repo" config user.email "t@example.com"
+    git -C "$doc_repo" config user.name "t"
+    git -C "$doc_repo" config commit.gpgsign false
+    git -C "$doc_repo" remote add origin "https://github.com/testuser/doconly.git"
+    if [[ "$doc_variant" == none-docs ]]; then
+        printf 'Plain readme\n' >| "$doc_repo/README.txt"
+        printf 'Changes\n=======\n' >| "$doc_repo/CHANGELOG.rst"
+        printf 'Run make install\n' >| "$doc_repo/INSTALL"
+        printf 'Guide text\n' >| "$doc_repo/docs/guide.txt"
+        printf 'fixture=1\n' >| "$doc_repo/tests/fixture.conf"
+        git -C "$doc_repo" add LICENSE-MIT LICENSE-APACHE README.txt CHANGELOG.rst INSTALL docs/guide.txt tests/fixture.conf
+    else
+        printf 'Plain readme\n' >| "$doc_repo/README"
+        printf 'Guide text\n' >| "$doc_repo/docs/guide"
+        printf 'fixture\n' >| "$doc_repo/tests/fixture"
+        git -C "$doc_repo" add LICENSE-MIT LICENSE-APACHE README docs/guide tests/fixture
+    fi
+    git -C "$doc_repo" commit -q -m init
+    gen_payload_case "$doc_repo" doconly "doc-only-${doc_variant}"
+    if [[ "$doc_variant" == none-docs ]]; then
+        grep -Fq 'Detected no-build project' "$tmp/gen-doc-only-${doc_variant}.out" || {
+            echo "doc-only none-docs repo did not select BUILDSYS=none"
+            cat "$tmp/gen-doc-only-${doc_variant}.out"
+            exit 1
+        }
+    else
+        grep -Fq 'placeholder build steps' "$tmp/gen-doc-only-${doc_variant}.err" || {
+            echo "doc-only unknown-docs repo did not select BUILDSYS=unknown"
+            cat "$tmp/gen-doc-only-${doc_variant}.err"
+            exit 1
+        }
+    fi
+    if ! run_payload_case "$doc_repo" "$tmp/pkg-doc-only-${doc_variant}" "doc-only-${doc_variant}"; then
+        echo "doc/license-only repo ($doc_variant) failed package()"
+        cat "$tmp/pkg-doc-only-${doc_variant}.err"
+        exit 1
+    fi
+done
+
 

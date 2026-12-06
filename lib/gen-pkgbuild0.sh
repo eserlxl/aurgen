@@ -861,6 +861,137 @@ EOF
     fi
 }
 
+# Return 0 when rel is a root-level license file (standard or LICENSE-*/COPYING-*/LICENCE-*).
+_is_project_license_file() {
+    local rel="$1" license_name
+    [[ "$rel" != */* ]] || return 1
+    for license_name in "${LICENSE_FILE_NAMES[@]}"; do
+        [[ "$rel" == "$license_name" ]] && return 0
+    done
+    case "$rel" in
+        LICENSE-*|COPYING-*|LICENCE-*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Return 0 when rel is a root-level documentation file rather than an installable payload.
+_is_root_doc_file() {
+    local LC_ALL=C
+    local rel="$1" lower
+    [[ "$rel" != */* ]] || return 1
+    lower="${rel,,}"
+    case "$lower" in
+        readme|readme.txt|changelog|changelog.txt|changes|changes.txt| \
+        news|news.txt|authors|authors.txt|contributors|contributors.txt| \
+        contributing|contributing.txt|install|install.txt|notice|notice.txt| \
+        credits|credits.txt|thanks|thanks.txt|todo|todo.txt|history|history.txt| \
+        hacking|hacking.txt|security|security.txt|maintainers|maintainers.txt| \
+        code_of_conduct|code_of_conduct.txt|patents|patents.txt|bugs|bugs.txt| \
+        faq|faq.txt|unlicense|unlicense.txt|copying.txt|licence.txt| \
+        *.md|*.markdown|*.rst|*.adoc|*.asciidoc|*.org)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Return 0 when rel/path is a regular script file (by extension or shebang).
+_is_script_payload_file() {
+    local LC_ALL=C
+    local rel="$1" path="$2" first_line=""
+    case "$rel" in
+        *.sh|*.bash|*.zsh|*.fish|*.ksh|*.py|*.pl|*.rb|*.js|*.mjs|*.cjs|*.lua|*.awk)
+            return 0
+            ;;
+    esac
+    [[ -r "$path" ]] || return 1
+    IFS= read -r -n 256 first_line < "$path" || true
+    first_line="${first_line%$'\r'}"
+    [[ "$first_line" =~ ^#![[:space:]]*/ ]] && [[ -n "$(_shebang_program "$first_line")" ]]
+}
+
+# Return 0 when the project contains shipped payload files.
+# mode=script checks only script files (by extension or shebang).
+# mode=any also counts non-script regular payload files (configs, data, themes, systemd
+# units, udev rules, completions) while skipping licenses, tests/docs, Makefiles, and
+# root documentation files so metapackages and doc/license-only repos stay exempt.
+_project_has_payload() {
+    local -x LC_ALL=C
+    local mode="${1:-any}" root="${2:-${PROJECT_ROOT:-}}" aur_dir="${3:-${AUR_DIR:-}}"
+    [[ -n "$root" && -d "$root" ]] || return 1
+
+    local abs_root abs_aur="" aur_rel=""
+    abs_root="$(realpath -e -- "$root" 2>/dev/null || printf '%s' "$root")"
+    abs_root="${abs_root%/}"
+    if [[ -n "$aur_dir" ]]; then
+        abs_aur="$(realpath -m -- "$aur_dir" 2>/dev/null || printf '%s' "$aur_dir")"
+        abs_aur="${abs_aur%/}"
+        if [[ "$abs_aur" == "$abs_root/"* ]]; then
+            aur_rel="${abs_aur#"$abs_root"/}"
+        fi
+    fi
+
+    local pr_decl="" set_filter_root=0
+    pr_decl="$(declare -p PROJECT_ROOT 2>/dev/null || true)"
+    if [[ "${PROJECT_ROOT:-}" != "$root" && ! "$pr_decl" =~ ^declare\ -[A-Za-z]*r[A-Za-z]*\  ]]; then
+        set_filter_root=1
+    fi
+
+    local -a candidates=()
+    mapfile -t candidates < <(
+        if [[ "$(git -C "$root" rev-parse --is-inside-work-tree 2>/dev/null || true)" == true ]]; then
+            aurgen_ls_files "$root" --cached --others --exclude-standard
+        else
+            local -a prune_args=(
+                -name '.git' -o -name '.*' -o -path './aur'
+                -o -path './build' -o -path './dist' -o -path './out'
+                -o -path './target' -o -path './node_modules'
+            )
+            if [[ -n "$aur_rel" ]]; then
+                prune_args+=(-o -path "./$aur_rel")
+            fi
+            (
+                cd -- "$root" || exit 0
+                find . -mindepth 1 -maxdepth 5 \( "${prune_args[@]}" \) -prune \
+                    -o -type f -print 2>/dev/null || true
+            ) | sed 's|^\./||'
+        fi | if (( set_filter_root )); then
+            PROJECT_ROOT="$root" filter_pkgbuild_sources
+        else
+            filter_pkgbuild_sources
+        fi
+    )
+
+    (( ${#candidates[@]} )) || return 1
+
+    local rel path
+    for rel in "${candidates[@]}"; do
+        [[ -n "$rel" ]] || continue
+        case "$rel" in
+            tests/*|test/*|doc/*|docs/*|Makefile|*/Makefile|makefile|*/makefile|GNUmakefile|*/GNUmakefile)
+                continue
+                ;;
+        esac
+        if [[ -n "$aur_rel" && ( "$rel" == "$aur_rel" || "$rel" == "$aur_rel/"* ) ]]; then
+            continue
+        fi
+        path="${root%/}/$rel"
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        if _is_script_payload_file "$rel" "$path"; then
+            return 0
+        fi
+        if [[ "$mode" == any ]]; then
+            if _is_project_license_file "$rel" || _is_root_doc_file "$rel"; then
+                continue
+            fi
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Emit optional copy_tree() helper and package() function into PKGBUILD.0.
 _pkgbuild0_emit_package() {
     # A Makefile install target owns the layout; copy rules would install the same files twice.
@@ -869,23 +1000,42 @@ _pkgbuild0_emit_package() {
         use_make_install=1
     fi
 
-    local require_copy=0
-    if (( ${#PKG_POST_PACKAGE[@]} == 0 )); then
-        case "$BUILDSYS" in
-            none) require_copy=1 ;;
-            # An extensionless script can select the placeholder recipe.
-            unknown) project_compiles "$PROJECT_ROOT" || require_copy=1 ;;
-        esac
-    fi
+    # Projects without a dedicated build-system installer must stage at least one file
+    # or symlink outside the license dir: script projects (including Make without an
+    # install target), plus no-build and non-compiling unknown projects with non-script
+    # payloads (configs, data, themes, units, rules, completions).
+    local require_payload=0
+    case "$BUILDSYS" in
+        none)
+            if _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
+                require_payload=1
+            fi
+            ;;
+        unknown)
+            if ! project_compiles "$PROJECT_ROOT"; then
+                if _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
+                    require_payload=1
+                fi
+            elif _project_has_payload script "$PROJECT_ROOT" "$AUR_DIR"; then
+                require_payload=1
+            fi
+            ;;
+        make)
+            if (( ! use_make_install )) && _project_has_payload script "$PROJECT_ROOT" "$AUR_DIR"; then
+                require_payload=1
+            fi
+            ;;
+    esac
 
     # Generate copy commands.
     # Destinations stay double-quoted so $pkgname still expands at package time.
     local dir_rule="" src_dir="" dest_dir="" permissions="" excludes="" pattern=""
-    local -a exclude_array=() copy_rules=("$@")
+    local -a exclude_array=() copy_rules=("$@") copy_sources=()
     local copy_calls=""
     (( use_make_install )) || for dir_rule in "${copy_rules[@]}"; do
         [[ -z "$dir_rule" ]] && continue
         IFS=':' read -r src_dir dest_dir permissions excludes <<< "$dir_rule"
+        copy_sources+=("$src_dir")
         if ! _valid_copy_destination "$dest_dir" || [[ ! "$permissions" =~ ^[0-7]{3,4}$ ]]; then
             err "[gen-pkgbuild0] Unsafe copy rule for $src_dir: '$dest_dir:$permissions'"
             rm -f "$PKGBUILD0"
@@ -1013,11 +1163,9 @@ copy_tree() {
         else
             install -m"$mode" -T -- "$file" "$dest" || return 1
         fi
+    done
+}
 EOF
-        if (( require_copy )); then
-            printf '        copied_payload=1\n' >> "$PKGBUILD0"
-        fi
-        printf '    done\n}\n' >> "$PKGBUILD0"
     fi
     printf '\npackage() {\n' >> "$PKGBUILD0"
     if [[ "$source_kind" == "release" ]]; then
@@ -1063,7 +1211,7 @@ EOF
             fi
         done
         # shellcheck disable=SC2016 # $name, $pkgdir and $pkgname are for makepkg
-        printf '    # Install license file\n    for name in %s; do\n        [[ -f "$name" ]] && install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/$name"\n    done\n' \
+        printf '    # Install license file\n    for name in %s; do\n        if [[ -f "$name" ]]; then\n            install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/$name" || return 1\n        fi\n    done\n' \
             "${quoted_licenses[*]}" >> "$PKGBUILD0"
     else
         if [[ -n "${LICENSE_FILE_DETECTED:-}" && "$LICENSE_FILE_DETECTED" != "$first_license" ]]; then
@@ -1073,11 +1221,8 @@ EOF
             done
         fi
         # shellcheck disable=SC2016,SC2154 # $name and $pkgdir are for makepkg; LICENSE_FILE_NAMES from project-metadata.sh
-        printf '    # Install license file\n    for name in %s; do\n        [[ -f "$name" ]] && install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" && break\n    done\n' \
+        printf '    # Install license file\n    for name in %s; do\n        if [[ -f "$name" ]]; then\n            install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/LICENSE" || return 1\n            break\n        fi\n    done\n' \
             "${license_names[*]}" >> "$PKGBUILD0"
-    fi
-    if (( require_copy )); then
-        printf '    local copied_payload=0\n' >> "$PKGBUILD0"
     fi
     if [[ -n "$copy_calls" ]]; then
         cat >> "$PKGBUILD0" <<'EOF'
@@ -1182,22 +1327,40 @@ EOB
             ;;
     esac
 
-    if (( require_copy )); then
-        local -a copy_sources=("${copy_rules[@]%%:*}")
-        cat >> "$PKGBUILD0" <<EOB
-    if (( ! copied_payload )); then
-        echo 'No copy rule installed a payload. Check the copy sources (${copy_sources[*]:-none}) or set package.post_package in aurgen.install.yaml.' >&2
-        return 1
-    fi
-EOB
-    fi
-
     # post_package is shell code, written like a custom check command.
     if (( ${#PKG_POST_PACKAGE[@]} )); then
         local post_line
         for post_line in "${PKG_POST_PACKAGE[@]}"; do
             printf '    %s\n' "$post_line" >> "$PKGBUILD0"
         done
+    fi
+
+    if (( require_payload )); then
+        local payload_msg
+        payload_msg="No package payload was installed outside usr/share/licenses/. Check the copy rule sources (${copy_sources[*]:-none}) or package.post_package in aurgen.install.yaml."
+        if (( ${#PKG_POST_PACKAGE[@]} )); then
+            cat >> "$PKGBUILD0" <<'EOB'
+    local _aurgen_post_status=$?
+    (( _aurgen_post_status == 0 )) || return "$_aurgen_post_status"
+EOB
+        fi
+        cat >> "$PKGBUILD0" <<'EOB'
+    local _aurgen_pkg_root="" _aurgen_staged="" _aurgen_rel="" _aurgen_has_payload=0
+    local _aurgen_license_dir="usr/share/licenses${pkgname:+/$pkgname}"
+    if [[ -n "${pkgdir:-}" && -d "$pkgdir" ]]; then
+        IFS= read -r -d '' _aurgen_pkg_root < <(realpath -ez -- "$pkgdir") || return 1
+        while IFS= read -r -d '' _aurgen_staged; do
+            if (( ! _aurgen_has_payload )); then
+                _aurgen_rel="${_aurgen_staged#"${_aurgen_pkg_root%/}/"}"
+                if [[ "$_aurgen_rel" != "$_aurgen_license_dir" && "$_aurgen_rel" != "${_aurgen_license_dir}/"* ]]; then
+                    _aurgen_has_payload=1
+                fi
+            fi
+        done < <(find "$_aurgen_pkg_root" \( -type f -o -type l \) -print0)
+    fi
+    if (( ! _aurgen_has_payload )); then
+EOB
+        printf '        echo %s >&2\n        return 1\n    fi\n' "$(pkgbuild_squote "$payload_msg")" >> "$PKGBUILD0"
     fi
 
     cat >> "$PKGBUILD0" <<'EOF'

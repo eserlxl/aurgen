@@ -381,3 +381,158 @@ check_pkgbuild meson 'meson setup --prefix=/usr build'
 check_pkgbuild meson 'DESTDIR="$pkgdir" meson install -C build'
 generate README.md
 check_pkgbuild none
+
+# Make without an install target relies on copy rules and post_package: script packages must
+# reject license-only outputs while allowing real staged scripts and dependency-only metapackages.
+make_script_repo="$tmp/make-script-repo"
+mkdir -p "$make_script_repo/aur"
+printf 'all:\n\t@true\n' >| "$make_script_repo/Makefile"
+printf '#!/bin/sh\necho hello-make\n' >| "$make_script_repo/hello.sh"
+chmod +x "$make_script_repo/hello.sh"
+printf 'MIT License\n' >| "$make_script_repo/LICENSE"
+git -C "$make_script_repo" init -q
+git -C "$make_script_repo" config user.email "t@example.com"
+git -C "$make_script_repo" config user.name "t"
+git -C "$make_script_repo" config commit.gpgsign false
+git -C "$make_script_repo" add Makefile hello.sh LICENSE
+git -C "$make_script_repo" commit -q -m init
+
+gen_make_case() {
+    local target_repo="$1" label="$2"
+    rm -f "$target_repo/aur/PKGBUILD.0" "$target_repo/aur/.PKGBUILD.0.stamp"
+    if ! (
+        cd "$target_repo" || exit 1
+        export PATH="$stub:$PATH"
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$target_repo"
+        export AUR_DIR="$target_repo/aur"
+        declare -gr PROJECT_ROOT AUR_DIR
+        export PKGNAME=testpkg
+        export AURGEN_ERROR_LOG="$tmp/err-${label}.log"
+        export AURGEN_MODE=test
+        export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export color_enabled=0
+        set -E
+        set -o errtrace
+        trap 'echo "[FATAL] ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND" >&2' ERR
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0
+    ) >"$tmp/gen-${label}.out" 2>"$tmp/gen-${label}.err"; then
+        echo "gen_pkgbuild0 failed for $label"
+        cat "$tmp/gen-${label}.err"
+        exit 1
+    fi
+    if grep -Fq '[FATAL]' "$tmp/gen-${label}.err"; then
+        echo "gen_pkgbuild0 emitted [FATAL] for $label"
+        cat "$tmp/gen-${label}.err"
+        exit 1
+    fi
+    local saved_repo="$repo"
+    repo="$target_repo"
+    check_pkgbuild "$label"
+    repo="$saved_repo"
+}
+
+run_make_package() {
+    local target_repo="$1" stage_dir="$2" label="$3"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir"
+    (
+        cd "$target_repo" || exit 1
+        export srcdir="$target_repo"
+        export pkgdir="$stage_dir"
+        # shellcheck disable=SC1090
+        source "$target_repo/aur/PKGBUILD.0" || exit 1
+        package
+    ) >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
+}
+
+# Default copy rules match no directories in this repo -> license-only output fails.
+rm -f "$make_script_repo/aur/aurgen.install.yaml"
+gen_make_case "$make_script_repo" make-script-default-empty
+if run_make_package "$make_script_repo" "$tmp/pkg-make-default-empty" make-script-default-empty; then
+    echo "Make script recipe without install target accepted license-only output with empty default copy rules"
+    exit 1
+fi
+grep -Eq 'copy rule|post_package' "$tmp/pkg-make-script-default-empty.err" || {
+    echo "Make script recipe error missing packaging hint"
+    cat "$tmp/pkg-make-script-default-empty.err"
+    exit 1
+}
+
+# No-op post_package does not bypass the payload check for Make without an install target.
+cat >| "$make_script_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - ":"
+YAML
+gen_make_case "$make_script_repo" make-script-noop-post
+if run_make_package "$make_script_repo" "$tmp/pkg-make-noop-post" make-script-noop-post; then
+    echo "Make script recipe without install target accepted a no-op post_package"
+    exit 1
+fi
+
+# Real script installed by post_package passes.
+cat >| "$make_script_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -Dm755 hello.sh "$pkgdir/usr/bin/hello"'
+YAML
+gen_make_case "$make_script_repo" make-script-real-post
+if ! run_make_package "$make_script_repo" "$tmp/pkg-make-real-post" make-script-real-post; then
+    echo "Make script recipe without install target failed when post_package installed a real script"
+    cat "$tmp/pkg-make-script-real-post.err"
+    exit 1
+fi
+if [[ "$("$tmp/pkg-make-real-post/usr/bin/hello")" != hello-make ]]; then
+    echo "Make script recipe post_package did not install runnable hello script"
+    exit 1
+fi
+
+# Matching copy rule passes.
+mkdir -p "$make_script_repo/bin"
+cp "$make_script_repo/hello.sh" "$make_script_repo/bin/hello"
+cat >| "$make_script_repo/aur/aurgen.install.yaml" <<'YAML'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+YAML
+gen_make_case "$make_script_repo" make-script-copy
+if ! run_make_package "$make_script_repo" "$tmp/pkg-make-copy" make-script-copy; then
+    echo "Make script recipe without install target failed with a matching copy rule"
+    cat "$tmp/pkg-make-script-copy.err"
+    exit 1
+fi
+if [[ "$("$tmp/pkg-make-copy/usr/bin/hello")" != hello-make ]]; then
+    echo "Make script recipe copy rule did not install runnable hello script"
+    exit 1
+fi
+
+# Make without an install target in a dependency-only metapackage (no script payloads) passes.
+make_meta_repo="$tmp/make-meta-repo"
+mkdir -p "$make_meta_repo/aur"
+printf 'all:\n\t@true\n' >| "$make_meta_repo/Makefile"
+printf '# Metapackage\n' >| "$make_meta_repo/README.md"
+printf 'MIT License\n' >| "$make_meta_repo/LICENSE"
+cat >| "$make_meta_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  depends:
+    - bash
+    - coreutils
+YAML
+git -C "$make_meta_repo" init -q
+git -C "$make_meta_repo" config user.email "t@example.com"
+git -C "$make_meta_repo" config user.name "t"
+git -C "$make_meta_repo" config commit.gpgsign false
+git -C "$make_meta_repo" add Makefile README.md LICENSE aur/aurgen.install.yaml
+git -C "$make_meta_repo" commit -q -m init
+gen_make_case "$make_meta_repo" make-meta
+if ! run_make_package "$make_meta_repo" "$tmp/pkg-make-meta" make-meta; then
+    echo "Make metapackage without install target failed package()"
+    cat "$tmp/pkg-make-meta.err"
+    exit 1
+fi
+
