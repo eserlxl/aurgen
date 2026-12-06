@@ -13,7 +13,9 @@ if ! command -v makepkg >/dev/null 2>&1; then
     exit 1
 fi
 
-ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+SCRIPT="$(realpath -- "$0")"
+ROOT="$(dirname "$(dirname "$SCRIPT")")"
+bash_bin="$(realpath -- "$BASH")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-e2e.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
@@ -79,12 +81,295 @@ fail() {
     exit 1
 }
 
-# A locally installed makepkg can hide a missing packaging environment in CI.
-awk '
-    /^  [[:alnum:]_-]+:/ { test_job = ($1 == "test:") }
-    test_job && /^    container:/ && $2 == "archlinux:base-devel" { has_makepkg = 1 }
-    END { exit !has_makepkg }
-' "$ROOT/.github/workflows/test.yml" || fail "Functional CI is missing the Arch base-devel image that supplies makepkg"
+# In a repository checkout, verify that the functional CI workflow asserts its
+# Arch packaging environment, then run this test from an exported source tree
+# without .github/workflows/test.yml (which .gitattributes export-ignores).
+if [[ -f "$ROOT/.github/workflows/test.yml" ]]; then
+    (
+        workflow_script="$tmp/ci-env-step.sh"
+        python3 - "$ROOT/.github/workflows/test.yml" "$workflow_script" >|"$tmp/ci-env-shell.nul" 2>|"$tmp/ci-env-parse.err" <<'PY' \
+            || { cat "$tmp/ci-env-parse.err"; fail "could not parse functional CI packaging environment step"; }
+import re, shlex, sys
+
+workflow_path, script_path = sys.argv[1], sys.argv[2]
+with open(workflow_path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+
+def strip_unquoted_comment(value):
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+                return value[:idx].rstrip()
+    return value.rstrip()
+
+def unquote_yaml_scalar(value):
+    value = strip_unquoted_comment(value).strip()
+    if re.fullmatch(r"'(?:[^']|'')*'", value):
+        return value[1:-1].replace("''", "'")
+    if re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+        return bytes(value[1:-1], "utf-8").decode("unicode_escape")
+    return value
+
+def read_block_scalar(src_lines, start_idx, parent_indent, header):
+    chomp = "strip" if "-" in header else ("keep" if "+" in header else "clip")
+    m = re.search(r"([1-9])", header)
+    block_indent = (parent_indent + int(m.group(1))) if m else None
+
+    block = []
+    idx = start_idx
+    while idx < len(src_lines):
+        line = src_lines[idx]
+        if line.strip() == "":
+            block.append("")
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= parent_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        block.append(line[block_indent:] if len(line) >= block_indent else "")
+        idx += 1
+
+    if chomp == "strip":
+        while block and block[-1] == "":
+            block.pop()
+        text = "\n".join(block)
+    elif chomp == "keep":
+        text = "\n".join(block) + ("\n" if block else "")
+    else:
+        while block and block[-1] == "":
+            block.pop()
+        text = ("\n".join(block) + "\n") if block else ""
+    return text, idx
+
+workflow_default_shell = ""
+job_default_shell = ""
+steps = []
+current_step = None
+stack = []
+steps_indent = None
+step_item_indent = None
+
+i = 0
+while i < len(lines):
+    raw = lines[i]
+    stripped = raw.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        i += 1
+        continue
+    indent = len(raw) - len(stripped)
+
+    while stack and stack[-1][0] >= indent:
+        stack.pop()
+
+    if steps_indent is not None and indent <= steps_indent:
+        steps_indent = None
+        step_item_indent = None
+        current_step = None
+
+    is_step_start = False
+    if steps_indent is not None and (stripped == "-" or stripped.startswith("- ")):
+        if step_item_indent is None or indent == step_item_indent:
+            step_item_indent = indent
+            current_step = {}
+            steps.append(current_step)
+            is_step_start = True
+            if stripped == "-":
+                i += 1
+                continue
+            rest = stripped[2:].lstrip(" ")
+            indent = indent + (len(stripped) - len(rest))
+            stripped = rest
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+
+    m = re.match(r"^([A-Za-z0-9_-]+)\s*:(?:\s+(.*))?$", stripped)
+    if not m:
+        i += 1
+        continue
+    key, val = m.group(1), m.group(2)
+
+    if val is None or strip_unquoted_comment(val).strip() == "":
+        stack.append((indent, key))
+        path = [k for _, k in stack]
+        if path == ["jobs", "test", "steps"]:
+            steps_indent = indent
+            step_item_indent = None
+            current_step = None
+        i += 1
+        continue
+
+    val_clean = strip_unquoted_comment(val).strip()
+    block_header = ""
+    if re.match(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?$", val_clean):
+        block_header = val_clean
+        parent_for_block = step_item_indent if is_step_start else indent
+        scalar, i = read_block_scalar(lines, i + 1, parent_for_block, val_clean)
+    else:
+        scalar = unquote_yaml_scalar(val)
+        i += 1
+
+    path = [k for _, k in stack] + [key]
+    if current_step is not None and stack and stack[-1] == (steps_indent, "steps"):
+        if key in ("name", "shell", "run", "uses"):
+            if key in ("shell", "run") and block_header and not block_header.startswith("|"):
+                raise SystemExit(f"unsupported YAML block scalar style for {key}: {block_header}")
+            current_step[key] = scalar
+    elif path == ["defaults", "run", "shell"]:
+        if block_header and not block_header.startswith("|"):
+            raise SystemExit(f"unsupported YAML block scalar style for shell: {block_header}")
+        workflow_default_shell = scalar
+    elif path == ["jobs", "test", "defaults", "run", "shell"]:
+        if block_header and not block_header.startswith("|"):
+            raise SystemExit(f"unsupported YAML block scalar style for shell: {block_header}")
+        job_default_shell = scalar
+
+checkout_indices = [idx for idx, s in enumerate(steps) if s.get("uses", "").startswith("actions/checkout")]
+if not checkout_indices:
+    raise SystemExit("jobs.test has no actions/checkout step")
+verify_indices = [
+    idx for idx, s in enumerate(steps)
+    if ".github/workflows/test.yml" in s.get("run", "") and "makepkg" in s.get("run", "")
+]
+if len(verify_indices) != 1:
+    raise SystemExit(f"expected 1 packaging environment verification step in jobs.test, found {len(verify_indices)}")
+run_tests_indices = [idx for idx, s in enumerate(steps) if "tests/run.sh" in s.get("run", "")]
+if not run_tests_indices:
+    raise SystemExit("jobs.test has no tests/run.sh step")
+verify_idx = verify_indices[0]
+if not (checkout_indices[0] < verify_idx < run_tests_indices[0]):
+    raise SystemExit("packaging environment check must run after checkout and before tests/run.sh")
+
+step = steps[verify_idx]
+run_script = step["run"]
+if not run_script.endswith("\n"):
+    run_script += "\n"
+with open(script_path, "w", encoding="utf-8") as fh:
+    fh.write(run_script)
+
+declared_shell = step.get("shell") or job_default_shell or workflow_default_shell
+if not declared_shell:
+    argv = ["bash", "-e", script_path]
+elif declared_shell == "bash":
+    argv = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path]
+elif declared_shell == "sh":
+    argv = ["sh", "-e", script_path]
+elif "{0}" in declared_shell:
+    argv = [script_path if tok == "{0}" else tok.replace("{0}", script_path) for tok in shlex.split(declared_shell)]
+else:
+    raise SystemExit(f"unsupported workflow shell declaration: {declared_shell!r}")
+
+sys.stdout.write("\0".join(argv) + "\0")
+PY
+        mapfile -d '' -t workflow_shell < "$tmp/ci-env-shell.nul"
+        (( ${#workflow_shell[@]} > 0 )) || fail "functional CI step command was empty"
+        [[ -s "$workflow_script" ]] || fail "functional CI step script was empty"
+        workflow_bin="$(command -v "${workflow_shell[0]}")" || fail "workflow shell ${workflow_shell[0]} not found"
+
+        tool_dir="$tmp/ci-tools"
+        no_makepkg_dir="$tmp/ci-no-makepkg"
+        no_updpkgsums_dir="$tmp/ci-no-updpkgsums"
+        mkdir -p "$tool_dir" "$no_makepkg_dir" "$no_updpkgsums_dir"
+        awk_bin="$(command -v awk)" || fail "awk not found on PATH"
+        ln -s "$awk_bin" "$tool_dir/awk"
+        ln -s "$awk_bin" "$no_makepkg_dir/awk"
+        ln -s "$awk_bin" "$no_updpkgsums_dir/awk"
+        printf '#!/bin/bash\nexit 0\n' >| "$tool_dir/makepkg"
+        printf '#!/bin/bash\nexit 0\n' >| "$tool_dir/updpkgsums"
+        printf '#!/bin/bash\nexit 0\n' >| "$no_makepkg_dir/updpkgsums"
+        printf '#!/bin/bash\nexit 0\n' >| "$no_updpkgsums_dir/makepkg"
+        chmod +x "$tool_dir/makepkg" "$tool_dir/updpkgsums" "$no_makepkg_dir/updpkgsums" "$no_updpkgsums_dir/makepkg"
+
+        if ! (
+            cd "$ROOT" || exit 1
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$tool_dir" "$workflow_bin" "${workflow_shell[@]:1}"
+        ) >|"$tmp/ci-ok.out" 2>|"$tmp/ci-ok.err"; then
+            cat "$tmp/ci-ok.err"
+            fail "functional CI packaging check failed on checked-out workflow"
+        fi
+
+        no_container_wf="$tmp/wf-no-container"
+        mkdir -p "$no_container_wf/.github/workflows"
+        awk '!/^    container:/' "$ROOT/.github/workflows/test.yml" >| "$no_container_wf/.github/workflows/test.yml"
+        if (
+            cd "$no_container_wf" || exit 1
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$tool_dir" "$workflow_bin" "${workflow_shell[@]:1}"
+        ) >|"$tmp/ci-nocontainer.out" 2>|"$tmp/ci-nocontainer.err"; then
+            fail "functional CI packaging check passed without archlinux:base-devel container"
+        fi
+        grep -Fq "Functional CI is missing the Arch base-devel image that supplies makepkg" "$tmp/ci-nocontainer.err" \
+            || { cat "$tmp/ci-nocontainer.err"; fail "missing-container check did not report the Arch base-devel image"; }
+
+        wrong_container_wf="$tmp/wf-wrong-container"
+        mkdir -p "$wrong_container_wf/.github/workflows"
+        awk '/^    container:/ { print "    container: ubuntu:latest"; next } { print }' \
+            "$ROOT/.github/workflows/test.yml" >| "$wrong_container_wf/.github/workflows/test.yml"
+        if (
+            cd "$wrong_container_wf" || exit 1
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$tool_dir" "$workflow_bin" "${workflow_shell[@]:1}"
+        ) >|"$tmp/ci-wrongcontainer.out" 2>|"$tmp/ci-wrongcontainer.err"; then
+            fail "functional CI packaging check passed with a non-Arch container"
+        fi
+        grep -Fq "Functional CI is missing the Arch base-devel image that supplies makepkg" "$tmp/ci-wrongcontainer.err" \
+            || { cat "$tmp/ci-wrongcontainer.err"; fail "non-Arch container check did not report the Arch base-devel image"; }
+
+        if (
+            cd "$ROOT" || exit 1
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$no_makepkg_dir" "$workflow_bin" "${workflow_shell[@]:1}"
+        ) >|"$tmp/ci-nomakepkg.out" 2>|"$tmp/ci-nomakepkg.err"; then
+            fail "functional CI packaging check passed without makepkg"
+        fi
+        grep -Fq "Functional CI is missing makepkg" "$tmp/ci-nomakepkg.err" \
+            || { cat "$tmp/ci-nomakepkg.err"; fail "missing-makepkg CI check did not name makepkg"; }
+
+        if (
+            cd "$ROOT" || exit 1
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$no_updpkgsums_dir" "$workflow_bin" "${workflow_shell[@]:1}"
+        ) >|"$tmp/ci-noupdpkgsums.out" 2>|"$tmp/ci-noupdpkgsums.err"; then
+            fail "functional CI packaging check passed without updpkgsums"
+        fi
+        grep -Fq "Functional CI is missing updpkgsums" "$tmp/ci-noupdpkgsums.err" \
+            || { cat "$tmp/ci-noupdpkgsums.err"; fail "missing-updpkgsums CI check did not name updpkgsums"; }
+    ) || exit 1
+
+    exported="$tmp/exported"
+    mkdir -p "$exported/.github/workflows" "$exported/tests/fixtures"
+    cp -a "$ROOT/bin" "$ROOT/lib" "$exported/" || fail "could not copy bin/lib into exported source tree"
+    cp -a "$ROOT/tests/fixtures/tmpcleaner" "$exported/tests/fixtures/" || fail "could not copy tmpcleaner fixture into exported source tree"
+    cp "$ROOT/tests/test-deploy-e2e.sh" "$exported/tests/test-deploy-e2e.sh" || fail "could not copy test-deploy-e2e.sh into exported source tree"
+    "$bash_bin" "$exported/tests/test-deploy-e2e.sh"
+    exit $?
+fi
+
+# Missing makepkg must fail explicitly before setup or deployment.
+no_makepkg_bin="$tmp/no-makepkg-bin"
+mkdir -p "$no_makepkg_bin"
+if (
+    env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV PATH="$no_makepkg_bin" "$bash_bin" "$SCRIPT"
+) >|"$tmp/nomakepkg.out" 2>|"$tmp/nomakepkg.err"; then
+    fail "test-deploy-e2e succeeded without makepkg"
+fi
+grep -Fq "test-deploy-e2e requires a real makepkg to generate .SRCINFO" "$tmp/nomakepkg.err" \
+    || { cat "$tmp/nomakepkg.err"; fail "missing makepkg did not report the real-makepkg prerequisite"; }
 
 stub="$tmp/bin"
 mkdir -p "$stub"

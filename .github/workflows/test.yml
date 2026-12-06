@@ -34,6 +34,27 @@ jobs:
       - name: Install dependencies
         run: pacman -Syu --needed --noconfirm git curl jq gnupg util-linux pacman-contrib python shellcheck
       - uses: actions/checkout@v4
+      - name: Verify packaging environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C awk '
+            /^[^[:space:]#]/ { in_jobs = ($1 == "jobs:"); test_job = 0; in_container = 0 }
+            in_jobs && /^  [[:alnum:]_-]+:/ { test_job = ($1 == "test:"); in_container = 0 }
+            test_job && /^    [[:alnum:]_-]+:/ { in_container = ($1 == "container:" && (NF == 1 || $2 ~ /^#/)) }
+            test_job && /^    container:/ && ($2 == "archlinux:base-devel" || $2 == "\"archlinux:base-devel\"" || $2 == "\047archlinux:base-devel\047") && (NF == 2 || $3 ~ /^#/) { has_makepkg = 1 }
+            in_container && /^      image:/ && ($2 == "archlinux:base-devel" || $2 == "\"archlinux:base-devel\"" || $2 == "\047archlinux:base-devel\047") && (NF == 2 || $3 ~ /^#/) { has_makepkg = 1 }
+            END { exit !has_makepkg }
+          ' .github/workflows/test.yml || {
+            echo "Functional CI is missing the Arch base-devel image that supplies makepkg" >&2
+            exit 1
+          }
+          for tool in makepkg updpkgsums; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Functional CI is missing $tool" >&2
+              exit 1
+            fi
+          done
       - name: Prepare writable checkout
         run: |
           useradd --create-home --user-group tester
