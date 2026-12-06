@@ -1648,3 +1648,284 @@ if grep -Fxq 'VERSION export-ignore' "$anchor_repo/.gitattributes"; then
     exit 1
 fi
 
+# Generated package() must confine the entered source root to canonical srcdir
+# before reading inputs (both license files and copy rules).
+confine_src_repo="$tmp/confine-src-repo"
+mkdir -p "$confine_src_repo/bin" "$confine_src_repo/aur"
+printf 'MIT License\n' >| "$confine_src_repo/LICENSE"
+printf '#!/bin/bash\necho ok\n' >| "$confine_src_repo/bin/tool"
+chmod +x "$confine_src_repo/bin/tool"
+ln -s tool "$confine_src_repo/bin/alias"
+printf '1.0.0\n' >| "$confine_src_repo/VERSION"
+cat >| "$confine_src_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  source: archive
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+YAML
+git -C "$confine_src_repo" init -q
+git -C "$confine_src_repo" config user.email "t@example.com"
+git -C "$confine_src_repo" config user.name "t"
+git -C "$confine_src_repo" config commit.gpgsign false
+git -C "$confine_src_repo" remote add origin "https://github.com/testuser/confinesrc.git"
+git -C "$confine_src_repo" add LICENSE bin/tool bin/alias VERSION aur/aurgen.install.yaml
+git -C "$confine_src_repo" commit -q -m init
+
+if ! (
+    export PATH="$stub:$PATH"
+    export LIB_INSTALL_DIR="$ROOT/lib"
+    export PROJECT_ROOT="$confine_src_repo"
+    export AUR_DIR="$confine_src_repo/aur"
+    export PKGNAME=confinesrc
+    export AURGEN_ERROR_LOG="$tmp/err-confine-src.log"
+    export AURGEN_MODE=test
+    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="source confinement"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    gen_pkgbuild0 || exit 1
+) >"$tmp/confine-src-gen.out" 2>"$tmp/confine-src-gen.err"; then
+    echo "gen_pkgbuild0 failed for source-root confinement repo"
+    cat "$tmp/confine-src-gen.err"
+    exit 1
+fi
+bash -n "$confine_src_repo/aur/PKGBUILD.0" || { echo "bash -n failed for confinesrc PKGBUILD.0"; exit 1; }
+
+confine_srcdir="$tmp/confine-srcdir"
+confine_outside="$tmp/confine-outside"
+confine_sibling="$tmp/confine-srcdir-sibling"
+mkdir -p "$confine_srcdir" "$confine_outside/bin" "$confine_sibling/bin"
+printf 'EXTERNAL LICENSE\n' >| "$confine_outside/LICENSE"
+printf '#!/bin/bash\necho external\n' >| "$confine_outside/bin/secret"
+printf 'SIBLING LICENSE\n' >| "$confine_sibling/LICENSE"
+printf '#!/bin/bash\necho sibling\n' >| "$confine_sibling/bin/secret"
+
+for ext_target in "$confine_outside" "$confine_sibling"; do
+    rm -rf "$confine_srcdir/confinesrc-1.0.0" "$tmp/confine-src-pkg"
+    mkdir -p "$tmp/confine-src-pkg"
+    ln -s "$ext_target" "$confine_srcdir/confinesrc-1.0.0"
+    if (
+        export srcdir="$confine_srcdir"
+        export pkgdir="$tmp/confine-src-pkg"
+        # shellcheck disable=SC1090
+        source "$confine_src_repo/aur/PKGBUILD.0" || exit 1
+        package
+    ) >"$tmp/confine-src-run.out" 2>"$tmp/confine-src-run.err"; then
+        echo "package() accepted an external source-root symlink to $ext_target"
+        exit 1
+    fi
+    if [[ -e "$tmp/confine-src-pkg/usr/share/licenses/confinesrc/LICENSE" || -e "$tmp/confine-src-pkg/usr/bin/secret" ]]; then
+        echo "package() read external files through source-root link to $ext_target"
+        exit 1
+    fi
+done
+
+# An in-srcdir source root (even via an internal link) still succeeds and packages leaf symlinks.
+rm -rf "$confine_srcdir/confinesrc-1.0.0" "$confine_srcdir/real-tree" "$tmp/confine-src-pkg-ok"
+mkdir -p "$confine_srcdir/real-tree/bin" "$tmp/confine-src-pkg-ok"
+printf 'MIT License\n' >| "$confine_srcdir/real-tree/LICENSE"
+printf '#!/bin/bash\necho ok\n' >| "$confine_srcdir/real-tree/bin/tool"
+chmod +x "$confine_srcdir/real-tree/bin/tool"
+ln -s tool "$confine_srcdir/real-tree/bin/alias"
+ln -s real-tree "$confine_srcdir/confinesrc-1.0.0"
+if ! (
+    set -euo pipefail
+    export srcdir="$confine_srcdir"
+    export pkgdir="$tmp/confine-src-pkg-ok"
+    # shellcheck disable=SC1090
+    source "$confine_src_repo/aur/PKGBUILD.0" || exit 1
+    package
+) >"$tmp/confine-src-ok.out" 2>"$tmp/confine-src-ok.err"; then
+    echo "package() failed for a valid in-srcdir source root"
+    cat "$tmp/confine-src-ok.err"
+    exit 1
+fi
+[[ -f "$tmp/confine-src-pkg-ok/usr/share/licenses/confinesrc/LICENSE" ]] || { echo "missing license for valid in-srcdir source root"; exit 1; }
+[[ -f "$tmp/confine-src-pkg-ok/usr/bin/tool" && ! -L "$tmp/confine-src-pkg-ok/usr/bin/tool" ]] || { echo "missing tool binary for valid in-srcdir source root"; exit 1; }
+[[ -L "$tmp/confine-src-pkg-ok/usr/bin/alias" && "$(readlink "$tmp/confine-src-pkg-ok/usr/bin/alias")" == "tool" ]] || { echo "ordinary leaf symlink was not preserved for valid in-srcdir source root"; exit 1; }
+
+# A flat release recipe entered through an external link also fails against canonical srcdir.
+rm -rf "$confine_srcdir/flat-link" "$tmp/confine-flat-pkg"
+mkdir -p "$tmp/confine-flat-pkg"
+ln -s "$confine_outside" "$confine_srcdir/flat-link"
+if (
+    cd "$confine_srcdir/flat-link" || exit 1
+    export srcdir="$confine_srcdir"
+    export pkgdir="$tmp/confine-flat-pkg"
+    # shellcheck disable=SC1090
+    source "$symrepo/aur/PKGBUILD.0" || exit 1
+    package
+) >"$tmp/confine-flat.out" 2>"$tmp/confine-flat.err"; then
+    echo "flat release package() accepted an external source-root link"
+    exit 1
+fi
+if [[ -e "$tmp/confine-flat-pkg/usr/share/licenses/testpkg/LICENSE" || -e "$tmp/confine-flat-pkg/usr/bin/secret" ]]; then
+    echo "flat release package() read external files through source-root link"
+    exit 1
+fi
+
+# Two copy rules must not follow a staged symlink in pkgdir to write outside the package,
+# whether installing a file, creating nested directories, staging a link, or colliding at the leaf.
+confine_pkg_repo="$tmp/confine-pkg-repo"
+mkdir -p "$confine_pkg_repo/first" "$confine_pkg_repo/second" "$confine_pkg_repo/aur"
+printf 'base\n' >| "$confine_pkg_repo/first/keep.txt"
+printf 'extra\n' >| "$confine_pkg_repo/second/extra.txt"
+cat >| "$confine_pkg_repo/aur/aurgen.install.yaml" <<'YAML'
+first_stage:
+  source: first
+  destination: usr/share/demo
+  permissions: read-only
+second_stage:
+  source: second
+  destination: usr/share/demo/sub
+  permissions: read-only
+YAML
+git -C "$confine_pkg_repo" init -q
+git -C "$confine_pkg_repo" config user.email "t@example.com"
+git -C "$confine_pkg_repo" config user.name "t"
+git -C "$confine_pkg_repo" config commit.gpgsign false
+git -C "$confine_pkg_repo" remote add origin "https://github.com/testuser/confinepkg.git"
+git -C "$confine_pkg_repo" add first/keep.txt second/extra.txt aur/aurgen.install.yaml
+git -C "$confine_pkg_repo" commit -q -m init
+
+if ! (
+    export PATH="$stub:$PATH"
+    export LIB_INSTALL_DIR="$ROOT/lib"
+    export PROJECT_ROOT="$confine_pkg_repo"
+    export AUR_DIR="$confine_pkg_repo/aur"
+    export PKGNAME=confinepkg
+    export AURGEN_ERROR_LOG="$tmp/err-confine-pkg.log"
+    export AURGEN_MODE=test
+    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="pkgdir confinement"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    gen_pkgbuild0 || exit 1
+) >"$tmp/confine-pkg-gen.out" 2>"$tmp/confine-pkg-gen.err"; then
+    echo "gen_pkgbuild0 failed for pkgdir confinement repo"
+    cat "$tmp/confine-pkg-gen.err"
+    exit 1
+fi
+bash -n "$confine_pkg_repo/aur/PKGBUILD.0" || { echo "bash -n failed for confinepkg PKGBUILD.0"; exit 1; }
+
+pkg_escape_outside="$tmp/pkg-escape-outside"
+for escape_kind in file link; do
+    rm -rf "$pkg_escape_outside" "$tmp/pkg-escape-src" "$tmp/pkg-escape-pkg"
+    mkdir -p "$pkg_escape_outside" "$tmp/pkg-escape-src/first" "$tmp/pkg-escape-src/second/nested" "$tmp/pkg-escape-pkg"
+    ln -s "$pkg_escape_outside" "$tmp/pkg-escape-src/first/sub"
+    if [[ "$escape_kind" == file ]]; then
+        printf 'escaped\n' >| "$tmp/pkg-escape-src/second/nested/pwned.txt"
+    else
+        ln -s target "$tmp/pkg-escape-src/second/nested/pwned-link"
+    fi
+    if (
+        cd "$tmp/pkg-escape-src" || exit 1
+        export srcdir="$tmp/pkg-escape-src"
+        export pkgdir="$tmp/pkg-escape-pkg"
+        # shellcheck disable=SC1090
+        source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
+        package
+    ) >"$tmp/pkg-escape-$escape_kind.out" 2>"$tmp/pkg-escape-$escape_kind.err"; then
+        echo "package() followed a staged directory symlink when installing a $escape_kind"
+        exit 1
+    fi
+    if [[ -n "$(ls -A "$pkg_escape_outside")" ]]; then
+        echo "package() touched external directory through staged directory symlink ($escape_kind)"
+        ls -la "$pkg_escape_outside"
+        exit 1
+    fi
+done
+
+# Same-destination rules must also fail before writing into a staged directory symlink at the leaf.
+cat >| "$confine_pkg_repo/aur/aurgen.install.yaml" <<'YAML'
+first_stage:
+  source: first
+  destination: usr/share/demo
+  permissions: read-only
+second_stage:
+  source: second
+  destination: usr/share/demo
+  permissions: read-only
+YAML
+if ! (
+    export PATH="$stub:$PATH"
+    export LIB_INSTALL_DIR="$ROOT/lib"
+    export PROJECT_ROOT="$confine_pkg_repo"
+    export AUR_DIR="$confine_pkg_repo/aur"
+    export PKGNAME=confinepkg
+    export AURGEN_ERROR_LOG="$tmp/err-confine-leaf.log"
+    export AURGEN_MODE=test
+    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="pkgdir leaf confinement"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    gen_pkgbuild0 || exit 1
+) >"$tmp/confine-leaf-gen.out" 2>"$tmp/confine-leaf-gen.err"; then
+    echo "gen_pkgbuild0 failed for same-destination pkgdir confinement repo"
+    cat "$tmp/confine-leaf-gen.err"
+    exit 1
+fi
+
+for leaf_kind in file link; do
+    rm -rf "$pkg_escape_outside" "$tmp/pkg-leaf-src" "$tmp/pkg-leaf-pkg"
+    mkdir -p "$pkg_escape_outside" "$tmp/pkg-leaf-src/first" "$tmp/pkg-leaf-src/second" "$tmp/pkg-leaf-pkg"
+    ln -s "$pkg_escape_outside" "$tmp/pkg-leaf-src/first/sub"
+    if [[ "$leaf_kind" == file ]]; then
+        printf 'escaped\n' >| "$tmp/pkg-leaf-src/second/sub"
+    else
+        ln -s target "$tmp/pkg-leaf-src/second/sub"
+    fi
+    if (
+        cd "$tmp/pkg-leaf-src" || exit 1
+        export srcdir="$tmp/pkg-leaf-src"
+        export pkgdir="$tmp/pkg-leaf-pkg"
+        # shellcheck disable=SC1090
+        source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
+        package
+    ) >"$tmp/pkg-leaf-$leaf_kind.out" 2>"$tmp/pkg-leaf-$leaf_kind.err"; then
+        echo "package() overwrote or followed a staged directory symlink at the leaf ($leaf_kind)"
+        exit 1
+    fi
+    if [[ -n "$(ls -A "$pkg_escape_outside")" ]]; then
+        echo "package() touched external directory through leaf collision ($leaf_kind)"
+        ls -la "$pkg_escape_outside"
+        exit 1
+    fi
+done
+
+# Ordinary leaf symlinks alongside non-colliding rules still package as symlinks.
+rm -rf "$tmp/pkg-leaf-ok-src" "$tmp/pkg-leaf-ok-pkg"
+mkdir -p "$tmp/pkg-leaf-ok-src/first" "$tmp/pkg-leaf-ok-src/second/nested" "$tmp/pkg-leaf-ok-pkg"
+printf 'hello\n' >| "$tmp/pkg-leaf-ok-src/first/real.txt"
+ln -s real.txt "$tmp/pkg-leaf-ok-src/first/link.txt"
+printf 'world\n' >| "$tmp/pkg-leaf-ok-src/second/nested/other.txt"
+if ! (
+    cd "$tmp/pkg-leaf-ok-src" || exit 1
+    export srcdir="$tmp/pkg-leaf-ok-src"
+    export pkgdir="$tmp/pkg-leaf-ok-pkg"
+    # shellcheck disable=SC1090
+    source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
+    package
+) >"$tmp/pkg-leaf-ok.out" 2>"$tmp/pkg-leaf-ok.err"; then
+    echo "package() failed for ordinary leaf symlink with two copy rules"
+    cat "$tmp/pkg-leaf-ok.err"
+    exit 1
+fi
+[[ -L "$tmp/pkg-leaf-ok-pkg/usr/share/demo/link.txt" && "$(readlink "$tmp/pkg-leaf-ok-pkg/usr/share/demo/link.txt")" == "real.txt" ]] || {
+    echo "ordinary leaf symlink was not packaged as a symlink"
+    exit 1
+}
+[[ -f "$tmp/pkg-leaf-ok-pkg/usr/share/demo/nested/other.txt" && ! -L "$tmp/pkg-leaf-ok-pkg/usr/share/demo/nested/other.txt" ]] || {
+    echo "second copy rule regular file was not packaged"
+    exit 1
+}
+
+

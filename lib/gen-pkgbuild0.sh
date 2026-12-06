@@ -904,7 +904,24 @@ copy_tree() {
         printf 'Copy source %s resolves outside the project to %s\n' "$src" "$rel_src" >&2
         return 1
     fi
-    local abs_src="${project_root%/}/$rel_src"
+    local abs_src="$project_root"
+    if [[ "$rel_src" != . ]]; then
+        abs_src="${project_root%/}/$rel_src"
+    fi
+
+    if [[ -z "${pkgdir:-}" ]]; then
+        printf 'pkgdir is unset\n' >&2
+        return 1
+    fi
+    if [[ ! -e "$pkgdir" && ! -L "$pkgdir" ]]; then
+        mkdir -p -- "$pkgdir" || return 1
+    fi
+    local pkg_root
+    IFS= read -r -d '' pkg_root < <(realpath -ez -- "$pkgdir") || return 1
+    if [[ ! -d "$pkg_root" ]]; then
+        printf 'Package root %s is not a directory\n' "$pkgdir" >&2
+        return 1
+    fi
 
     # Patterns stay find arguments so install-YAML metacharacters are not executed.
     local -a find_cmd=(find "$abs_src" \( -type f -o -type l \))
@@ -919,16 +936,63 @@ copy_tree() {
     done
     find_cmd+=(-print0)
 
+    local -a files=()
     mapfile -d '' -t files < <("${find_cmd[@]}") || return 0
 
+    local file relpath rest part cur dest link_target i last
+    local -a parts=()
     for file in "${files[@]}"; do
-        local relpath
-        relpath="$(realpath -s --relative-to="$abs_src" "$file")"
+        IFS= read -r -d '' relpath < <(realpath -sz --relative-to="$abs_src" -- "$file") || return 1
+        rest="$destbase/$relpath"
+        parts=()
+        while [[ -n "$rest" ]]; do
+            if [[ "$rest" == */* ]]; then
+                part="${rest%%/*}"
+                rest="${rest#*/}"
+            else
+                part="$rest"
+                rest=""
+            fi
+            case "$part" in
+                ''|.) continue ;;
+                ..)
+                    printf 'Copy destination %s/%s escapes pkgdir\n' "$destbase" "$relpath" >&2
+                    return 1
+                    ;;
+            esac
+            parts+=("$part")
+        done
+        if (( ${#parts[@]} == 0 )); then
+            printf 'Copy destination %s/%s resolves to pkgdir\n' "$destbase" "$relpath" >&2
+            return 1
+        fi
+        cur="$pkg_root"
+        last=$(( ${#parts[@]} - 1 ))
+        for (( i = 0; i < last; i++ )); do
+            cur="${cur%/}/${parts[i]}"
+            if [[ -L "$cur" ]]; then
+                printf 'Copy destination %s/%s traverses symlink %s\n' "$destbase" "$relpath" "$cur" >&2
+                return 1
+            fi
+            if [[ -e "$cur" ]]; then
+                if [[ ! -d "$cur" ]]; then
+                    printf 'Copy destination %s/%s has non-directory parent %s\n' "$destbase" "$relpath" "$cur" >&2
+                    return 1
+                fi
+            else
+                mkdir -m755 -- "$cur" || return 1
+            fi
+        done
+        dest="${cur%/}/${parts[last]}"
+        if [[ -L "$dest" || -d "$dest" ]]; then
+            printf 'Copy destination %s/%s targets existing symlink or directory %s\n' "$destbase" "$relpath" "$dest" >&2
+            return 1
+        fi
         if [[ -L "$file" ]]; then
-            mkdir -p "$(dirname "$pkgdir/$destbase/$relpath")" || return
-            ln -s "$(readlink "$file")" "$pkgdir/$destbase/$relpath" || return
+            IFS= read -r -d '' link_target < <(readlink -z -- "$file") || return 1
+            ln -sT -- "$link_target" "$dest" || return 1
         else
-            install -Dm"$mode" "$file" "$pkgdir/$destbase/$relpath" || return
+            install -m"$mode" -T -- "$file" "$dest" || return 1
         fi
 EOF
         if (( require_copy )); then
@@ -940,8 +1004,22 @@ EOF
     if [[ "$source_kind" == "release" ]]; then
         printf '    # Note: Tarball is created without subdirectory prefix, so no cd needed\n' >> "$PKGBUILD0"
     else
+        # shellcheck disable=SC2016 # $srcdir is for makepkg
+        printf '    [[ -n "${srcdir:-}" ]] || return 1\n' >> "$PKGBUILD0"
         printf '%s || return 1\n' "$(write_source_cd "$source_kind" "$archive_repo")" >> "$PKGBUILD0"
     fi
+    cat >> "$PKGBUILD0" <<'EOF'
+    local project_root
+    IFS= read -r -d '' project_root < <(realpath -ez .) || return 1
+    if [[ -n "${srcdir+x}" ]]; then
+        local src_root
+        IFS= read -r -d '' src_root < <(realpath -ez -- "$srcdir") || return 1
+        if [[ "$project_root" != "$src_root" && "$project_root" != "${src_root%/}/"* ]]; then
+            printf 'Source root %s resolves outside srcdir %s\n' "$project_root" "$src_root" >&2
+            return 1
+        fi
+    fi
+EOF
     # The loop installs the first existing name. When the license id came from a
     # later file (an earlier one is a pointer or another license), try that file first.
     # When no standard name exists, install every tracked LICENSE-*/COPYING-*/LICENCE-* file.
@@ -986,8 +1064,7 @@ EOF
         cat >> "$PKGBUILD0" <<'EOF'
 
     # Copy sections based on configuration
-    local project_root copy_status
-    IFS= read -r -d '' project_root < <(realpath -ez .) || return 1
+    local copy_status
 EOF
         printf '%s' "$copy_calls" >> "$PKGBUILD0"
     fi
