@@ -1961,7 +1961,11 @@ get_aur_status() {
 # Safely roll back unpushed local commits and dirty working tree state in the AUR clone.
 # Usage: rollback_aur_repo <pkgname>
 rollback_aur_repo() {
-    _aur_with_clone_lock _aur_rollback_repo "$1"
+    if (( ${dry_run:-0} )); then
+        GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_rollback_repo "$1"
+    else
+        _aur_with_clone_lock _aur_rollback_repo "$1"
+    fi
 }
 
 _aur_rollback_repo() (
@@ -1987,7 +1991,7 @@ _aur_rollback_repo() (
         err "[aur-integration] Failed to determine unpushed commit count against $upstream_short in $aur_repo_path"
         return 1
     fi
-    if ! git_status=$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null); then
+    if ! git_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null); then
         err "[aur-integration] Failed to inspect working tree status in $aur_repo_path"
         return 1
     fi

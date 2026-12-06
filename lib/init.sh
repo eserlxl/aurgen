@@ -46,7 +46,14 @@ fi
 _init_needs_aur_dir() {
     local aur_dir="$1"
     # Read-only modes inspect aur/ but never create it or rewrite aur/.gitignore.
-    case "${AURGEN_MODE:-}" in aur-status|doctor) return 1 ;; esac
+    case "${AURGEN_MODE:-}" in
+        aur-status|doctor) return 1 ;;
+        aur-deploy)
+            if (( ${dry_run:-0} && ${AURGEN_ROLLBACK:-0} )); then
+                return 1
+            fi
+            ;;
+    esac
     [[ "${AURGEN_MODE:-}" != "config" ]] && return 0
     case "${AURGEN_CONFIG_ACTION:-}" in
         generate|gen|g|edit|e|reset|r|import|i|init) ;;
@@ -196,18 +203,34 @@ aurgen_init() {
     fi
 
     # --- Environment and Trap Setup ---
-    local lock_output=0
+    local lock_output=0 lock_output_ro=0 lock_path="$out_dir/.aurgen.lock"
     case "${AURGEN_MODE:-}" in
         local|aur|git|golden) lock_output=1 ;;
         aur-deploy)
             # Deploy regenerates .SRCINFO. Rollback uses its published name to select the clone.
-            lock_output=$(( ! ${dry_run:-0} || ${AURGEN_ROLLBACK:-0} ))
+            if (( ! ${dry_run:-0} )); then
+                lock_output=1
+            elif (( ${AURGEN_ROLLBACK:-0} )); then
+                lock_output=1
+                lock_output_ro=1
+            fi
             ;;
     esac
     if (( lock_output )); then
-        mkdir -p -- "$out_dir" || exit 1
-        exec {_AURGEN_LOCK_FD}>>"$out_dir/.aurgen.lock" || exit 1
-        if ! aurgen_lock_output "$_AURGEN_LOCK_FD" "$out_dir/.aurgen.lock"; then
+        if (( lock_output_ro )); then
+            # Honor an existing output lock without creating one for a rollback preview.
+            if [[ -e "$lock_path" ]]; then
+                exec {_AURGEN_LOCK_FD}<"$lock_path" || exit 1
+            else
+                lock_output=0
+            fi
+        else
+            mkdir -p -- "$out_dir" || exit 1
+            exec {_AURGEN_LOCK_FD}>>"$lock_path" || exit 1
+        fi
+    fi
+    if (( lock_output )); then
+        if ! aurgen_lock_output "$_AURGEN_LOCK_FD" "$lock_path"; then
             err "Another process is already updating PKGBUILD. Aborting."
             exit 1
         fi

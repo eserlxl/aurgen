@@ -13,7 +13,7 @@ set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-clone.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 export LC_ALL=C
 export HOME="$tmp/home"
@@ -480,6 +480,124 @@ if ! GIT_DIR="$clone/.git" GIT_WORK_TREE="$clone" dry_run=1 rollback_aur_repo dr
     cat "$tmp/rollback.out"
     exit 1
 fi
+
+# Rollback preview must not create clone locks under a read-only parent,
+# must honor an existing (and held) lock read-only, must keep upstream checks,
+# and real rollback must still require its writable clone lock.
+(
+    ro_parent="$tmp/ro-clones"
+    ro_upstream="$tmp/ro-upstream.git"
+    ro_clone="$ro_parent/ro-rollback"
+    ro_no_up="$ro_parent/no-upstream"
+    mkdir -p "$ro_parent" || exit 1
+    "$real_git" init -q --bare -b master "$ro_upstream" || exit 1
+    "$real_git" clone -q "$ro_upstream" "$ro_clone" 2>/dev/null || exit 1
+    "$real_git" -C "$ro_clone" config user.email "test@example.com"
+    "$real_git" -C "$ro_clone" config user.name "AURGen Test"
+    "$real_git" -C "$ro_clone" config commit.gpgsign false
+    printf 'pkgname=ro-rollback\n' >| "$ro_clone/PKGBUILD"
+    "$real_git" -C "$ro_clone" add PKGBUILD || exit 1
+    "$real_git" -C "$ro_clone" commit -q -m init || exit 1
+    "$real_git" -C "$ro_clone" push -q -u origin master || exit 1
+    published_head=$("$real_git" -C "$ro_clone" rev-parse HEAD) || exit 1
+    printf '# local unpushed\n' >> "$ro_clone/PKGBUILD"
+    "$real_git" -C "$ro_clone" add PKGBUILD || exit 1
+    "$real_git" -C "$ro_clone" commit -q -m pending || exit 1
+    touch -d '2001-01-01 UTC' "$ro_clone/PKGBUILD" || exit 1
+    pending_head=$("$real_git" -C "$ro_clone" rev-parse HEAD) || exit 1
+    pending_index=$(sha256sum "$ro_clone/.git/index") || exit 1
+
+    # Clone without an upstream tracking branch to verify upstream checks remain enforced.
+    "$real_git" init -q -b master "$ro_no_up" || exit 1
+    "$real_git" -C "$ro_no_up" config user.email "test@example.com"
+    "$real_git" -C "$ro_no_up" config user.name "AURGen Test"
+    "$real_git" -C "$ro_no_up" config commit.gpgsign false
+    printf 'pkgname=no-upstream\n' >| "$ro_no_up/PKGBUILD"
+    "$real_git" -C "$ro_no_up" add PKGBUILD || exit 1
+    "$real_git" -C "$ro_no_up" commit -q -m init || exit 1
+
+    before_entries=$(ls -A "$ro_parent") || exit 1
+    chmod 0555 "$ro_parent" || exit 1
+
+    if ! AUR_REPO_DIR="$ro_parent" dry_run=1 rollback_aur_repo ro-rollback >|"$tmp/ro-rb-dry.out" 2>|"$tmp/ro-rb-dry.err"; then
+        echo "rollback preview failed under a read-only clone parent without a lock"
+        cat "$tmp/ro-rb-dry.out" "$tmp/ro-rb-dry.err"
+        exit 1
+    fi
+    if ! grep -Fq 'Would reset 1 unpushed commit(s) to origin/master' "$tmp/ro-rb-dry.out"; then
+        echo "rollback preview under read-only parent did not report the pending reset"
+        cat "$tmp/ro-rb-dry.out"
+        exit 1
+    fi
+    if [[ "$(ls -A "$ro_parent")" != "$before_entries" || -e "$ro_parent/.aurgen-locks" ]]; then
+        echo "rollback preview created files in the clone parent"
+        ls -la "$ro_parent"
+        exit 1
+    fi
+    if [[ "$("$real_git" -C "$ro_clone" rev-parse HEAD)" != "$pending_head" || "$(sha256sum "$ro_clone/.git/index")" != "$pending_index" ]]; then
+        echo "rollback preview changed HEAD or .git/index"
+        exit 1
+    fi
+
+    # Upstream tracking check still rejects a clone without @{u} during preview.
+    if AUR_REPO_DIR="$ro_parent" dry_run=1 rollback_aur_repo no-upstream >|"$tmp/ro-noup.out" 2>|"$tmp/ro-noup.err" \
+        || ! grep -Fq 'No valid upstream tracking branch (@{u})' "$tmp/ro-noup.err" \
+        || [[ -e "$ro_parent/.aurgen-locks" ]]; then
+        echo "rollback preview did not reject missing upstream or created a lock"
+        cat "$tmp/ro-noup.out" "$tmp/ro-noup.err"
+        exit 1
+    fi
+
+    # Real rollback still refuses when it cannot create its clone mutation lock.
+    if AUR_REPO_DIR="$ro_parent" dry_run=0 rollback_aur_repo ro-rollback >|"$tmp/ro-rb-real.out" 2>|"$tmp/ro-rb-real.err" \
+        || ! grep -Fq "Cannot create $ro_parent/.aurgen-locks" "$tmp/ro-rb-real.err" \
+        || [[ "$("$real_git" -C "$ro_clone" rev-parse HEAD)" != "$pending_head" ]]; then
+        echo "real rollback did not require a writable clone lock directory"
+        cat "$tmp/ro-rb-real.out" "$tmp/ro-rb-real.err"
+        exit 1
+    fi
+
+    # An existing read-only clone lock is honored by preview, blocks when held,
+    # and still prevents real rollback from acquiring a writable lock.
+    chmod 0755 "$ro_parent" || exit 1
+    mkdir -p "$ro_parent/.aurgen-locks" || exit 1
+    : >| "$ro_parent/.aurgen-locks/ro-rollback" || exit 1
+    chmod 0444 "$ro_parent/.aurgen-locks/ro-rollback" || exit 1
+    chmod 0555 "$ro_parent/.aurgen-locks" "$ro_parent" || exit 1
+    (
+        exec {held_ro_fd}<"$ro_parent/.aurgen-locks/ro-rollback" || exit 1
+        flock -n "$held_ro_fd" || exit 1
+        if AUR_REPO_DIR="$ro_parent" dry_run=1 rollback_aur_repo ro-rollback >|"$tmp/ro-held.out" 2>|"$tmp/ro-held.err" \
+            || ! grep -Fq 'locked by another operation' "$tmp/ro-held.err"; then
+            echo "held clone lock did not block rollback preview"
+            cat "$tmp/ro-held.out" "$tmp/ro-held.err"
+            exit 1
+        fi
+    ) || exit 1
+    if ! AUR_REPO_DIR="$ro_parent" dry_run=1 rollback_aur_repo ro-rollback >|"$tmp/ro-free.out" 2>|"$tmp/ro-free.err" \
+        || ! grep -Fq 'Would reset 1 unpushed commit(s) to origin/master' "$tmp/ro-free.out" \
+        || [[ "$("$real_git" -C "$ro_clone" rev-parse HEAD)" != "$pending_head" ]]; then
+        echo "rollback preview failed with an unlocked read-only clone lock"
+        cat "$tmp/ro-free.out" "$tmp/ro-free.err"
+        exit 1
+    fi
+    if AUR_REPO_DIR="$ro_parent" dry_run=0 rollback_aur_repo ro-rollback >|"$tmp/ro-real-ro.out" 2>|"$tmp/ro-real-ro.err" \
+        || [[ "$("$real_git" -C "$ro_clone" rev-parse HEAD)" != "$pending_head" ]]; then
+        echo "real rollback succeeded with a read-only clone lock file"
+        cat "$tmp/ro-real-ro.out" "$tmp/ro-real-ro.err"
+        exit 1
+    fi
+
+    # Once writable, real rollback acquires its mutation lock and resets HEAD.
+    chmod 0755 "$ro_parent" "$ro_parent/.aurgen-locks" || exit 1
+    chmod 0644 "$ro_parent/.aurgen-locks/ro-rollback" || exit 1
+    if ! AUR_REPO_DIR="$ro_parent" dry_run=0 rollback_aur_repo ro-rollback >|"$tmp/ro-real-ok.out" 2>|"$tmp/ro-real-ok.err" \
+        || [[ "$("$real_git" -C "$ro_clone" rev-parse HEAD)" != "$published_head" ]]; then
+        echo "real rollback failed to reset HEAD with writable locks"
+        cat "$tmp/ro-real-ok.out" "$tmp/ro-real-ok.err"
+        exit 1
+    fi
+) || exit 1
 
 # Atomic reinit backup/restore and non-git collision protection
 cat > "$stub/ssh" << 'EOF'

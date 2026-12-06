@@ -10,7 +10,7 @@ set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-package-name.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only dry_run AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 export TMPDIR="$tmp" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
@@ -85,6 +85,7 @@ printf '%s\n' 'aur_integration:' "  aur_repo_dir: $tmp/aur" >|"$AUR_DIR/aurgen.i
 export SRCINFO="$tmp/git.SRCINFO"
 printf 'pkgbase = demopkg-git\n' >|"$SRCINFO"
 
+saved_path="$PATH"
 stub="$tmp/bin"
 mkdir -p "$stub"
 printf '%s\n' '#!/bin/bash' 'exit 1' >|"$stub/curl"
@@ -178,6 +179,179 @@ source "$ROOT/lib/modes/aur-deploy.sh"
 # Simulate generation holding the published lock between removing and writing .SRCINFO.
 export SRCINFO="$AUR_DIR/.SRCINFO"
 unset OUT_DIR PKGBUILD _AURGEN_LOCK_FD
+
+# Rollback preview with absent locks must not create output or clone lock files
+# even when both parents are read-only, while real rollback still requires them.
+(
+    ro_aur="$tmp/ro-aur"
+    ro_clones="$tmp/ro-clones"
+    ro_stub_lib="$tmp/ro-lib"
+    mkdir -p "$ro_aur" "$ro_clones" "$ro_stub_lib" || exit 1
+    printf '%s\n' 'aur_integration:' "  aur_repo_dir: $ro_clones" >|"$ro_aur/aurgen.install.yaml"
+    printf 'pkgbase = demopkg-git\n' >|"$ro_aur/.SRCINFO"
+    chmod 0555 "$ro_aur" "$ro_clones" || exit 1
+    { cat "$ROOT/lib/aur-integration.sh"; printf '\n'; } >|"$ro_stub_lib/aur-integration.sh"
+    cat >>"$ro_stub_lib/aur-integration.sh" <<STUB
+_aur_rollback_repo() {
+    printf '%s\n' "\$1" >|"$tmp/ro-preview.arg"
+    if [[ -e "$ro_aur/.aurgen.lock" || -e "$ro_clones/.aurgen-locks/\$1" ]]; then
+        if flock -n "$ro_aur/.aurgen.lock" true || flock -n "$ro_clones/.aurgen-locks/\$1" true; then
+            echo "Rollback preview did not hold existing locks in order" >&2
+            return 1
+        fi
+    fi
+}
+STUB
+    export LIB_INSTALL_DIR="$ro_stub_lib"
+    if ! AUR_DIR="$ro_aur" SRCINFO="$ro_aur/.SRCINFO" dry_run=1 AURGEN_ROLLBACK=1 mode_aur_deploy >|"$tmp/ro-mode.out" 2>|"$tmp/ro-mode.err"; then
+        echo "Direct rollback preview failed under read-only parents without locks"
+        cat "$tmp/ro-mode.out" "$tmp/ro-mode.err"
+        exit 1
+    fi
+    if [[ "$(<"$tmp/ro-preview.arg")" != demopkg-git || -e "$ro_aur/.aurgen.lock" || -e "$ro_clones/.aurgen-locks" ]]; then
+        echo "Direct rollback preview created lock files or selected the wrong package"
+        exit 1
+    fi
+    rm -f "$tmp/ro-preview.arg"
+    if AUR_DIR="$ro_aur" SRCINFO="$ro_aur/.SRCINFO" dry_run=0 AURGEN_ROLLBACK=1 mode_aur_deploy >|"$tmp/ro-mode-real.out" 2>|"$tmp/ro-mode-real.err" \
+        || [[ -e "$tmp/ro-preview.arg" ]]; then
+        echo "Direct real rollback bypassed a read-only output directory"
+        exit 1
+    fi
+
+    # Pre-existing read-only locks are acquired in output-before-clone order for preview,
+    # and a held clone lock blocks preview.
+    chmod 0755 "$ro_aur" "$ro_clones" || exit 1
+    mkdir -p "$ro_clones/.aurgen-locks" || exit 1
+    : >| "$ro_aur/.aurgen.lock"
+    : >| "$ro_clones/.aurgen-locks/demopkg-git"
+    chmod 0444 "$ro_aur/.aurgen.lock" "$ro_clones/.aurgen-locks/demopkg-git" || exit 1
+    chmod 0555 "$ro_aur" "$ro_clones" "$ro_clones/.aurgen-locks" || exit 1
+    (
+        : >| "$tmp/ro-lock-order"
+        aurgen_lock_output() {
+            printf '%s\n' "$2" >> "$tmp/ro-lock-order"
+            flock -n "$1" && [[ "$2" -ef "/proc/self/fd/$1" ]]
+        }
+        AUR_DIR="$ro_aur" SRCINFO="$ro_aur/.SRCINFO" dry_run=1 AURGEN_ROLLBACK=1 mode_aur_deploy
+    ) >|"$tmp/ro-order.out" 2>|"$tmp/ro-order.err" || {
+        echo "Direct rollback preview failed to acquire existing read-only locks"
+        cat "$tmp/ro-order.out" "$tmp/ro-order.err"
+        exit 1
+    }
+    if ! cmp -s "$tmp/ro-lock-order" <(printf '%s\n' "$ro_aur/.aurgen.lock" "$ro_clones/.aurgen-locks/demopkg-git"); then
+        echo "Direct rollback preview did not acquire output lock before clone lock"
+        cat "$tmp/ro-lock-order"
+        exit 1
+    fi
+    rm -f "$tmp/ro-preview.arg"
+    (
+        exec {clone_fd}<"$ro_clones/.aurgen-locks/demopkg-git" || exit 1
+        flock -n "$clone_fd" || exit 1
+        if AUR_DIR="$ro_aur" SRCINFO="$ro_aur/.SRCINFO" dry_run=1 AURGEN_ROLLBACK=1 mode_aur_deploy >|"$tmp/ro-clone-held.out" 2>|"$tmp/ro-clone-held.err" \
+            || ! grep -Fq 'locked by another operation' "$tmp/ro-clone-held.err" \
+            || [[ -e "$tmp/ro-preview.arg" ]]; then
+            echo "Direct rollback preview ignored a held clone lock"
+            cat "$tmp/ro-clone-held.out" "$tmp/ro-clone-held.err"
+            exit 1
+        fi
+    ) || exit 1
+) || exit 1
+
+# End-to-end CLI rollback preview through aurgen_init must not create aur/.gitignore,
+# aur/.aurgen.lock, or clone locks, must honor held output locks, and real rollback
+# must still require its mutation locks.
+(
+    export PATH="$saved_path"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
+    unset LIB_INSTALL_DIR SRCINFO PKGBUILD OUT_DIR AUR_DIR PKGNAME AURGEN_ROLLBACK dry_run _AURGEN_LOCK_FD
+    mapfile -t git_local_vars < <(git rev-parse --local-env-vars)
+    wait "$!" || exit 1
+    unset -v "${git_local_vars[@]}" || exit 1
+
+    cli_repo="$tmp/cli-rollback-repo"
+    cli_clones="$tmp/cli-rollback-clones"
+    cli_upstream="$tmp/cli-rollback-upstream.git"
+    cli_clone="$cli_clones/demopkg-git"
+    mkdir -p "$cli_repo/aur" "$cli_clones" || exit 1
+    git init -q -b main "$cli_repo" || exit 1
+    git -C "$cli_repo" remote add origin "https://github.com/example/demopkg.git" || exit 1
+    printf '%s\n' 'aur_integration:' "  aur_repo_dir: $cli_clones" >|"$cli_repo/aur/aurgen.install.yaml"
+    printf 'pkgbase = demopkg-git\n' >|"$cli_repo/aur/.SRCINFO"
+
+    git init -q --bare -b master "$cli_upstream" || exit 1
+    git clone -q "$cli_upstream" "$cli_clone" 2>/dev/null || exit 1
+    git -C "$cli_clone" config user.email "test@example.com"
+    git -C "$cli_clone" config user.name "AURGen Test"
+    git -C "$cli_clone" config commit.gpgsign false
+    printf 'pkgname=demopkg-git\n' >|"$cli_clone/PKGBUILD"
+    git -C "$cli_clone" add PKGBUILD || exit 1
+    git -C "$cli_clone" commit -q -m init || exit 1
+    git -C "$cli_clone" push -q -u origin master || exit 1
+    cli_published=$(git -C "$cli_clone" rev-parse HEAD) || exit 1
+    printf '# pending\n' >> "$cli_clone/PKGBUILD"
+    git -C "$cli_clone" add PKGBUILD || exit 1
+    git -C "$cli_clone" commit -q -m pending || exit 1
+    cli_pending=$(git -C "$cli_clone" rev-parse HEAD) || exit 1
+
+    chmod 0555 "$cli_repo/aur" "$cli_clones" || exit 1
+    if ! (cd "$cli_repo" && "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-dry.out" 2>|"$tmp/cli-rb-dry.err"; then
+        echo "CLI rollback preview failed with read-only output and clone parents"
+        cat "$tmp/cli-rb-dry.out" "$tmp/cli-rb-dry.err"
+        exit 1
+    fi
+    if ! grep -Fq 'Would reset 1 unpushed commit(s) to origin/master' "$tmp/cli-rb-dry.out" \
+        || [[ -e "$cli_repo/aur/.aurgen.lock" || -e "$cli_repo/aur/.gitignore" || -e "$cli_clones/.aurgen-locks" ]] \
+        || [[ "$(git -C "$cli_clone" rev-parse HEAD)" != "$cli_pending" ]]; then
+        echo "CLI rollback preview created files, missed reset report, or changed HEAD"
+        cat "$tmp/cli-rb-dry.out" "$tmp/cli-rb-dry.err"
+        exit 1
+    fi
+
+    # An existing held output lock blocks CLI rollback preview.
+    chmod 0755 "$cli_repo/aur" || exit 1
+    : >| "$cli_repo/aur/.aurgen.lock"
+    (
+        exec {cli_out_fd}<"$cli_repo/aur/.aurgen.lock" || exit 1
+        flock -n "$cli_out_fd" || exit 1
+        if (cd "$cli_repo" && "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-held.out" 2>|"$tmp/cli-rb-held.err" \
+            || ! grep -Fq 'Another process is already updating PKGBUILD' "$tmp/cli-rb-held.err" \
+            || [[ -e "$cli_repo/aur/.gitignore" || -e "$cli_clones/.aurgen-locks" ]]; then
+            echo "Held output lock did not block CLI rollback preview cleanly"
+            cat "$tmp/cli-rb-held.out" "$tmp/cli-rb-held.err"
+            exit 1
+        fi
+    ) || exit 1
+
+    # An existing unlocked read-only output lock is acquired read-only and released cleanly on exit.
+    chmod 0444 "$cli_repo/aur/.aurgen.lock" || exit 1
+    chmod 0555 "$cli_repo/aur" || exit 1
+    if ! (cd "$cli_repo" && "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-ro.out" 2>|"$tmp/cli-rb-ro.err" \
+        || ! grep -Fq 'Would reset 1 unpushed commit(s) to origin/master' "$tmp/cli-rb-ro.out" \
+        || [[ -e "$cli_clones/.aurgen-locks" || "$(git -C "$cli_clone" rev-parse HEAD)" != "$cli_pending" ]]; then
+        echo "CLI rollback preview failed with an unlocked read-only output lock"
+        cat "$tmp/cli-rb-ro.out" "$tmp/cli-rb-ro.err"
+        exit 1
+    fi
+
+    # Real CLI rollback still fails when the clone parent is read-only and succeeds once writable.
+    chmod 0755 "$cli_repo/aur" || exit 1
+    chmod 0644 "$cli_repo/aur/.aurgen.lock" || exit 1
+    if (cd "$cli_repo" && "$ROOT/bin/aurgen" -n aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-real-ro.out" 2>|"$tmp/cli-rb-real-ro.err" \
+        || [[ "$(git -C "$cli_clone" rev-parse HEAD)" != "$cli_pending" ]]; then
+        echo "Real CLI rollback succeeded with a read-only clone parent"
+        cat "$tmp/cli-rb-real-ro.out" "$tmp/cli-rb-real-ro.err"
+        exit 1
+    fi
+    chmod 0755 "$cli_clones" || exit 1
+    if ! (cd "$cli_repo" && "$ROOT/bin/aurgen" -n aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-real-ok.out" 2>|"$tmp/cli-rb-real-ok.err" \
+        || [[ ! -e "$cli_clones/.aurgen-locks/demopkg-git" || "$(git -C "$cli_clone" rev-parse HEAD)" != "$cli_published" ]]; then
+        echo "Real CLI rollback failed to create its clone lock and reset HEAD"
+        cat "$tmp/cli-rb-real-ok.out" "$tmp/cli-rb-real-ok.err"
+        exit 1
+    fi
+) || exit 1
+
 cat >>"$stub_lib/aur-integration.sh" <<'STUB'
 _aur_rollback_repo() {
     if flock -n "$AUR_DIR/.aurgen.lock" true || flock -n "$AUR_REPO_DIR/.aurgen-locks/$1" true; then

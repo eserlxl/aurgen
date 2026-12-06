@@ -29,9 +29,19 @@ mode_aur_deploy() {
     # Direct callers also need the output lock before selecting and locking the clone.
     local output_file="${PKGBUILD:-${SRCINFO:-.SRCINFO}}"
     local out="${OUT_DIR:-${AUR_DIR:-$(dirname -- "$output_file")}}" lock_fd status=0
-    mkdir -p -- "$out" || return 1
-    exec {lock_fd}>>"$out/.aurgen.lock" || return 1
-    if aurgen_lock_output "$lock_fd" "$out/.aurgen.lock"; then
+    local lock_path="$out/.aurgen.lock"
+    if (( ${dry_run:-0} && ${AURGEN_ROLLBACK:-0} )); then
+        # Honor an existing output lock without creating one for a rollback preview.
+        if [[ ! -e "$lock_path" ]]; then
+            _aur_deploy_package || return $?
+            return 0
+        fi
+        exec {lock_fd}<"$lock_path" || return 1
+    else
+        mkdir -p -- "$out" || return 1
+        exec {lock_fd}>>"$lock_path" || return 1
+    fi
+    if aurgen_lock_output "$lock_fd" "$lock_path"; then
         _aur_deploy_package || status=$?
         flock -u "$lock_fd"
     else
