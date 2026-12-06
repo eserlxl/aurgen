@@ -447,3 +447,62 @@ stamp_after=$(cat "$ws/aur/.PKGBUILD.0.stamp")
 run_init "$ws" ws-same || fail "aurgen_init after the unstaged edit failed" "$tmp/ws-same.err"
 [[ "$(cat "$ws/aur/.PKGBUILD.0.stamp")" == "$stamp_after" ]] || fail "an unchanged worktree changed the PKGBUILD.0 stamp" "$ws/aur/.PKGBUILD.0.stamp"
 
+# A cached-template run preserves a symlinked .gitattributes and its external target.
+sym_attr="$tmp/sym-attr"
+prepare_repo "$sym_attr"
+write_config "$sym_attr" "sym attr desc"
+ext_attrs="$tmp/external-gitattributes"
+printf '%s\n' '*.bin binary' '# external target text' >| "$ext_attrs"
+cp "$ext_attrs" "$tmp/external-gitattributes.want"
+ln -s "$ext_attrs" "$sym_attr/.gitattributes"
+"$real_git" -C "$sym_attr" add -- .gitattributes 2>/dev/null || fail "git add symlinked .gitattributes failed"
+"$real_git" -C "$sym_attr" commit -q -m 'track symlinked gitattributes' 2>/dev/null || fail "git commit symlinked .gitattributes failed"
+run_init "$sym_attr" symattr-first || fail "initial aurgen_init with symlinked .gitattributes failed" "$tmp/symattr-first.err"
+[[ -L "$sym_attr/.gitattributes" && "$(readlink "$sym_attr/.gitattributes")" == "$ext_attrs" ]] \
+    || fail "initial aurgen_init replaced symlinked .gitattributes" "$sym_attr/.gitattributes"
+cmp -s "$tmp/external-gitattributes.want" "$ext_attrs" \
+    || fail "initial aurgen_init modified external .gitattributes target" "$ext_attrs"
+printf 'notes\n' >| "$sym_attr/design.md"
+"$real_git" -C "$sym_attr" add -- design.md 2>/dev/null || fail "git add design.md failed"
+run_init "$sym_attr" symattr-cached || fail "cached-template aurgen_init with symlinked .gitattributes failed" "$tmp/symattr-cached.err"
+[[ ! -e "$sym_attr/aur/PKGBUILD.0.bak" ]] || fail "tracking design.md regenerated PKGBUILD.0"
+[[ -L "$sym_attr/.gitattributes" && "$(readlink "$sym_attr/.gitattributes")" == "$ext_attrs" ]] \
+    || fail "cached-template aurgen_init replaced symlinked .gitattributes" "$sym_attr/.gitattributes"
+cmp -s "$tmp/external-gitattributes.want" "$ext_attrs" \
+    || fail "cached-template aurgen_init modified external .gitattributes target" "$ext_attrs"
+if compgen -G "$sym_attr/.gitattributes.*" >/dev/null; then
+    fail "cached-template aurgen_init left a temporary .gitattributes file"
+fi
+
+# When a newly tracked root file refreshes an existing managed block, a user rule outside
+# the block stays intact and keeps excluding the matching nested file from archives.
+nested_rule="$tmp/nested-rule"
+prepare_repo "$nested_rule"
+write_config "$nested_rule" "nested rule desc"
+mkdir -p "$nested_rule/sub"
+printf 'nested\n' >| "$nested_rule/sub/VERSION.txt"
+printf 'VERSION.txt export-ignore\n' >| "$nested_rule/.gitattributes"
+"$real_git" -C "$nested_rule" add -- sub/VERSION.txt .gitattributes
+"$real_git" -C "$nested_rule" commit -q -m 'add nested VERSION.txt and user rule'
+run_init "$nested_rule" nested-first || fail "initial aurgen_init for nested rule repo failed" "$tmp/nested-first.err"
+grep -Fxq '# BEGIN aurgen export-ignore' "$nested_rule/.gitattributes" \
+    || fail "initial aurgen_init did not add managed block" "$nested_rule/.gitattributes"
+grep -Fxq 'VERSION.txt export-ignore' "$nested_rule/.gitattributes" \
+    || fail "initial aurgen_init removed user rule outside block" "$nested_rule/.gitattributes"
+printf '1.0.0\n' >| "$nested_rule/VERSION.txt"
+"$real_git" -C "$nested_rule" add -- VERSION.txt
+"$real_git" -C "$nested_rule" commit -q -m 'add root VERSION.txt'
+run_init "$nested_rule" nested-refresh || fail "cached-template refresh after adding root VERSION.txt failed" "$tmp/nested-refresh.err"
+[[ ! -e "$nested_rule/aur/PKGBUILD.0.bak" ]] || fail "tracking root VERSION.txt regenerated PKGBUILD.0"
+grep -Fxq '/VERSION.txt export-ignore' "$nested_rule/.gitattributes" \
+    || fail "refresh did not add /VERSION.txt export-ignore to managed block" "$nested_rule/.gitattributes"
+grep -Fxq 'VERSION.txt export-ignore' "$nested_rule/.gitattributes" \
+    || fail "refresh removed user rule outside the managed block" "$nested_rule/.gitattributes"
+[[ "$("$real_git" -C "$nested_rule" check-attr -z export-ignore -- sub/VERSION.txt | tr '\0' '|')" == *"|set|" ]] \
+    || fail "user rule outside block no longer excludes sub/VERSION.txt" "$nested_rule/.gitattributes"
+archive_entries=$("$real_git" -C "$nested_rule" archive --worktree-attributes --format=tar HEAD | tar -t) \
+    || fail "git archive failed for nested rule repo"
+if grep -Fxq 'sub/VERSION.txt' <<< "$archive_entries" || grep -Fxq 'VERSION.txt' <<< "$archive_entries"; then
+    fail "archive included excluded VERSION.txt files: $archive_entries" "$nested_rule/.gitattributes"
+fi
+

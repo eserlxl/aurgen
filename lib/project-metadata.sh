@@ -232,7 +232,7 @@ _gitattr_write_contents() {
             in_block=1
             _gitattr_write_block || return 1
             wrote_block=1
-        elif [[ -z "$line" || ( -z "${block_set[$line]+x}" && -z "${legacy_set[$line]+x}" ) ]]; then
+        elif (( has_block )) || [[ -z "$line" || ( -z "${block_set[$line]+x}" && -z "${legacy_set[$line]+x}" ) ]]; then
             printf '%s\n' "$line" || return 1
         fi
     done
@@ -248,10 +248,29 @@ _gitattr_write_contents() {
 generate_gitattributes_from_filter() {
     (( ${dry_run:-0} == 0 )) || return 0
     local GITATTR_FILE="$PROJECT_ROOT/.gitattributes"
-    # Only a project that keeps a .gitattributes gets it updated. Creating one would add
-    # an untracked file, and export-ignore lines would strip tests from the GitHub
-    # archive an archive-source PKGBUILD builds and checks.
-    [[ -f "$GITATTR_FILE" ]] || return 0
+    # Only a project that keeps a regular .gitattributes gets it updated. Creating one
+    # would add an untracked file, export-ignore lines would strip tests from the GitHub
+    # archive an archive-source PKGBUILD builds and checks, and symlinks stay untouched.
+    [[ ! -L "$GITATTR_FILE" && -f "$GITATTR_FILE" ]] || return 0
+
+    local begin_marker="# BEGIN aurgen export-ignore"
+    local end_marker="# END aurgen export-ignore"
+    # A BEGIN without its END would swallow the user's lines after it, so leave such a file alone.
+    local n_begin n_end
+    n_begin=$(grep -cFx -- "$begin_marker" "$GITATTR_FILE" || true)
+    n_end=$(grep -cFx -- "$end_marker" "$GITATTR_FILE" || true)
+    local first_begin first_end
+    first_begin=$(grep -nFx -m1 -- "$begin_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
+    first_end=$(grep -nFx -m1 -- "$end_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
+    if [[ "$n_begin" != "$n_end" ]] || (( n_begin > 1 )) || (( n_begin == 1 && first_end < first_begin )); then
+        echo -e "${YELLOW:-}[gitattributes] Warning: unbalanced '$begin_marker' markers in $GITATTR_FILE; leaving it unchanged.${RESET:-}" >&2
+        return 0
+    fi
+    local has_block=0
+    if (( n_begin == 1 )); then
+        has_block=1
+    fi
+
     local all_files filtered_files
     all_files=$(aurgen_ls_files "$PROJECT_ROOT") || return 1
     filtered_files=$(filter_pkgbuild_sources <<< "$all_files") || return 1
@@ -267,8 +286,10 @@ generate_gitattributes_from_filter() {
     local line
     while IFS= read -r f; do
         if [[ -n "$f" && -z "${kept_files[$f]+x}" ]]; then
-            # The unanchored form older aurgen versions wrote outside any block.
-            legacy_set["$f export-ignore"]=1
+            # Only unmarked files migrate the unanchored form older aurgen versions wrote.
+            if (( ! has_block )); then
+                legacy_set["$f export-ignore"]=1
+            fi
             line="$(_gitattr_pattern "$f") export-ignore"
             if [[ -z "${block_set[$line]+x}" ]]; then
                 block_set["$line"]=1
@@ -288,32 +309,19 @@ generate_gitattributes_from_filter() {
         fi
     done
 
-    local begin_marker="# BEGIN aurgen export-ignore"
-    local end_marker="# END aurgen export-ignore"
-    # A BEGIN without its END would swallow the user's lines after it, so leave such a file alone.
-    local n_begin n_end
-    n_begin=$(grep -cFx -- "$begin_marker" "$GITATTR_FILE" || true)
-    n_end=$(grep -cFx -- "$end_marker" "$GITATTR_FILE" || true)
-    local first_begin first_end
-    first_begin=$(grep -nFx -m1 -- "$begin_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
-    first_end=$(grep -nFx -m1 -- "$end_marker" "$GITATTR_FILE" | cut -d: -f1 || true)
-    if [[ "$n_begin" != "$n_end" ]] || (( n_begin > 1 )) || (( n_begin == 1 && first_end < first_begin )); then
-        echo -e "${YELLOW:-}[gitattributes] Warning: unbalanced '$begin_marker' markers in $GITATTR_FILE; leaving it unchanged.${RESET:-}" >&2
-        return 0
-    fi
     # shellcheck disable=SC2094 # Both commands read the existing file.
     if _gitattr_write_contents < "$GITATTR_FILE" | cmp -s -- "$GITATTR_FILE" -; then
         return 0
     fi
     local TMP_GITATTR
-    if ! TMP_GITATTR=$(mktemp "$GITATTR_FILE.XXXXXX" 2>/dev/null); then
+    if ! TMP_GITATTR=$(mktemp -- "$GITATTR_FILE.XXXXXX" 2>/dev/null); then
         err "[gen-pkgbuild0] Cannot write $GITATTR_FILE"
         return 1
     fi
-    if ! chmod --reference="$GITATTR_FILE" "$TMP_GITATTR" 2>/dev/null ||
+    if ! chmod --reference="$GITATTR_FILE" -- "$TMP_GITATTR" 2>/dev/null ||
         ! _gitattr_write_contents < "$GITATTR_FILE" >| "$TMP_GITATTR" ||
-        ! mv "$TMP_GITATTR" "$GITATTR_FILE" 2>/dev/null; then
-        rm -f "$TMP_GITATTR"
+        ! mv -fT -- "$TMP_GITATTR" "$GITATTR_FILE" 2>/dev/null; then
+        rm -f -- "$TMP_GITATTR"
         err "[gen-pkgbuild0] Cannot write $GITATTR_FILE"
         return 1
     fi

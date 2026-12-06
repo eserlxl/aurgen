@@ -169,7 +169,7 @@ fi
     printf '%s\n' '*.md export-ignore' 'VERSION export-ignore export-subst'
     printf 'VERSION.txt\texport-ignore\n'
     printf '%s\n' 'share/help/a.md export-ignore' 'share/helper/a.md export-ignore' \
-        '*.png binary' \
+        'README.md export-ignore' '*.png binary' \
         '# BEGIN aurgen export-ignore' \
         '/README.md export-ignore' \
         '/VERSION -export-ignore' \
@@ -177,7 +177,7 @@ fi
         '# END aurgen export-ignore'
 } >| "$tmp/gitattributes.dropped.want"
 if ! cmp -s "$tmp/gitattributes.dropped.want" "$tmp/gitattributes.dropped"; then
-    echo "dropped package.keep path kept its override or legacy duplicate survived"
+    echo "dropped package.keep path kept its override or changed rules outside the block"
     diff -u "$tmp/gitattributes.dropped.want" "$tmp/gitattributes.dropped" || true
     exit 1
 fi
@@ -1647,6 +1647,112 @@ if grep -Fxq 'VERSION export-ignore' "$anchor_repo/.gitattributes"; then
     cat "$anchor_repo/.gitattributes"
     exit 1
 fi
+
+# A symlinked .gitattributes is project-owned indirection: skip it before reading or replacing it.
+symattr_repo="$tmp/symattr-repo"
+external_attrs="$tmp/external-gitattributes"
+mkdir -p "$symattr_repo/aur"
+printf '#!/bin/sh\necho hi\n' > "$symattr_repo/tool"
+chmod +x "$symattr_repo/tool"
+printf 'secret-notes\n' > "$symattr_repo/notes.md"
+printf '%s\n' '*.bin binary' '# external attributes target' >| "$external_attrs"
+cp "$external_attrs" "$tmp/external-gitattributes.want"
+ln -s "$external_attrs" "$symattr_repo/.gitattributes"
+git -C "$symattr_repo" init -q
+git -C "$symattr_repo" add -A 2>/dev/null
+git -C "$symattr_repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init 2>/dev/null
+symattr_rc=0
+PROJECT_ROOT="$symattr_repo" AUR_DIR="$symattr_repo/aur" PKGNAME=symattr color_enabled=0 dry_run=0 \
+    LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-symattr.log" \
+    bash -c 'set -euo pipefail; source "$1/lib/gen-pkgbuild0.sh"; generate_gitattributes_from_filter' _ "$ROOT" \
+    >"$tmp/symattr.out" 2>"$tmp/symattr.err" || symattr_rc=$?
+if (( symattr_rc != 0 )); then
+    echo "generate_gitattributes_from_filter failed on a symlinked .gitattributes"
+    cat "$tmp/symattr.err"
+    exit 1
+fi
+if [[ ! -L "$symattr_repo/.gitattributes" || "$(readlink "$symattr_repo/.gitattributes")" != "$external_attrs" ]]; then
+    echo "generate_gitattributes_from_filter replaced or altered a symlinked .gitattributes"
+    ls -la "$symattr_repo/.gitattributes"
+    exit 1
+fi
+if ! cmp -s "$tmp/external-gitattributes.want" "$external_attrs"; then
+    echo "generate_gitattributes_from_filter modified the external symlink target"
+    diff -u "$tmp/external-gitattributes.want" "$external_attrs" || true
+    exit 1
+fi
+chmod 000 "$external_attrs"
+symattr_rc=0
+PROJECT_ROOT="$symattr_repo" AUR_DIR="$symattr_repo/aur" PKGNAME=symattr color_enabled=0 dry_run=0 \
+    LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-symattr-unreadable.log" \
+    bash -c 'set -euo pipefail; source "$1/lib/gen-pkgbuild0.sh"; generate_gitattributes_from_filter' _ "$ROOT" \
+    >"$tmp/symattr-unreadable.out" 2>"$tmp/symattr-unreadable.err" || symattr_rc=$?
+chmod 0644 "$external_attrs"
+if (( symattr_rc != 0 )); then
+    echo "generate_gitattributes_from_filter attempted to read an unreadable symlink target"
+    cat "$tmp/symattr-unreadable.err"
+    exit 1
+fi
+if compgen -G "$symattr_repo/.gitattributes.*" >/dev/null; then
+    echo "symlinked .gitattributes check left a temporary file"
+    exit 1
+fi
+
+# When a valid managed block already exists, refreshing archive rules replaces only that block
+# and preserves user rules outside it (including unanchored rules matching nested files).
+marked_repo="$tmp/marked-attr-repo"
+mkdir -p "$marked_repo/sub" "$marked_repo/docs" "$marked_repo/aur"
+printf '#!/bin/sh\necho hi\n' > "$marked_repo/tool"
+chmod +x "$marked_repo/tool"
+printf 'nested\n' > "$marked_repo/sub/VERSION.txt"
+printf 'guide\n' > "$marked_repo/docs/guide.md"
+printf '%s\n' \
+    '* text=auto' \
+    'VERSION.txt export-ignore' \
+    '# BEGIN aurgen export-ignore' \
+    '/docs/guide.md export-ignore' \
+    '# END aurgen export-ignore' \
+    '/docs/guide.md export-ignore' >| "$marked_repo/.gitattributes"
+git -C "$marked_repo" init -q
+git -C "$marked_repo" add -A
+git -C "$marked_repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
+printf '1.0.0\n' > "$marked_repo/VERSION.txt"
+git -C "$marked_repo" add -- VERSION.txt
+marked_rc=0
+PROJECT_ROOT="$marked_repo" AUR_DIR="$marked_repo/aur" PKGNAME=marked color_enabled=0 dry_run=0 \
+    LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-marked.log" \
+    bash -c 'set -euo pipefail; source "$1/lib/gen-pkgbuild0.sh"; generate_gitattributes_from_filter' _ "$ROOT" \
+    >"$tmp/marked.out" 2>"$tmp/marked.err" || marked_rc=$?
+if (( marked_rc != 0 )); then
+    echo "generate_gitattributes_from_filter failed on a file with an existing managed block"
+    cat "$tmp/marked.err"
+    exit 1
+fi
+grep -Fxq '/VERSION.txt export-ignore' "$marked_repo/.gitattributes" || {
+    echo "managed block did not add /VERSION.txt export-ignore"
+    cat "$marked_repo/.gitattributes"
+    exit 1
+}
+grep -Fxq 'VERSION.txt export-ignore' "$marked_repo/.gitattributes" || {
+    echo "refreshing an existing managed block removed the user's unanchored rule outside the block"
+    cat "$marked_repo/.gitattributes"
+    exit 1
+}
+[[ "$(tail -n 1 "$marked_repo/.gitattributes")" == '/docs/guide.md export-ignore' ]] || {
+    echo "refreshing an existing managed block removed a user rule after END"
+    cat "$marked_repo/.gitattributes"
+    exit 1
+}
+[[ "$(attr_of "$marked_repo" VERSION.txt)" == *"|set|" ]] || {
+    echo "newly tracked root VERSION.txt was not export-ignored"
+    cat "$marked_repo/.gitattributes"
+    exit 1
+}
+[[ "$(attr_of "$marked_repo" sub/VERSION.txt)" == *"|set|" ]] || {
+    echo "user rule outside the block stopped excluding nested sub/VERSION.txt"
+    cat "$marked_repo/.gitattributes"
+    exit 1
+}
 
 # Generated package() must confine the entered source root to canonical srcdir
 # before reading inputs (both license files and copy rules).
