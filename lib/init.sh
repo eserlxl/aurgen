@@ -169,9 +169,25 @@ aurgen_init() {
             exit 1
         fi
     fi
+    # Dry runs write generated files under aur/dry-run/. Published files stay in aur/.
+    local out_dir="$AUR_DIR" dry_isolated=0
+    local -a scratch_dirs=()
+    if (( ${dry_run:-0} == 1 )); then
+        case "${AURGEN_MODE:-}" in
+            local|aur|git)
+                out_dir="$AUR_DIR/dry-run"
+                dry_isolated=1
+                scratch_dirs+=("$out_dir")
+                ;;
+        esac
+    fi
+    case "${AURGEN_MODE:-}" in
+        clean|test) scratch_dirs+=("$AUR_DIR/dry-run" "$TEST_DIR" "$GOLDEN_DIR") ;;
+        golden) scratch_dirs+=("$AUR_DIR/dry-run" "$GOLDEN_DIR") ;;
+    esac
     local ignore_file=""
     if _init_needs_aur_dir "$AUR_DIR"; then
-        aurgen_validate_output_dirs "$AUR_DIR/dry-run" || exit 1
+        aurgen_validate_output_dirs ${scratch_dirs[@]+"${scratch_dirs[@]}"} || exit 1
         if ! mkdir -p "$AUR_DIR" 2>/dev/null; then
             err "[aurgen] Cannot create $AUR_DIR"
             exit 1
@@ -180,16 +196,6 @@ aurgen_init() {
     fi
 
     # --- Environment and Trap Setup ---
-    # Dry runs write generated files under aur/dry-run/. Published files stay in aur/.
-    local out_dir="$AUR_DIR" dry_isolated=0
-    if (( ${dry_run:-0} == 1 )); then
-        case "${AURGEN_MODE:-}" in
-            local|aur|git)
-                out_dir="$AUR_DIR/dry-run"
-                dry_isolated=1
-                ;;
-        esac
-    fi
     local lock_output=0
     case "${AURGEN_MODE:-}" in
         local|aur|git|golden) lock_output=1 ;;

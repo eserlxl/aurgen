@@ -106,7 +106,7 @@ expect_unsafe_dir() {
     local dir="$1"
     shift
     if (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >"$tmp/unsafe.out" 2>&1; then
-        fail "aurgen $* accepted the linked output directory $dir"
+        fail "aurgen $* accepted the unsafe output directory $dir"
     fi
     grep -Fq "output directory '$dir'" "$tmp/unsafe.out" || fail "aurgen $* did not identify $dir" "$tmp/unsafe.out"
 }
@@ -128,9 +128,18 @@ for target in . "$outside"; do
     assert_published_files
     rm -- "$repo/aur/dry-run"
 done
+printf 'ordinary scratch file\n' > "$repo/aur/dry-run"
+for unsafe_cmd in "--dry-run local" "--dry-run aur" "--dry-run git" clean test golden; do
+    read -r -a unsafe_args <<< "$unsafe_cmd"
+    expect_unsafe_init_dir "$repo/aur/dry-run" "${unsafe_args[@]}"
+done
+assert_published_files
+cmp -s <(printf 'ordinary scratch file\n') "$repo/aur/dry-run" || fail "ordinary file at aur/dry-run changed"
+rm -- "$repo/aur/dry-run"
 mv -- "$repo/aur" "$tmp/published"
 ln -s -- "$outside" "$repo/aur"
 expect_unsafe_init_dir "$repo/aur" --dry-run local
+expect_unsafe_init_dir "$repo/aur" aur-push
 [[ ! -e "$outside/dry-run" ]] || fail "initialization created a scratch directory outside the project"
 cmp -s <(printf 'external scriptlet\n') "$outside/sentinel.install" || fail "external scriptlet changed"
 rm -- "$repo/aur"
@@ -264,3 +273,37 @@ run_aurgen clean clean
 [[ ! -e "$repo/aur/golden/PKGBUILD.local.golden" ]] || fail "clean kept the generated local golden"
 grep -Fxq 'project golden' "$repo/aur/golden/PKGBUILD.notes.golden" || fail "clean removed an unrelated golden"
 
+# Real aur-push never reads or writes aur/dry-run, so an ordinary file there must not block it.
+push_repo="$tmp/push-repo"
+aur_upstream="$tmp/aur-upstream.git"
+aur_root="$XDG_DATA_HOME/aurgen/aur"
+aur_clone="$aur_root/demo"
+mkdir -p "$push_repo/aur" "$aur_root"
+git init -q -b main "$push_repo"
+git -C "$push_repo" config user.email "t@example.com"
+git -C "$push_repo" config user.name "t"
+git -C "$push_repo" config commit.gpgsign false
+git -C "$push_repo" remote add origin "https://github.com/example/demo.git"
+printf 'package:\n  name: demo\naur_integration:\n  validate_before_push: false\n' > "$push_repo/aur/aurgen.install.yaml"
+printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$push_repo/aur/.SRCINFO"
+printf 'ordinary scratch file\n' > "$push_repo/aur/dry-run"
+git init -q --bare -b master "$aur_upstream"
+git init -q -b master "$aur_clone"
+git -C "$aur_clone" config user.email "t@example.com"
+git -C "$aur_clone" config user.name "t"
+git -C "$aur_clone" config commit.gpgsign false
+printf 'pkgname=demo\npkgver=1.0.0\npkgrel=1\n' > "$aur_clone/PKGBUILD"
+printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$aur_clone/.SRCINFO"
+git -C "$aur_clone" add PKGBUILD .SRCINFO
+git -C "$aur_clone" commit -q -m "initial demo"
+git -C "$aur_clone" remote add origin "$aur_upstream"
+if ! (
+    cd "$push_repo" &&
+    GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 "$ROOT/bin/aurgen" -n aur-push
+) >"$tmp/push.out" 2>"$tmp/push.err"; then
+    fail "real aur-push failed with an ordinary file occupying aur/dry-run" "$tmp/push.err"
+fi
+[[ "$(git -C "$aur_upstream" rev-parse master)" == "$(git -C "$aur_clone" rev-parse HEAD)" ]] ||
+    fail "real aur-push did not push the clone to upstream" "$tmp/push.out"
+cmp -s <(printf 'ordinary scratch file\n') "$push_repo/aur/dry-run" ||
+    fail "real aur-push modified the ordinary file at aur/dry-run"
