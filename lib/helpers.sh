@@ -884,6 +884,10 @@ install_pkg() {
                 else
                     _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
                 fi
+                if [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
+                    _install_pkg_next_command "$orig_mode"
+                    return 0
+                fi
             elif [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
                 warn "[install_pkg] Running makepkg -sif for local install."
                 # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.

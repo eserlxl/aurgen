@@ -47,7 +47,7 @@ export dry_run=0 build_only=0
 export DEBUG_LEVEL=0
 : >| "$AURGEN_LOG"
 : >| "$AURGEN_ERROR_LOG"
-unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS OMIT_SPLIT NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS nocheck AURGEN_NOCHECK
+unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS OMIT_SPLIT NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS AURGEN_CONFIG_FILE AURGEN_JSON nocheck AURGEN_NOCHECK
 
 # shellcheck source=../lib/helpers.sh
 source "$ROOT/lib/helpers.sh"
@@ -162,9 +162,15 @@ grep -F 'makepkg --packagelist failed' "$tmp/err" >/dev/null || fail "package li
 
 mv "$stub/namcap" "$tmp/namcap"
 reset_trace
+LIST_STATUS=17 run_local || fail "plain chroot build without namcap failed"
+[[ "$(cat "$CHROOT_TRACE")" == "<-c>"$'\n'"<-r>"$'\n'"<$AURGEN_CHROOT_DIR>" ]] || fail "plain chroot without namcap must run makechrootpkg"
+[[ ! -s "$MAKEPKG_TRACE" && ! -s "$NAMCAP_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "plain chroot without namcap must not list host packages or install"
+grep -Fq -- 'Next: aurgen aur' "$tmp/out" || fail "plain chroot without namcap must print next command"
+
+reset_trace
 SPLIT="${BUILT%/*}/chroot-base-debug-1.0-1-any.pkg.tar.zst" OMIT_SPLIT=1 \
     build_only=1 AURGEN_MAKEPKG_FLAGS=-pPKGBUILD-local run_local || fail "build-only chroot without debug symbols failed"
-[[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'--packagelist -pPKGBUILD-local\n--printsrcinfo -pPKGBUILD-local' && ! -s "$PACMAN_TRACE" ]] || fail "chroot without namcap must check outputs from the selected PKGBUILD"
+[[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'--packagelist -pPKGBUILD-local\n--printsrcinfo -pPKGBUILD-local' && ! -s "$PACMAN_TRACE" ]] || fail "build-only chroot without namcap must check outputs from the selected PKGBUILD"
 
 rm -f "$SPLIT"
 if build_only=1 OMIT_SPLIT=1 run_local; then
