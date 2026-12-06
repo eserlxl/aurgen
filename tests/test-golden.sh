@@ -135,3 +135,409 @@ fi
 [[ "$(cat "$AUR_DIR/PKGBUILD")" == 'published PKGBUILD' ]] || exit 1
 [[ "$(cat "$AUR_DIR/.SRCINFO")" == 'published .SRCINFO' ]] || exit 1
 [[ "$(cat "$tmp/marker.log")" == "$marker_before" ]] || { echo "golden started children after a move failed"; exit 1; }
+
+# Real CLI golden generation must write refreshed templates and hooks into scratch output,
+# preserving the published recipe and published hook when unit hints change.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+unset GIT_CONFIG GIT_CONFIG_PARAMETERS
+cli_stub="$tmp/cli-bin"
+mkdir -p "$cli_stub"
+printf '#!/bin/bash\nif [[ "${1:-}" == --printsrcinfo ]]; then\n    printf "pkgbase = demo\\n"\nfi\nexit 0\n' > "$cli_stub/makepkg"
+for tool in updpkgsums curl gh gpg jq namcap; do
+    printf '#!/bin/bash\nexit 0\n' > "$cli_stub/$tool"
+done
+cat > "$cli_stub/bwrap" <<'EOF'
+#!/bin/bash
+while (( $# > 0 )); do
+    case "$1" in
+        --unshare-all|--new-session|--die-with-parent) shift ;;
+        --ro-bind|--bind) shift 3 ;;
+        --dev|--proc|--tmpfs) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+EOF
+chmod +x "$cli_stub"/*
+
+cli_repo="$tmp/cli-golden"
+mkdir -p "$cli_repo/aur" "$cli_repo/systemd"
+printf '[Unit]\nDescription=Demo Service\n' > "$cli_repo/systemd/demo.service"
+printf '[Unit]\nDescription=Demo Timer\n' > "$cli_repo/systemd/demo.timer"
+printf '%s\n' \
+    'PREFIX ?= /usr' \
+    'UNITDIR ?= /usr/lib/systemd/system' \
+    'install:' \
+    $'\tinstall -Dm644 systemd/demo.service "$(DESTDIR)$(UNITDIR)/demo.service"' > "$cli_repo/Makefile"
+cat > "$cli_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  name: demo
+  description: Golden hook preservation test
+  source: archive
+  install_vars:
+    - UNITDIR=/usr/lib/systemd/system
+EOF
+git -C "$cli_repo" init -q -b main
+git -C "$cli_repo" config user.email "t@example.com"
+git -C "$cli_repo" config user.name "t"
+git -C "$cli_repo" config commit.gpgsign false
+git -C "$cli_repo" remote add origin "https://github.com/example/demo.git"
+git -C "$cli_repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$cli_repo" add Makefile systemd/demo.service systemd/demo.timer aur/aurgen.install.yaml
+git -C "$cli_repo" commit -q -m init
+git -C "$cli_repo" tag v1.0.0
+
+if ! (
+    cd "$cli_repo" &&
+    unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO
+    PATH="$cli_stub:$PATH" "$ROOT/bin/aurgen" -n git
+) >"$tmp/cli-pub.out" 2>"$tmp/cli-pub.err"; then
+    echo "initial real git publish for golden test failed"
+    cat "$tmp/cli-pub.err"
+    exit 1
+fi
+grep -Fq 'sudo systemctl enable --now demo.service' "$cli_repo/aur/demo.install" || {
+    echo "initial published hook missing demo.service hint"
+    exit 1
+}
+mkdir -p "$tmp/cli-published"
+for f in PKGBUILD .SRCINFO PKGBUILD.0 .PKGBUILD.0.stamp demo.install; do
+    cp -- "$cli_repo/aur/$f" "$tmp/cli-published/$f" || exit 1
+done
+
+# Change unit hints so golden initialization must regenerate the template and hook.
+printf '%s\n' \
+    'PREFIX ?= /usr' \
+    'UNITDIR ?= /usr/lib/systemd/system' \
+    'install:' \
+    $'\tinstall -Dm644 systemd/demo.service "$(DESTDIR)$(UNITDIR)/demo.service"' \
+    $'\tinstall -Dm644 systemd/demo.timer "$(DESTDIR)$(UNITDIR)/demo.timer"' >| "$cli_repo/Makefile"
+
+ext_golden_hook="$tmp/ext-golden-hook"
+printf 'external golden hook target\n' >| "$ext_golden_hook"
+mkdir -p "$cli_repo/aur/dry-run"
+ln -s -- "$ext_golden_hook" "$cli_repo/aur/dry-run/demo.install"
+
+if ! (
+    cd "$cli_repo" &&
+    unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO
+    PATH="$cli_stub:$PATH" "$ROOT/bin/aurgen" -n golden
+) >"$tmp/cli-golden.out" 2>"$tmp/cli-golden.err"; then
+    echo "real CLI golden failed after unit hints changed"
+    cat "$tmp/cli-golden.err"
+    exit 1
+fi
+for f in PKGBUILD .SRCINFO PKGBUILD.0 .PKGBUILD.0.stamp demo.install; do
+    cmp -s "$tmp/cli-published/$f" "$cli_repo/aur/$f" || {
+        echo "aurgen golden modified published aur/$f"
+        exit 1
+    }
+done
+[[ ! -e "$cli_repo/aur/PKGBUILD.0.bak" ]] || { echo "aurgen golden wrote aur/PKGBUILD.0.bak"; exit 1; }
+cmp -s "$ext_golden_hook" <(printf 'external golden hook target\n') || {
+    echo "aurgen golden wrote through linked scratch hook"
+    exit 1
+}
+[[ -f "$cli_repo/aur/dry-run/demo.install" && ! -L "$cli_repo/aur/dry-run/demo.install" ]] || {
+    echo "aurgen golden did not write a detached scratch hook"
+    exit 1
+}
+grep -Fq 'sudo systemctl enable --now demo.timer' "$cli_repo/aur/dry-run/demo.install" || {
+    echo "aurgen golden scratch hook missing new timer hints"
+    cat "$cli_repo/aur/dry-run/demo.install"
+    exit 1
+}
+for mode in local aur git; do
+    grep -Fxq "install='demo.install'" "$cli_repo/aur/golden/PKGBUILD.$mode.golden" || {
+        echo "golden $mode recipe missing install='demo.install'"
+        cat "$cli_repo/aur/golden/PKGBUILD.$mode.golden"
+        exit 1
+    }
+done
+
+# write_validpgpkeys inserts validpgpkeys=(...) immediately after license= when absent,
+# falling back to EOF only if license= is missing, and replaces existing entries in place.
+vpk_key='0123456789ABCDEF0123456789ABCDEF01234567'
+vpk_file="$tmp/write-validpgpkeys.PKGBUILD"
+
+cat >| "$vpk_file" <<'EOF'
+pkgname=demo
+license=('MIT')
+source=('demo-1.0.0.tar.gz')
+EOF
+write_validpgpkeys "$vpk_file" "$vpk_key" || { echo "write_validpgpkeys failed on single-line license"; exit 1; }
+if [[ "$(cat "$vpk_file")" != $'pkgname=demo\nlicense=(\'MIT\')\nvalidpgpkeys=(\''"$vpk_key"$'\')\nsource=(\'demo-1.0.0.tar.gz\')' ]]; then
+    echo "write_validpgpkeys did not insert immediately after single-line license="
+    cat "$vpk_file"
+    exit 1
+fi
+
+cat >| "$vpk_file" <<'EOF'
+pkgname=demo
+license=( # dual (spdx)
+    'MIT'
+    'Apache-2.0'
+) # end
+source=('demo-1.0.0.tar.gz')
+EOF
+write_validpgpkeys "$vpk_file" "$vpk_key" || { echo "write_validpgpkeys failed on multi-line license"; exit 1; }
+expected_multiline=$(cat <<EOF
+pkgname=demo
+license=( # dual (spdx)
+    'MIT'
+    'Apache-2.0'
+) # end
+validpgpkeys=('$vpk_key')
+source=('demo-1.0.0.tar.gz')
+EOF
+)
+if [[ "$(cat "$vpk_file")" != "$expected_multiline" ]]; then
+    echo "write_validpgpkeys did not insert immediately after multi-line license="
+    cat "$vpk_file"
+    exit 1
+fi
+
+cat >| "$vpk_file" <<'EOF'
+pkgname=demo
+package() {
+    license=('inner')
+}
+EOF
+write_validpgpkeys "$vpk_file" "$vpk_key" || { echo "write_validpgpkeys failed without top-level license"; exit 1; }
+expected_fallback=$(cat <<EOF
+pkgname=demo
+package() {
+    license=('inner')
+}
+validpgpkeys=('$vpk_key')
+EOF
+)
+if [[ "$(cat "$vpk_file")" != "$expected_fallback" ]]; then
+    echo "write_validpgpkeys did not fall back to EOF when top-level license= is missing"
+    cat "$vpk_file"
+    exit 1
+fi
+
+cat >| "$vpk_file" <<'EOF'
+pkgname=demo
+license=('MIT')
+source=('demo-1.0.0.tar.gz')
+validpgpkeys=('OLDKEYOLDKEYOLDKEYOLDKEYOLDKEYOLDKEYOLDK')
+EOF
+write_validpgpkeys "$vpk_file" "$vpk_key" || { echo "write_validpgpkeys failed when replacing existing key"; exit 1; }
+expected_replace=$(cat <<EOF
+pkgname=demo
+license=('MIT')
+source=('demo-1.0.0.tar.gz')
+validpgpkeys=('$vpk_key')
+EOF
+)
+if [[ "$(cat "$vpk_file")" != "$expected_replace" ]]; then
+    echo "write_validpgpkeys did not replace existing validpgpkeys= in place"
+    cat "$vpk_file"
+    exit 1
+fi
+
+# End-to-end workflows for default package.source=release and online/offline template caching:
+# 1) golden -> aur -> test and test -> golden -> local -> test must match all three goldens.
+# 2) test (offline) -> golden (online) -> golden (cached) -> git (online) -> test must match
+#    the GitHub description across all three goldens without child or repeat gh probes.
+wf_stub="$tmp/wf-bin"
+wf_gh_log="$tmp/wf-gh.log"
+mkdir -p "$wf_stub"
+cat > "$wf_stub/makepkg" <<'EOF'
+#!/bin/bash
+case "${1:-}" in
+    --printsrcinfo)
+        printf 'pkgbase = demo\n'
+        ;;
+    --packagelist)
+        : > "$PWD/demo-1.0.0-1-any.pkg.tar.zst"
+        printf '%s\n' "$PWD/demo-1.0.0-1-any.pkg.tar.zst"
+        ;;
+esac
+exit 0
+EOF
+printf '#!/bin/bash\nexit 22\n' > "$wf_stub/curl"
+for tool in updpkgsums jq namcap; do
+    printf '#!/bin/bash\nexit 0\n' > "$wf_stub/$tool"
+done
+cat > "$wf_stub/gpg" <<'EOF'
+#!/bin/bash
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+    if [[ "${args[$i]}" == "--output" ]]; then
+        printf 'sig\n' >| "${args[$((i + 1))]}"
+    fi
+    i=$((i + 1))
+done
+exit 0
+EOF
+cat > "$wf_stub/gh" <<EOF
+#!/bin/bash
+printf 'gh mode=%s %s\n' "\${AURGEN_MODE:-}" "\$*" >> '$wf_gh_log'
+case "\$1 \${2:-}" in
+    "repo view") printf '%s\n' 'From GitHub.' ;;
+    "release view") exit 1 ;;
+esac
+exit 0
+EOF
+chmod +x "$wf_stub"/*
+
+new_release_repo() {
+    local repo="$1"
+    mkdir -p "$repo"
+    git -C "$repo" init -q -b main
+    git -C "$repo" config user.email "t@example.com"
+    git -C "$repo" config user.name "t"
+    git -C "$repo" config commit.gpgsign false
+    git -C "$repo" config tag.gpgsign false
+    printf '1.0.0\n' > "$repo/VERSION"
+    printf '# Demo\n\nFrom local README.\n' > "$repo/README.md"
+    printf '#!/bin/bash\nprintf "ok\\n"\n' > "$repo/ok.sh"
+    git -C "$repo" add VERSION README.md ok.sh
+    git -C "$repo" commit -q -m init
+    git -C "$repo" tag v1.0.0
+    git -C "$repo" remote add origin "https://github.com/example/demo.git"
+    git -C "$repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+}
+
+run_wf() {
+    local repo="$1" label="$2"
+    shift 2
+    local -a envs=()
+    while [[ "$1" != "--" ]]; do
+        envs+=("$1")
+        shift
+    done
+    shift
+    if ! (
+        cd "$repo" &&
+        unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO GPG_KEY_ID GH_USER _AURGEN_OFFLINE_DRY_RUN DRY_RUN NO_WAIT
+        env PATH="$wf_stub:$PATH" ${envs[@]+"${envs[@]}"} "$ROOT/bin/aurgen" -n "$@"
+    ) >| "$tmp/$label.out" 2>| "$tmp/$label.err" < /dev/null; then
+        echo "workflow step $label failed"
+        cat "$tmp/$label.out"
+        cat "$tmp/$label.err"
+        exit 1
+    fi
+}
+
+assert_wf_test_matched() {
+    local label="$1" mode
+    for mode in local aur git; do
+        grep -Fq "$mode PKGBUILD matches golden file." "$tmp/$label.out" "$tmp/$label.err" || {
+            echo "$label: $mode PKGBUILD did not match golden"
+            cat "$tmp/$label.out"
+            cat "$tmp/$label.err"
+            exit 1
+        }
+    done
+}
+
+# Workflow 1: missing aur/PKGBUILD.0 -> golden -> aur (writes validpgpkeys= after license=) -> test.
+wf1="$tmp/wf-golden-aur-test"
+new_release_repo "$wf1"
+rm -f "$wf_gh_log"
+run_wf "$wf1" wf1-golden -- golden
+[[ ! -e "$wf1/aur/PKGBUILD.0" ]] || { echo "wf1: golden created aur/PKGBUILD.0"; exit 1; }
+awk '
+    /^license=/ { saw_license = 1; next }
+    saw_license { exit($0 == "validpgpkeys=(\x27TEST_KEY_FOR_DRY_RUN\x27)" ? 0 : 1) }
+    END { if (!saw_license) exit 1 }
+' "$wf1/aur/golden/PKGBUILD.aur.golden" || {
+    echo "wf1: golden aur PKGBUILD did not place validpgpkeys= immediately after license="
+    cat "$wf1/aur/golden/PKGBUILD.aur.golden"
+    exit 1
+}
+run_wf "$wf1" wf1-aur "GPG_KEY_ID=$vpk_key" -- --no-wait aur
+grep -Fxq "validpgpkeys=('$vpk_key')" "$wf1/aur/PKGBUILD.0" || {
+    echo "wf1: real aur did not record validpgpkeys= in aur/PKGBUILD.0"
+    cat "$wf1/aur/PKGBUILD.0"
+    exit 1
+}
+run_wf "$wf1" wf1-test -- test
+assert_wf_test_matched wf1-test
+
+# Workflow 2: stale aur/PKGBUILD.0 -> test (offline) -> golden (online) -> local (no validpgpkeys=) -> test.
+wf2="$tmp/wf-test-golden-local-test"
+new_release_repo "$wf2"
+mkdir -p "$wf2/aur"
+cat > "$wf2/aur/PKGBUILD.0" <<'EOF'
+pkgname=demo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='stale template'
+arch=('any')
+url='https://github.com/example/demo'
+license=('custom')
+source=('demo-0.1.0.tar.gz')
+EOF
+printf 'stale-stamp\n' > "$wf2/aur/.PKGBUILD.0.stamp"
+rm -f "$wf_gh_log"
+
+run_wf "$wf2" wf2-test1 -- test
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: offline test probed gh"; cat "$wf_gh_log"; exit 1; }
+grep -Fxq "pkgdesc='From local README.'" "$wf2/aur/dry-run/PKGBUILD.0" || {
+    echo "wf2: offline test did not use README pkgdesc"
+    cat "$wf2/aur/dry-run/PKGBUILD.0"
+    exit 1
+}
+[[ "$(tail -n 1 "$wf2/aur/dry-run/.PKGBUILD.0.stamp")" == "offline" ]] || {
+    echo "wf2: offline test did not tag aur/dry-run/.PKGBUILD.0.stamp as offline"
+    cat "$wf2/aur/dry-run/.PKGBUILD.0.stamp"
+    exit 1
+}
+
+run_wf "$wf2" wf2-golden1 -- golden
+[[ -s "$wf_gh_log" ]] || { echo "wf2: online golden did not regenerate offline dry-run template via gh"; exit 1; }
+wf_gh_out=$(<"$wf_gh_log")
+while IFS= read -r line; do
+    [[ "$line" == "gh mode=golden repo view "* ]] || { echo "wf2: unexpected gh call during golden: $line"; printf '%s\n' "$wf_gh_out"; exit 1; }
+done <<< "$wf_gh_out"
+grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/dry-run/PKGBUILD.0" || {
+    echo "wf2: online golden did not refresh aur/dry-run/PKGBUILD.0 with GitHub pkgdesc"
+    cat "$wf2/aur/dry-run/PKGBUILD.0"
+    exit 1
+}
+for mode in local aur git; do
+    grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/golden/PKGBUILD.$mode.golden" || {
+        echo "wf2: $mode golden did not get GitHub pkgdesc"
+        cat "$wf2/aur/golden/PKGBUILD.$mode.golden"
+        exit 1
+    }
+done
+[[ "$(<"$wf2/aur/.PKGBUILD.0.stamp")" == "stale-stamp" ]] || {
+    echo "wf2: golden overwrote stale aur/.PKGBUILD.0.stamp"
+    exit 1
+}
+
+# A second golden and an offline test must both reuse the online scratch template without probing gh.
+rm -f "$wf_gh_log"
+run_wf "$wf2" wf2-golden2 -- golden
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: second golden probed gh instead of reusing online scratch template"; cat "$wf_gh_log"; exit 1; }
+run_wf "$wf2" wf2-test2 -- test
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: test after golden probed gh"; cat "$wf_gh_log"; exit 1; }
+assert_wf_test_matched wf2-test2
+
+# Real local generates aur/PKGBUILD.0 online without validpgpkeys=; subsequent test must still match all goldens.
+# Provide an unpublished AUR clone dir so --dry-run aur does not treat local's aur/PKGBUILD as a prior AUR release.
+mkdir -p "$tmp/wf2-home/.local/share/aurgen/aur/demo"
+run_wf "$wf2" wf2-local "HOME=$tmp/wf2-home" -- local
+grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/PKGBUILD.0" || {
+    echo "wf2: real local did not write GitHub pkgdesc to aur/PKGBUILD.0"
+    cat "$wf2/aur/PKGBUILD.0"
+    exit 1
+}
+if grep -q '^validpgpkeys=' "$wf2/aur/PKGBUILD.0"; then
+    echo "wf2: real local unexpectedly wrote validpgpkeys= to aur/PKGBUILD.0"
+    cat "$wf2/aur/PKGBUILD.0"
+    exit 1
+fi
+rm -f "$wf_gh_log"
+run_wf "$wf2" wf2-test3 "HOME=$tmp/wf2-home" -- test
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: test after real local probed gh"; cat "$wf_gh_log"; exit 1; }
+assert_wf_test_matched wf2-test3

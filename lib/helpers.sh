@@ -532,23 +532,31 @@ pkgbuild_install_file() {
 # under OUT_DIR, so the hand-written file stays in AUR_DIR and is copied across.
 copy_install_for_makepkg() {
     local pkg="${1:-${PKGBUILD:-}}"
-    local out dest install_file
+    local out dest install_file pkgbuild0_dir staged
     out="${OUT_DIR:-${AUR_DIR:-}}"
-    [[ -n "$out" && -n "${AUR_DIR:-}" && "$out" != "$AUR_DIR" ]] || return 0
+    [[ -n "$out" && -n "${AUR_DIR:-}" && "$out" != "$AUR_DIR" && ! "$out" -ef "$AUR_DIR" ]] || return 0
     [[ -f "$pkg" ]] || return 0
-    dest=$(dirname "$pkg")
-    [[ "$dest" == "$AUR_DIR" ]] && return 0
-    install_file=$(pkgbuild_install_file "$pkg")
+    dest=$(dirname -- "$pkg") || return 1
+    [[ "$dest" == "$AUR_DIR" || "$dest" -ef "$AUR_DIR" ]] && return 0
+    install_file=$(pkgbuild_install_file "$pkg") || return 1
     [[ -n "$install_file" && "$install_file" != */* && "$install_file" != .* ]] || return 0
     [[ -f "$AUR_DIR/$install_file" ]] || return 0
-    # A dry run that generated its own PKGBUILD.0 also wrote the scriptlet from
-    # install_messages next to it, and that copy is authoritative. Otherwise (a hand-written
-    # package.install, or a dry run reusing aur/PKGBUILD.0) the file comes from aur/.
-    if [[ -f "$dest/$install_file" && "${PKGBUILD0:-}" != "$AUR_DIR/PKGBUILD.0" \
-        && -n "${PKG_POST_INSTALL[*]:-}${PKG_POST_UPGRADE[*]:-}${PKG_PRE_REMOVE[*]:-}" ]]; then
-        return 0
+    # A preview that generated its own PKGBUILD.0 also wrote any generated scriptlet
+    # (from install_messages or detected systemd units) next to it, and that copy is
+    # authoritative. Otherwise (a configured package.install in aur/, or a dry run
+    # reusing aur/PKGBUILD.0) copy the file from aur/.
+    if [[ -n "${PKGBUILD0:-}" && -f "$dest/$install_file" && ! -L "$dest/$install_file" \
+        && "${PKG_INSTALL:-}" != "$install_file" ]]; then
+        pkgbuild0_dir=$(dirname -- "$PKGBUILD0") || return 1
+        if [[ "$pkgbuild0_dir" == "$dest" || "$pkgbuild0_dir" -ef "$dest" ]]; then
+            return 0
+        fi
     fi
-    cp -f "$AUR_DIR/$install_file" "$dest/$install_file"
+    staged=$(mktemp -- "${dest%/}/.${install_file#.}.XXXXXX") || return 1
+    if ! cp -pT -- "$AUR_DIR/$install_file" "$staged" || ! mv -fT -- "$staged" "$dest/$install_file"; then
+        rm -f -- "$staged"
+        return 1
+    fi
 }
 update_checksums() {
     # updpkgsums rewrites ./PKGBUILD. That file is OUT_DIR/PKGBUILD on a dry run.
@@ -1313,14 +1321,62 @@ select_gpg_key() {
     export GPG_KEY_ID
 }
 
-# Replace every validpgpkeys array with one line. An empty key removes them
-# (unsigned local/archive tarballs and VCS packages have no detached signature to check).
+# Replace every validpgpkeys array with one line. When absent, insert it
+# immediately after license= (falling back to EOF only if license= is missing).
+# An empty key removes them (unsigned local/archive tarballs and VCS packages
+# have no detached signature to check).
 write_validpgpkeys() {
     local pkgbuild_file="$1"
     local key="${2:-}"
     local tmp="${pkgbuild_file}.tmp"
-    awk -v key="$key" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
-        BEGIN { in_keys = 0; written = 0 }
+    LC_ALL=C awk -v key="$key" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
+        function function_line(u) {
+            if (!in_fn) {
+                if (u ~ /^(function[[:space:]]+|[A-Za-z_][A-Za-z0-9_.+-]*[[:space:]]*\([[:space:]]*\))/) {
+                    in_fn = (u !~ /\{.*\}[[:space:]]*;?[[:space:]]*$/)
+                    return 1
+                }
+                return 0
+            }
+            if (u ~ /^}[[:space:]]*;?[[:space:]]*$/) in_fn = 0
+            return 1
+        }
+        BEGIN { has_keys = 0 }
+        FNR == 1 {
+            in_fn = 0
+            in_keys = 0
+            in_license = 0
+            written = 0
+        }
+        NR == FNR {
+            u = unquoted($0)
+            if (in_keys) {
+                if (u ~ /\)[[:space:]]*$/) in_keys = 0
+                next
+            }
+            if (function_line(u)) next
+            if ($0 ~ /^[[:space:]]*validpgpkeys[[:space:]]*=/) {
+                has_keys = 1
+                in_keys = (u ~ /=[[:space:]]*\(/ && u !~ /\)[[:space:]]*$/)
+            }
+            next
+        }
+        in_keys {
+            if (unquoted($0) ~ /\)[[:space:]]*$/) in_keys = 0
+            next
+        }
+        in_license {
+            print
+            if (unquoted($0) ~ /\)[[:space:]]*$/) {
+                in_license = 0
+                if (key != "" && !has_keys && written == 0) {
+                    print "validpgpkeys=(" sq key sq ")"
+                    written = 1
+                }
+            }
+            next
+        }
+        function_line(unquoted($0)) { print; next }
         /^[[:space:]]*validpgpkeys[[:space:]]*=/ {
             u = unquoted($0)
             in_keys = (u ~ /=[[:space:]]*\(/ && u !~ /\)[[:space:]]*$/)
@@ -1330,14 +1386,23 @@ write_validpgpkeys() {
             }
             next
         }
-        in_keys && unquoted($0) ~ /\)[[:space:]]*$/ { in_keys = 0; next }
-        in_keys { next }
+        /^[[:space:]]*license[[:space:]]*=/ {
+            print
+            u = unquoted($0)
+            if (u ~ /=[[:space:]]*\(/ && u !~ /\)[[:space:]]*$/) {
+                in_license = 1
+            } else if (key != "" && !has_keys && written == 0) {
+                print "validpgpkeys=(" sq key sq ")"
+                written = 1
+            }
+            next
+        }
         { print }
         END {
             if (key != "" && written == 0) {
                 print "validpgpkeys=(" sq key sq ")"
             }
         }
-    ' "$pkgbuild_file" >| "$tmp" || { rm -f "$tmp"; return 1; }
+    ' "$pkgbuild_file" "$pkgbuild_file" >| "$tmp" || { rm -f "$tmp"; return 1; }
     mv "$tmp" "$pkgbuild_file"
 }

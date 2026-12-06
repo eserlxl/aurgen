@@ -262,6 +262,11 @@ for dir in golden test; do
         ln -s -- "$outside/test-local.log" "$repo/aur/golden/PKGBUILD.local.golden.tmp" || exit 1
         ln -s -- "$outside" "$repo/aur/golden/PKGBUILD.aur.golden" || exit 1
         run_aurgen golden golden
+        cmp -s "$tmp/PKGBUILD0.stale" "$repo/aur/PKGBUILD.0" || fail "golden modified stale aur/PKGBUILD.0"
+        [[ ! -e "$repo/aur/PKGBUILD.0.bak" ]] || fail "golden wrote aur/PKGBUILD.0.bak"
+        [[ "$(<"$repo/aur/.PKGBUILD.0.stamp")" == "stale-stamp" ]] || fail "golden overwrote aur/.PKGBUILD.0.stamp"
+        [[ ! -e "$repo/aur/linux-tmpcleaner.install" ]] || fail "golden wrote aur/linux-tmpcleaner.install"
+        cmp -s "$tmp/gitattributes.orig" "$repo/.gitattributes" || fail "golden modified .gitattributes"
     fi
     diff -r -- "$tmp/expected-outside" "$outside" || fail "aurgen changed files through aur/$dir"
     assert_published_files
@@ -307,3 +312,115 @@ fi
     fail "real aur-push did not push the clone to upstream" "$tmp/push.out"
 cmp -s <(printf 'ordinary scratch file\n') "$push_repo/aur/dry-run" ||
     fail "real aur-push modified the ordinary file at aur/dry-run"
+
+# Changing systemd unit hints must update the dry-run preview hook without letting the stale
+# published hook overwrite it, and linked preview destinations must preserve their external targets.
+cat > "$stub/bwrap" <<'EOF'
+#!/bin/bash
+while (( $# > 0 )); do
+    case "$1" in
+        --unshare-all|--new-session|--die-with-parent) shift ;;
+        --ro-bind|--bind) shift 3 ;;
+        --dev|--proc|--tmpfs) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+EOF
+chmod +x "$stub/bwrap"
+
+unit_repo="$tmp/systemd-preview"
+mkdir -p "$unit_repo/aur" "$unit_repo/systemd"
+printf '[Unit]\nDescription=Demo Service\n' > "$unit_repo/systemd/demo.service"
+printf '[Unit]\nDescription=Demo Timer\n' > "$unit_repo/systemd/demo.timer"
+printf '%s\n' \
+    'PREFIX ?= /usr' \
+    'UNITDIR ?= /usr/lib/systemd/system' \
+    'install:' \
+    $'\tinstall -Dm644 systemd/demo.service "$(DESTDIR)$(UNITDIR)/demo.service"' > "$unit_repo/Makefile"
+cat > "$unit_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  name: demo
+  description: Systemd-only preview test
+  source: archive
+  install_vars:
+    - UNITDIR=/usr/lib/systemd/system
+EOF
+git -C "$unit_repo" init -q -b main
+git -C "$unit_repo" config user.email "t@example.com"
+git -C "$unit_repo" config user.name "t"
+git -C "$unit_repo" config commit.gpgsign false
+git -C "$unit_repo" remote add origin "https://github.com/example/demo.git"
+git -C "$unit_repo" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$unit_repo" add Makefile systemd/demo.service systemd/demo.timer aur/aurgen.install.yaml
+git -C "$unit_repo" commit -q -m init
+git -C "$unit_repo" tag v1.0.0
+
+if ! (cd "$unit_repo" && "$ROOT/bin/aurgen" -n git) >"$tmp/unit-pub.out" 2>"$tmp/unit-pub.err"; then
+    fail "initial real git run for systemd-only repo failed" "$tmp/unit-pub.err"
+fi
+grep -Fq 'sudo systemctl enable --now demo.service' "$unit_repo/aur/demo.install" ||
+    fail "initial published hook missing demo.service hint" "$unit_repo/aur/demo.install"
+cp -- "$unit_repo/aur/demo.install" "$tmp/unit-published.install"
+
+# Change the installed unit from service to timer so the generated hints change.
+printf '%s\n' \
+    'PREFIX ?= /usr' \
+    'UNITDIR ?= /usr/lib/systemd/system' \
+    'install:' \
+    $'\tinstall -Dm644 systemd/demo.service "$(DESTDIR)$(UNITDIR)/demo.service"' \
+    $'\tinstall -Dm644 systemd/demo.timer "$(DESTDIR)$(UNITDIR)/demo.timer"' >| "$unit_repo/Makefile"
+
+mkdir -p "$unit_repo/aur/dry-run"
+for link_kind in symlink hardlink; do
+    ext_unit_hook="$tmp/ext-unit-preview-$link_kind"
+    printf 'external unit preview target %s\n' "$link_kind" >| "$ext_unit_hook"
+    rm -f -- "$unit_repo/aur/dry-run/demo.install" "$unit_repo/aur/dry-run/PKGBUILD.0" "$unit_repo/aur/dry-run/.PKGBUILD.0.stamp"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_unit_hook" "$unit_repo/aur/dry-run/demo.install"
+    else
+        ln -- "$ext_unit_hook" "$unit_repo/aur/dry-run/demo.install"
+    fi
+    for preview_mode in local aur git; do
+        if ! (cd "$unit_repo" && "$ROOT/bin/aurgen" -n --dry-run "$preview_mode") >"$tmp/unit-$link_kind-$preview_mode.out" 2>"$tmp/unit-$link_kind-$preview_mode.err"; then
+            fail "systemd preview --dry-run $preview_mode failed ($link_kind)" "$tmp/unit-$link_kind-$preview_mode.err"
+        fi
+        cmp -s "$ext_unit_hook" <(printf 'external unit preview target %s\n' "$link_kind") ||
+            fail "systemd preview --dry-run $preview_mode wrote through $link_kind"
+        [[ -f "$unit_repo/aur/dry-run/demo.install" && ! -L "$unit_repo/aur/dry-run/demo.install" && "$(stat -c %h "$unit_repo/aur/dry-run/demo.install")" == 1 ]] ||
+            fail "systemd preview --dry-run $preview_mode did not detach $link_kind"
+        grep -Fq 'sudo systemctl enable --now demo.timer' "$unit_repo/aur/dry-run/demo.install" ||
+            fail "systemd preview --dry-run $preview_mode lost updated timer hints" "$unit_repo/aur/dry-run/demo.install"
+        if grep -Fq 'demo.service' "$unit_repo/aur/dry-run/demo.install"; then
+            fail "stale published hook overwrote systemd preview in --dry-run $preview_mode" "$unit_repo/aur/dry-run/demo.install"
+        fi
+        cmp -s "$tmp/unit-published.install" "$unit_repo/aur/demo.install" ||
+            fail "systemd preview --dry-run $preview_mode changed published aur/demo.install"
+    done
+done
+
+# Refreshing a preview from an intact published template must also detach linked preview hooks.
+if ! (cd "$unit_repo" && "$ROOT/bin/aurgen" -n git) >"$tmp/unit-pub2.out" 2>"$tmp/unit-pub2.err"; then
+    fail "second real git run for systemd-only repo failed" "$tmp/unit-pub2.err"
+fi
+for link_kind in symlink hardlink; do
+    ext_refresh_hook="$tmp/ext-unit-refresh-$link_kind"
+    printf 'external unit refresh target %s\n' "$link_kind" >| "$ext_refresh_hook"
+    rm -f -- "$unit_repo/aur/dry-run/demo.install"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_refresh_hook" "$unit_repo/aur/dry-run/demo.install"
+    else
+        ln -- "$ext_refresh_hook" "$unit_repo/aur/dry-run/demo.install"
+    fi
+    if ! (cd "$unit_repo" && "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/unit-refresh-$link_kind.out" 2>"$tmp/unit-refresh-$link_kind.err"; then
+        fail "preview refresh --dry-run git failed ($link_kind)" "$tmp/unit-refresh-$link_kind.err"
+    fi
+    cmp -s "$ext_refresh_hook" <(printf 'external unit refresh target %s\n' "$link_kind") ||
+        fail "preview refresh wrote through $link_kind"
+    [[ -f "$unit_repo/aur/dry-run/demo.install" && ! -L "$unit_repo/aur/dry-run/demo.install" && "$(stat -c %h "$unit_repo/aur/dry-run/demo.install")" == 1 ]] ||
+        fail "preview refresh left $link_kind linked"
+    cmp -s "$unit_repo/aur/demo.install" "$unit_repo/aur/dry-run/demo.install" ||
+        fail "preview refresh did not copy published hook"
+done

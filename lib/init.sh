@@ -112,18 +112,26 @@ _init_import_preview() (
 
 # A valid unstamped template is hand-written. A generated one needs both its
 # original inputs and any install scriptlet it generated beside PKGBUILD.0.
+# An offline dry-run stamp only satisfies another offline dry run.
 _init_pkgbuild0_current() {
-    local dir="$1" config_file="$2" header_file="$3" stamp install_file
+    local dir="$1" config_file="$2" header_file="$3" stamp stored install_file
     [[ -f "$dir/.PKGBUILD.0.stamp" ]] || return 0
     stamp=$(pkgbuild0_input_stamp "$config_file" "$header_file") || return 1
-    [[ "$stamp" == "$(<"$dir/.PKGBUILD.0.stamp")" ]] || return 1
+    stored=$(<"$dir/.PKGBUILD.0.stamp") || return 1
+    if [[ "$stored" != "$stamp" ]]; then
+        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
+            [[ "$stored" == "$stamp"$'\noffline' ]] || return 1
+        else
+            return 1
+        fi
+    fi
 
     pkgbuild0_has_configured_install && return 0
     # Generated metadata starts at column one. A package() command can assign
     # an indented install variable of its own.
     grep -q '^install=' "$dir/PKGBUILD.0" || return 0
     install_file=$(pkgbuild_install_file "$dir/PKGBUILD.0") || return 1
-    [[ -z "$install_file" || ( "$install_file" != */* && "$install_file" != .* && -f "$dir/$install_file" ) ]]
+    [[ -z "$install_file" || ( "$install_file" != */* && "$install_file" != .* && -f "$dir/$install_file" && ! -L "$dir/$install_file" ) ]]
 }
 
 # shellcheck disable=SC1091
@@ -177,20 +185,28 @@ aurgen_init() {
         fi
     fi
     # Dry runs write generated files under aur/dry-run/. Published files stay in aur/.
+    # Golden keeps its template and generated hook in aur/dry-run/ too, leaving aur/ intact.
     local out_dir="$AUR_DIR" dry_isolated=0
+    local template_out="$AUR_DIR" template_isolated=0
     local -a scratch_dirs=()
     if (( ${dry_run:-0} == 1 )); then
         case "${AURGEN_MODE:-}" in
             local|aur|git)
                 out_dir="$AUR_DIR/dry-run"
                 dry_isolated=1
+                template_out="$out_dir"
+                template_isolated=1
                 scratch_dirs+=("$out_dir")
                 ;;
         esac
     fi
     case "${AURGEN_MODE:-}" in
         clean|test) scratch_dirs+=("$AUR_DIR/dry-run" "$TEST_DIR" "$GOLDEN_DIR") ;;
-        golden) scratch_dirs+=("$AUR_DIR/dry-run" "$GOLDEN_DIR") ;;
+        golden)
+            template_out="$AUR_DIR/dry-run"
+            template_isolated=1
+            scratch_dirs+=("$template_out" "$GOLDEN_DIR")
+            ;;
     esac
     local ignore_file=""
     if _init_needs_aur_dir "$AUR_DIR"; then
@@ -290,8 +306,9 @@ aurgen_init() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/config-import.sh"
         local import_status=0
-        if (( dry_isolated )); then
-            config_file="$out_dir/aurgen.install.yaml"
+        if (( template_isolated )); then
+            mkdir -p -- "$template_out" || exit 1
+            config_file="$template_out/aurgen.install.yaml"
             _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         else
             config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
@@ -302,8 +319,8 @@ aurgen_init() {
         fi
         log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
     fi
-    if (( dry_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$out_dir/aurgen.install.yaml" ]]; then
-        config_file="$out_dir/aurgen.install.yaml"
+    if (( template_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$template_out/aurgen.install.yaml" ]]; then
+        config_file="$template_out/aurgen.install.yaml"
     fi
     # config edit/reset/validate are how an invalid file gets repaired, so that
     # mode must not die on the load that every other mode still requires.
@@ -359,19 +376,21 @@ aurgen_init() {
         . "$LIB_INSTALL_DIR/gen-pkgbuild0.sh"
 
         # Archive rules depend on excluded tracked paths even when the template is current.
-        generate_gitattributes_from_filter || exit 1
+        if (( ! template_isolated )); then
+            generate_gitattributes_from_filter || exit 1
+        fi
 
         local use_aur_pkgbuild0=0
         local target_dir="$AUR_DIR"
         local stamp_header="$AUR_DIR/PKGBUILD.HEADER"
-        if (( dry_isolated )); then
+        if (( template_isolated )); then
             if [[ -f "$PKGBUILD0" ]] && check_pkgbuild0 "$PKGBUILD0" &&
                 _init_pkgbuild0_current "$AUR_DIR" "$config_file" "$stamp_header"; then
                 use_aur_pkgbuild0=1
             else
-                target_dir="$out_dir"
-                PKGBUILD0="$out_dir/PKGBUILD.0"
-                [[ -f "$stamp_header" ]] || stamp_header="$out_dir/PKGBUILD.HEADER"
+                target_dir="$template_out"
+                PKGBUILD0="$template_out/PKGBUILD.0"
+                [[ -f "$stamp_header" ]] || stamp_header="$template_out/PKGBUILD.HEADER"
             fi
         fi
 
@@ -383,7 +402,7 @@ aurgen_init() {
                     cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
                     warn "[aurgen] PKGBUILD.0 is invalid and will be regenerated. The previous file has been backed up as ${bak_label}."
                 fi
-                _pkgbuild0_write_template || exit 1
+                _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
                     exit 1
@@ -393,7 +412,7 @@ aurgen_init() {
             elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
                 cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
                 warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
-                _pkgbuild0_write_template || exit 1
+                _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
                     exit 1

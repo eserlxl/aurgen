@@ -200,6 +200,95 @@ ln -s -- "$tmp/ext-direct-stamp-dangling" "$AUR_DIR/.PKGBUILD.0.stamp"
 generate
 [[ ! -e "$tmp/ext-direct-stamp-dangling" ]] || fail 'gen_pkgbuild0 created target through dangling stamp symlink'
 [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" && ! -L "$AUR_DIR/.PKGBUILD.0.stamp" ]] || fail 'gen_pkgbuild0 left dangling stamp symlink'
+
+# Scriptlet generation must replace linked destinations via a fresh sibling without writing through them.
+for link_kind in symlink hardlink; do
+    ext_hook="$tmp/ext-direct-hook-$link_kind"
+    printf 'external direct hook %s\n' "$link_kind" >| "$ext_hook"
+    rm -f -- "$scriptlet"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_hook" "$scriptlet"
+    else
+        ln -- "$ext_hook" "$scriptlet"
+    fi
+    generate
+    cmp -s "$ext_hook" <(printf 'external direct hook %s\n' "$link_kind") || fail "generate_install_scriptlet wrote through $link_kind hook"
+    [[ -f "$scriptlet" && ! -L "$scriptlet" ]] || fail "generate_install_scriptlet left $link_kind hook linked"
+    [[ "$(stat -c %h "$scriptlet")" == 1 ]] || fail "generate_install_scriptlet left $link_kind hook hard-linked"
+    [[ "$(run_hook post_upgrade)" == 'upgrade notice' ]] || fail "generate_install_scriptlet wrote wrong content over $link_kind"
+    if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
+        fail 'generate_install_scriptlet left temporary hook sibling behind'
+    fi
+done
+rm -f -- "$scriptlet"
+ln -s -- "$tmp/ext-direct-hook-dangling" "$scriptlet"
+generate
+[[ ! -e "$tmp/ext-direct-hook-dangling" ]] || fail 'generate_install_scriptlet created target through dangling symlink'
+[[ -f "$scriptlet" && ! -L "$scriptlet" ]] || fail 'generate_install_scriptlet left dangling hook symlink'
+
+# Early write failures inside generate_install_scriptlet and write_install_messages must fail
+# instead of being masked by later commands, and must keep the previous complete hook intact.
+printf 'previous complete hook\n' >| "$scriptlet"
+if (
+    PKG_INSTALL_MESSAGES=1
+    PKG_POST_INSTALL=('first message')
+    PKG_POST_UPGRADE=('second message')
+    PKG_PRE_REMOVE=('third message')
+    write_install_messages() {
+        if [[ "$1" == post_install ]]; then
+            printf 'partial\n'
+            return 1
+        fi
+        printf '%s() { :; }\n' "$1"
+        return 0
+    }
+    generate_install_scriptlet "$scriptlet" demo
+); then
+    fail 'generate_install_scriptlet masked an early write_install_messages failure'
+fi
+cmp -s "$scriptlet" <(printf 'previous complete hook\n') || fail 'early hook write failure overwrote previous hook'
+if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
+    fail 'failed hook write left temporary sibling behind'
+fi
+
+if (
+    PKG_INSTALL_MESSAGES=1
+    PKG_POST_INSTALL=('first message')
+    PKG_POST_UPGRADE=()
+    PKG_PRE_REMOVE=()
+    printf_calls=0
+    printf() {
+        printf_calls=$((printf_calls + 1))
+        if (( printf_calls == 1 )); then
+            builtin printf 'partial\n'
+            return 1
+        fi
+        # shellcheck disable=SC2059 # Forwarding printf wrapper arguments verbatim
+        builtin printf "$@"
+    }
+    generate_install_scriptlet "$scriptlet" demo
+); then
+    fail 'write_install_messages masked an early printf failure'
+fi
+cmp -s "$scriptlet" <(printf 'previous complete hook\n') || fail 'early printf failure overwrote previous hook'
+if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
+    fail 'failed printf hook write left temporary sibling behind'
+fi
+
+if (
+    PKG_INSTALL_MESSAGES=1
+    PKG_POST_INSTALL=('first message')
+    PKG_POST_UPGRADE=()
+    PKG_PRE_REMOVE=()
+    mv() { return 1; }
+    generate_install_scriptlet "$scriptlet" demo
+); then
+    fail 'generate_install_scriptlet ignored a rename failure'
+fi
+cmp -s "$scriptlet" <(printf 'previous complete hook\n') || fail 'failed rename overwrote previous hook'
+if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
+    fail 'failed rename left temporary sibling behind'
+fi
 rm -f "$scriptlet"
 
 # Preview deployment finds the generated file beside PKGBUILD, before AUR_DIR.
@@ -267,6 +356,64 @@ printf 'edited by hand\n' >| "$cp_dir/aur/x.install"
 touch -d '2001-01-01' "$cp_dir/aur/x.install"
 (AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKG_POST_INSTALL=() PKG_POST_UPGRADE=() PKG_PRE_REMOVE=(); copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed"
 grep -Fxq 'edited by hand' "$cp_dir/aur/dry-run/x.install" || fail "an older hand-written aur/ scriptlet did not reach the dry run" "$cp_dir/aur/dry-run/x.install"
+
+# A scriptlet derived solely from systemd units beside the active preview PKGBUILD.0 must survive.
+printf 'stale published systemd hook\n' >| "$cp_dir/aur/x.install"
+printf 'fresh systemd preview hook\n' >| "$cp_dir/aur/dry-run/x.install"
+# shellcheck disable=SC2034 # PKGBUILD0, PKG_INSTALL and PKG_* are read by copy_install_for_makepkg
+(AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKGBUILD0="$cp_dir/aur/dry-run/PKGBUILD.0" PKG_INSTALL="" PKG_POST_INSTALL=() PKG_POST_UPGRADE=() PKG_PRE_REMOVE=(); copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed for systemd-only hook"
+grep -Fxq 'fresh systemd preview hook' "$cp_dir/aur/dry-run/x.install" || fail "aur/ replaced a systemd-only generated dry-run scriptlet" "$cp_dir/aur/dry-run/x.install"
+
+# A configured hand-written package.install still refreshes the preview copy even with a dry-run PKGBUILD.0.
+printf 'updated hand package.install\n' >| "$cp_dir/aur/x.install"
+# shellcheck disable=SC2034 # PKGBUILD0, PKG_INSTALL and PKG_* are read by copy_install_for_makepkg
+(AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKGBUILD0="$cp_dir/aur/dry-run/PKGBUILD.0" PKG_INSTALL="x.install" PKG_POST_INSTALL=() PKG_POST_UPGRADE=() PKG_PRE_REMOVE=(); copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed for configured package.install"
+grep -Fxq 'updated hand package.install' "$cp_dir/aur/dry-run/x.install" || fail "configured package.install did not refresh the preview hook" "$cp_dir/aur/dry-run/x.install"
+
+# Refreshing a linked preview destination must replace the link via a sibling and keep external targets intact.
+for link_kind in symlink hardlink; do
+    ext_cp="$tmp/ext-cp-hook-$link_kind"
+    printf 'external preview target %s\n' "$link_kind" >| "$ext_cp"
+    rm -f -- "$cp_dir/aur/dry-run/x.install"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_cp" "$cp_dir/aur/dry-run/x.install"
+    else
+        ln -- "$ext_cp" "$cp_dir/aur/dry-run/x.install"
+    fi
+    # shellcheck disable=SC2034 # PKGBUILD0 is read by copy_install_for_makepkg
+    (AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKGBUILD0="$cp_dir/aur/PKGBUILD.0" PKG_INSTALL=""; copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed for $link_kind"
+    cmp -s "$ext_cp" <(printf 'external preview target %s\n' "$link_kind") || fail "copy_install_for_makepkg wrote through $link_kind"
+    [[ -f "$cp_dir/aur/dry-run/x.install" && ! -L "$cp_dir/aur/dry-run/x.install" ]] || fail "copy_install_for_makepkg left $link_kind linked"
+    [[ "$(stat -c %h "$cp_dir/aur/dry-run/x.install")" == 1 ]] || fail "copy_install_for_makepkg left $link_kind hard-linked"
+    grep -Fxq 'updated hand package.install' "$cp_dir/aur/dry-run/x.install" || fail "copy_install_for_makepkg wrote wrong content for $link_kind"
+    if compgen -G "$cp_dir/aur/dry-run/.x.install.*" >/dev/null; then
+        fail "copy_install_for_makepkg left temporary sibling behind for $link_kind"
+    fi
+done
+rm -f -- "$cp_dir/aur/dry-run/x.install"
+ln -s -- "$tmp/ext-cp-hook-dangling" "$cp_dir/aur/dry-run/x.install"
+# shellcheck disable=SC2034 # PKGBUILD0 is read by copy_install_for_makepkg
+(AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKGBUILD0="$cp_dir/aur/PKGBUILD.0" PKG_INSTALL=""; copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD") || fail "copy_install_for_makepkg failed for dangling symlink"
+[[ ! -e "$tmp/ext-cp-hook-dangling" ]] || fail "copy_install_for_makepkg created target through dangling symlink"
+[[ -f "$cp_dir/aur/dry-run/x.install" && ! -L "$cp_dir/aur/dry-run/x.install" ]] || fail "copy_install_for_makepkg left dangling symlink"
+
+# A failed copy in copy_install_for_makepkg must preserve the previous preview hook and clean its temp file.
+printf 'previous preview hook\n' >| "$cp_dir/aur/dry-run/x.install"
+if (
+    # shellcheck disable=SC2034 # PKGBUILD0 and PKG_INSTALL are read by copy_install_for_makepkg
+    AUR_DIR="$cp_dir/aur" OUT_DIR="$cp_dir/aur/dry-run" PKGBUILD0="$cp_dir/aur/PKGBUILD.0" PKG_INSTALL=""
+    cp() {
+        printf 'truncated\n' >| "${@: -1}"
+        return 1
+    }
+    copy_install_for_makepkg "$cp_dir/aur/dry-run/PKGBUILD"
+); then
+    fail 'copy_install_for_makepkg succeeded despite cp failure'
+fi
+cmp -s "$cp_dir/aur/dry-run/x.install" <(printf 'previous preview hook\n') || fail 'failed copy_install_for_makepkg overwrote previous preview hook'
+if compgen -G "$cp_dir/aur/dry-run/.x.install.*" >/dev/null; then
+    fail 'failed copy_install_for_makepkg left temporary sibling behind'
+fi
 
 # Exercise CLI recovery with a fresh template, then with an already published hook.
 unset -f git

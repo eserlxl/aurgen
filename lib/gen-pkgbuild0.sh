@@ -251,9 +251,9 @@ write_install_messages() {
             fi
         done
     done
-    printf "%s() {\n    cat <<'%s'\n" "$hook" "$delimiter"
-    printf '%s\n' "$@"
-    printf '%s\n}\n\n' "$delimiter"
+    printf "%s() {\n    cat <<'%s'\n" "$hook" "$delimiter" || return 1
+    printf '%s\n' "$@" || return 1
+    printf '%s\n}\n\n' "$delimiter" || return 1
 }
 
 generate_install_scriptlet() {
@@ -280,18 +280,28 @@ generate_install_scriptlet() {
     if (( ! ${#pre[@]} && ${#disable[@]} )); then
         pre=("==> $name: disable the units you enabled before removing:" "${disable[@]}")
     fi
-    mkdir -p "$(dirname "$output")"
-    {
-        if (( ${#post[@]} )); then
-            write_install_messages post_install "${post[@]}"
-        fi
-        if (( ${#PKG_POST_UPGRADE[@]} )); then
-            write_install_messages post_upgrade "${PKG_POST_UPGRADE[@]}"
-        fi
-        if (( ${#pre[@]} )); then
-            write_install_messages pre_remove "${pre[@]}"
-        fi
-    } >| "$output"
+    local dir='.' base="$output" staged
+    [[ -n "$output" ]] || return 1
+    if [[ "$output" == */* ]]; then
+        dir="${output%/*}"
+        base="${output##*/}"
+        [[ -n "$dir" ]] || dir='/'
+    fi
+    [[ -n "$base" && "$base" != . && "$base" != .. ]] || return 1
+    mkdir -p -- "$dir" || return 1
+    staged=$(mktemp -- "${dir%/}/.${base#.}.XXXXXX") || return 1
+    if ! {
+        { (( ! ${#post[@]} )) || write_install_messages post_install "${post[@]}"; } &&
+        { (( ! ${#PKG_POST_UPGRADE[@]} )) || write_install_messages post_upgrade "${PKG_POST_UPGRADE[@]}"; } &&
+        { (( ! ${#pre[@]} )) || write_install_messages pre_remove "${pre[@]}"; }
+    } >| "$staged"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+    if ! mv -fT -- "$staged" "$output"; then
+        rm -f -- "$staged"
+        return 1
+    fi
 }
 
 # Resolve repository, version, description, license, source mode, GPG key, build system,
@@ -561,7 +571,10 @@ _pkgbuild0_emit_depends_and_sources() {
                 fi
                 _AURGEN_RUN_ARTIFACTS+=("$hook")
             fi
-            generate_install_scriptlet "$hook" "$PKGNAME" "${scan_lines[@]:1}" || return 1
+            if ! generate_install_scriptlet "$hook" "$PKGNAME" "${scan_lines[@]:1}"; then
+                rm -f "$PKGBUILD0"
+                return 1
+            fi
         elif [[ -n "$install_file" ]]; then
             err "[gen-pkgbuild0] install file not found: $AUR_DIR/$install_file"
             rm -f "$PKGBUILD0"
@@ -1188,14 +1201,28 @@ EOF
 
 # Replace .PKGBUILD.0.stamp via a fresh sibling so links never route writes outside.
 _aurgen_write_pkgbuild0_stamp() {
-    local dir="$1" mode="${2:-current}" dest staged
+    local dir="$1" mode="${2:-current}" dest staged stamp_cfg="" stamp_hdr=""
     [[ -n "$dir" ]] || return 1
     dest="${dir%/}/.PKGBUILD.0.stamp"
+    if [[ "$mode" != empty && -n "${AUR_DIR:-}" && "$dir" != "$AUR_DIR" ]]; then
+        if [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$AUR_DIR/aurgen.install.yaml" && -f "$dir/aurgen.install.yaml" ]]; then
+            stamp_cfg="$dir/aurgen.install.yaml"
+        fi
+        if [[ ! -f "$AUR_DIR/PKGBUILD.HEADER" && -f "$dir/PKGBUILD.HEADER" ]]; then
+            stamp_hdr="$dir/PKGBUILD.HEADER"
+        fi
+    fi
     staged=$(mktemp -- "${dir%/}/.PKGBUILD.0.stamp.XXXXXX") || return 1
     if [[ "$mode" != empty ]]; then
-        if ! pkgbuild0_input_stamp >| "$staged"; then
+        if ! pkgbuild0_input_stamp "$stamp_cfg" "$stamp_hdr" >| "$staged"; then
             rm -f -- "$staged"
             return 1
+        fi
+        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
+            if ! printf 'offline\n' >> "$staged"; then
+                rm -f -- "$staged"
+                return 1
+            fi
         fi
     fi
     if ! mv -fT -- "$staged" "$dest"; then
@@ -1212,9 +1239,12 @@ gen_pkgbuild0() {
 }
 
 _pkgbuild0_write_template() {
-    local template_dir="$AUR_DIR"
-    if (( ${dry_run:-0} == 1 )) && [[ -n "${OUT_DIR:-}" && "$OUT_DIR" != "$AUR_DIR" ]]; then
-        template_dir="$OUT_DIR"
+    local template_dir="${1:-}"
+    if [[ -z "$template_dir" ]]; then
+        template_dir="$AUR_DIR"
+        if (( ${dry_run:-0} == 1 )) && [[ -n "${OUT_DIR:-}" && "$OUT_DIR" != "$AUR_DIR" ]]; then
+            template_dir="$OUT_DIR"
+        fi
     fi
     mkdir -p "$template_dir"
 
