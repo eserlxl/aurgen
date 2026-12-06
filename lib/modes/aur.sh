@@ -176,17 +176,24 @@ _aur_write_tarball() {
         set -euo pipefail
         unset CI
         trap '' ERR
-        local scratch typeflag
+        local scratch typeflag object_id=""
         scratch=$(mktemp -d) || exit 1
         trap 'rm -rf -- "$scratch"' EXIT
-        aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$ref" || exit 1
+        # Pin a symbolic ref once so path selection and archiving read the same revision.
+        if ! object_id=$(git -C "$PROJECT_ROOT" rev-parse -q --verify --end-of-options "${ref}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$object_id" ]]; then
+            if ! object_id=$(git -C "$PROJECT_ROOT" rev-parse -q --verify --end-of-options "${ref}^{tree}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$object_id" ]]; then
+                err "[aur] Failed to resolve git revision \"$ref\""
+                exit 1
+            fi
+        fi
+        aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$object_id" || exit 1
         # shellcheck disable=SC2154 # mode_aur sets this from SOURCE_DATE_EPOCH or the ref commit time
         local mtime="$ARCHIVE_MTIME"
         if [[ ! -s "$scratch/selected" ]]; then
             tar "$mtime" -cf - --files-from=/dev/null | gzip -n >| "$out"
             exit $?
         fi
-        git -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$ref" > "$scratch/archive" || exit 1
+        git -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$object_id" > "$scratch/archive" || exit 1
         # Caller-supplied tar exclusions would hide entries from the removal list.
         unset TAR_OPTIONS
         # Git emits gitlinks as directories and can prune a whole directory via
@@ -232,8 +239,8 @@ _aur_create_release() {
     local repo="$1" archive="$2" signature="$3"
     local -a target_opt=()
     local target_commit="${RELEASE_COMMIT:-}"
-    if [[ -z "$target_commit" && -n "${PROJECT_ROOT:-}" ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "${RELEASE_TAG}^{commit}" >/dev/null 2>&1; then
-        target_commit="$(git -C "$PROJECT_ROOT" rev-parse "${RELEASE_TAG}^{commit}" 2>>"$AURGEN_ERROR_LOG")"
+    if [[ -z "$target_commit" && -n "${PROJECT_ROOT:-}" ]]; then
+        target_commit="$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}")" || target_commit=""
     fi
     if [[ -n "$target_commit" ]]; then
         target_opt=(--target "$target_commit")
@@ -1906,8 +1913,11 @@ _aur_validate_recipe_source_tag() {
 # git tag or release exists, so creating a release never adds a second, unprefixed tag.
 # Dynamic scope contract with mode_aur: reads PKGVER, PROJECT_ROOT, GH_USER, repo_name; sets RELEASE_TAG.
 _aur_resolve_release_tag() {
+    local selected_ref="${1:-}"
     RELEASE_TAG="$PKGVER"
-    if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" > /dev/null 2>&1; then
+    if [[ "$selected_ref" == "v${PKGVER}" ]]; then
+        RELEASE_TAG="v${PKGVER}"
+    elif [[ -z "$selected_ref" ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" > /dev/null 2>&1; then
         RELEASE_TAG="v${PKGVER}"
     elif [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
         # Offline dry run (test, golden): the tag comes from local git only.
@@ -1928,37 +1938,42 @@ _aur_sign_tarball() {
 # Dynamic scope contract with mode_aur: reads out, repo_name, TARBALL;
 # sets RELEASE_COMMIT, RELEASE_TAG and TARBALL_URL in mode_aur.
 _aur_prepare_release_archive() {
-    cd "$PROJECT_ROOT" || exit 1
-    select_gpg_key --release || exit 1
-    local GIT_REF="HEAD" git_ref_label="HEAD" COMMIT_EPOCH=""
+    cd "$PROJECT_ROOT" || return 1
+    select_gpg_key --release || return 1
+    local ref_oid="" git_ref_label="HEAD" COMMIT_EPOCH=""
     # shellcheck disable=SC2034 # read by aur_create_tarball via dynamic scope
     local ARCHIVE_MTIME=""
-    if git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
-        GIT_REF="refs/tags/v${PKGVER}"
+    RELEASE_COMMIT=""
+    if ref_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$ref_oid" ]]; then
         git_ref_label="v${PKGVER}"
         log "[aur] Using tag v${PKGVER} for archiving"
-    elif git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${PKGVER}" > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
-        GIT_REF="refs/tags/${PKGVER}"
+    elif ref_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${PKGVER}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$ref_oid" ]]; then
         git_ref_label="${PKGVER}"
         log "[aur] Using tag ${PKGVER} for archiving"
     else
         warn "[aur] Warning: No tag found for version ${PKGVER}, using HEAD (this may cause checksum mismatches)"
+        ref_oid="HEAD"
     fi
-    RELEASE_COMMIT="$(git -C "$PROJECT_ROOT" rev-parse "${GIT_REF}^{commit}" 2>>"$AURGEN_ERROR_LOG")"
+    if ! RELEASE_COMMIT=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${ref_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$RELEASE_COMMIT" ]]; then
+        err "[aur] Failed to resolve commit for $git_ref_label"
+        return 1
+    fi
     if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
         ARCHIVE_MTIME="--mtime=@$SOURCE_DATE_EPOCH"
         log "[aur] Using SOURCE_DATE_EPOCH=\"$SOURCE_DATE_EPOCH\" for tarball mtime."
     else
-        # ^{commit}: on an annotated tag, git show also prints the tag header and message.
-        COMMIT_EPOCH=$(git show -s --format=%ct "${GIT_REF}^{commit}")
+        if ! COMMIT_EPOCH=$(git -C "$PROJECT_ROOT" show -s --format=%ct "$RELEASE_COMMIT" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ ! "$COMMIT_EPOCH" =~ ^-?[0-9]+$ ]]; then
+            err "[aur] Failed to read commit date for $git_ref_label"
+            return 1
+        fi
         ARCHIVE_MTIME="--mtime=@$COMMIT_EPOCH"
         log "[aur] Using commit date (epoch \"$COMMIT_EPOCH\") of \"$git_ref_label\" for tarball mtime."
     fi
     # Called from a condition, errexit is off; never sign or upload a tarball that was not made.
     local tarball_path="$out/$TARBALL"
-    aur_create_tarball "$GIT_REF" "$tarball_path" || { err "[aur] Failed to create $tarball_path from $git_ref_label"; exit 1; }
+    aur_create_tarball "$RELEASE_COMMIT" "$tarball_path" || { err "[aur] Failed to create $tarball_path from $git_ref_label"; return 1; }
     log "Created $tarball_path using $git_ref_label with reproducible mtime."
-    cd "$PROJECT_ROOT" || exit 1
+    cd "$PROJECT_ROOT" || return 1
 
     set_signature_ext
     : "${ascii_armor:=0}"
@@ -1967,18 +1982,18 @@ _aur_prepare_release_archive() {
 
     : "${dry_run:=0}"
     if (( dry_run )); then
-        [[ -f "$sig_path" ]] || aurgen_write_artifact "$sig_path" touch || exit 1
+        [[ -f "$sig_path" ]] || aurgen_write_artifact "$sig_path" touch || return 1
         log "[aur] (dry run) Created dummy signature file: $sig_path"
     else
         if ! aurgen_write_artifact "$sig_path" _aur_sign_tarball "$tarball_path"; then
             err "[aur] Failed to create GPG signature: $sig_path"
-            exit 1
+            return 1
         fi
         log "[aur] Created GPG signature: $sig_path"
     fi
 
     set_signature_ext
-    _aur_resolve_release_tag
+    _aur_resolve_release_tag "$git_ref_label"
     TARBALL_URL="https://github.com/${GH_USER}/${repo_name}/releases/download/${RELEASE_TAG}/${TARBALL}"
     TARBALL_URL="${TARBALL_URL//\"/}"
 }

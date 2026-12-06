@@ -334,3 +334,304 @@ mkdir -p "$tmp/uc-extract"
 tar -xzf "$untagged_collision/aur/demo-1.0.0.tar.gz" -C "$tmp/uc-extract"
 [[ "$(cat "$tmp/uc-extract/src.txt")" == "from-head" ]] || fail "mode_aur did not archive HEAD on untagged repo" "$tmp/uc-extract/src.txt"
 [[ "$(stat -c %Y "$tmp/uc-extract/src.txt")" == "1700000800" ]] || fail "untagged fallback mtime did not match HEAD commit epoch"
+
+# Moving a ref between path selection and archiving in aur_create_tarball keeps the original commit.
+(
+    race_repo="$tmp/tarball-race"
+    mkdir -p "$race_repo"
+    git -C "$race_repo" init -q
+    git -C "$race_repo" config user.email "t@example.com"
+    git -C "$race_repo" config user.name "t"
+    git -C "$race_repo" config commit.gpgsign false
+    git -C "$race_repo" config tag.gpgsign false
+    printf 'from-c1\n' > "$race_repo/src.txt"
+    printf 'only-c1\n' > "$race_repo/only-c1.txt"
+    git -C "$race_repo" add src.txt only-c1.txt
+    GIT_AUTHOR_DATE="@1700001000" GIT_COMMITTER_DATE="@1700001000" \
+        git -C "$race_repo" commit -q -m "c1"
+    git -C "$race_repo" tag v4.0.0
+    git -C "$race_repo" rm -q only-c1.txt
+    printf 'from-c2\n' > "$race_repo/src.txt"
+    printf 'only-c2\n' > "$race_repo/only-c2.txt"
+    git -C "$race_repo" add src.txt only-c2.txt
+    GIT_AUTHOR_DATE="@1700002000" GIT_COMMITTER_DATE="@1700002000" \
+        git -C "$race_repo" commit -q -m "c2"
+    c2=$(git -C "$race_repo" rev-parse HEAD)
+
+    export PROJECT_ROOT="$race_repo"
+    export ARCHIVE_MTIME="--mtime=@1700001000"
+    filter_pkgbuild_sources() {
+        git -C "$race_repo" tag -f v4.0.0 "$c2" >/dev/null
+        cat
+    }
+    race_tar="$tmp/tarball-race.tar.gz"
+    aur_create_tarball v4.0.0 "$race_tar" || fail "aur_create_tarball failed when ref moved during selection" "$AURGEN_ERROR_LOG"
+    race_listing=$(tar -tzf "$race_tar")
+    if [[ "$race_listing" != $'only-c1.txt\nsrc.txt' ]]; then
+        fail "aur_create_tarball mixed revisions when ref moved: ${race_listing}"
+    fi
+    race_extract="$tmp/tarball-race-extract"
+    mkdir -p "$race_extract"
+    tar -xzf "$race_tar" -C "$race_extract"
+    [[ "$(cat "$race_extract/src.txt")" == "from-c1" ]] || fail "aur_create_tarball archived moved ref content" "$race_extract/src.txt"
+    [[ "$(cat "$race_extract/only-c1.txt")" == "only-c1" ]] || fail "aur_create_tarball dropped original commit file"
+) || exit 1
+
+# mode_aur pins selection, commit timestamp, archive contents and new release target to one commit.
+real_git="$(command -v git)"
+release_stub="$tmp/release-bin"
+mkdir -p "$release_stub"
+cat > "$release_stub/git" <<'EOF'
+#!/bin/bash
+"$REAL_GIT" "$@"
+rc=$?
+if (( rc == 0 )) && [[ -n "${RACE_MARKER:-}" && ! -e "$RACE_MARKER" ]]; then
+    case " $* " in
+        *" rev-parse "*" ${RACE_MATCH}"*)
+            : > "$RACE_MARKER"
+            case "${RACE_ACTION:-}" in
+                retag) "$REAL_GIT" -C "$RACE_REPO" tag -f "$RACE_REF" "$RACE_TARGET" >/dev/null ;;
+                advance-head) "$REAL_GIT" -C "$RACE_REPO" update-ref HEAD "$RACE_TARGET" >/dev/null ;;
+            esac
+            ;;
+    esac
+fi
+exit "$rc"
+EOF
+cat > "$release_stub/gpg" <<'EOF'
+#!/bin/bash
+if [[ "$1" == --detach-sign ]]; then
+    while (( $# > 1 )) && [[ "$1" != --output ]]; do shift; done
+    [[ "$1" == --output ]] || exit 1
+    printf 'signature\n' >| "$2"
+    exit 0
+fi
+exit 0
+EOF
+cat > "$release_stub/gh" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$1 $2" in
+    "auth status") exit 0 ;;
+    "release view") exit 1 ;;
+    "release create") exit 0 ;;
+esac
+exit 1
+EOF
+printf '#!/bin/bash\nexit 22\n' > "$release_stub/curl"
+printf '#!/bin/bash\nexit 0\n' > "$release_stub/makepkg"
+printf '#!/bin/bash\nexit 0\n' > "$release_stub/updpkgsums"
+chmod +x "$release_stub/git" "$release_stub/gpg" "$release_stub/gh" "$release_stub/curl" "$release_stub/makepkg" "$release_stub/updpkgsums"
+
+run_mode_aur_release_race() {
+    local target_repo="$1" out_file="$2" err_file="$3"
+    local gh_log="$4" race_marker="$5" race_match="$6" race_action="$7" race_ref="$8" race_target="$9"
+    (
+        unset SOURCE_DATE_EPOCH ARCHIVE_MTIME
+        export PATH="$stub:$PATH"
+        export XDG_STATE_HOME="$tmp/state"
+        export XDG_DATA_HOME="$tmp/data"
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$target_repo"
+        export AUR_DIR="$target_repo/aur"
+        export PKGBUILD0="$target_repo/aur/PKGBUILD.0"
+        export PKGBUILD="$target_repo/aur/PKGBUILD"
+        export SRCINFO="$target_repo/aur/.SRCINFO"
+        export PKGNAME=demo
+        export REPO_NAME=demo
+        export GH_USER=testuser
+        export AURGEN_ERROR_LOG="$tmp/mode-aur-race.err.log"
+        export AURGEN_LOG="$tmp/mode-aur-race.out.log"
+        export AURGEN_MODE=aur
+        export GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567
+        export color_enabled=0
+        export dry_run=0
+        export no_wait=1
+        export ascii_armor=0
+        : >| "$AURGEN_ERROR_LOG"
+        : >| "$AURGEN_LOG"
+        : >| "$gh_log"
+        cd "$target_repo" || exit 1
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0 || exit 1
+        # Enable the racing git wrapper and release stubs only for mode_aur itself.
+        export PATH="$release_stub:$PATH"
+        export REAL_GIT="$real_git"
+        export GH_LOG="$gh_log"
+        export RACE_MARKER="$race_marker"
+        export RACE_MATCH="$race_match"
+        export RACE_ACTION="$race_action"
+        export RACE_REPO="$target_repo"
+        export RACE_REF="$race_ref"
+        export RACE_TARGET="$race_target"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        mode_aur
+    ) </dev/null >"$out_file" 2>"$err_file"
+}
+
+pinned_tag="$tmp/pinned-tag"
+mkdir -p "$pinned_tag/aur"
+git -C "$pinned_tag" init -q
+git -C "$pinned_tag" config user.email "t@example.com"
+git -C "$pinned_tag" config user.name "t"
+git -C "$pinned_tag" config commit.gpgsign false
+git -C "$pinned_tag" config tag.gpgsign false
+git -C "$pinned_tag" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n  check: false\n' > "$pinned_tag/aur/aurgen.install.yaml"
+printf 'demo\n' > "$pinned_tag/README.md"
+printf 'from-tag-c1\n' > "$pinned_tag/src.txt"
+printf 'first-only\n' > "$pinned_tag/only-first.txt"
+git -C "$pinned_tag" add README.md src.txt only-first.txt
+GIT_AUTHOR_DATE="@1700001100" GIT_COMMITTER_DATE="@1700001100" \
+    git -C "$pinned_tag" commit -q -m "first"
+tag_c1=$(git -C "$pinned_tag" rev-parse HEAD)
+git -C "$pinned_tag" tag -a v1.0.0 -m "release v1.0.0"
+git -C "$pinned_tag" rm -q only-first.txt
+printf 'from-tag-c2\n' > "$pinned_tag/src.txt"
+printf 'second-only\n' > "$pinned_tag/only-second.txt"
+git -C "$pinned_tag" add src.txt only-second.txt
+GIT_AUTHOR_DATE="@1700009900" GIT_COMMITTER_DATE="@1700009900" \
+    git -C "$pinned_tag" commit -q -m "second"
+tag_c2=$(git -C "$pinned_tag" rev-parse HEAD)
+
+if ! run_mode_aur_release_race "$pinned_tag" "$tmp/pt.out" "$tmp/pt.err" \
+    "$tmp/pt.gh" "$tmp/pt.raced" "refs/tags/v1.0.0" "retag" "v1.0.0" "$tag_c2"; then
+    fail "mode_aur failed when refs/tags/v1.0.0 moved after selection" "$tmp/pt.err"
+fi
+[[ -e "$tmp/pt.raced" ]] || fail "tag race trigger did not fire"
+[[ "$(git -C "$pinned_tag" rev-parse "refs/tags/v1.0.0^{commit}")" == "$tag_c2" ]] || fail "tag race did not move v1.0.0"
+pt_listing=$(tar -tzf "$pinned_tag/aur/demo-1.0.0.tar.gz")
+if [[ "$pt_listing" != $'only-first.txt\nsrc.txt' ]]; then
+    fail "retagged release archived wrong file list: ${pt_listing}"
+fi
+mkdir -p "$tmp/pt-extract"
+tar -xzf "$pinned_tag/aur/demo-1.0.0.tar.gz" -C "$tmp/pt-extract"
+[[ "$(cat "$tmp/pt-extract/src.txt")" == "from-tag-c1" ]] || fail "retagged release archived moved commit content" "$tmp/pt-extract/src.txt"
+[[ "$(stat -c %Y "$tmp/pt-extract/src.txt")" == "1700001100" ]] || fail "retagged release used moved commit timestamp"
+grep -F 'release create v1.0.0 ' "$tmp/pt.gh" | grep -Fq -- "--target $tag_c1" \
+    || fail "retagged release did not target original commit $tag_c1" "$tmp/pt.gh"
+if grep -F 'release create' "$tmp/pt.gh" | grep -Fq -- "--target $tag_c2"; then
+    fail "retagged release targeted moved commit $tag_c2" "$tmp/pt.gh"
+fi
+
+pinned_head="$tmp/pinned-head"
+mkdir -p "$pinned_head/aur"
+git -C "$pinned_head" init -q
+git -C "$pinned_head" config user.email "t@example.com"
+git -C "$pinned_head" config user.name "t"
+git -C "$pinned_head" config commit.gpgsign false
+git -C "$pinned_head" config tag.gpgsign false
+git -C "$pinned_head" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n  check: false\n' > "$pinned_head/aur/aurgen.install.yaml"
+printf '1.0.0\n' > "$pinned_head/VERSION"
+printf 'demo\n' > "$pinned_head/README.md"
+printf 'from-head-c1\n' > "$pinned_head/src.txt"
+printf 'first-only\n' > "$pinned_head/only-first.txt"
+git -C "$pinned_head" add VERSION README.md src.txt only-first.txt
+GIT_AUTHOR_DATE="@1700001200" GIT_COMMITTER_DATE="@1700001200" \
+    git -C "$pinned_head" commit -q -m "head-c1"
+head_c1=$(git -C "$pinned_head" rev-parse HEAD)
+git -C "$pinned_head" rm -q only-first.txt
+printf 'from-head-c2\n' > "$pinned_head/src.txt"
+printf 'second-only\n' > "$pinned_head/only-second.txt"
+git -C "$pinned_head" add src.txt only-second.txt
+GIT_AUTHOR_DATE="@1700009800" GIT_COMMITTER_DATE="@1700009800" \
+    git -C "$pinned_head" commit -q -m "head-c2"
+head_c2=$(git -C "$pinned_head" rev-parse HEAD)
+git -C "$pinned_head" reset -q --hard "$head_c1"
+
+if ! run_mode_aur_release_race "$pinned_head" "$tmp/ph.out" "$tmp/ph.err" \
+    "$tmp/ph.gh" "$tmp/ph.raced" "HEAD^{commit}" "advance-head" "HEAD" "$head_c2"; then
+    fail "mode_aur failed when HEAD advanced after selection" "$tmp/ph.err"
+fi
+[[ -e "$tmp/ph.raced" ]] || fail "HEAD race trigger did not fire"
+[[ "$(git -C "$pinned_head" rev-parse HEAD)" == "$head_c2" ]] || fail "HEAD race did not advance HEAD"
+ph_listing=$(tar -tzf "$pinned_head/aur/demo-1.0.0.tar.gz")
+if [[ "$ph_listing" != $'only-first.txt\nsrc.txt' ]]; then
+    fail "concurrent HEAD commit archived wrong file list: ${ph_listing}"
+fi
+mkdir -p "$tmp/ph-extract"
+tar -xzf "$pinned_head/aur/demo-1.0.0.tar.gz" -C "$tmp/ph-extract"
+[[ "$(cat "$tmp/ph-extract/src.txt")" == "from-head-c1" ]] || fail "concurrent HEAD commit archived newer content" "$tmp/ph-extract/src.txt"
+[[ "$(stat -c %Y "$tmp/ph-extract/src.txt")" == "1700001200" ]] || fail "concurrent HEAD commit used newer timestamp"
+grep -F 'release create 1.0.0 ' "$tmp/ph.gh" | grep -Fq -- "--target $head_c1" \
+    || fail "concurrent HEAD commit did not target original commit $head_c1" "$tmp/ph.gh"
+if grep -F 'release create' "$tmp/ph.gh" | grep -Fq -- "--target $head_c2"; then
+    fail "concurrent HEAD commit targeted moved commit $head_c2" "$tmp/ph.gh"
+fi
+
+# Stop release preparation if RELEASE_COMMIT resolution fails (non-commit tag or unborn HEAD).
+bad_tag_repo="$tmp/bad-tag-repo"
+mkdir -p "$bad_tag_repo/aur"
+git -C "$bad_tag_repo" init -q
+git -C "$bad_tag_repo" config user.email "t@example.com"
+git -C "$bad_tag_repo" config user.name "t"
+git -C "$bad_tag_repo" config commit.gpgsign false
+git -C "$bad_tag_repo" config tag.gpgsign false
+git -C "$bad_tag_repo" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n  check: false\n' > "$bad_tag_repo/aur/aurgen.install.yaml"
+printf '1.0.0\n' > "$bad_tag_repo/VERSION"
+printf 'demo\n' > "$bad_tag_repo/README.md"
+printf 'body\n' > "$bad_tag_repo/src.txt"
+git -C "$bad_tag_repo" add VERSION README.md src.txt
+git -C "$bad_tag_repo" commit -q -m "init"
+tree_oid=$(git -C "$bad_tag_repo" rev-parse "HEAD^{tree}")
+git -C "$bad_tag_repo" update-ref refs/tags/v1.0.0 "$tree_oid"
+if (
+    export SOURCE_DATE_EPOCH=1700000000
+    export PATH="$stub:$PATH"
+    export XDG_STATE_HOME="$tmp/state"
+    export XDG_DATA_HOME="$tmp/data"
+    export LIB_INSTALL_DIR="$ROOT/lib"
+    export PROJECT_ROOT="$bad_tag_repo"
+    export AUR_DIR="$bad_tag_repo/aur"
+    export PKGBUILD0="$bad_tag_repo/aur/PKGBUILD.0"
+    export PKGBUILD="$bad_tag_repo/aur/PKGBUILD"
+    export SRCINFO="$bad_tag_repo/aur/.SRCINFO"
+    export PKGNAME=demo
+    export REPO_NAME=demo
+    export GH_USER=testuser
+    export AURGEN_ERROR_LOG="$tmp/bad-tag.err.log"
+    export AURGEN_LOG="$tmp/bad-tag.out.log"
+    export AURGEN_MODE=aur
+    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export color_enabled=0
+    export dry_run=1
+    export no_wait=1
+    export ascii_armor=0
+    : >| "$AURGEN_ERROR_LOG"
+    : >| "$AURGEN_LOG"
+    cd "$bad_tag_repo" || exit 1
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    gen_pkgbuild0 || exit 1
+    # shellcheck source=../lib/modes/aur.sh
+    source "$ROOT/lib/modes/aur.sh"
+    mode_aur
+) >"$tmp/bad-tag.out" 2>"$tmp/bad-tag.err"; then
+    fail "mode_aur continued when refs/tags/v1.0.0 did not resolve to a commit" "$tmp/bad-tag.out"
+fi
+grep -Fq 'Failed to resolve commit for v1.0.0' "$tmp/bad-tag.err" \
+    || fail "missing commit resolution error for non-commit tag" "$tmp/bad-tag.err"
+[[ ! -e "$bad_tag_repo/aur/demo-1.0.0.tar.gz" && ! -e "$bad_tag_repo/aur/demo-1.0.0.tar.gz.sig" ]] \
+    || fail "failed commit resolution left a release archive or signature behind"
+
+unborn_repo="$tmp/unborn-repo"
+mkdir -p "$unborn_repo/aur"
+git -C "$unborn_repo" init -q
+git -C "$unborn_repo" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n  check: false\n' > "$unborn_repo/aur/aurgen.install.yaml"
+printf '1.0.0\n' > "$unborn_repo/VERSION"
+printf 'demo\n' > "$unborn_repo/README.md"
+printf 'body\n' > "$unborn_repo/src.txt"
+if run_mode_aur_repo "$unborn_repo" "$tmp/unborn.out" "$tmp/unborn.err"; then
+    fail "mode_aur continued when HEAD had no commits" "$tmp/unborn.out"
+fi
+grep -Fq 'Failed to resolve commit for HEAD' "$tmp/unborn.err" \
+    || fail "missing commit resolution error for unborn HEAD" "$tmp/unborn.err"
+[[ ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz" && ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz.sig" ]] \
+    || fail "unborn HEAD failure left a release archive or signature behind"
