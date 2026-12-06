@@ -258,6 +258,77 @@ if grep -q 'secret.txt' "$tmp/list"; then
 fi
 grep -qx 'café.txt' "$tmp/list" || fail "directory replacing tracked file tarball should still include café.txt"
 
+# A symlinked parent directory is refused before replacing the tarball; tracked leaf symlinks stay links.
+prepare_repo "$tmp/symlink-parent" '    cd "$srcdir/demo-$pkgver"'
+mkdir -p "$tmp/symlink-parent/sub/deep" "$tmp/symlink-parent/links" "$tmp/outside/deep"
+printf 'tracked\n' > "$tmp/symlink-parent/sub/secret.txt"
+printf 'tracked-deep\n' > "$tmp/symlink-parent/sub/deep/leaf.txt"
+ln -s ../payload.txt "$tmp/symlink-parent/links/rel.sh"
+ln -s "$tmp/outside/external.txt" "$tmp/symlink-parent/links/ext.txt"
+ln -s missing.sh "$tmp/symlink-parent/links/dangling.sh"
+printf 'outside\n' > "$tmp/outside/secret.txt"
+printf 'outside-deep\n' > "$tmp/outside/deep/leaf.txt"
+printf 'outside-target\n' > "$tmp/outside/external.txt"
+git -C "$tmp/symlink-parent" add sub/secret.txt sub/deep/leaf.txt links/rel.sh links/ext.txt links/dangling.sh
+git -C "$tmp/symlink-parent" commit -q -m symlink-parent
+TAR_OPTIONS=-h run_local || fail "symlink-parent baseline mode_local failed"
+tar -tvzf "$AUR_DIR/demo-1.0.0.tar.gz" > "$tmp/verbose" || fail "symlink-parent baseline tar -tvzf failed"
+grep -Eq '^l.* demo-1\.0\.0/links/rel\.sh -> \.\./payload\.txt$' "$tmp/verbose" ||
+    fail "nested tracked leaf symlink should retain its original link text"
+grep -Eq '^l.* demo-1\.0\.0/links/dangling\.sh -> missing\.sh$' "$tmp/verbose" ||
+    fail "dangling tracked leaf symlink should retain its original link text"
+grep -Fq -- "demo-1.0.0/links/ext.txt -> $tmp/outside/external.txt" "$tmp/verbose" ||
+    fail "tracked leaf symlink to external target should keep its original link text"
+grep -Eq '^l.* demo-1\.0\.0/links/ext\.txt -> ' "$tmp/verbose" ||
+    fail "tracked leaf symlink should not be dereferenced"
+
+good_parent_tarball="$tmp/symlink-parent-good.tar.gz"
+cp -- "$AUR_DIR/demo-1.0.0.tar.gz" "$good_parent_tarball"
+rm -f -- "$PKGBUILD" "$SRCINFO"
+mkdir -p "$tmp/symlink-parent-tmp"
+
+rm -rf -- "$tmp/symlink-parent/sub/deep"
+ln -s "$tmp/outside/deep" "$tmp/symlink-parent/sub/deep"
+if TMPDIR="$tmp/symlink-parent-tmp" run_local; then
+    fail "mode_local archived files through a nested symlinked parent directory"
+fi
+grep -Fq -- 'sub/deep/leaf.txt' "$tmp/local.err" || fail "nested symlinked parent refusal should name the selected path"
+grep -Fq -- '"sub/deep"' "$tmp/local.err" || fail "nested symlinked parent refusal should name the symlinked parent"
+cmp -s "$good_parent_tarball" "$AUR_DIR/demo-1.0.0.tar.gz" || fail "nested symlinked parent refusal replaced the existing tarball"
+[[ ! -e "$PKGBUILD" ]] || fail "nested symlinked parent refusal should not write PKGBUILD"
+if compgen -G "$tmp/symlink-parent-tmp/*" > /dev/null; then
+    fail "nested symlinked parent refusal should remove the temporary file list"
+fi
+
+rm -rf -- "$tmp/symlink-parent/sub"
+ln -s "$tmp/outside" "$tmp/symlink-parent/sub"
+if TMPDIR="$tmp/symlink-parent-tmp" run_local; then
+    fail "mode_local archived files through a symlinked parent directory"
+fi
+grep -Fq -- 'sub/deep/leaf.txt' "$tmp/local.err" || fail "symlinked parent refusal should name the selected path"
+grep -Fq -- '"sub"' "$tmp/local.err" || fail "symlinked parent refusal should name the symlinked parent"
+cmp -s "$good_parent_tarball" "$AUR_DIR/demo-1.0.0.tar.gz" || fail "symlinked parent refusal replaced the existing tarball"
+[[ -z "$(find "$AUR_DIR" -mindepth 1 ! -name PKGBUILD.0 ! -name .aurgen.lock ! -name demo-1.0.0.tar.gz -print -quit)" ]] ||
+    fail "symlinked parent refusal left a temporary sibling"
+[[ ! -e "$PKGBUILD" ]] || fail "symlinked parent refusal should not write PKGBUILD"
+if compgen -G "$tmp/symlink-parent-tmp/*" > /dev/null; then
+    fail "symlinked parent refusal should remove the temporary file list"
+fi
+(
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    # shellcheck disable=SC2034 # The source filter reads PKG_EXCLUDE.
+    PKG_EXCLUDE=("sub/")
+    run_local || fail "an excluded symlinked parent directory blocked the local archive"
+) || exit 1
+list_tar "$tmp/symlink-parent" || fail "excluded symlinked parent tar -tzf failed"
+if grep -q '^demo-1\.0\.0/sub/' "$tmp/list"; then
+    fail "excluded symlinked parent directory should not appear in local tarball"
+fi
+tar -tvzf "$AUR_DIR/demo-1.0.0.tar.gz" > "$tmp/verbose" || fail "excluded symlinked parent tar -tvzf failed"
+grep -Eq '^l.* demo-1\.0\.0/links/rel\.sh -> \.\./payload\.txt$' "$tmp/verbose" ||
+    fail "tracked leaf symlink should stay a link after excluding symlinked sibling dir"
+
 prepare_repo "$tmp/submodule" '    true'
 submodule=$'vendor/embedded\tlibrary'
 mkdir -p "$PROJECT_ROOT/$submodule"

@@ -23,10 +23,55 @@ fi
 
 _local_write_tarball() (
     set -euo pipefail
-    unset CI
+    unset CI TAR_OPTIONS
     trap '' ERR
     tar czf "$@"
 )
+
+# Check every parent component from the project root so a symlinked directory
+# cannot route tar outside the checkout, while leaving leaf symlinks as links.
+_local_filter_archive_files() {
+    local root="${1%/}" list_file="$2"
+    local -a files=() kept=()
+    local f="" parent="" dir="" rest="" part="" last_safe_parent=""
+    mapfile -t files < "$list_file" || return 1
+    for f in "${files[@]}"; do
+        if [[ "$f" == */* ]]; then
+            parent="${f%/*}"
+            if [[ -n "$parent" && "$parent" != "$last_safe_parent" ]]; then
+                dir=""
+                rest="$parent"
+                while true; do
+                    if [[ "$rest" == */* ]]; then
+                        part="${rest%%/*}"
+                        rest="${rest#*/}"
+                    else
+                        part="$rest"
+                        rest=""
+                    fi
+                    if [[ -n "$part" ]]; then
+                        dir="${dir:+$dir/}$part"
+                        if [[ -L "$root/$dir" ]]; then
+                            printf '%b[ERROR] [local] Refusing to archive "%s": parent directory "%s" is a symlink.%b\n' \
+                                "${RED:-}" "$f" "$dir" "${RESET:-}" >&2
+                            return 1
+                        fi
+                    fi
+                    [[ -n "$rest" ]] || break
+                done
+                last_safe_parent="$parent"
+            fi
+        fi
+        if [[ -f "$root/$f" || -L "$root/$f" ]]; then
+            kept+=("$f")
+        fi
+    done
+    if (( ${#kept[@]} )); then
+        printf '%s\n' "${kept[@]}" >| "$list_file" || return 1
+    else
+        : >| "$list_file" || return 1
+    fi
+}
 
 mode_local() {
     log "${SILVER}[local] Build and install from local tarball.${RESET}"
@@ -87,20 +132,16 @@ mode_local() {
 
     local list_file=""
     local tar_status=0
-    local -a files=()
     list_file=$(mktemp) || exit 1
     aurgen_select_archive_files local "$list_file" ls-files --stage -z || {
         rm -f -- "$list_file"
         exit 1
     }
-    # Drop tracked files that were deleted or replaced by a directory in the working tree.
-    mapfile -t files < "$list_file"
-    local f=""
-    for f in "${files[@]}"; do
-        if [[ -f "$PROJECT_ROOT/$f" || -L "$PROJECT_ROOT/$f" ]]; then
-            printf '%s\n' "$f"
-        fi
-    done >| "$list_file"
+    # Refuse symlinked parent directories and drop tracked files deleted or replaced by a directory.
+    _local_filter_archive_files "$PROJECT_ROOT" "$list_file" || {
+        rm -f -- "$list_file"
+        exit 1
+    }
     local out="${OUT_DIR:-$AUR_DIR}"
     local lock_fd="${_AURGEN_LOCK_FD:-}"
     _AURGEN_LOCK_FD=""
