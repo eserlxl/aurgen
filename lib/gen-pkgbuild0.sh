@@ -774,7 +774,7 @@ EOB
                     cargo_build+=' --locked'
                 fi
                 cat >> "$PKGBUILD0" <<EOB
-    local executable
+    local executable marker staged
     executable=\$(
         set -o pipefail
         $cargo_build --message-format=json-render-diagnostics |
@@ -786,8 +786,14 @@ EOB
                   elif length == 1 then .[0].executable
                   else error("Expected exactly one Cargo binary, found \(length)") end'
     ) || return 1
-    # makepkg runs package() in a separate shell.
-    printf '%s\n' "\$executable" >| "\$srcdir/.aurgen-cargo-executable"
+    # makepkg runs package() in a separate shell; replace the marker via a sibling so links are not followed.
+    [[ -n "\${srcdir:-}" ]] || return 1
+    marker="\${srcdir%/}/.aurgen-cargo-executable"
+    staged=\$(mktemp -- "\${marker}.XXXXXX") || return 1
+    if ! printf '%s\n' "\$executable" >| "\$staged" || ! mv -fT -- "\$staged" "\$marker"; then
+        rm -f -- "\$staged"
+        return 1
+    fi
 EOB
                 ;;
             go)

@@ -221,6 +221,79 @@ check_pkgbuild rust
     check_cargo_install demo demo
     check_cargo_install demo-git demo
 
+    # Reusing srcdir must replace linked markers without modifying external targets.
+    marker="$srcdir/.aurgen-cargo-executable"
+    for link_kind in symlink hardlink; do
+        ext_marker="$tmp/ext-cargo-marker-$link_kind"
+        printf '%s\n' "$bindir/cleaner" >| "$ext_marker"
+        rm -rf -- "$marker"
+        if [[ "$link_kind" == symlink ]]; then
+            ln -s -- "$ext_marker" "$marker"
+        else
+            ln -- "$ext_marker" "$marker"
+        fi
+        bins=("fresh-$link_kind")
+        check_cargo_install "demo-$link_kind" "fresh-$link_kind"
+        if ! cmp -s "$ext_marker" <(printf '%s\n' "$bindir/cleaner"); then
+            echo "Rust build wrote through $link_kind executable marker"
+            exit 1
+        fi
+        if [[ ! -f "$marker" || -L "$marker" || "$(stat -c %h "$marker")" != 1 ]]; then
+            echo "Rust build did not replace $link_kind executable marker with a detached file"
+            exit 1
+        fi
+        if compgen -G "$marker.*" >/dev/null; then
+            echo "Rust build left a temporary executable marker behind after $link_kind replacement"
+            exit 1
+        fi
+    done
+
+    ext_dangling="$tmp/ext-cargo-marker-dangling"
+    rm -rf -- "$marker" "$ext_dangling"
+    ln -s -- "$ext_dangling" "$marker"
+    bins=(fresh-dangling)
+    check_cargo_install demo-dangling fresh-dangling
+    if [[ -e "$ext_dangling" ]]; then
+        echo "Rust build created target through dangling executable marker symlink"
+        exit 1
+    fi
+    if [[ ! -f "$marker" || -L "$marker" ]]; then
+        echo "Rust build left dangling executable marker symlink behind"
+        exit 1
+    fi
+    if compgen -G "$marker.*" >/dev/null; then
+        echo "Rust build left a temporary executable marker behind after dangling symlink replacement"
+        exit 1
+    fi
+
+    ext_dir="$tmp/ext-cargo-marker-dir"
+    rm -rf -- "$marker" "$ext_dir"
+    mkdir -p -- "$ext_dir"
+    ln -s -- "$ext_dir" "$marker"
+    bins=(fresh-dirlink)
+    check_cargo_install demo-dirlink fresh-dirlink
+    if [[ ! -f "$marker" || -L "$marker" || -n "$(find "$ext_dir" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+        echo "Rust build followed directory symlink for executable marker"
+        exit 1
+    fi
+    if compgen -G "$marker.*" >/dev/null; then
+        echo "Rust build left a temporary executable marker behind after directory symlink replacement"
+        exit 1
+    fi
+
+    rm -rf -- "$marker"
+    mkdir -- "$marker"
+    bins=(blocked)
+    if pkgname=demo-blocked build 2>/dev/null; then
+        echo "Rust build succeeded when executable marker path is a directory"
+        exit 1
+    fi
+    if compgen -G "$marker.*" >/dev/null; then
+        echo "Rust build leaked a temporary executable marker on rename failure"
+        exit 1
+    fi
+    rmdir -- "$marker"
+
     pkgname=demo
     check_cargo_error
     check_cargo_error cleaner helper
