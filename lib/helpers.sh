@@ -1073,81 +1073,203 @@ _gpg_key_uid_label() {
     printf '%s\n' "${key_uid:-unknown}"
 }
 
-# --- GPG Key Selection Helper ---
-# Pass --release when selecting the key for a detached release signature.
-select_gpg_key() {
-    local -a KEYS=()
-    local key_uid="" i choice=""
+# Only package.source=release creates a detached tarball signature via select_gpg_key.
+# Usage: aurgen_source_needs_release_key [source-kind]
+aurgen_source_needs_release_key() {
+    [[ "${1:-release}" == "release" ]]
+}
+
+# List 40-hex fingerprints of usable signing secret keys (skipping expired, revoked,
+# disabled, invalid, or certify-only keys).
+# Usage: _gpg_list_usable_secret_keys <array-name>
+_gpg_list_usable_secret_keys() {
+    local -n _aurgen_gpg_keys_out="$1"
+    _aurgen_gpg_keys_out=()
+    # makepkg validpgpkeys requires the 40-hex fingerprint. Field 5 of sec is only the 16-character key id.
+    mapfile -t _aurgen_gpg_keys_out < <(gpg --list-secret-keys --with-colons 2>/dev/null | LC_ALL=C awk -F: '
+        $1 == "sec" { want = ($2 !~ /^[erdi]$/ && $12 ~ /S/); next }
+        want && $1 == "fpr" && $10 ~ /^[0-9A-Fa-f]{40}$/ { print $10; want = 0; next }
+        $1 == "ssb" || $1 == "uid" || $1 == "uat" { want = 0 }
+    ')
+}
+
+# Resolve non-interactive GPG signing eligibility without prompting or modifying GPG_KEY_ID.
+# Options:
+#   --release        Apply release-signing rules (reject TEST_KEY_FOR_DRY_RUN when not dry-run).
+#   --check-keyring  Verify 40-hex GPG_KEY_ID against usable keyring entries too.
+#   --no-dry-run     Ignore dry_run / test-mode bypasses (for readiness diagnostics).
+# Usage: aurgen_resolve_signing_key [options...] <status-var> <value-var> [keys-array-var]
+aurgen_resolve_signing_key() {
+    local _release_mode=0 _check_keyring=0 _allow_dry_run=1
+    while (( $# > 0 )); do
+        case "$1" in
+            --release) _release_mode=1; shift ;;
+            --check-keyring) _check_keyring=1; shift ;;
+            --no-dry-run) _allow_dry_run=0; shift ;;
+            *) break ;;
+        esac
+    done
+    local -n _aurgen_sig_status="$1"
+    local -n _aurgen_sig_value="$2"
+    local _keys_var="${3:-}"
+    local -a _local_keys=()
+    _aurgen_sig_status=""
+    _aurgen_sig_value=""
+
     # Dry runs and test-mode metadata keep a preset key without consulting the keyring.
-    if [[ "${dry_run:-0}" -eq 1 || ( "${AURGEN_MODE:-}" == "test" && "${1:-}" != --release ) ]]; then
-        if [[ -z "${GPG_KEY_ID:-}" ]]; then
-            warn "Dry-run mode detected: using test GPG key to avoid signing issues" >&2
-            export GPG_KEY_ID="TEST_KEY_FOR_DRY_RUN"
-        fi
+    if (( _allow_dry_run )) && [[ "${dry_run:-0}" -eq 1 || ( "${AURGEN_MODE:-}" == "test" && _release_mode -eq 0 ) ]]; then
+        _aurgen_sig_status="dry-run"
+        _aurgen_sig_value="${GPG_KEY_ID:-}"
         return 0
     fi
 
     if [[ "${GPG_KEY_ID:-}" == "TEST_KEY_FOR_DRY_RUN" ]]; then
         # PKGBUILD.0 generation can carry the placeholder until publication.
-        [[ "${1:-}" == --release ]] || return 0
-        err "GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN cannot sign a release. Stopping before upload and updpkgsums. Set a signing key or use --dry-run."
-        GPG_KEY_ID=""
+        if (( _release_mode )); then
+            _aurgen_sig_status="placeholder-err"
+            _aurgen_sig_value="$GPG_KEY_ID"
+            return 1
+        fi
+        _aurgen_sig_status="placeholder-ok"
+        _aurgen_sig_value="$GPG_KEY_ID"
+        return 0
+    fi
+
+    # validpgpkeys needs the full fingerprint. Resolve shorter IDs against the keyring below.
+    if (( ! _check_keyring )) && [[ "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
+        _aurgen_sig_status="preset-fpr"
+        _aurgen_sig_value="$GPG_KEY_ID"
+        return 0
+    fi
+
+    if ! command -v gpg >/dev/null 2>&1; then
+        _aurgen_sig_status="no-gpg"
+        if [[ -n "${GPG_KEY_ID:-}" ]]; then
+            _aurgen_sig_value="GPG_KEY_ID"
+        elif [[ -n "${PKG_GPG_KEY:-}" ]]; then
+            _aurgen_sig_value="package.gpg_key"
+        fi
         return 1
     fi
-    # validpgpkeys needs the full fingerprint. Resolve shorter IDs against the keyring below.
-    [[ "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]] && return 0
 
-    # makepkg validpgpkeys requires the 40-hex fingerprint. Field 5 of sec is only the 16-character key id.
-    mapfile -t KEYS < <(gpg --list-secret-keys --with-colons | LC_ALL=C awk -F: '
-        $1 == "sec" { want = ($2 !~ /^[erdi]$/ && $12 ~ /S/); next }
-        want && $1 == "fpr" && $10 ~ /^[0-9A-Fa-f]{40}$/ { print $10; want = 0; next }
-        $1 == "ssb" || $1 == "uid" || $1 == "uat" { want = 0 }
-    ')
-    if [[ ${#KEYS[@]} -eq 0 ]]; then
-        err "No usable GPG signing key found (expired, revoked or certify-only keys are skipped). Create one with: gpg --full-generate-key"
-        GPG_KEY_ID=""
-        return 1
+    _gpg_list_usable_secret_keys _local_keys
+    if [[ -n "$_keys_var" ]]; then
+        local -n _aurgen_sig_keys="$_keys_var"
+        _aurgen_sig_keys=("${_local_keys[@]}")
     fi
 
     # GPG_KEY_ID or package.gpg_key: a 40-hex fingerprint, or a 16+ hex suffix of exactly
     # one listed fingerprint. A preset GPG_KEY_ID wins over package.gpg_key.
-    local key_src="" key_want=""
+    local _key_src="" _key_want=""
     if [[ -n "${GPG_KEY_ID:-}" ]]; then
-        key_src="GPG_KEY_ID" key_want="$GPG_KEY_ID"
+        _key_src="env" _key_want="$GPG_KEY_ID"
     elif [[ -n "${PKG_GPG_KEY:-}" ]]; then
-        key_src="package.gpg_key" key_want="$PKG_GPG_KEY"
+        _key_src="config" _key_want="$PKG_GPG_KEY"
     fi
-    if [[ -n "$key_src" ]]; then
-        local want="${key_want^^}" key match=""
-        want="${want#0X}"
-        local matches=0
-        if [[ "$want" =~ ^[[:xdigit:]]{16,40}$ ]]; then
-            for key in "${KEYS[@]}"; do
-                if [[ "${key^^}" == *"$want" ]]; then
-                    match="$key"
-                    matches=$((matches + 1))
+    if [[ -n "$_key_src" ]]; then
+        if (( ! _check_keyring && ${#_local_keys[@]} == 0 )); then
+            _aurgen_sig_status="no-keys"
+            return 1
+        fi
+        local _want="${_key_want^^}" _key _match="" _matches=0
+        _want="${_want#0X}"
+        if [[ "$_want" =~ ^[[:xdigit:]]{16,40}$ ]]; then
+            for _key in "${_local_keys[@]}"; do
+                if [[ "${_key^^}" == *"$_want" ]]; then
+                    _match="$_key"
+                    _matches=$((_matches + 1))
                 fi
             done
         fi
-        if (( matches != 1 )); then
-            err "$key_src '$key_want' does not match exactly one GPG secret key fingerprint."
-            GPG_KEY_ID=""
-            return 1
+        if (( _matches == 1 )); then
+            _aurgen_sig_status="matched-$_key_src"
+            _aurgen_sig_value="$_match"
+            return 0
         fi
-        warn "Using GPG key from $key_src: $match" >&2
-        GPG_KEY_ID="$match"
-        export GPG_KEY_ID
-        return 0
+        _aurgen_sig_status="unmatched-$_key_src"
+        _aurgen_sig_value="$_key_want"
+        return 1
     fi
 
-    # Auto-selection logic: if only one key is available, auto-select immediately
-    if [[ ${#KEYS[@]} -eq 1 ]]; then
-        key_uid=$(_gpg_key_uid_label "${KEYS[0]}")
-        warn "Only one GPG key found. Auto-selecting: ${KEYS[0]} ($key_uid)" >&2
-        GPG_KEY_ID="${KEYS[0]}"
-        export GPG_KEY_ID
+    if (( ${#_local_keys[@]} == 0 )); then
+        _aurgen_sig_status="no-keys"
+        return 1
+    fi
+    if (( ${#_local_keys[@]} == 1 )); then
+        _aurgen_sig_status="single-key"
+        _aurgen_sig_value="${_local_keys[0]}"
         return 0
     fi
+    _aurgen_sig_status="multiple-keys"
+    _aurgen_sig_value="${#_local_keys[@]}"
+    return 2
+}
+
+# --- GPG Key Selection Helper ---
+# Pass --release when selecting the key for a detached release signature.
+select_gpg_key() {
+    local -a KEYS=() resolve_args=()
+    local sig_status="" sig_val="" key_uid="" i choice=""
+    [[ "${1:-}" == --release ]] && resolve_args+=(--release)
+
+    aurgen_resolve_signing_key ${resolve_args[@]+"${resolve_args[@]}"} sig_status sig_val KEYS || true
+    case "$sig_status" in
+        dry-run)
+            if [[ -z "$sig_val" ]]; then
+                warn "Dry-run mode detected: using test GPG key to avoid signing issues" >&2
+                export GPG_KEY_ID="TEST_KEY_FOR_DRY_RUN"
+            fi
+            return 0
+            ;;
+        placeholder-ok|preset-fpr)
+            return 0
+            ;;
+        placeholder-err)
+            err "GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN cannot sign a release. Stopping before upload and updpkgsums. Set a signing key or use --dry-run."
+            GPG_KEY_ID=""
+            return 1
+            ;;
+        no-gpg|no-keys)
+            err "No usable GPG signing key found (expired, revoked or certify-only keys are skipped). Create one with: gpg --full-generate-key"
+            GPG_KEY_ID=""
+            return 1
+            ;;
+        matched-env)
+            warn "Using GPG key from GPG_KEY_ID: $sig_val" >&2
+            GPG_KEY_ID="$sig_val"
+            export GPG_KEY_ID
+            return 0
+            ;;
+        matched-config)
+            warn "Using GPG key from package.gpg_key: $sig_val" >&2
+            GPG_KEY_ID="$sig_val"
+            export GPG_KEY_ID
+            return 0
+            ;;
+        unmatched-env)
+            err "GPG_KEY_ID '$sig_val' does not match exactly one GPG secret key fingerprint."
+            GPG_KEY_ID=""
+            return 1
+            ;;
+        unmatched-config)
+            err "package.gpg_key '$sig_val' does not match exactly one GPG secret key fingerprint."
+            GPG_KEY_ID=""
+            return 1
+            ;;
+        single-key)
+            key_uid=$(_gpg_key_uid_label "$sig_val")
+            warn "Only one GPG key found. Auto-selecting: $sig_val ($key_uid)" >&2
+            GPG_KEY_ID="$sig_val"
+            export GPG_KEY_ID
+            return 0
+            ;;
+        multiple-keys)
+            ;;
+        *)
+            GPG_KEY_ID=""
+            return 1
+            ;;
+    esac
     
     # Multiple keys: show all and prompt with timeout
     warn "Available GPG secret keys:" >&2

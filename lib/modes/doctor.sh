@@ -83,9 +83,7 @@ _doctor_check_environment() {
         fi
     done
 
-    have_gpg=0
     if command -v gpg >/dev/null 2>&1; then
-        have_gpg=1
         _doctor_emit PASS "gpg" "found"
     else
         _doctor_emit WARN "gpg" "not installed (required for 'aur' mode release signing)"
@@ -407,71 +405,60 @@ _doctor_check_signing() {
             fi
         fi
     fi
-    if [[ "$source_kind" != "release" ]]; then
-        _doctor_emit PASS "GPG signing" "not required (package.source=$source_kind)"
-    elif (( ! have_gpg )); then
-        if [[ -n "${PKG_GPG_KEY:-}" ]] || { [[ -n "${GPG_KEY_ID:-}" && "${GPG_KEY_ID:-}" != "TEST_KEY_FOR_DRY_RUN" ]]; }; then
-            _doctor_emit FAIL "GPG signing" "signing key requested, but 'gpg' is missing"
-            _doctor_hint "Install: sudo pacman -S $(_doctor_pkg_hint gpg)"
+    if ! aurgen_source_needs_release_key "$source_kind"; then
+        if [[ "$source_kind" == "archive" || "$source_kind" == "signed-tag" ]]; then
+            _doctor_emit PASS "GPG signing" "not required (package.source=$source_kind)"
         else
-            _doctor_emit INFO "GPG signing" "skipped (gpg unavailable; required for 'aur' release mode)"
+            _doctor_emit INFO "GPG signing" "skipped (invalid package.source: $source_kind)"
         fi
     else
-        local -a gpg_keys=()
-        mapfile -t gpg_keys < <(gpg --list-secret-keys --with-colons 2>/dev/null | LC_ALL=C awk -F: '
-            $1 == "sec" { want = ($2 !~ /^[erdi]$/ && $12 ~ /S/); next }
-            want && $1 == "fpr" && $10 ~ /^[0-9A-Fa-f]{40}$/ { print $10; want = 0; next }
-            $1 == "ssb" || $1 == "uid" || $1 == "uat" { want = 0 }
-        ')
-        local k=""
-        if [[ "${GPG_KEY_ID:-}" == "TEST_KEY_FOR_DRY_RUN" ]]; then
-            _doctor_emit INFO "GPG signing" "TEST_KEY_FOR_DRY_RUN configured"
-        elif [[ -n "${GPG_KEY_ID:-}" ]]; then
-            # Same rule as select_gpg_key: a 16..40 hex suffix (0x allowed) of exactly one key.
-            local want_env="${GPG_KEY_ID^^}" matched_env=0
-            want_env="${want_env#0X}"
-            if [[ "$want_env" =~ ^[[:xdigit:]]{16,40}$ ]]; then
-                for k in "${gpg_keys[@]}"; do
-                    [[ "${k^^}" == *"$want_env" ]] && matched_env=$((matched_env + 1))
-                done
-            fi
-            if (( matched_env == 1 )); then
+        local sig_status="" sig_val=""
+        aurgen_resolve_signing_key --release --check-keyring --no-dry-run sig_status sig_val || true
+        case "$sig_status" in
+            placeholder-err)
+                _doctor_emit FAIL "GPG signing" "GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN cannot sign a release"
+                _doctor_hint "Unset GPG_KEY_ID, set a real signing key, or use --dry-run"
+                ;;
+            no-gpg)
+                if [[ -n "$sig_val" ]]; then
+                    _doctor_emit FAIL "GPG signing" "signing key requested, but 'gpg' is missing"
+                    _doctor_hint "Install: sudo pacman -S $(_doctor_pkg_hint gpg)"
+                else
+                    _doctor_emit INFO "GPG signing" "skipped (gpg unavailable; required for 'aur' release mode)"
+                fi
+                ;;
+            matched-env)
                 _doctor_emit PASS "GPG signing" "GPG_KEY_ID matched usable secret key"
-            else
-                _doctor_emit FAIL "GPG signing" "GPG_KEY_ID '${GPG_KEY_ID}' not found in usable GPG secret keys"
-            fi
-        elif [[ -n "${PKG_GPG_KEY:-}" ]]; then
-            local want_cfg="${PKG_GPG_KEY^^}" match_cfg="" cfg_matches=0
-            if [[ "$want_cfg" =~ ^[[:xdigit:]]{16,40}$ ]]; then
-                for k in "${gpg_keys[@]}"; do
-                    if [[ "${k^^}" == *"$want_cfg" ]]; then
-                        match_cfg="$k"
-                        cfg_matches=$((cfg_matches + 1))
-                    fi
-                done
-            fi
-            if (( cfg_matches == 1 )); then
-                _doctor_emit PASS "GPG signing" "package.gpg_key matched ($match_cfg)"
-            else
-                _doctor_emit FAIL "GPG signing" "package.gpg_key '${PKG_GPG_KEY}' does not match exactly one usable GPG signing key"
-            fi
-        elif (( ${#gpg_keys[@]} == 0 )); then
-            _doctor_emit WARN "GPG signing" "no usable GPG signing key found (required for 'aur' mode release signing)"
-            _doctor_hint "Run 'gpg --full-generate-key' or set package.source: archive"
-        elif (( ${#gpg_keys[@]} == 1 )); then
-            _doctor_emit PASS "GPG signing" "1 usable key (${gpg_keys[0]})"
-        else
-            _doctor_emit PASS "GPG signing" "${#gpg_keys[@]} usable keys available"
-            _doctor_hint "Set package.gpg_key or GPG_KEY_ID for non-interactive 'aur' signing"
-        fi
+                ;;
+            unmatched-env)
+                _doctor_emit FAIL "GPG signing" "GPG_KEY_ID '${sig_val}' does not match exactly one usable GPG signing key"
+                ;;
+            matched-config)
+                _doctor_emit PASS "GPG signing" "package.gpg_key matched ($sig_val)"
+                ;;
+            unmatched-config)
+                _doctor_emit FAIL "GPG signing" "package.gpg_key '${sig_val}' does not match exactly one usable GPG signing key"
+                ;;
+            no-keys)
+                _doctor_emit WARN "GPG signing" "no usable GPG signing key found (required for 'aur' mode release signing)"
+                _doctor_hint "Run 'gpg --full-generate-key' or set package.source: archive"
+                ;;
+            single-key)
+                _doctor_emit PASS "GPG signing" "1 usable key ($sig_val)"
+                ;;
+            multiple-keys)
+                _doctor_emit PASS "GPG signing" "$sig_val usable keys available"
+                _doctor_hint "Set package.gpg_key or GPG_KEY_ID for non-interactive 'aur' signing"
+                ;;
+        esac
     fi
 
     if [[ -n "${AUR_SSH_KEY:-}" ]]; then
-        local resolved_ssh="${AUR_SSH_KEY/#\~/$HOME}"
-        if [[ -f "$resolved_ssh" ]]; then
+        local resolved_ssh="" expected_ssh=""
+        if aur_resolve_ssh_key --quiet resolved_ssh expected_ssh; then
             _doctor_emit PASS "AUR SSH key" "$resolved_ssh"
         else
-            _doctor_emit WARN "AUR SSH key" "configured file not found: $resolved_ssh (will fall back to ~/.ssh/config)"
+            _doctor_emit WARN "AUR SSH key" "configured file not found: $expected_ssh (will fall back to ~/.ssh/config)"
         fi
     fi
 
@@ -639,7 +626,7 @@ mode_doctor() {
     local -a _doc_sections=() _doc_levels=() _doc_labels=() _doc_details=()
     local -a _doc_hint_offsets=() _doc_hint_counts=() _doc_hints=()
     # Section helpers share these locals through bash dynamic scope.
-    local have_gpg=0 have_gh=0
+    local have_gh=0
     local git_root="" repo_url=""
     local config_ok=0
     local pkgname_val=""

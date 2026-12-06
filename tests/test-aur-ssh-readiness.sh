@@ -133,6 +133,17 @@ AUR_SSH_KEY="aur key"
 key="$PROJECT_ROOT/$AUR_SSH_KEY"
 : >| "$key"
 cd "$AUR_DIR" || exit 1
+# Shared path resolution resolves relative keys against PROJECT_ROOT from any subdirectory.
+resolved_key=""
+expected_key=""
+if ! aur_resolve_ssh_key --quiet resolved_key expected_key >|"$tmp/resolve.out" 2>|"$tmp/resolve.err"; then
+    echo "aur_resolve_ssh_key --quiet failed for project-root relative key"
+    exit 1
+fi
+if [[ "$resolved_key" != "$key" || "$expected_key" != "$key" || -s "$tmp/resolve.out" || -s "$tmp/resolve.err" ]]; then
+    echo "aur_resolve_ssh_key --quiet returned unexpected values: resolved='$resolved_key' expected='$expected_key'"
+    exit 1
+fi
 export SSH_STUB_MODE="ok"
 run_probe
 expect_line "$tmp/probe.out" "AUR SSH: ok"
@@ -140,9 +151,40 @@ expect_argv $'-o\nBatchMode=yes\n-o\nConnectTimeout=10\n-o\nStrictHostKeyCheckin
 
 # A key found only in the caller's directory must still use the SSH configuration.
 mv -- "$key" "$AUR_DIR/"
+resolved_key="stale"
+expected_key=""
+if aur_resolve_ssh_key --quiet resolved_key expected_key >|"$tmp/resolve-miss.out" 2>|"$tmp/resolve-miss.err"; then
+    echo "aur_resolve_ssh_key --quiet unexpectedly succeeded for key present only under caller cwd"
+    exit 1
+fi
+if [[ -n "$resolved_key" || "$expected_key" != "$key" || -s "$tmp/resolve-miss.out" || -s "$tmp/resolve-miss.err" ]]; then
+    echo "aur_resolve_ssh_key --quiet miss returned unexpected values: resolved='$resolved_key' expected='$expected_key'"
+    exit 1
+fi
 run_probe
 expect_argv "$base_argv"
 expect_line "$tmp/probe.out" "[aur-integration] ssh_key $AUR_SSH_KEY does not exist; using the ssh configuration"
+
+# Push retains its configured fallback to ~/.ssh/config when the resolved key is missing.
+export AUR_REPO_DIR="$tmp/aur-clones"
+export AUR_VALIDATE_BEFORE_PUSH="false"
+mkdir -p "$AUR_REPO_DIR/$PKGNAME"
+: >| "$GIT_ARGV_LOG"
+export dry_run=0
+if ! push_to_aur "$PKGNAME" >|"$tmp/push-fallback.out" 2>|"$tmp/push-fallback.err"; then
+    echo "push_to_aur failed when relative ssh_key was missing from PROJECT_ROOT"
+    cat "$tmp/push-fallback.out"
+    cat "$tmp/push-fallback.err"
+    exit 1
+fi
+expect_line "$tmp/push-fallback.out" "[aur-integration] ssh_key $AUR_SSH_KEY does not exist; using the ssh configuration"
+if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -q -- '-i' "$GIT_ARGV_LOG"; then
+    echo "push_to_aur passed an identity flag for a key present only under caller cwd"
+    cat "$GIT_ARGV_LOG"
+    exit 1
+fi
+expect_line "$GIT_ARGV_LOG" "push"
+expect_line "$GIT_ARGV_LOG" "HEAD:master"
 
 # A failed probe warns and aur-init still succeeds. git and ssh are stubs.
 export dry_run=0

@@ -216,21 +216,53 @@ check_aur_repo_exists() {
     fi
 }
 
+# Resolve aur_integration.ssh_key relative to PROJECT_ROOT (or PWD).
+# Usage: aur_ssh_key_path <var-name>
+aur_ssh_key_path() {
+    local -n _aur_ssh_path_out="$1"
+    _aur_ssh_path_out=""
+    [[ -n "${AUR_SSH_KEY:-}" ]] || return 0
+    local _aur_ssh_raw="$AUR_SSH_KEY"
+    # shellcheck disable=SC2088 # literal tilde comparison
+    if [[ "$_aur_ssh_raw" == '~' ]]; then
+        _aur_ssh_raw="$HOME"
+    elif [[ "$_aur_ssh_raw" == '~/'* ]]; then
+        _aur_ssh_raw="$HOME/${_aur_ssh_raw:2}"
+    fi
+    if [[ "$_aur_ssh_raw" != /* ]]; then
+        _aur_ssh_raw="${PROJECT_ROOT:-$PWD}/$_aur_ssh_raw"
+    fi
+    _aur_ssh_path_out="$_aur_ssh_raw"
+}
+
 # Same key file git uses. Empty means ssh's own configuration.
 # A value that is not a path is still one argument: evaluating it would run
 # whatever the config file contained.
-# Usage: aur_resolve_ssh_key <var-name>
+# With --quiet, suppress the missing-key warning, return 1 when the configured
+# key is absent, and optionally store the resolved path in <path-var>.
+# Usage: aur_resolve_ssh_key [--quiet] <var-name> [path-var]
 aur_resolve_ssh_key() {
-    local -n _resolved="$1"
-    _resolved=""
-    [[ -n "$AUR_SSH_KEY" ]] || return 0
-    local expanded="${AUR_SSH_KEY/#\~/$HOME}"
-    if [[ "$expanded" != /* ]]; then
-        expanded="${PROJECT_ROOT:-$PWD}/$expanded"
+    local _aur_res_quiet=0
+    if [[ "${1:-}" == --quiet ]]; then
+        _aur_res_quiet=1
+        shift
     fi
-    if [[ -f "$expanded" ]]; then
-        _resolved="$expanded"
+    local -n _aur_ssh_key_out="$1"
+    local _aur_res_path_var="${2:-}"
+    local _aur_res_expanded=""
+    _aur_ssh_key_out=""
+    aur_ssh_key_path _aur_res_expanded
+    if [[ -n "$_aur_res_path_var" ]]; then
+        local -n _aur_ssh_candidate_out="$_aur_res_path_var"
+        _aur_ssh_candidate_out="$_aur_res_expanded"
+    fi
+    [[ -n "$_aur_res_expanded" ]] || return 0
+    if [[ -f "$_aur_res_expanded" ]]; then
+        _aur_ssh_key_out="$_aur_res_expanded"
         return 0
+    fi
+    if (( _aur_res_quiet )); then
+        return 1
     fi
     warn "[aur-integration] ssh_key ${AUR_SSH_KEY} does not exist; using the ssh configuration"
 }

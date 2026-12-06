@@ -953,6 +953,97 @@ grep -Eq '\[PASS\][[:space:]]+GPG signing:[[:space:]]+GPG_KEY_ID matched' "$tmp/
 (cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 GPG_KEY_ID=7 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/keyid-short.out" 2>|"$tmp/keyid-short.err" || true
 grep -Eq '\[FAIL\][[:space:]]+GPG signing:' "$tmp/keyid-short.out" || fail "doctor matched a one-digit GPG_KEY_ID" "$tmp/keyid-short.out"
 
+# TEST_KEY_FOR_DRY_RUN cannot sign a release: doctor marks release repos unready
+# (even when package.gpg_key, gpg, or --dry-run is set, and when gpg is absent),
+# while non-release source modes stay ready and dry-run packaging still accepts it.
+ph_rc=0
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/placeholder.out" 2>|"$tmp/placeholder.err" || ph_rc=$?
+(( ph_rc != 0 )) || fail "doctor reported a release repo ready with GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder.out"
+grep -Eq '\[FAIL\][[:space:]]+GPG signing:.*TEST_KEY_FOR_DRY_RUN cannot sign a release' "$tmp/placeholder.out" || fail "doctor did not report TEST_KEY_FOR_DRY_RUN failure" "$tmp/placeholder.out"
+
+ph_json_rc=0
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/placeholder.json" 2>|"$tmp/placeholder-json.err" || ph_json_rc=$?
+(( ph_json_rc != 0 )) || fail "--json doctor reported a release repo ready with TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder.json"
+python3 - "$tmp/placeholder.json" <<'PY' || fail "--json doctor placeholder check invalid" "$tmp/placeholder.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)
+checks = {check["label"]: check for check in report["checks"]}
+assert report["ready"] is False, report
+assert checks["GPG signing"]["level"] == "FAIL", checks["GPG signing"]
+assert "TEST_KEY_FOR_DRY_RUN" in checks["GPG signing"]["detail"], checks["GPG signing"]
+PY
+
+ph_dry_rc=0
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$base_bin" "$ROOT/bin/aurgen" -n --dry-run doctor) >|"$tmp/placeholder-drydoc.out" 2>|"$tmp/placeholder-drydoc.err" || ph_dry_rc=$?
+(( ph_dry_rc != 0 )) || fail "doctor --dry-run reported a release repo ready with TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder-drydoc.out"
+grep -Eq '\[FAIL\][[:space:]]+GPG signing:.*TEST_KEY_FOR_DRY_RUN' "$tmp/placeholder-drydoc.out" || fail "doctor --dry-run did not fail TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder-drydoc.out"
+
+nogpg_bin="$tmp/nogpg-bin"
+mkdir -p "$nogpg_bin"
+for tool in "$base_bin"/*; do
+    [[ "$(basename "$tool")" == gpg ]] || ln -sf "$tool" "$nogpg_bin/$(basename "$tool")"
+done
+ph_nogpg_rc=0
+(cd "$fresh_repo" && GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$nogpg_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/placeholder-nogpg.out" 2>|"$tmp/placeholder-nogpg.err" || ph_nogpg_rc=$?
+(( ph_nogpg_rc != 0 )) || fail "doctor without gpg accepted TEST_KEY_FOR_DRY_RUN on a release repo" "$tmp/placeholder-nogpg.out"
+grep -Eq '\[FAIL\][[:space:]]+GPG signing:.*TEST_KEY_FOR_DRY_RUN cannot sign a release' "$tmp/placeholder-nogpg.out" || fail "doctor without gpg did not fail TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder-nogpg.out"
+
+# Dry-run packaging still accepts the placeholder key.
+if ! (cd "$ready_repo" && GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$next_bin" "$ROOT/bin/aurgen" -n --dry-run aur) >|"$tmp/placeholder-dry-aur.out" 2>|"$tmp/placeholder-dry-aur.err"; then
+    fail "dry-run aur packaging should still accept TEST_KEY_FOR_DRY_RUN" "$tmp/placeholder-dry-aur.err"
+fi
+
+# Non-release source modes (archive, signed-tag) do not require a release signing key.
+ph_src_repo="$tmp/placeholder-source-repo"
+cp -a "$ready_repo" "$ph_src_repo"
+git -C "$ph_src_repo" tag -f -a v1.2.3 -F - >/dev/null <<'EOF' || fail "could not create signed-tag fixture for placeholder test"
+v1.2.3
+
+-----BEGIN PGP SIGNATURE-----
+
+ZmFrZQ==
+-----END PGP SIGNATURE-----
+EOF
+for non_release_src in archive signed-tag; do
+    printf 'package:\n  name: ready-demo\n  source: %s\n' "$non_release_src" >| "$ph_src_repo/aur/aurgen.install.yaml"
+    if ! (cd "$ph_src_repo" && DOCTOR_TAG_STATUS=VALIDSIG GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ph-$non_release_src.out" 2>|"$tmp/ph-$non_release_src.err"; then
+        fail "doctor failed with TEST_KEY_FOR_DRY_RUN when package.source=$non_release_src" "$tmp/ph-$non_release_src.out"
+    fi
+    grep -Eq "\\[PASS\\][[:space:]]+GPG signing:[[:space:]]+not required \\(package\\.source=${non_release_src}\\)" "$tmp/ph-$non_release_src.out" || fail "doctor did not mark GPG signing as not required for $non_release_src" "$tmp/ph-$non_release_src.out"
+done
+
+# Relative aur_integration.ssh_key resolves from PROJECT_ROOT, even when doctor runs in a subdirectory.
+ssh_rel_repo="$tmp/ssh-rel-repo"
+cp -a "$ready_repo" "$ssh_rel_repo"
+mkdir -p "$ssh_rel_repo/sub/keys" "$ssh_rel_repo/keys"
+cat >> "$ssh_rel_repo/aur/aurgen.install.yaml" <<'EOF'
+aur_integration:
+  ssh_key: keys/aur key
+EOF
+: >| "$ssh_rel_repo/keys/aur key"
+if ! (cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ssh-rel-root.out" 2>|"$tmp/ssh-rel-root.err"; then
+    fail "doctor from subdir failed when relative ssh_key exists at project root" "$tmp/ssh-rel-root.out"
+fi
+grep -Eq "\\[PASS\\][[:space:]]+AUR SSH key:[[:space:]]+${ssh_rel_repo}/keys/aur key$" "$tmp/ssh-rel-root.out" || fail "doctor from subdir did not pass project-root relative ssh_key" "$tmp/ssh-rel-root.out"
+
+# Move the key so it exists only under the invocation directory; doctor must warn like push/probe.
+mv -- "$ssh_rel_repo/keys/aur key" "$ssh_rel_repo/sub/keys/aur key"
+if ! (cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ssh-rel-cwd.out" 2>|"$tmp/ssh-rel-cwd.err"; then
+    fail "doctor from subdir should exit 0 with warning for missing project-root ssh_key" "$tmp/ssh-rel-cwd.out"
+fi
+grep -Eq "\\[WARN\\][[:space:]]+AUR SSH key:[[:space:]]+configured file not found: ${ssh_rel_repo}/keys/aur key \\(will fall back to ~/.ssh/config\\)$" "$tmp/ssh-rel-cwd.out" || fail "doctor from subdir did not warn for key present only under invocation directory" "$tmp/ssh-rel-cwd.out"
+(cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/ssh-rel-cwd.json" 2>|"$tmp/ssh-rel-cwd-json.err" || fail "--json doctor from subdir failed on warning" "$tmp/ssh-rel-cwd-json.err"
+python3 - "$tmp/ssh-rel-cwd.json" "$ssh_rel_repo/keys/aur key" <<'PY' || fail "--json doctor subdir ssh_key warning invalid" "$tmp/ssh-rel-cwd.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)
+checks = {check["label"]: check for check in report["checks"]}
+assert report["ready"] is True, report
+assert checks["AUR SSH key"]["level"] == "WARN", checks["AUR SSH key"]
+assert sys.argv[2] in checks["AUR SSH key"]["detail"], checks["AUR SSH key"]
+PY
+
 
 # Compiled sources without a build system get placeholder steps from gen_pkgbuild0, so doctor
 # must not call the project no-build because a README.md is present.
