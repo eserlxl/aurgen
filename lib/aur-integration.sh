@@ -391,19 +391,28 @@ _aur_init_repo() (
         return 1
     fi
     
-    local staging
-    if ! staging=$(mktemp -d -- "$AUR_REPO_DIR/.aur-clone.XXXXXX"); then
+    local staging_parent staging
+    if ! staging_parent=$(mktemp -d -- "$AUR_REPO_DIR/.aur-clone.XXXXXX"); then
         err "[aur-integration] Cannot create a staging directory in $AUR_REPO_DIR"
         return 1
     fi
-    trap 'rm -rf -- "$staging"' EXIT
+    trap 'rm -rf -- "$staging_parent"' EXIT
+    staging="$staging_parent/$pkgname"
     
     # Anonymous https clone; only the push needs the ssh key. The push URL is
     # set by the clone itself, so no clone is left without it.
+    # Let Git create the checkout beneath the private parent so it inherits ordinary permissions.
     if ! _aur_in_clone_env git clone -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
         "https://aur.archlinux.org/$pkgname.git" "$staging" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         err "[aur-integration] Failed to clone AUR repository for $pkgname"
         return 1
+    fi
+    # A real clone creates the checkout itself; stubs that only record arguments may not.
+    if [[ ! -e "$staging" && ! -L "$staging" ]]; then
+        if ! mkdir -- "$staging" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            err "[aur-integration] Failed to prepare staged AUR repository for $pkgname"
+            return 1
+        fi
     fi
     # Keep the confirmed original in place until its replacement is ready.
     local backup_parent="" backup_path=""
@@ -436,7 +445,9 @@ _aur_init_repo() (
         fi
         return 1
     fi
-    trap - EXIT
+    if rmdir -- "$staging_parent" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        trap - EXIT
+    fi
     if [[ -n "$backup_parent" ]]; then
         _aur_entry_identity "$backup_path" "$entry_id" >/dev/null || return 1
         rm -rf -- "$backup_path" || return 1

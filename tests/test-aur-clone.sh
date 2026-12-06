@@ -115,6 +115,56 @@ if [[ "$push_url" != "ssh://aur@aur.archlinux.org/demopkg.git" ]]; then
     exit 1
 fi
 
+# Under a shared parent and umask, an initialized checkout grants the same
+# group access as a direct clone while keeping its temporary parent private.
+(
+    for spec in "2775:0002:0070" "0755:0022:0050"; do
+        IFS=: read -r parent_mode clone_umask min_group_bits <<< "$spec"
+        shared_parent="$tmp/shared-${parent_mode}-${clone_umask}"
+        mkdir -- "$shared_parent" || exit 1
+        chmod "$parent_mode" -- "$shared_parent" || exit 1
+        (
+            umask "$clone_umask"
+            "$real_git" clone -q "$bare" "$shared_parent/direct" 2>|"$tmp/direct.err" || exit 1
+            direct_mode=$(stat -c '%a' -- "$shared_parent/direct") || exit 1
+            direct_git_mode=$(stat -c '%a' -- "$shared_parent/direct/.git") || exit 1
+            AUR_REPO_DIR="$shared_parent" init_aur_repo sharedpkg >|"$tmp/shared.out" 2>|"$tmp/shared.err" || {
+                echo "shared-parent init_aur_repo failed ($spec)"
+                cat "$tmp/shared.err"
+                exit 1
+            }
+            init_mode=$(stat -c '%a' -- "$shared_parent/sharedpkg") || exit 1
+            init_git_mode=$(stat -c '%a' -- "$shared_parent/sharedpkg/.git") || exit 1
+            if [[ "$init_mode" != "$direct_mode" || "$init_git_mode" != "$direct_git_mode" ]]; then
+                echo "initialized checkout permissions ($init_mode / .git $init_git_mode) did not match direct clone ($direct_mode / .git $direct_git_mode) for $spec"
+                exit 1
+            fi
+            if (( (8#$init_mode & 0070) != 8#$min_group_bits )); then
+                echo "initialized checkout did not preserve group access for $spec ($init_mode)"
+                exit 1
+            fi
+            if [[ -n "$(find "$shared_parent" -maxdepth 1 -name '.aur-clone.*' -print)" ]]; then
+                echo "successful init left temporary staging parent behind for $spec"
+                exit 1
+            fi
+            AUR_REPO_DIR="$shared_parent" init_aur_repo sharedpkg replace >|"$tmp/shared-reinit.out" 2>|"$tmp/shared-reinit.err" || {
+                echo "shared-parent replacement init_aur_repo failed ($spec)"
+                cat "$tmp/shared-reinit.err"
+                exit 1
+            }
+            reinit_mode=$(stat -c '%a' -- "$shared_parent/sharedpkg") || exit 1
+            if [[ "$reinit_mode" != "$direct_mode" ]]; then
+                echo "reinitialized checkout permissions ($reinit_mode) did not match direct clone ($direct_mode) for $spec"
+                exit 1
+            fi
+            if [[ -n "$(find "$shared_parent" -maxdepth 1 \( -name '.aur-clone.*' -o -name '.aur-init-backup.*' \) -print)" ]]; then
+                echo "successful reinit left temporary staging or backup directory behind for $spec"
+                exit 1
+            fi
+        ) || exit 1
+    done
+) || exit 1
+
 export PATH="$saved_path"
 export PROJECT_ROOT="$tmp/project"
 export AUR_DIR="$PROJECT_ROOT/aur"
@@ -559,6 +609,7 @@ coproc CLONING {
     log() { :; }
     git() {
         local dest="${!#}"
+        [[ ! -e "$dest" && ! -L "$dest" ]] || return 1
         mkdir -p -- "$dest/.git"
         printf '%s\n' "$dest"
         IFS= read -r -t 10 _ || return 1
@@ -568,8 +619,10 @@ coproc CLONING {
 }
 cloning_pid=$!
 IFS= read -r -t 10 -u "${CLONING[0]}" staging || { echo "clone did not reach git"; exit 1; }
-if [[ "${staging%/*}" != "$AUR_REPO_DIR" || -e "$AUR_REPO_DIR/racing" || ! -d "$staging/.git" ]]; then
-    echo "partial clone was not confined to a private sibling"
+staging_parent="${staging%/*}"
+staging_parent_mode=$(stat -c '%a' -- "$staging_parent") || exit 1
+if [[ "${staging_parent%/*}" != "$AUR_REPO_DIR" || "${staging##*/}" != racing || $(( 8#$staging_parent_mode & 0077 )) -ne 0 || -e "$AUR_REPO_DIR/racing" || ! -d "$staging/.git" ]]; then
+    echo "partial clone was not confined beneath a private sibling"
     exit 1
 fi
 if init_aur_repo racing >|"$tmp/contender.out" 2>|"$tmp/contender.err" || ! grep -Fq 'locked' "$tmp/contender.err"; then
@@ -585,7 +638,7 @@ if wait "$cloning_pid"; then
     echo "failed clone reported success"
     exit 1
 fi
-if [[ -e "$staging" || ! -f "$AUR_REPO_DIR/racing/marker" || ! -d "$AUR_REPO_DIR/independent/.git" ]]; then
+if [[ -e "$staging" || -e "$staging_parent" || ! -f "$AUR_REPO_DIR/racing/marker" || ! -d "$AUR_REPO_DIR/independent/.git" ]]; then
     echo "failed clone cleanup changed another destination or left partial data"
     exit 1
 fi
@@ -601,7 +654,8 @@ fi
         echo "published over a destination that appeared during cloning"
         exit 1
     fi
-    if [[ ! -d "$AUR_REPO_DIR/late" || -n "$(ls -A -- "$AUR_REPO_DIR/late")" || -e "$(<"$tmp/unpublished")" ]]; then
+    unpublished=$(<"$tmp/unpublished")
+    if [[ ! -d "$AUR_REPO_DIR/late" || -n "$(ls -A -- "$AUR_REPO_DIR/late")" || -e "$unpublished" || -e "${unpublished%/*}" ]]; then
         echo "publication changed the new destination or left its staging directory"
         exit 1
     fi
@@ -635,7 +689,8 @@ fi
         swap_path="$AUR_REPO_DIR/$PKGNAME"
         mkdir -- "$swap_path" || exit 1
         if mode_aur_init >|"$tmp/swap.out" 2>&1 || ! grep -Fq 'changed during reinitialization' "$tmp/swap.out" ||
-            [[ ! -f "$swap_path/substitute" || -e "$swap_path/.git" ]]; then
+            [[ ! -f "$swap_path/substitute" || -e "$swap_path/.git" ]] ||
+            [[ -n "$(find "$AUR_REPO_DIR" -maxdepth 1 \( -name '.aur-clone.*' -o -name '.aur-init-backup.*' \) -print)" ]]; then
             echo "aur-init did not refuse the replacement and preserve the directory substituted at $swap_at"
             cat "$tmp/swap.out"
             exit 1
