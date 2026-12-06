@@ -140,8 +140,17 @@ aur_create_tarball() {
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" scratch submodules
+    local mode="$1" selected="$2" scratch submodules _meta_dir
     shift 2
+    if ! declare -F filter_pkgbuild_sources >/dev/null 2>&1; then
+        _meta_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$_meta_dir" || ! -f "$_meta_dir/project-metadata.sh" ]]; then
+            _meta_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+        fi
+        # shellcheck source=../project-metadata.sh
+        # shellcheck disable=SC1091
+        . "$_meta_dir/project-metadata.sh" || exit 1
+    fi
     scratch=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$scratch"' EXIT
     submodules="$scratch/submodules"
@@ -596,7 +605,7 @@ _aur_read_remote_tag() {
 
 # Signed tags supply the verified object ID. Archives compare the commit when available.
 aur_require_remote_tag() {
-    local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}"
+    local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}" out_commit_var="${3:-}"
     local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" local_oid="" local_commit=""
     _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
     if (( status == 2 )) && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
@@ -627,7 +636,10 @@ aur_require_remote_tag() {
     fi
 
     if [[ -n "$verified_oid" ]]; then
-        [[ "$remote_oid" == "$verified_oid" ]] && return 0
+        if [[ "$remote_oid" == "$verified_oid" ]]; then
+            [[ -z "$out_commit_var" ]] || printf -v "$out_commit_var" '%s' "$remote_commit"
+            return 0
+        fi
         err "[aur] Tag ${tag} on origin does not match the verified local tag object (origin $remote_oid, local $verified_oid)"
         exit 1
     fi
@@ -641,6 +653,7 @@ aur_require_remote_tag() {
         err "[aur] Tag ${tag} on origin does not match the local commit (origin $remote_commit, local $local_commit)"
         exit 1
     fi
+    [[ -z "$out_commit_var" ]] || printf -v "$out_commit_var" '%s' "$remote_commit"
 }
 
 # install= is a filename in $AUR_DIR, same rule as deploy_to_aur.
@@ -1998,6 +2011,84 @@ _aur_prepare_release_archive() {
     TARBALL_URL="${TARBALL_URL//\"/}"
 }
 
+# Reject an archive tag whose tree contains a selected submodule (mode 160000).
+# For a remote-only tag whose commit is absent locally, fetch the tag objects
+# into a scratch object directory without modifying $PROJECT_ROOT.
+_aur_check_archive_tree() (
+    set -o pipefail
+    trap '' ERR
+    local tag="$1" target_oid="$2" allow_fetch="${3:-0}"
+    local scratch="" objdir="" commit_oid="" fetched=0
+    scratch=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$scratch"' EXIT
+
+    if ! commit_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify --end-of-options "${target_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$commit_oid" ]]; then
+        if git -C "$PROJECT_ROOT" cat-file -e --end-of-options "$target_oid" 2>/dev/null; then
+            if (( allow_fetch )); then
+                err "[aur] Tag ${tag} on origin does not point to a commit"
+            else
+                err "[aur] Local tag ${tag} does not point to a commit"
+            fi
+            exit 1
+        fi
+        if (( ! allow_fetch )); then
+            err "[aur] Failed to resolve commit for tag ${tag}"
+            exit 1
+        fi
+        objdir=$(git -C "$PROJECT_ROOT" rev-parse --path-format=absolute --git-path objects 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || {
+            err "[aur] Could not locate git object directory for $PROJECT_ROOT"
+            exit 1
+        }
+        mkdir -p -- "$scratch/objects/info" || exit 1
+        printf '%s\n' "$objdir" >| "$scratch/objects/info/alternates" || exit 1
+        if ! GIT_OBJECT_DIRECTORY="$scratch/objects" \
+            git -C "$PROJECT_ROOT" -c gc.auto=0 -c fetch.writeCommitGraph=false \
+            fetch --no-tags --no-write-fetch-head --no-recurse-submodules -q origin "refs/tags/$tag" \
+            >/dev/null 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            err "[aur] Could not fetch tag ${tag} from origin to verify its tree; see ${AURGEN_ERROR_LOG:-/dev/null}"
+            exit 1
+        fi
+        fetched=1
+        if ! commit_oid=$(GIT_OBJECT_DIRECTORY="$scratch/objects" \
+            git -C "$PROJECT_ROOT" rev-parse -q --verify --end-of-options "${target_oid}^{commit}" \
+            2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$commit_oid" ]]; then
+            if GIT_OBJECT_DIRECTORY="$scratch/objects" \
+                git -C "$PROJECT_ROOT" cat-file -e --end-of-options "$target_oid" 2>/dev/null; then
+                err "[aur] Tag ${tag} on origin does not point to a commit"
+            else
+                err "[aur] Tag ${tag} on origin changed while verifying its tree"
+            fi
+            exit 1
+        fi
+    fi
+
+    if (( fetched )); then
+        GIT_OBJECT_DIRECTORY="$scratch/objects" \
+            aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$commit_oid" || exit 1
+    else
+        aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$commit_oid" || exit 1
+    fi
+)
+
+# Dynamic scope contract with mode_aur: reads RELEASE_TAG, dry_run; sets RELEASE_COMMIT.
+_aur_prepare_archive_source() {
+    local ref="refs/tags/$RELEASE_TAG" local_oid="" local_commit="" checked_commit=""
+    if local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$local_oid" ]]; then
+        if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$local_commit" ]]; then
+            err "[aur] Local tag ${RELEASE_TAG} does not point to a commit"
+            return 1
+        fi
+        _aur_check_archive_tree "$RELEASE_TAG" "$local_commit" 0 || return 1
+        checked_commit="$local_commit"
+    fi
+    if (( ! ${dry_run:-0} )); then
+        aur_require_remote_tag "$RELEASE_TAG" "" RELEASE_COMMIT || return 1
+        if [[ -n "$RELEASE_COMMIT" && "$RELEASE_COMMIT" != "$checked_commit" ]]; then
+            _aur_check_archive_tree "$RELEASE_TAG" "$RELEASE_COMMIT" 1 || return 1
+        fi
+    fi
+}
+
 # Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
 # published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
@@ -2242,7 +2333,7 @@ _aur_prepare_recipe() {
         copy_install_for_makepkg "$PKGBUILD" || return 1
         # An archive clears template keys. A signed tag pins its verified signer.
         write_validpgpkeys "$PKGBUILD" "$tag_signer" || return 1
-        if (( ! dry_run )); then
+        if (( ! dry_run )) && [[ "$source_kind" != "archive" ]]; then
             aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid" || return 1
         fi
         if [[ "$source_kind" == "archive" ]]; then
@@ -2334,6 +2425,8 @@ mode_aur() {
         # shellcheck disable=SC2034 # read by _aur_* helpers and aur_upload_assets via dynamic scope
         local -r TARBALL="${PKGNAME}-${PKGVER}.tar.gz"
         _aur_prepare_release_archive || { _aur_release_lock; return 1; }
+    elif [[ "$source_kind" == "archive" ]]; then
+        _aur_prepare_archive_source || { _aur_release_lock; return 1; }
     fi
 
     _aur_resolve_published_version || return 1

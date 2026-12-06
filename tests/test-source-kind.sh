@@ -992,3 +992,140 @@ if (
 fi
 grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
     || fail "missing mismatch error when local v1.0.0 exists on dry run" "$tmp/run.err"
+
+# 6) Archive mode rejects a selected submodule present only in the tag before
+# checksumming, tag push, or deployment, and permits it when vendor/lib/ is excluded.
+repo="$(new_repo archive-submodule)"
+origin="$tmp/remotes/archive-submodule/testuser/testpkg.git"
+git -C "$repo" remote set-url origin "https://github.com/testuser/testpkg.git"
+git -C "$repo" config "url.$origin.insteadOf" "https://github.com/testuser/testpkg.git"
+write_config "$repo" archive
+sub_oid="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" update-index --add --cacheinfo "160000,${sub_oid},vendor/lib"
+git -C "$repo" commit -q -m 'tag with submodule'
+git -C "$repo" tag -a v1.0.0 -m 'v1.0.0'
+git -C "$repo" update-index --force-remove -- vendor/lib
+printf 'without submodule\n' >> "$repo/README.md"
+git -C "$repo" add README.md
+git -C "$repo" commit -q -m 'remove submodule on HEAD'
+
+if AURGEN_PUSH_TAG=1 run_aur "$repo"; then
+    fail "archive mode accepted a selected submodule present only in the local tag" "$repo/aur/PKGBUILD"
+fi
+grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/run.err" \
+    || fail "archive submodule refusal should name vendor/lib" "$tmp/run.err"
+[[ ! -s "$UPD_LOG" ]] || fail "archive submodule refusal ran updpkgsums" "$UPD_LOG"
+[[ ! -e "$repo/aur/PKGBUILD" && ! -e "$repo/aur/.SRCINFO" ]] \
+    || fail "archive submodule refusal wrote PKGBUILD or .SRCINFO"
+if git -C "$origin" rev-parse -q --verify refs/tags/v1.0.0 >/dev/null; then
+    fail "archive submodule refusal pushed the rejected tag to origin"
+fi
+
+git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not push v1.0.0 for archive-submodule"
+: > "$UPD_LOG"
+if (
+    cd "$repo" || exit 1
+    PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n aur --deploy </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err"; then
+    fail "bin/aurgen aur --deploy accepted a tag with a selected submodule" "$repo/aur/PKGBUILD"
+fi
+grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/run.err" \
+    || fail "bin/aurgen aur --deploy refusal should name vendor/lib" "$tmp/run.err"
+[[ ! -s "$UPD_LOG" ]] || fail "bin/aurgen aur --deploy ran updpkgsums after submodule refusal" "$UPD_LOG"
+[[ ! -e "$repo/aur/PKGBUILD" && ! -e "$repo/aur/.SRCINFO" ]] \
+    || fail "bin/aurgen aur --deploy left PKGBUILD or .SRCINFO after submodule refusal"
+if grep -Fq '[aur-deploy]' "$tmp/run.out" "$tmp/run.err"; then
+    fail "bin/aurgen aur --deploy entered deployment after submodule refusal" "$tmp/run.err"
+fi
+
+printf '  exclude:\n    - vendor/lib/\n' >> "$repo/aur/aurgen.install.yaml"
+run_aur "$repo" || fail "archive mode rejected tag after excluding vendor/lib/" "$tmp/run.err"
+grep -q called "$UPD_LOG" || fail "archive mode did not run updpkgsums after excluding vendor/lib/" "$UPD_LOG"
+grep -F -x -q "b2sums=('deadbeef')" "$repo/aur/PKGBUILD" \
+    || fail "archive mode did not write checksum after excluding vendor/lib/" "$repo/aur/PKGBUILD"
+
+printf '  keep:\n    - vendor/lib/\n' >> "$repo/aur/aurgen.install.yaml"
+rm -f "$repo/aur/PKGBUILD" "$repo/aur/.SRCINFO"
+if run_aur "$repo"; then
+    fail "archive mode allowed a submodule re-selected by keep: [vendor/lib/]" "$repo/aur/PKGBUILD"
+fi
+grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/run.err" \
+    || fail "keep-selected archive submodule refusal should name vendor/lib" "$tmp/run.err"
+[[ ! -s "$UPD_LOG" ]] || fail "keep-selected archive submodule refusal ran updpkgsums" "$UPD_LOG"
+
+# 7) Remote-only tag on origin (tag ref and tagged commit absent locally): archive
+# mode fetches the tree into scratch storage, rejects a selected submodule before
+# checksumming or deployment, permits excluding vendor/lib/, and leaves local git clean.
+repo="$(new_repo archive-remote-submodule)"
+origin="$tmp/remotes/archive-remote-submodule/testuser/testpkg.git"
+git -C "$repo" remote set-url origin "https://github.com/testuser/testpkg.git"
+git -C "$repo" config "url.$origin.insteadOf" "https://github.com/testuser/testpkg.git"
+printf '1.0.0\n' > "$repo/VERSION"
+git -C "$repo" add VERSION
+git -C "$repo" commit -q -m 'add VERSION'
+git -C "$repo" push -q origin HEAD:refs/heads/main || fail "could not push main for archive-remote-submodule"
+
+remote_pusher="$tmp/remote-pusher"
+git clone -q -b main "$origin" "$remote_pusher" || fail "could not clone remote-pusher"
+git -C "$remote_pusher" config user.email "t@example.com"
+git -C "$remote_pusher" config user.name "t"
+git -C "$remote_pusher" config commit.gpgsign false
+git -C "$remote_pusher" config tag.gpgsign false
+sub_oid="$(git -C "$remote_pusher" rev-parse HEAD)"
+git -C "$remote_pusher" update-index --add --cacheinfo "160000,${sub_oid},vendor/lib"
+git -C "$remote_pusher" commit -q -m 'remote tagged commit with submodule'
+git -C "$remote_pusher" tag -a v1.0.0 -m 'remote v1.0.0'
+git -C "$remote_pusher" push -q origin refs/tags/v1.0.0 || fail "could not push remote-only v1.0.0"
+remote_commit="$(git -C "$remote_pusher" rev-parse 'refs/tags/v1.0.0^{commit}')"
+
+if git -C "$repo" show-ref --verify --quiet refs/tags/v1.0.0; then
+    fail "setup error: v1.0.0 should not exist locally"
+fi
+if git -C "$repo" cat-file -e "$remote_commit" 2>/dev/null; then
+    fail "setup error: remote tagged commit should be absent from local object store"
+fi
+
+write_config "$repo" archive
+: > "$UPD_LOG"
+if (
+    cd "$repo" || exit 1
+    PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n aur --deploy </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err"; then
+    fail "archive mode accepted a remote-only tag with a selected submodule" "$repo/aur/PKGBUILD"
+fi
+grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/run.err" \
+    || fail "remote-only archive submodule refusal should name vendor/lib" "$tmp/run.err"
+[[ ! -s "$UPD_LOG" ]] || fail "remote-only archive submodule refusal ran updpkgsums" "$UPD_LOG"
+[[ ! -e "$repo/aur/PKGBUILD" && ! -e "$repo/aur/.SRCINFO" ]] \
+    || fail "remote-only archive submodule refusal left PKGBUILD or .SRCINFO"
+if grep -Fq '[aur-deploy]' "$tmp/run.out" "$tmp/run.err"; then
+    fail "remote-only archive submodule refusal entered deployment" "$tmp/run.err"
+fi
+if git -C "$repo" show-ref --verify --quiet refs/tags/v1.0.0; then
+    fail "remote-only tag inspection created local tag v1.0.0"
+fi
+if git -C "$repo" cat-file -e "$remote_commit" 2>/dev/null; then
+    fail "remote-only tag inspection mutated local git object store"
+fi
+[[ ! -e "$repo/.git/FETCH_HEAD" ]] || fail "remote-only tag inspection wrote FETCH_HEAD"
+
+printf '  exclude:\n    - vendor/lib/\n' >> "$repo/aur/aurgen.install.yaml"
+run_aur "$repo" || fail "archive mode rejected remote-only tag after excluding vendor/lib/" "$tmp/run.err"
+grep -q called "$UPD_LOG" || fail "archive mode did not run updpkgsums for excluded remote-only tag" "$UPD_LOG"
+grep -F -x -q "b2sums=('deadbeef')" "$repo/aur/PKGBUILD" \
+    || fail "archive mode did not write checksum for excluded remote-only tag" "$repo/aur/PKGBUILD"
+if git -C "$repo" show-ref --verify --quiet refs/tags/v1.0.0; then
+    fail "permitted remote-only tag created local tag v1.0.0"
+fi
+[[ ! -e "$repo/.git/FETCH_HEAD" ]] || fail "permitted remote-only tag wrote FETCH_HEAD"
+
+# A remote-only tag pointing to a blob (non-commit) must also be rejected before checksumming.
+remote_blob="$(printf 'remote-blob\n' | git -C "$origin" hash-object -w --stdin)"
+git -C "$origin" update-ref refs/tags/v1.0.0 "$remote_blob"
+rm -f "$repo/aur/PKGBUILD" "$repo/aur/.SRCINFO"
+if run_aur "$repo"; then
+    fail "archive mode accepted a remote-only blob tag" "$repo/aur/PKGBUILD"
+fi
+grep -Fq 'Tag v1.0.0 on origin does not point to a commit' "$tmp/run.err" \
+    || fail "remote-only blob tag should report non-commit error" "$tmp/run.err"
+[[ ! -s "$UPD_LOG" ]] || fail "remote-only blob tag ran updpkgsums" "$UPD_LOG"

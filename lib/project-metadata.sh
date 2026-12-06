@@ -125,19 +125,17 @@ pkg_path_is_excluded() {
 # Filter files for PKGBUILD source array, applying all recommended exclusions
 # shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_pkgbuild_sources() {
-    local name pattern_licenses=1 gitlinks_file="${1:-}"
-    # Git lists gitlinks without a slash. Add the bare path only when the
-    # trailing slash changes a keep or exclude match for this index or tree.
+    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path=""
+    local -A gitlinks=()
+    # Git lists gitlinks (mode 160000) without a trailing slash; match them as
+    # directories against slash-terminated keep/exclude and built-in directory
+    # rules without applying directory rules to regular files or file-only rules
+    # to gitlinks.
     if [[ -s "$gitlinks_file" ]]; then
-        local -a PKG_KEEP=(${PKG_KEEP[@]+"${PKG_KEEP[@]}"})
-        local -a PKG_EXCLUDE=(${PKG_EXCLUDE[@]+"${PKG_EXCLUDE[@]}"})
-        while IFS= read -r name; do
-            if pkg_path_is_kept "$name/" && ! pkg_path_is_kept "$name"; then
-                PKG_KEEP+=("$name")
-            fi
-            if pkg_path_is_excluded "$name/" && ! pkg_path_is_excluded "$name"; then
-                PKG_EXCLUDE+=("$name")
-            fi
+        while IFS= read -r name || [[ -n "$name" ]]; do
+            [[ -n "$name" ]] || continue
+            gitlinks["$name"]=1
+            has_gitlinks=1
         done < "$gitlinks_file"
     fi
     # LICENSE-*/COPYING-* files are the license only when no standard name exists,
@@ -149,45 +147,55 @@ filter_pkgbuild_sources() {
         fi
     done
     while IFS= read -r file; do
-        if pkg_path_is_kept "$file"; then
+        is_gitlink=0
+        dir_path="$file"
+        if (( has_gitlinks )) && [[ -n "$file" && -n "${gitlinks[$file]+x}" ]]; then
+            is_gitlink=1
+            dir_path="$file/"
+        fi
+        if pkg_path_is_kept "$file" || { (( is_gitlink )) && pkg_path_is_kept "$dir_path"; }; then
             printf '%s\n' "$file"
             continue
         fi
-        for name in "${LICENSE_FILE_NAMES[@]}"; do
-            [[ "$file" == "$name" ]] && { printf '%s\n' "$file"; continue 2; }
-        done
-        case "$file" in
-            LICENSE-*|COPYING-*|LICENCE-*)
-                if (( pattern_licenses )) && [[ "$file" != */* ]]; then
-                    printf '%s\n' "$file"
-                    continue
-                fi
-                ;;
-        esac
-        if pkg_path_is_excluded "$file"; then
+        if (( ! is_gitlink )); then
+            for name in "${LICENSE_FILE_NAMES[@]}"; do
+                [[ "$file" == "$name" ]] && { printf '%s\n' "$file"; continue 2; }
+            done
+            case "$file" in
+                LICENSE-*|COPYING-*|LICENCE-*)
+                    if (( pattern_licenses )) && [[ "$file" != */* ]]; then
+                        printf '%s\n' "$file"
+                        continue
+                    fi
+                    ;;
+            esac
+        fi
+        if pkg_path_is_excluded "$file" || { (( is_gitlink )) && pkg_path_is_excluded "$dir_path"; }; then
             continue
         fi
         # Exclude directories
-        if [[ "$file" == .git/* || "$file" == aur/* || "$file" == doc/* || "$file" == build/* || "$file" == dist/* || "$file" == out/* || "$file" == target/* || "$file" == node_modules/* || "$file" == coverage/* || "$file" == .tox/* || "$file" == .pytest_cache/* || "$file" == .mypy_cache/* || "$file" == .cache/* || "$file" == .eggs/* || "$file" == .gradle/* || "$file" == .idea/* || "$file" == .vscode/* || "$file" == docs/_build/* || "$file" == doc/_build/* ]]; then
+        if [[ "$dir_path" == .git/* || "$dir_path" == aur/* || "$dir_path" == doc/* || "$dir_path" == build/* || "$dir_path" == dist/* || "$dir_path" == out/* || "$dir_path" == target/* || "$dir_path" == node_modules/* || "$dir_path" == coverage/* || "$dir_path" == .tox/* || "$dir_path" == .pytest_cache/* || "$dir_path" == .mypy_cache/* || "$dir_path" == .cache/* || "$dir_path" == .eggs/* || "$dir_path" == .gradle/* || "$dir_path" == .idea/* || "$dir_path" == .vscode/* || "$dir_path" == docs/_build/* || "$dir_path" == doc/_build/* ]]; then
             continue
         fi
         # Exclude dotfiles and files in dot-directories
         if [[ "$file" == .* || "$file" == */.* ]]; then
             continue
         fi
-        # Exclude file patterns
-        case "$file" in
-            go.mod|*/go.mod) ;;
-            *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.bin|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.dSYM|*.key|*.pem|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz) continue ;;
-        esac
-        # Exclude secret/config files
-        case "$file" in
-            .env|.env.*|secrets.*|*.token|*.secret|*.password|*.passwd|*.credentials|*.pem|*.crt|*.csr|*.pfx|*.p12|*.jks|*.keystore|*.asc|*.gpg|*.age|*.enc|*.dec) continue ;;
-        esac
-        # Exclude version files
-        case "$file" in
-            VERSION|version|VERSION.txt|version.txt) continue ;;
-        esac
+        if (( ! is_gitlink )); then
+            # Exclude file patterns
+            case "$file" in
+                go.mod|*/go.mod) ;;
+                *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.bin|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.dSYM|*.key|*.pem|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz) continue ;;
+            esac
+            # Exclude secret/config files
+            case "$file" in
+                .env|.env.*|secrets.*|*.token|*.secret|*.password|*.passwd|*.credentials|*.pem|*.crt|*.csr|*.pfx|*.p12|*.jks|*.keystore|*.asc|*.gpg|*.age|*.enc|*.dec) continue ;;
+            esac
+            # Exclude version files
+            case "$file" in
+                VERSION|version|VERSION.txt|version.txt) continue ;;
+            esac
+        fi
         printf '%s\n' "$file"
     done
 }

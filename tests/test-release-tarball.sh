@@ -635,3 +635,63 @@ grep -Fq 'Failed to resolve commit for HEAD' "$tmp/unborn.err" \
     || fail "missing commit resolution error for unborn HEAD" "$tmp/unborn.err"
 [[ ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz" && ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz.sig" ]] \
     || fail "unborn HEAD failure left a release archive or signature behind"
+
+# Gitlink filtering matches slash-terminated directory rules (including built-in
+# excluded directories) without applying file-extension rules to gitlinks or
+# slash-terminated rules to regular files.
+(
+    gitlink_repo="$tmp/gitlink-rules"
+    mkdir -p "$gitlink_repo"
+    git -C "$gitlink_repo" init -q
+    git -C "$gitlink_repo" config user.email "t@example.com"
+    git -C "$gitlink_repo" config user.name "t"
+    git -C "$gitlink_repo" config commit.gpgsign false
+    git -C "$gitlink_repo" config tag.gpgsign false
+    printf 'payload\n' > "$gitlink_repo/src.txt"
+    git -C "$gitlink_repo" add src.txt
+    git -C "$gitlink_repo" commit -q -m base
+    sub_oid=$(git -C "$gitlink_repo" rev-parse HEAD)
+    git -C "$gitlink_repo" update-index --add --cacheinfo "160000,${sub_oid},doc"
+    git -C "$gitlink_repo" update-index --add --cacheinfo "160000,${sub_oid},vendor/lib.md"
+    git -C "$gitlink_repo" commit -q -m with-gitlinks
+    git -C "$gitlink_repo" tag v1.0.0
+
+    export PROJECT_ROOT="$gitlink_repo"
+    export ARCHIVE_MTIME="--mtime=@1700000000"
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    set +e
+
+    # A gitlink ending in .md is a directory, not a markdown file, so *.md must not hide it.
+    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    PKG_KEEP=()
+    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    PKG_EXCLUDE=()
+    if aur_create_tarball v1.0.0 "$tmp/gitlink-md.tar.gz" 2>"$tmp/gitlink-md.err"; then
+        fail "gitlink named vendor/lib.md was silently excluded by *.md"
+    fi
+    grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib.md".' "$tmp/gitlink-md.err" \
+        || fail "gitlink refusal should name vendor/lib.md" "$tmp/gitlink-md.err"
+    [[ ! -e "$tmp/gitlink-md.tar.gz" ]] || fail "refused vendor/lib.md left a tarball behind"
+
+    # Built-in directory exclusion (doc/*) excludes gitlink doc, slash-terminated vendor/lib.md/
+    # excludes gitlink vendor/lib.md, and slash-terminated src.txt/ must not exclude regular file src.txt.
+    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    PKG_EXCLUDE=("vendor/lib.md/" "src.txt/")
+    aur_create_tarball v1.0.0 "$tmp/gitlink-ok.tar.gz" 2>"$tmp/gitlink-ok.err" \
+        || fail "excluded gitlinks blocked release tarball" "$tmp/gitlink-ok.err"
+    gl_listing=$(tar -tzf "$tmp/gitlink-ok.tar.gz")
+    if [[ "$gl_listing" != "src.txt" ]]; then
+        fail "unexpected tarball listing for gitlink rules: ${gl_listing}"
+    fi
+
+    # Slash-terminated keep overrides built-in directory exclusion for gitlink doc.
+    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    PKG_KEEP=("doc/")
+    if aur_create_tarball v1.0.0 "$tmp/gitlink-keep-doc.tar.gz" 2>"$tmp/gitlink-keep-doc.err"; then
+        fail "gitlink doc kept via doc/ was archived"
+    fi
+    grep -Fxq -- '[aur] Cannot archive selected submodule "doc".' "$tmp/gitlink-keep-doc.err" \
+        || fail "kept doc gitlink refusal should name doc" "$tmp/gitlink-keep-doc.err"
+    [[ ! -e "$tmp/gitlink-keep-doc.tar.gz" ]] || fail "refused doc gitlink left a tarball behind"
+) || exit 1
