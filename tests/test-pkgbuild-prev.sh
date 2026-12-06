@@ -118,6 +118,88 @@ if ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'old pkgbuild\n'); then
     exit 1
 fi
 
+# Snapshot rotation must replace symlinks, hard links, and dangling symlinks via fresh siblings.
+for link_kind in symlink hardlink; do
+    ext_pkg="$tmp/ext-clean-pkg-$link_kind"
+    ext_src="$tmp/ext-clean-src-$link_kind"
+    printf 'external pkg target %s\n' "$link_kind" >| "$ext_pkg"
+    printf 'external src target %s\n' "$link_kind" >| "$ext_src"
+    printf 'rotated pkgbuild %s\n' "$link_kind" >| "$AUR_DIR/PKGBUILD"
+    printf 'rotated srcinfo %s\n' "$link_kind" >| "$AUR_DIR/.SRCINFO"
+    rm -f -- "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_pkg" "$AUR_DIR/PKGBUILD.prev"
+        ln -s -- "$ext_src" "$AUR_DIR/.SRCINFO.prev"
+    else
+        ln -- "$ext_pkg" "$AUR_DIR/PKGBUILD.prev"
+        ln -- "$ext_src" "$AUR_DIR/.SRCINFO.prev"
+    fi
+    cleanup || { echo "cleanup failed on $link_kind snapshots"; exit 1; }
+    if ! cmp -s "$ext_pkg" <(printf 'external pkg target %s\n' "$link_kind") ||
+        ! cmp -s "$ext_src" <(printf 'external src target %s\n' "$link_kind"); then
+        echo "cleanup wrote through $link_kind snapshot target"
+        exit 1
+    fi
+    if [[ -e "$AUR_DIR/PKGBUILD" || -e "$AUR_DIR/.SRCINFO" ]]; then
+        echo "cleanup left originals behind after $link_kind rotation"
+        exit 1
+    fi
+    if [[ -L "$AUR_DIR/PKGBUILD.prev" || -L "$AUR_DIR/.SRCINFO.prev" ]] ||
+        [[ "$(stat -c %h "$AUR_DIR/PKGBUILD.prev")" != 1 || "$(stat -c %h "$AUR_DIR/.SRCINFO.prev")" != 1 ]] ||
+        ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'rotated pkgbuild %s\n' "$link_kind") ||
+        ! cmp -s "$AUR_DIR/.SRCINFO.prev" <(printf 'rotated srcinfo %s\n' "$link_kind"); then
+        echo "cleanup did not replace $link_kind snapshots with detached copies"
+        exit 1
+    fi
+    if compgen -G "$AUR_DIR/.PKGBUILD.prev.*" >/dev/null || compgen -G "$AUR_DIR/.SRCINFO.prev.*" >/dev/null; then
+        echo "cleanup left temporary snapshot sibling behind"
+        exit 1
+    fi
+done
+
+printf 'dangling pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
+printf 'dangling srcinfo\n' >| "$AUR_DIR/.SRCINFO"
+rm -f -- "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
+ln -s -- "$tmp/dangling-pkg-target" "$AUR_DIR/PKGBUILD.prev"
+ln -s -- "$tmp/dangling-src-target" "$AUR_DIR/.SRCINFO.prev"
+cleanup || { echo "cleanup failed on dangling snapshot symlinks"; exit 1; }
+if [[ -e "$tmp/dangling-pkg-target" || -e "$tmp/dangling-src-target" ]]; then
+    echo "cleanup created targets through dangling snapshot symlinks"
+    exit 1
+fi
+if [[ -L "$AUR_DIR/PKGBUILD.prev" || -L "$AUR_DIR/.SRCINFO.prev" ]] ||
+    ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'dangling pkgbuild\n') ||
+    ! cmp -s "$AUR_DIR/.SRCINFO.prev" <(printf 'dangling srcinfo\n'); then
+    echo "cleanup did not replace dangling snapshot symlinks with regular files"
+    exit 1
+fi
+
+# Rotation must stop before removing originals if saving either snapshot fails.
+for blocked_prev in PKGBUILD.prev .SRCINFO.prev; do
+    rm -rf -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
+    printf 'keep pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
+    printf 'keep srcinfo\n' >| "$AUR_DIR/.SRCINFO"
+    mkdir -- "$AUR_DIR/$blocked_prev"
+    if ( cleanup ) >/dev/null 2>&1; then
+        echo "cleanup succeeded when $blocked_prev could not be replaced"
+        exit 1
+    fi
+    if ! cmp -s "$AUR_DIR/PKGBUILD" <(printf 'keep pkgbuild\n') ||
+        ! cmp -s "$AUR_DIR/.SRCINFO" <(printf 'keep srcinfo\n'); then
+        echo "cleanup removed originals after $blocked_prev snapshot failure"
+        exit 1
+    fi
+    if [[ -e "$AUR_DIR/$blocked_prev/PKGBUILD" || -e "$AUR_DIR/$blocked_prev/.SRCINFO" ]]; then
+        echo "cleanup copied into directory $blocked_prev instead of failing"
+        exit 1
+    fi
+    if compgen -G "$AUR_DIR/.PKGBUILD.prev.*" >/dev/null || compgen -G "$AUR_DIR/.SRCINFO.prev.*" >/dev/null; then
+        echo "cleanup left temporary sibling after $blocked_prev failure"
+        exit 1
+    fi
+done
+rm -rf -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
+
 mkdir -p "$AUR_DIR/dry-run"
 printf 'source scriptlet\n' >| "$AUR_DIR/x.install"
 printf 'stale scriptlet\n' >| "$AUR_DIR/dry-run/x.install"
@@ -303,7 +385,21 @@ assert_clean_blocked() {
         exit 1
     fi
 }
-printf '#!/bin/bash\nexit "${STUB_UPDPKGSUMS_RC:-1}"\n' >| "$rec_stub/updpkgsums"
+cat >| "$rec_stub/updpkgsums" << 'EOF'
+#!/bin/bash
+if [[ -n "${STUB_RELINK_PREV:-}" ]]; then
+    IFS=':' read -r _kind _pkg_target _src_target <<< "$STUB_RELINK_PREV"
+    rm -f -- PKGBUILD.prev .SRCINFO.prev
+    if [[ "$_kind" == symlink ]]; then
+        ln -s -- "$_pkg_target" PKGBUILD.prev
+        ln -s -- "$_src_target" .SRCINFO.prev
+    else
+        ln -- "$_pkg_target" PKGBUILD.prev
+        ln -- "$_src_target" .SRCINFO.prev
+    fi
+fi
+exit "${STUB_UPDPKGSUMS_RC:-1}"
+EOF
 cat >| "$rec_stub/makepkg" << 'EOF'
 #!/bin/bash
 if [[ "$*" == *"--printsrcinfo"* ]]; then
@@ -418,6 +514,90 @@ if cmp -s "$rec_repo/aur/PKGBUILD" <(printf '# stale pkgbuild\n') || [[ ! -s "$r
     echo "post-srcinfo build failure failed to preserve newly generated PKGBUILD and .SRCINFO"
     exit 1
 fi
+
+# Linked .prev snapshots must keep their external targets untouched through generation and forced rollback.
+for link_kind in symlink hardlink; do
+    ext_gen_pkg="$tmp/ext-gen-pkg-$link_kind"
+    ext_gen_src="$tmp/ext-gen-src-$link_kind"
+    printf 'external gen pkg %s\n' "$link_kind" >| "$ext_gen_pkg"
+    printf 'external gen src %s\n' "$link_kind" >| "$ext_gen_src"
+    printf '# published recipe %s\n' "$link_kind" >| "$rec_repo/aur/PKGBUILD"
+    printf '# published metadata %s\n' "$link_kind" >| "$rec_repo/aur/.SRCINFO"
+    rm -f -- "$rec_repo/aur/PKGBUILD.prev" "$rec_repo/aur/.SRCINFO.prev"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_gen_pkg" "$rec_repo/aur/PKGBUILD.prev"
+        ln -s -- "$ext_gen_src" "$rec_repo/aur/.SRCINFO.prev"
+    else
+        ln -- "$ext_gen_pkg" "$rec_repo/aur/PKGBUILD.prev"
+        ln -- "$ext_gen_src" "$rec_repo/aur/.SRCINFO.prev"
+    fi
+    if ! (cd "$rec_repo" && PATH="$rec_stub:$PATH" "$ROOT/bin/aurgen" git </dev/null) >|"$tmp/gen-link-$link_kind.out" 2>&1; then
+        echo "git generation failed with $link_kind .prev snapshots"
+        cat "$tmp/gen-link-$link_kind.out"
+        exit 1
+    fi
+    if ! cmp -s "$ext_gen_pkg" <(printf 'external gen pkg %s\n' "$link_kind") ||
+        ! cmp -s "$ext_gen_src" <(printf 'external gen src %s\n' "$link_kind"); then
+        echo "git generation overwrote external target of $link_kind .prev snapshot"
+        exit 1
+    fi
+    if [[ -L "$rec_repo/aur/PKGBUILD.prev" || -L "$rec_repo/aur/.SRCINFO.prev" ]] ||
+        [[ "$(stat -c %h "$rec_repo/aur/PKGBUILD.prev")" != 1 || "$(stat -c %h "$rec_repo/aur/.SRCINFO.prev")" != 1 ]] ||
+        ! cmp -s "$rec_repo/aur/PKGBUILD.prev" <(printf '# published recipe %s\n' "$link_kind") ||
+        ! cmp -s "$rec_repo/aur/.SRCINFO.prev" <(printf '# published metadata %s\n' "$link_kind"); then
+        echo "git generation did not rotate $link_kind snapshots to detached files"
+        exit 1
+    fi
+
+    ext_pre_pkg="$tmp/ext-pre-pkg-$link_kind"
+    ext_pre_src="$tmp/ext-pre-src-$link_kind"
+    ext_rb_pkg="$tmp/ext-rb-pkg-$link_kind"
+    ext_rb_src="$tmp/ext-rb-src-$link_kind"
+    printf '# restored prev recipe %s\n' "$link_kind" >| "$ext_pre_pkg"
+    printf '# restored prev metadata %s\n' "$link_kind" >| "$ext_pre_src"
+    printf '# rollback external pkg %s\n' "$link_kind" >| "$ext_rb_pkg"
+    printf '# rollback external src %s\n' "$link_kind" >| "$ext_rb_src"
+    printf '# live recipe %s\n' "$link_kind" >| "$rec_repo/aur/PKGBUILD"
+    printf '# live metadata %s\n' "$link_kind" >| "$rec_repo/aur/.SRCINFO"
+    rm -f -- "$rec_repo/aur/PKGBUILD.prev" "$rec_repo/aur/.SRCINFO.prev"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_pre_pkg" "$rec_repo/aur/PKGBUILD.prev"
+        ln -s -- "$ext_pre_src" "$rec_repo/aur/.SRCINFO.prev"
+    else
+        ln -- "$ext_pre_pkg" "$rec_repo/aur/PKGBUILD.prev"
+        ln -- "$ext_pre_src" "$rec_repo/aur/.SRCINFO.prev"
+    fi
+    if (cd "$rec_repo" && STUB_UPDPKGSUMS_RC=1 STUB_RELINK_PREV="$link_kind:$ext_rb_pkg:$ext_rb_src" PATH="$rec_stub:$PATH" \
+        "$ROOT/bin/aurgen" local </dev/null) >|"$tmp/rb-link-$link_kind.out" 2>&1; then
+        echo "local mode unexpectedly succeeded during $link_kind rollback test"
+        exit 1
+    fi
+    if ! cmp -s "$ext_pre_pkg" <(printf '# restored prev recipe %s\n' "$link_kind") ||
+        ! cmp -s "$ext_pre_src" <(printf '# restored prev metadata %s\n' "$link_kind") ||
+        ! cmp -s "$ext_rb_pkg" <(printf '# rollback external pkg %s\n' "$link_kind") ||
+        ! cmp -s "$ext_rb_src" <(printf '# rollback external src %s\n' "$link_kind"); then
+        echo "forced rollback overwrote external target of $link_kind .prev snapshot"
+        exit 1
+    fi
+    if ! cmp -s "$rec_repo/aur/PKGBUILD" <(printf '# live recipe %s\n' "$link_kind") ||
+        ! cmp -s "$rec_repo/aur/.SRCINFO" <(printf '# live metadata %s\n' "$link_kind"); then
+        echo "forced rollback lost live PKGBUILD or .SRCINFO during $link_kind test"
+        exit 1
+    fi
+    if [[ -L "$rec_repo/aur/PKGBUILD.prev" || -L "$rec_repo/aur/.SRCINFO.prev" ]] ||
+        [[ "$(stat -c %h "$rec_repo/aur/PKGBUILD.prev")" != 1 || "$(stat -c %h "$rec_repo/aur/.SRCINFO.prev")" != 1 ]] ||
+        ! cmp -s "$rec_repo/aur/PKGBUILD.prev" <(printf '# restored prev recipe %s\n' "$link_kind") ||
+        ! cmp -s "$rec_repo/aur/.SRCINFO.prev" <(printf '# restored prev metadata %s\n' "$link_kind"); then
+        echo "forced rollback did not restore expected $link_kind snapshots"
+        exit 1
+    fi
+    if compgen -G "$rec_repo/aur/.aurgen-recovery.*" >/dev/null ||
+        compgen -G "$rec_repo/aur/.PKGBUILD.prev.*" >/dev/null ||
+        compgen -G "$rec_repo/aur/.SRCINFO.prev.*" >/dev/null; then
+        echo "forced rollback left recovery or temporary snapshot siblings behind"
+        exit 1
+    fi
+done
 
 # Both deploy entry points must still hold the output lock when copying to the clone.
 export STUB_CLONE="$tmp/clones/rec-demo"

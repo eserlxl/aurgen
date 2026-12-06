@@ -175,6 +175,31 @@ grep -Fq 'post_upgrade()' "$scriptlet" || fail 'post_upgrade missing from script
 if grep -q 'post_install' "$scriptlet"; then
     fail 'unexpected post_install hook'
 fi
+
+# Template generation must replace linked .PKGBUILD.0.stamp files via a fresh sibling.
+for link_kind in symlink hardlink; do
+    ext_stamp="$tmp/ext-direct-stamp-$link_kind"
+    printf 'external direct stamp %s\n' "$link_kind" >| "$ext_stamp"
+    rm -f -- "$AUR_DIR/.PKGBUILD.0.stamp"
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_stamp" "$AUR_DIR/.PKGBUILD.0.stamp"
+    else
+        ln -- "$ext_stamp" "$AUR_DIR/.PKGBUILD.0.stamp"
+    fi
+    generate
+    cmp -s "$ext_stamp" <(printf 'external direct stamp %s\n' "$link_kind") || fail "gen_pkgbuild0 wrote through $link_kind stamp"
+    [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" && ! -L "$AUR_DIR/.PKGBUILD.0.stamp" ]] || fail "gen_pkgbuild0 left $link_kind stamp linked"
+    [[ "$(stat -c %h "$AUR_DIR/.PKGBUILD.0.stamp")" == 1 ]] || fail "gen_pkgbuild0 left $link_kind stamp hard-linked"
+    [[ "$(<"$AUR_DIR/.PKGBUILD.0.stamp")" == "$(pkgbuild0_input_stamp)" ]] || fail "gen_pkgbuild0 wrote unexpected stamp content"
+    if compgen -G "$AUR_DIR/.PKGBUILD.0.stamp.*" >/dev/null; then
+        fail 'gen_pkgbuild0 left temporary stamp sibling behind'
+    fi
+done
+rm -f -- "$AUR_DIR/.PKGBUILD.0.stamp"
+ln -s -- "$tmp/ext-direct-stamp-dangling" "$AUR_DIR/.PKGBUILD.0.stamp"
+generate
+[[ ! -e "$tmp/ext-direct-stamp-dangling" ]] || fail 'gen_pkgbuild0 created target through dangling stamp symlink'
+[[ -f "$AUR_DIR/.PKGBUILD.0.stamp" && ! -L "$AUR_DIR/.PKGBUILD.0.stamp" ]] || fail 'gen_pkgbuild0 left dangling stamp symlink'
 rm -f "$scriptlet"
 
 # Preview deployment finds the generated file beside PKGBUILD, before AUR_DIR.
@@ -245,7 +270,7 @@ grep -Fxq 'edited by hand' "$cp_dir/aur/dry-run/x.install" || fail "an older han
 
 # Exercise CLI recovery with a fresh template, then with an already published hook.
 unset -f git
-unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS STUB_SRCINFO_RC
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS STUB_SRCINFO_RC STUB_RELINK_STAMP
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 git init -q "$tmp/recovery"
 cd "$tmp/recovery"
@@ -255,6 +280,15 @@ git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
 mkdir aur "$tmp/published"
 makepkg() {
     [[ "$1" == --printsrcinfo ]] || return 1
+    if [[ -n "${STUB_RELINK_STAMP:-}" ]]; then
+        local kind="${STUB_RELINK_STAMP%%:*}" target="${STUB_RELINK_STAMP#*:}"
+        rm -f -- .PKGBUILD.0.stamp
+        if [[ "$kind" == symlink ]]; then
+            ln -s -- "$target" .PKGBUILD.0.stamp
+        else
+            ln -- "$target" .PKGBUILD.0.stamp
+        fi
+    fi
     sed -nE "s/^(pkgdesc|install)='(.*)'$/\t\1 = \2/p" PKGBUILD
     return "${STUB_SRCINFO_RC:-0}"
 }
@@ -315,5 +349,47 @@ grep -Fxq "pkgdesc='second notice'" aur/PKGBUILD || fail 'retry published the ol
 grep -Fxq $'\tpkgdesc = second notice' aur/.SRCINFO || fail 'retry published the old metadata'
 grep -Fxq $'\tinstall = demo.install' aur/.SRCINFO || fail 'retry lost the install reference'
 [[ "$(run_hook post_install)" == 'second notice' ]] || fail 'retry published the wrong install message'
+
+# Linked .PKGBUILD.0.stamp targets must retain their bytes through template generation and forced rollback.
+cp -- aur/{PKGBUILD,.SRCINFO,demo.install} "$tmp/published/"
+for link_kind in symlink hardlink; do
+    ext_gen_stamp="$tmp/ext-cli-gen-stamp-$link_kind"
+    ext_rb_stamp="$tmp/ext-cli-rb-stamp-$link_kind"
+    ext_ok_stamp="$tmp/ext-cli-ok-stamp-$link_kind"
+    printf 'external cli gen stamp %s\n' "$link_kind" >| "$ext_gen_stamp"
+    printf 'external cli rb stamp %s\n' "$link_kind" >| "$ext_rb_stamp"
+    printf 'external cli ok stamp %s\n' "$link_kind" >| "$ext_ok_stamp"
+
+    set_notice "linked notice $link_kind"
+    rm -f -- aur/.PKGBUILD.0.stamp
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_gen_stamp" aur/.PKGBUILD.0.stamp
+    else
+        ln -- "$ext_gen_stamp" aur/.PKGBUILD.0.stamp
+    fi
+    STUB_SRCINFO_RC=1 STUB_RELINK_STAMP="$link_kind:$ext_rb_stamp" expect_recovery 'makepkg --printsrcinfo failed'
+    cmp -s "$ext_gen_stamp" <(printf 'external cli gen stamp %s\n' "$link_kind") || fail "CLI template generation wrote through $link_kind stamp"
+    cmp -s "$ext_rb_stamp" <(printf 'external cli rb stamp %s\n' "$link_kind") || fail "CLI rollback truncated through $link_kind stamp"
+    [[ -f aur/.PKGBUILD.0.stamp && ! -L aur/.PKGBUILD.0.stamp && "$(stat -c %h aur/.PKGBUILD.0.stamp)" == 1 && ! -s aur/.PKGBUILD.0.stamp ]] ||
+        fail "CLI rollback did not replace $link_kind stamp with a detached empty file"
+    if compgen -G 'aur/.PKGBUILD.0.stamp.*' >/dev/null; then
+        fail 'CLI rollback left temporary stamp sibling behind'
+    fi
+
+    rm -f -- aur/.PKGBUILD.0.stamp
+    if [[ "$link_kind" == symlink ]]; then
+        ln -s -- "$ext_ok_stamp" aur/.PKGBUILD.0.stamp
+    else
+        ln -- "$ext_ok_stamp" aur/.PKGBUILD.0.stamp
+    fi
+    run_git_mode || { cat "$tmp/recovery.log" >&2; fail "retry with $link_kind stamp failed"; }
+    cmp -s "$ext_ok_stamp" <(printf 'external cli ok stamp %s\n' "$link_kind") || fail "CLI retry wrote through $link_kind stamp"
+    [[ -f aur/.PKGBUILD.0.stamp && ! -L aur/.PKGBUILD.0.stamp && "$(stat -c %h aur/.PKGBUILD.0.stamp)" == 1 && -s aur/.PKGBUILD.0.stamp ]] ||
+        fail "CLI retry did not replace $link_kind stamp with a detached file"
+    grep -Fxq "pkgdesc='linked notice $link_kind'" aur/PKGBUILD || fail "retry with $link_kind stamp published wrong recipe"
+    grep -Fxq $'\t'"pkgdesc = linked notice $link_kind" aur/.SRCINFO || fail "retry with $link_kind stamp published wrong metadata"
+    [[ "$(run_hook post_install)" == "linked notice $link_kind" ]] || fail "retry with $link_kind stamp published wrong hook"
+    cp -- aur/{PKGBUILD,.SRCINFO,demo.install} "$tmp/published/"
+done
 
 echo 'install scriptlet tests passed'

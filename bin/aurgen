@@ -698,17 +698,17 @@ _aurgen_on_mode_exit() {
             rm -f "${PKGBUILD:-$out_target/PKGBUILD}" "${PKGBUILD:-$out_target/PKGBUILD}.tmp" \
                 "$out_target/PKGBUILD.git" "${SRCINFO:-$out_target/.SRCINFO}" || restore_failed=1
             if (( _AURGEN_HAD_PKGBUILD )) && [[ -n "$tmp_dir" && -f "$tmp_dir/PKGBUILD" ]]; then
-                cp -fT -- "$tmp_dir/PKGBUILD" "$PKGBUILD" || restore_failed=1
+                _aurgen_replace_file_from "$tmp_dir/PKGBUILD" "$PKGBUILD" || restore_failed=1
             fi
             if (( _AURGEN_HAD_SRCINFO )) && [[ -n "$tmp_dir" && -f "$tmp_dir/.SRCINFO" ]]; then
-                cp -fT -- "$tmp_dir/.SRCINFO" "$SRCINFO" || restore_failed=1
+                _aurgen_replace_file_from "$tmp_dir/.SRCINFO" "$SRCINFO" || restore_failed=1
             fi
             # cleanup rotated the .prev copies and moved the earlier release files aside; put them back.
             if [[ -n "$tmp_dir" && -d "$tmp_dir/prev" ]]; then
                 local prev_name=""
                 for prev_name in PKGBUILD.prev .SRCINFO.prev; do
                     if [[ -f "$tmp_dir/prev/$prev_name" ]]; then
-                        cp -fT -- "$tmp_dir/prev/$prev_name" "$out_target/$prev_name" || restore_failed=1
+                        _aurgen_replace_file_from "$tmp_dir/prev/$prev_name" "$out_target/$prev_name" || restore_failed=1
                     else
                         rm -f -- "$out_target/$prev_name" || restore_failed=1
                     fi
@@ -720,7 +720,7 @@ _aurgen_on_mode_exit() {
             rm -f -- "$artifact" || restore_failed=1
             if [[ "$artifact" == "$out_target/$PKGNAME.install" ]]; then
                 # An empty stamp forces regeneration. A missing stamp denotes a hand-written template.
-                : >| "$out_target/.PKGBUILD.0.stamp" || restore_failed=1
+                _aurgen_write_pkgbuild0_stamp "$out_target" empty || restore_failed=1
             fi
         done
         # A replaced hook or tarball shares the path just removed.

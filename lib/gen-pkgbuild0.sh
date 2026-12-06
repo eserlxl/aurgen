@@ -1109,6 +1109,24 @@ EOB
 EOF
 }
 
+# Replace .PKGBUILD.0.stamp via a fresh sibling so links never route writes outside.
+_aurgen_write_pkgbuild0_stamp() {
+    local dir="$1" mode="${2:-current}" dest staged
+    [[ -n "$dir" ]] || return 1
+    dest="${dir%/}/.PKGBUILD.0.stamp"
+    staged=$(mktemp -- "${dir%/}/.PKGBUILD.0.stamp.XXXXXX") || return 1
+    if [[ "$mode" != empty ]]; then
+        if ! pkgbuild0_input_stamp >| "$staged"; then
+            rm -f -- "$staged"
+            return 1
+        fi
+    fi
+    if ! mv -fT -- "$staged" "$dest"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+
 gen_pkgbuild0() {
     local -x LC_ALL=C
     _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || return 1
@@ -1171,5 +1189,5 @@ _pkgbuild0_write_template() {
     else
         log "${GREEN:-}[gen-pkgbuild0] Generated $PKGBUILD0 for $PKGNAME ($BUILDSYS)${RESET:-}"
     fi
-    pkgbuild0_input_stamp >| "$template_dir/.PKGBUILD.0.stamp"
+    _aurgen_write_pkgbuild0_stamp "$template_dir" || return 1
 }

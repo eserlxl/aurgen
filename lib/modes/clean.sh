@@ -44,6 +44,23 @@ _clean_test_report() {
     rm -f -- "$report"
 }
 
+# Replace a file via a fresh sibling so symlinks and hard links never route writes outside.
+_aurgen_replace_file_from() {
+    local src="$1" dest="$2" dir='.' name="$2" staged
+    [[ -n "$dest" ]] || return 1
+    if [[ "$dest" == */* ]]; then
+        dir="${dest%/*}"
+        name="${dest##*/}"
+        [[ -n "$dir" ]] || dir='/'
+    fi
+    [[ -n "$name" && "$name" != . && "$name" != .. ]] || return 1
+    staged=$(mktemp -- "${dir%/}/.${name#.}.XXXXXX") || return 1
+    if ! cp -pT -- "$src" "$staged" || ! mv -fT -- "$staged" "$dest"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -64,14 +81,15 @@ cleanup() {
             done
         fi
     fi
-    if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -f "$out/PKGBUILD" ]]; then
-        cp -f "$out/PKGBUILD" "$out/PKGBUILD.prev"
+    if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
+        if [[ -f "$out/PKGBUILD" ]]; then
+            _aurgen_replace_file_from "$out/PKGBUILD" "$out/PKGBUILD.prev" || return 1
+        fi
+        if [[ -f "$out/.SRCINFO" ]]; then
+            _aurgen_replace_file_from "$out/.SRCINFO" "$out/.SRCINFO.prev" || return 1
+        fi
     fi
-    rm -f "$out/PKGBUILD" "$out/PKGBUILD.git"
-    if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -f "$out/.SRCINFO" ]]; then
-        cp -f "$out/.SRCINFO" "$out/.SRCINFO.prev"
-    fi
-    rm -f "$out/.SRCINFO"
+    rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO"
     # Remove any generated tarballs and signatures
     rm -f "$out/${PKGNAME}-"*.tar.gz
     rm -f "$out/${PKGNAME}-"*.tar.gz.sig
@@ -212,7 +230,7 @@ mode_clean() {
     warn "[clean] Removing generated files and directories..."
     _clean_build_dirs || exit 1
     _clean_test_reports "$test_dir" || exit 1
-    cleanup "$test_dir"
+    cleanup "$test_dir" || exit 1
     rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
     # the directory is removed when nothing else is left in it.
