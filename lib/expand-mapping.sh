@@ -341,42 +341,29 @@ generate_expanded_mapping() {
     echo "Analysis log saved to: $ANALYSIS_LOG"
 }
 
-# Apply expanded mapping to tool-mapping.sh
-apply_expanded_mapping() {
-    local -x LC_ALL=C LANGUAGE=C
-    local tool_mapping_file="$LIB_DIR/tool-mapping.sh"
-    # A direct caller can apply the same input again. Keep the first recovery copy.
-    if [[ -e "$TEMP_DIR/tool-mapping.sh.backup" ]]; then
-        start_mapping_update "$MAPPING_OUTPUT" || return 1
-    fi
-    local backup_file="$TEMP_DIR/tool-mapping.sh.backup"
-    local new_mapping_file="$TEMP_DIR/new-tool-mapping.sh"
+_apply_expanded_mapping_locked() {
+    local tool_mapping_file="$1"
+    local backup_file="$2"
+    local new_mapping_file="$3"
+    local line mapping tool package existing_tool found
     
     # Create backup
     cp --preserve=mode -- "$tool_mapping_file" "$backup_file" || return 1
     
     # Read existing mappings
     local existing_mappings=()
-    while IFS= read -r line; do
-        # Extract tool and package using grep and sed
-        if echo "$line" | grep -q '^[[:space:]]*[a-zA-Z0-9_.+-]\+)[[:space:]]*echo[[:space:]]*"[^"]*"[[:space:]]*;;'; then
-            local tool
-            tool=$(echo "$line" | sed -n 's/^[[:space:]]*\([a-zA-Z0-9_.+-]\+\))[[:space:]]*echo[[:space:]]*"\([^"]*\)"[[:space:]]*;;/\1/p')
-            local package
-            package=$(echo "$line" | sed -n 's/^[[:space:]]*\([a-zA-Z0-9_.+-]\+\))[[:space:]]*echo[[:space:]]*"\([^"]*\)"[[:space:]]*;;/\2/p')
-            if [[ -n "$tool" && -n "$package" ]]; then
-                existing_mappings+=("$tool:$package")
-            fi
+    local existing_re='^[[:space:]]*([a-zA-Z0-9_.+-]+)\)[[:space:]]*echo[[:space:]]+"([^"]+)"[[:space:]]*;;[[:space:]]*(#.*)?$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $existing_re ]]; then
+            existing_mappings+=("${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
         fi
     done < "$backup_file" || return 1
     
     # Read new mappings
     local new_mappings=()
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" =~ ^([a-zA-Z0-9_.+-]+):([a-zA-Z0-9_.+-]+)$ ]]; then
-            local tool="${BASH_REMATCH[1]}"
-            local package="${BASH_REMATCH[2]}"
-            new_mappings+=("$tool:$package")
+            new_mappings+=("${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
         fi
     done < "$MAPPING_OUTPUT" || return 1
     
@@ -386,15 +373,15 @@ apply_expanded_mapping() {
     
     # Add existing mappings first
     for mapping in "${existing_mappings[@]}"; do
-        local tool="${mapping%:*}"
+        tool="${mapping%%:*}"
         merged_mappings+=("$mapping")
         seen_tools+=("$tool")
     done
     
     # Add new mappings (skip if tool already exists)
     for mapping in "${new_mappings[@]}"; do
-        local tool="${mapping%:*}"
-        local found=0
+        tool="${mapping%%:*}"
+        found=0
         for existing_tool in "${seen_tools[@]}"; do
             if [[ "$tool" == "$existing_tool" ]]; then
                 found=1
@@ -446,8 +433,8 @@ EOF
     
     # Add mappings
     for mapping in "${merged_mappings[@]}"; do
-        local tool="${mapping%:*}"
-        local package="${mapping#*:}"
+        tool="${mapping%%:*}"
+        package="${mapping#*:}"
         echo "        $tool) echo \"$package\" ;;" >> "$new_mapping_file" || return 1
     done
     
@@ -491,6 +478,30 @@ EOF
     fi
     echo "✅ Updated lib/tool-mapping.sh with $added_count new mappings"
     echo "📁 Backup saved to: $backup_file"
+}
+
+# Apply expanded mapping to tool-mapping.sh
+apply_expanded_mapping() {
+    local -x LC_ALL=C LANGUAGE=C
+    local tool_mapping_file="$LIB_DIR/tool-mapping.sh"
+    # A direct caller can apply the same input again. Keep the first recovery copy.
+    if [[ -e "$TEMP_DIR/tool-mapping.sh.backup" ]]; then
+        start_mapping_update "$MAPPING_OUTPUT" || return 1
+    fi
+    local backup_file="$TEMP_DIR/tool-mapping.sh.backup"
+    local new_mapping_file="$TEMP_DIR/new-tool-mapping.sh"
+
+    # Hold a stable per-checkout lock from backup creation through rename.
+    local lock_fd rc=0
+    exec {lock_fd}<"$LIB_DIR" || return 1
+    if flock "$lock_fd"; then
+        _apply_expanded_mapping_locked "$tool_mapping_file" "$backup_file" "$new_mapping_file" || rc=$?
+        flock -u "$lock_fd" || true
+    else
+        rc=1
+    fi
+    exec {lock_fd}<&-
+    return "$rc"
 }
 
 # Main function

@@ -333,6 +333,134 @@ if ! (
     fail "failed install or retry damaged the checkout" "$tmp/fault.out"
 fi
 
+wait_for_file() {
+    local path="$1" tries="${2:-100}" i
+    for (( i = 0; i < tries; i++ )); do
+        [[ -e "$path" ]] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+
+# Two overlapping updates to one checkout serialize and retain both sets of additions.
+overlap="$tmp/overlap"
+cp -a "$repo" "$overlap"
+cat >| "$overlap/lib/tool-mapping.sh" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        base-tool) echo "base-pkg" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+chmod 751 "$overlap/lib/tool-mapping.sh"
+mkdir -p "$overlap/tmp-a" "$overlap/tmp-b"
+
+(
+    export TMPDIR="$overlap/tmp-a"
+    # shellcheck source=/dev/null
+    source "$overlap/lib/expand-mapping.sh" || exit 1
+    printf '%s\n' 'overlap-a:pkg-a' >| "$MAPPING_OUTPUT"
+    cp() {
+        command cp "$@" || return 1
+        if [[ ${!#} == */tool-mapping.sh.backup ]]; then
+            : >| "$overlap/a-backed-up"
+            wait_for_file "$overlap/release-a" 100 || return 1
+        fi
+    }
+    apply_expanded_mapping
+) >| "$overlap/a.out" 2>&1 &
+pid_a=$!
+
+if ! wait_for_file "$overlap/a-backed-up" 100; then
+    : >| "$overlap/release-a"
+    wait "$pid_a" 2>/dev/null || true
+    fail "first overlapping update did not create its backup" "$overlap/a.out"
+fi
+
+(
+    export TMPDIR="$overlap/tmp-b"
+    # shellcheck source=/dev/null
+    source "$overlap/lib/expand-mapping.sh" || exit 1
+    printf '%s\n' 'overlap-b:pkg-b' >| "$MAPPING_OUTPUT"
+    cp() {
+        command cp "$@" || return 1
+        if [[ ${!#} == */tool-mapping.sh.backup ]]; then
+            : >| "$overlap/b-backed-up"
+        fi
+    }
+    : >| "$overlap/b-ready"
+    apply_expanded_mapping
+) >| "$overlap/b.out" 2>&1 &
+pid_b=$!
+
+if ! wait_for_file "$overlap/b-ready" 100; then
+    : >| "$overlap/release-a"
+    wait "$pid_a" "$pid_b" 2>/dev/null || true
+    fail "second overlapping update did not start" "$overlap/b.out"
+fi
+early_backup=0
+if wait_for_file "$overlap/b-backed-up" 10; then
+    early_backup=1
+fi
+: >| "$overlap/release-a"
+failed=
+wait "$pid_a" || failed=a
+wait "$pid_b" || failed="${failed:+$failed,}b"
+[[ -z "$failed" ]] || fail "overlapping update ($failed) failed" "$overlap/${failed%%,*}.out"
+(( early_backup == 0 )) || fail "second overlapping update copied its backup before the first finished" "$overlap/b.out"
+b_backup=$(sed -n 's/^.*Backup saved to: //p' "$overlap/b.out")
+grep -q '^ *overlap-a) echo "pkg-a" ;;' "$b_backup" || fail "second overlapping update did not back up the first update's additions" "$b_backup"
+
+[[ $(stat -c %a "$overlap/lib/tool-mapping.sh") == 751 ]] || fail "overlapping updates changed library permissions"
+for pair in base-tool:base-pkg overlap-a:pkg-a overlap-b:pkg-b; do
+    got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$overlap/lib/tool-mapping.sh" "${pair%%:*}") ||
+        fail "could not use library after overlapping updates"
+    [[ "$got" == "${pair#*:}" ]] || fail "overlapping updates mapped ${pair%%:*} to [$got], want ${pair#*:}"
+done
+if compgen -G "$overlap/lib/.tool-mapping.sh.*" >/dev/null; then
+    fail "overlapping updates left a staged library in the checkout"
+fi
+
+# Existing custom mappings survive when sed is unavailable to the mapping reader.
+no_sed="$tmp/no-sed"
+cp -a "$repo" "$no_sed"
+mkdir -p "$no_sed/bin" "$no_sed/tmp"
+cat >| "$no_sed/lib/tool-mapping.sh" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        custom-tool) echo "custom-pkg" ;;
+        custom.tool+1) echo "custom-pkg+1" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+cat >| "$no_sed/bin/sed" <<'EOF'
+#!/bin/bash
+: >| "${0}.called"
+echo "sed is unavailable" >&2
+exit 127
+EOF
+chmod +x "$no_sed/bin/sed"
+if ! (
+    export PATH="$no_sed/bin:$PATH"
+    export TMPDIR="$no_sed/tmp"
+    # shellcheck source=/dev/null
+    source "$no_sed/lib/expand-mapping.sh" || exit 1
+    printf '%s\n' 'added-tool:added-pkg' >| "$MAPPING_OUTPUT"
+    apply_expanded_mapping
+) >| "$no_sed/out" 2>&1; then
+    fail "apply_expanded_mapping failed when sed was unavailable" "$no_sed/out"
+fi
+[[ ! -e "$no_sed/bin/sed.called" ]] || fail "mapping reader invoked sed" "$no_sed/out"
+for pair in custom-tool:custom-pkg custom.tool+1:custom-pkg+1 added-tool:added-pkg; do
+    got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$no_sed/lib/tool-mapping.sh" "${pair%%:*}") ||
+        fail "could not use library updated without sed"
+    [[ "$got" == "${pair#*:}" ]] || fail "update without sed mapped ${pair%%:*} to [$got], want ${pair#*:}"
+done
+
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"
 rm -f "$mapping"
