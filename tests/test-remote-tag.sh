@@ -187,6 +187,57 @@ if ( aur_require_remote_tag ) >|"$tmp/both.out" 2>|"$tmp/both.err"; then
 fi
 grep -F -q "[aur] Tag v1.2.3 is not on origin; push it first: git push origin v1.2.3" "$tmp/both.err" || exit 1
 
+# An existing local archive tag must peel to a commit before it is pushed or accepted.
+blob_oid=$(git -C "$repo" rev-parse HEAD:README.md) || exit 1
+tree_oid=$(git -C "$repo" rev-parse 'HEAD^{tree}') || exit 1
+export AURGEN_PUSH_TAG=1
+
+git -C "$repo" update-ref refs/tags/v1.4.0 "$blob_oid" || exit 1
+PKGVER=1.4.0
+if ( aur_require_remote_tag ) >|"$tmp/blob-light.out" 2>|"$tmp/blob-light.err"; then
+    echo "expected lightweight blob tag to be rejected before pushing"
+    exit 1
+fi
+grep -F -q "[aur] Local tag v1.4.0 does not point to a commit" "$tmp/blob-light.err" || exit 1
+if git -C "$bare" rev-parse -q --verify refs/tags/v1.4.0 >/dev/null; then
+    echo "lightweight blob tag reached origin"
+    exit 1
+fi
+
+git -C "$repo" -c tag.gpgsign=false tag -a v1.4.1 "$blob_oid" -m 'blob tag' || exit 1
+PKGVER=1.4.1
+if ( aur_require_remote_tag ) >|"$tmp/blob-annot.out" 2>|"$tmp/blob-annot.err"; then
+    echo "expected annotated blob tag to be rejected before pushing"
+    exit 1
+fi
+grep -F -q "[aur] Local tag v1.4.1 does not point to a commit" "$tmp/blob-annot.err" || exit 1
+if git -C "$bare" rev-parse -q --verify refs/tags/v1.4.1 >/dev/null; then
+    echo "annotated blob tag reached origin"
+    exit 1
+fi
+
+git -C "$repo" update-ref refs/tags/v1.4.2 "$tree_oid" || exit 1
+PKGVER=1.4.2
+if ( aur_require_remote_tag ) >|"$tmp/tree-tag.out" 2>|"$tmp/tree-tag.err"; then
+    echo "expected tree tag to be rejected before pushing"
+    exit 1
+fi
+grep -F -q "[aur] Local tag v1.4.2 does not point to a commit" "$tmp/tree-tag.err" || exit 1
+if git -C "$bare" rev-parse -q --verify refs/tags/v1.4.2 >/dev/null; then
+    echo "tree tag reached origin"
+    exit 1
+fi
+
+git -C "$repo" push -q origin HEAD:refs/tags/v1.4.3 || exit 1
+git -C "$repo" update-ref refs/tags/v1.4.3 "$blob_oid" || exit 1
+unset AURGEN_PUSH_TAG
+PKGVER=1.4.3
+if ( aur_require_remote_tag ) >|"$tmp/blob-remote.out" 2>|"$tmp/blob-remote.err"; then
+    echo "expected local blob tag to be rejected even when origin already has the tag"
+    exit 1
+fi
+grep -F -q "[aur] Local tag v1.4.3 does not point to a commit" "$tmp/blob-remote.err" || exit 1
+
 # A pre-receive hook that exits 1 rejects the push and stops the run.
 git -C "$repo" -c tag.gpgsign=false tag v1.3.0
 PKGVER=1.3.0

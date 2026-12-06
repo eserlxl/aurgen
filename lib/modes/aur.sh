@@ -590,21 +590,26 @@ _aur_read_remote_tag() {
 # Signed tags supply the verified object ID. Archives compare the commit when available.
 aur_require_remote_tag() {
     local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}"
-    local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" push_oid="" local_commit
+    local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" local_oid="" local_commit=""
     _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
-    if (( status == 2 )) && [[ "${AURGEN_PUSH_TAG:-0}" == 1 ]] \
-        && push_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
-        if [[ -n "$verified_oid" && "$push_oid" != "$verified_oid" ]]; then
+    if (( status == 2 )) && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
+        if [[ -n "$verified_oid" && "$local_oid" != "$verified_oid" ]]; then
             err "[aur] Local tag ${tag} changed after signature verification"
             exit 1
         fi
-        log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to origin"
-        if ! git -C "$PROJECT_ROOT" push origin "$push_oid:$ref"; then
-            err "[aur] Failed to push tag ${tag} to origin"
+        if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"$AURGEN_ERROR_LOG"); then
+            err "[aur] Local tag ${tag} does not point to a commit"
             exit 1
         fi
-        status=0
-        _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+        if [[ "${AURGEN_PUSH_TAG:-0}" == 1 ]]; then
+            log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to origin"
+            if ! git -C "$PROJECT_ROOT" push origin "$local_oid:$ref"; then
+                err "[aur] Failed to push tag ${tag} to origin"
+                exit 1
+            fi
+            status=0
+            _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+        fi
     fi
     if (( status == 2 )); then
         err "[aur] Tag ${tag} is not on origin; push it first: git push origin ${tag}"
@@ -619,8 +624,13 @@ aur_require_remote_tag() {
         err "[aur] Tag ${tag} on origin does not match the verified local tag object (origin $remote_oid, local $verified_oid)"
         exit 1
     fi
-    if local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${push_oid:-$ref}^{commit}" 2>>"$AURGEN_ERROR_LOG") \
-        && [[ "$remote_commit" != "$local_commit" ]]; then
+    if [[ -z "$local_commit" ]] && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
+        if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"$AURGEN_ERROR_LOG"); then
+            err "[aur] Local tag ${tag} does not point to a commit"
+            exit 1
+        fi
+    fi
+    if [[ -n "$local_commit" && "$remote_commit" != "$local_commit" ]]; then
         err "[aur] Tag ${tag} on origin does not match the local commit (origin $remote_commit, local $local_commit)"
         exit 1
     fi
@@ -1120,18 +1130,776 @@ aur_verify_tag_object() {
 }
 
 _aur_verify_signed_tag() {
-    local signed_tag="$1"
+    local signed_tag="$1" verify_rc=0
     local -n _vst_signer="$2" _vst_oid="$3"
     if ! _vst_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${signed_tag}" 2>>"$AURGEN_ERROR_LOG"); then
         err "[aur] signed-tag requires local tag ${signed_tag}"
         return 1
     fi
-    _vst_signer="$(aur_verify_tag_object "$_vst_oid")" && return 0
-    case $? in
-        2) err "[aur] Tag ${signed_tag} is not a signed tag" ;;
-        *) err "[aur] Tag ${signed_tag} signature verification failed" ;;
+    _vst_signer="$(aur_verify_tag_object "$_vst_oid")" || verify_rc=$?
+    if (( verify_rc != 0 )); then
+        case "$verify_rc" in
+            2) err "[aur] Tag ${signed_tag} is not a signed tag" ;;
+            *) err "[aur] Tag ${signed_tag} signature verification failed" ;;
+        esac
+        return 1
+    fi
+    if ! git -C "$PROJECT_ROOT" rev-parse -q --verify "${_vst_oid}^{commit}" >/dev/null 2>>"$AURGEN_ERROR_LOG"; then
+        err "[aur] Tag ${signed_tag} does not point to a commit"
+        return 1
+    fi
+}
+
+# Parse top-level source/source_<arch> entries from a PKGBUILD without executing it.
+# Tracks simple top-level scalar assignments (excluding source and source_<arch>)
+# and expands $var, ${var}, and common pure-string parameter expansions in unquoted
+# and double-quoted spans only. Prints optional "url\t<value>" followed by
+# "<varname>\t<entry>" lines; exits non-zero on unclosed syntax or unsupported
+# indexed/compound source assignments.
+_aur_pkgbuild_source_entries() {
+    local pkgbuild="$1" default_pkgname="${2:-}" pkgver_val="${3:-}"
+    LC_ALL=C AURGEN_PARSE_PKGNAME="$default_pkgname" AURGEN_PARSE_PKGVER="$pkgver_val" \
+        awk -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
+        function glob_to_re(pat,    i, n, c, re) {
+            re = "^"
+            n = length(pat)
+            for (i = 1; i <= n; i++) {
+                c = substr(pat, i, 1)
+                if (c == "\\" && i < n) {
+                    i++
+                    c = substr(pat, i, 1)
+                    if (index(".^$+*?()[]{}|\\", c) > 0) re = re "\\"
+                    re = re c
+                } else if (c == "*") {
+                    re = re ".*"
+                } else if (c == "?") {
+                    re = re "."
+                } else if (c == "[") {
+                    return ""
+                } else {
+                    if (index(".^$+()[]{}|\\", c) > 0) re = re "\\"
+                    re = re c
+                }
+            }
+            return re "$"
+        }
+        function try_expand(s, pos, dq_mode,    n, j, k, c, vname, op, body, val, vlen, re, pat, rep, slash, idx, res, rest_s, sub_all) {
+            n = length(s)
+            if (substr(s, pos + 1, 1) == "{") {
+                j = pos + 2
+                if (j > n || substr(s, j, 1) !~ /^[A-Za-z_]$/) return 0
+                vname = ""
+                while (j <= n && substr(s, j, 1) ~ /^[A-Za-z0-9_]$/) {
+                    vname = vname substr(s, j, 1)
+                    j++
+                }
+                if (j > n) return 0
+                if (substr(s, j, 1) == "}") {
+                    if (!(vname in vars)) return 0
+                    exp_val = vars[vname]
+                    exp_len = j - pos + 1
+                    return 1
+                }
+                k = j
+                while (k <= n) {
+                    c = substr(s, k, 1)
+                    if (c == "\\" && k < n) { k += 2; continue }
+                    if (c == "}") break
+                    if (c == "$" || c == "`" || c == "{" || c == "\"" || c == sq) return 0
+                    if (!dq_mode && c ~ /[[:space:]();&|]/) return 0
+                    k++
+                }
+                if (k > n || substr(s, k, 1) != "}") return 0
+                exp_len = k - pos + 1
+                op = substr(s, j, 2)
+                c = substr(s, j, 1)
+                if (op == ":-") {
+                    body = substr(s, j + 2, k - j - 2)
+                    exp_val = ((vname in vars) && vars[vname] != "") ? vars[vname] : body
+                    return 1
+                }
+                if (c == "-") {
+                    body = substr(s, j + 1, k - j - 1)
+                    exp_val = (vname in vars) ? vars[vname] : body
+                    return 1
+                }
+                if (!(vname in vars)) return 0
+                val = vars[vname]
+                vlen = length(val)
+                if (op == "##" || op == "%%") {
+                    body = substr(s, j + 2, k - j - 2)
+                    re = glob_to_re(body)
+                    if (re == "") return 0
+                    if (op == "##") {
+                        for (idx = vlen; idx >= 0; idx--) {
+                            if (substr(val, 1, idx) ~ re) { exp_val = substr(val, idx + 1); return 1 }
+                        }
+                    } else {
+                        for (idx = 1; idx <= vlen + 1; idx++) {
+                            if (substr(val, idx) ~ re) { exp_val = substr(val, 1, idx - 1); return 1 }
+                        }
+                    }
+                    exp_val = val
+                    return 1
+                }
+                if (c == "#" || c == "%") {
+                    body = substr(s, j + 1, k - j - 1)
+                    re = glob_to_re(body)
+                    if (re == "") return 0
+                    if (c == "#") {
+                        for (idx = 0; idx <= vlen; idx++) {
+                            if (substr(val, 1, idx) ~ re) { exp_val = substr(val, idx + 1); return 1 }
+                        }
+                    } else {
+                        for (idx = vlen + 1; idx >= 1; idx--) {
+                            if (substr(val, idx) ~ re) { exp_val = substr(val, 1, idx - 1); return 1 }
+                        }
+                    }
+                    exp_val = val
+                    return 1
+                }
+                if (c == "/") {
+                    sub_all = (op == "//")
+                    body = substr(s, j + (sub_all ? 2 : 1), k - j - (sub_all ? 2 : 1))
+                    pat = ""; rep = ""; slash = 0
+                    for (idx = 1; idx <= length(body); idx++) {
+                        c = substr(body, idx, 1)
+                        if (!slash && c == "\\" && idx < length(body)) {
+                            idx++; pat = pat substr(body, idx, 1); continue
+                        }
+                        if (!slash && c == "/") { slash = 1; continue }
+                        if (!slash) {
+                            if (c == "*" || c == "?" || c == "[" || (idx == 1 && (c == "#" || c == "%"))) return 0
+                            pat = pat c
+                        } else {
+                            rep = rep c
+                        }
+                    }
+                    if (pat == "") return 0
+                    if (!sub_all) {
+                        idx = index(val, pat)
+                        if (idx > 0) exp_val = substr(val, 1, idx - 1) rep substr(val, idx + length(pat))
+                        else exp_val = val
+                        return 1
+                    }
+                    res = ""; rest_s = val
+                    while ((idx = index(rest_s, pat)) > 0) {
+                        res = res substr(rest_s, 1, idx - 1) rep
+                        rest_s = substr(rest_s, idx + length(pat))
+                    }
+                    exp_val = res rest_s
+                    return 1
+                }
+                if (op == ",," && j + 2 == k) { exp_val = tolower(val); return 1 }
+                if (op == "^^" && j + 2 == k) { exp_val = toupper(val); return 1 }
+                if (c == "," && j + 1 == k) { exp_val = tolower(substr(val, 1, 1)) substr(val, 2); return 1 }
+                if (c == "^" && j + 1 == k) { exp_val = toupper(substr(val, 1, 1)) substr(val, 2); return 1 }
+                return 0
+            }
+            j = pos + 1
+            if (j > n || substr(s, j, 1) !~ /^[A-Za-z_]$/) return 0
+            vname = ""
+            while (j <= n && substr(s, j, 1) ~ /^[A-Za-z0-9_]$/) {
+                vname = vname substr(s, j, 1)
+                j++
+            }
+            if (!(vname in vars)) return 0
+            exp_val = vars[vname]
+            exp_len = j - pos
+            return 1
+        }
+        function start_var(name, append) {
+            if (!(name in var_seen)) {
+                var_seen[name] = 1
+                var_order[++var_count] = name
+            }
+            if (!append) entry_count[name] = 0
+            cur_var = name
+        }
+        function add_entry(w) {
+            if (index(w, "\n") > 0 || index(w, "\t") > 0) {
+                parse_err = 1
+                return
+            }
+            entry_count[cur_var]++
+            entries[cur_var, entry_count[cur_var]] = w
+        }
+        function parse_scalar(s,    i, n, c, nextc, out, sq_on, dq_on) {
+            out = ""; sq_on = 0; dq_on = 0; n = length(s)
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (sq_on) {
+                    if (c == sq) sq_on = 0
+                    else out = out c
+                    continue
+                }
+                if (dq_on) {
+                    if (c == "\\") {
+                        nextc = substr(s, i + 1, 1)
+                        if (nextc == "\"" || nextc == "\\" || nextc == "$" || nextc == "`") {
+                            out = out nextc; i++
+                        } else {
+                            out = out c
+                        }
+                        continue
+                    }
+                    if (c == "\"") { dq_on = 0; continue }
+                    if (c == "$" && try_expand(s, i, 1)) { out = out exp_val; i += exp_len - 1; continue }
+                    out = out c
+                    continue
+                }
+                if (c == sq) { sq_on = 1; continue }
+                if (c == "\"") { dq_on = 1; continue }
+                if (c == "\\") {
+                    if (i < n) { out = out substr(s, i + 1, 1); i++ }
+                    continue
+                }
+                if (c == "$" && try_expand(s, i, 0)) { out = out exp_val; i += exp_len - 1; continue }
+                if (c ~ /[[:space:];&|]/) break
+                out = out c
+            }
+            scalar_end_pos = i
+            if (sq_on || dq_on) { scalar_bad = 1; return "" }
+            scalar_bad = 0
+            return out
+        }
+        function scan_func_line(s,    i, n, c, prev, line, j, delim, dsq, ddq, ch) {
+            if (fn_heredoc != "") {
+                line = s
+                if (fn_heredoc_strip) sub(/^\t*/, "", line)
+                if (line == fn_heredoc) { fn_heredoc = ""; fn_heredoc_strip = 0 }
+                return
+            }
+            n = length(s); prev = ""
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (fn_sq) {
+                    if (c == sq) fn_sq = 0
+                    prev = "_"; continue
+                }
+                if (fn_dq) {
+                    if (c == "\\") { i++; prev = "_"; continue }
+                    if (c == "\"") fn_dq = 0
+                    prev = "_"; continue
+                }
+                if (c == sq) { fn_sq = 1; prev = "_"; continue }
+                if (c == "\"") { fn_dq = 1; prev = "_"; continue }
+                if (c == "\\") { i++; prev = "_"; continue }
+                if (c == "#" && (prev == "" || prev ~ /[[:space:]();]/)) break
+                if (fn_heredoc == "" && substr(s, i, 2) == "<<" && substr(s, i, 3) != "<<<") {
+                    j = i + 2
+                    fn_heredoc_strip = 0
+                    if (substr(s, j, 1) == "-") { fn_heredoc_strip = 1; j++ }
+                    while (j <= n && substr(s, j, 1) ~ /[ \t]/) j++
+                    delim = ""; dsq = 0; ddq = 0
+                    for (; j <= n; j++) {
+                        ch = substr(s, j, 1)
+                        if (dsq) { if (ch == sq) dsq = 0; else delim = delim ch; continue }
+                        if (ddq) { if (ch == "\"") ddq = 0; else delim = delim ch; continue }
+                        if (ch == sq) { dsq = 1; continue }
+                        if (ch == "\"") { ddq = 1; continue }
+                        if (ch == "\\" && j < n) { delim = delim substr(s, j + 1, 1); j++; continue }
+                        if (ch ~ /[[:space:];&|<>()]/) break
+                        delim = delim ch
+                    }
+                    if (delim != "") fn_heredoc = delim
+                    i = j - 1; prev = "_"; continue
+                }
+                if (c == "{") { fn_depth++; fn_pending = 0 }
+                else if (c == "}") {
+                    if (fn_depth > 0) fn_depth--
+                    if (fn_depth == 0) return
+                }
+                prev = c
+            }
+        }
+        function scan_array_line(s,    i, n, c, nextc, tail, cont) {
+            n = length(s); cont = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (in_sq) {
+                    if (c == sq) in_sq = 0
+                    else word = word c
+                    continue
+                }
+                if (in_dq) {
+                    if (c == "\\") {
+                        if (i == n) { cont = 1; break }
+                        nextc = substr(s, i + 1, 1)
+                        if (nextc == "\"" || nextc == "\\" || nextc == "$" || nextc == "`") {
+                            word = word nextc; i++
+                        } else {
+                            word = word c
+                        }
+                        continue
+                    }
+                    if (c == "\"") { in_dq = 0; continue }
+                    if (c == "$" && try_expand(s, i, 1)) { word = word exp_val; i += exp_len - 1; continue }
+                    word = word c
+                    continue
+                }
+                if (c == sq) { in_sq = 1; in_word = 1; continue }
+                if (c == "\"") { in_dq = 1; in_word = 1; continue }
+                if (c == "\\") {
+                    if (i == n) { cont = 1; break }
+                    word = word substr(s, i + 1, 1); i++; in_word = 1; continue
+                }
+                if (c == "#" && !in_word) break
+                if (c ~ /[[:space:]]/) {
+                    if (in_word) { add_entry(word); word = ""; in_word = 0 }
+                    continue
+                }
+                if (c == ")") {
+                    if (in_word) { add_entry(word); word = ""; in_word = 0 }
+                    in_array = 0
+                    tail = substr(s, i + 1)
+                    if (tail !~ /^[[:space:]]*(#.*)?$/ && unquoted(tail) ~ /(^|[;&|])[[:space:]]*source(_[A-Za-z0-9_]+)?(\[[^]]*\])?\+?=/) {
+                        parse_err = 1
+                    }
+                    return
+                }
+                if (c == "(") { parse_err = 1; return }
+                if (c == "$" && try_expand(s, i, 0)) { word = word exp_val; i += exp_len - 1; in_word = 1; continue }
+                word = word c; in_word = 1
+            }
+            if (in_array) {
+                if (in_sq || (in_dq && !cont)) {
+                    word = word "\n"
+                } else if (!cont && in_word) {
+                    add_entry(word); word = ""; in_word = 0
+                }
+            }
+        }
+        BEGIN {
+            if (ENVIRON["AURGEN_PARSE_PKGNAME"] != "") vars["pkgname"] = ENVIRON["AURGEN_PARSE_PKGNAME"]
+            if (ENVIRON["AURGEN_PARSE_PKGVER"] != "")  vars["pkgver"]  = ENVIRON["AURGEN_PARSE_PKGVER"]
+            pinned_pkgver = (ENVIRON["AURGEN_PARSE_PKGVER"] != "")
+            fn_depth = 0; fn_pending = 0; fn_sq = 0; fn_dq = 0
+            fn_heredoc = ""; fn_heredoc_strip = 0
+            in_array = 0; in_sq = 0; in_dq = 0; in_word = 0; word = ""
+            var_count = 0; parse_err = 0
+        }
+        {
+            sub(/\r$/, "")
+            if (parse_err) next
+            if (in_array) {
+                scan_array_line($0)
+                next
+            }
+            if (fn_depth > 0) {
+                scan_func_line($0)
+                next
+            }
+            if (fn_pending) {
+                if ($0 ~ /^[[:space:]]*(#.*)?$/) next
+                scan_func_line($0)
+                if (fn_depth == 0) fn_pending = 0
+                next
+            }
+            u = unquoted($0)
+            if (u ~ /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/ ||
+                u ~ /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]|$|\{)/) {
+                fn_pending = 1
+                scan_func_line($0)
+                next
+            }
+            if ($0 ~ /^[[:space:]]*source(_[A-Za-z0-9_]+)?\[[^]]*\][[:space:]]*\+?=/) {
+                parse_err = 1
+                next
+            }
+            if ($0 ~ /^[[:space:]]*source(_[A-Za-z0-9_]+)?\+?=/) {
+                line = $0
+                sub(/^[[:space:]]*/, "", line)
+                eq = index(line, "=")
+                lhs = substr(line, 1, eq - 1)
+                rest = substr(line, eq + 1)
+                append = (substr(lhs, length(lhs), 1) == "+")
+                if (append) lhs = substr(lhs, 1, length(lhs) - 1)
+                if (substr(rest, 1, 1) == "(") {
+                    start_var(lhs, append)
+                    in_array = 1; in_sq = 0; in_dq = 0; in_word = 0; word = ""
+                    scan_array_line(substr(rest, 2))
+                } else if (append) {
+                    parse_err = 1
+                } else {
+                    start_var(lhs, 0)
+                    if (rest !~ /^[[:space:]]*(#.*)?$/) {
+                        if (substr(rest, 1, 1) ~ /[[:space:]]/) {
+                            parse_err = 1
+                        } else {
+                            val = parse_scalar(rest)
+                            tail = substr(rest, scalar_end_pos)
+                            if (scalar_bad || tail !~ /^[[:space:]]*(#.*)?$/) parse_err = 1
+                            else add_entry(val)
+                        }
+                    }
+                }
+                next
+            }
+            if ($0 ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=/) {
+                line = $0
+                sub(/^[[:space:]]*/, "", line)
+                eq = index(line, "=")
+                lhs = substr(line, 1, eq - 1)
+                rest = substr(line, eq + 1)
+                if (substr(rest, 1, 1) == "(") {
+                    if (lhs != "pkgname" && !(pinned_pkgver && lhs == "pkgver")) delete vars[lhs]
+                } else {
+                    val = parse_scalar(rest)
+                    tail = substr(rest, scalar_end_pos)
+                    if (!scalar_bad && tail ~ /^[[:space:]]*(#.*)?$/) {
+                        if (!(pinned_pkgver && lhs == "pkgver") && (lhs != "pkgname" || val != "")) {
+                            vars[lhs] = val
+                        }
+                        next
+                    }
+                    if (substr(rest, 1, 2) == "$(" || substr(rest, 1, 1) == "`" ||
+                        substr(rest, 1, 3) == "\"$(" || substr(rest, 1, 2) == "\"`") {
+                        if (lhs != "pkgname" && !(pinned_pkgver && lhs == "pkgver")) delete vars[lhs]
+                    }
+                }
+            }
+            if (u ~ /(^|[;&|])[[:space:]]*source(_[A-Za-z0-9_]+)?(\[[^]]*\])?\+?=/) {
+                parse_err = 1
+                next
+            }
+        }
+        END {
+            if (parse_err || in_array || in_sq || in_dq) exit 2
+            if (("url" in vars) && vars["url"] != "" && index(vars["url"], "\n") == 0 && index(vars["url"], "\t") == 0) {
+                print "url\t" vars["url"]
+            }
+            for (vi = 1; vi <= var_count; vi++) {
+                vn = var_order[vi]
+                for (ei = 1; ei <= entry_count[vn]; ei++) {
+                    print vn "\t" entries[vn, ei]
+                }
+            }
+        }
+    ' "$pkgbuild"
+}
+
+# Normalize a repository URL (http(s)/git/ssh) to "host/path" without scheme,
+# VCS prefix, userinfo, query/fragment, trailing slashes, or trailing .git.
+_aur_normalize_repo_id() {
+    local raw="$1" rest="" host="" path=""
+    case "$raw" in
+        git+*|svn+*|hg+*|bzr+*|fossil+*) raw="${raw#*+}" ;;
     esac
+    raw="${raw%%[?#]*}"
+    [[ "$raw" == *://* ]] || return 1
+    rest="${raw#*://}"
+    host="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then
+        path="${rest#*/}"
+    fi
+    host="${host##*@}"
+    [[ -n "$host" ]] || return 1
+    host=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$host")
+    case "$host" in
+        www.github.com|ssh.github.com) host="github.com" ;;
+    esac
+    while [[ "$path" == */ ]]; do
+        path="${path%/}"
+    done
+    path="${path%.git}"
+    while [[ "$path" == */ ]]; do
+        path="${path%/}"
+    done
+    while [[ "$path" == *//* ]]; do
+        path="${path//\/\//\/}"
+    done
+    if [[ "$host" == "github.com" ]]; then
+        path=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$path")
+    fi
+    if [[ -n "$path" ]]; then
+        printf '%s/%s\n' "$host" "$path"
+    else
+        printf '%s\n' "$host"
+    fi
+}
+
+# Extract the tag from the portion after /archive/ or /archive/refs/tags/.
+# When allow_two_seg is 1, <tag>/<file>.<ext> yields <tag> (GitHub two-segment idiom).
+_aur_archive_rest_to_tag() {
+    local _art_rest="$1" _art_two_seg="$2" _art_out="$3" _art_tag=""
+    if (( _art_two_seg )) && [[ "$_art_rest" == */* && "${_art_rest#*/}" != */* ]]; then
+        case "$_art_rest" in
+            *.tar.gz|*.tar.bz2|*.tar.xz|*.tar.zst|*.tgz|*.zip)
+                printf -v "$_art_out" '%s' "${_art_rest%%/*}"
+                return 0
+                ;;
+        esac
+    fi
+    case "$_art_rest" in
+        *.tar.gz)  _art_tag="${_art_rest%.tar.gz}" ;;
+        *.tar.bz2) _art_tag="${_art_rest%.tar.bz2}" ;;
+        *.tar.xz)  _art_tag="${_art_rest%.tar.xz}" ;;
+        *.tar.zst) _art_tag="${_art_rest%.tar.zst}" ;;
+        *.tgz)     _art_tag="${_art_rest%.tgz}" ;;
+        *.zip)     _art_tag="${_art_rest%.zip}" ;;
+        *)         _art_tag="$_art_rest" ;;
+    esac
+    printf -v "$_art_out" '%s' "$_art_tag"
+}
+
+# Extract the tag (and optional repository base URL) named by a tag-archive URL.
+# Returns 1 when the URL is not a tag-archive URL.
+_aur_extract_archive_tag() {
+    local _eat_url="$1" _eat_tag_var="$2" _eat_base_var="${3:-}"
+    local _eat_path="" _eat_rest="" _eat_base="" _eat_prefix="" _eat_two_seg=0
+    case "$_eat_url" in
+        *://*/archive/refs/tags/*)
+            _eat_base="${_eat_url%%/archive/refs/tags/*}"
+            _eat_rest="${_eat_url#*/archive/refs/tags/}"
+            ;;
+        *://*/-/archive/*/*)
+            _eat_base="${_eat_url%%/-/archive/*}"
+            _eat_rest="${_eat_url#*/-/archive/}"
+            printf -v "$_eat_tag_var" '%s' "${_eat_rest%%/*}"
+            [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+            return 0
+            ;;
+        *://*/*/*/*)
+            local _eat_scheme="${_eat_url%%://*}" _eat_host _eat_owner _eat_repo
+            _eat_path="${_eat_url#*://}"
+            # Strip host/owner/repo/ so a repository named "archive" is not matched.
+            _eat_host="${_eat_path%%/*}"; _eat_path="${_eat_path#*/}"
+            _eat_owner="${_eat_path%%/*}"; _eat_path="${_eat_path#*/}"
+            _eat_repo="${_eat_path%%/*}"; _eat_path="${_eat_path#*/}"
+            _eat_base="${_eat_scheme}://${_eat_host}/${_eat_owner}/${_eat_repo}"
+            while [[ "$_eat_path" == /* ]]; do
+                _eat_path="${_eat_path#/}"
+            done
+            case "$_eat_path" in
+                archive/*)
+                    _eat_rest="${_eat_path#archive/}"
+                    _eat_two_seg=1
+                    ;;
+                tarball/*)
+                    printf -v "$_eat_tag_var" '%s' "${_eat_path#tarball/}"
+                    [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+                    return 0
+                    ;;
+                zipball/*)
+                    printf -v "$_eat_tag_var" '%s' "${_eat_path#zipball/}"
+                    [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+                    return 0
+                    ;;
+                *)
+                    # Handle unresolved variable prefixes like https://github.com/$_slug/archive/...
+                    if [[ "$_eat_url" == */archive/* ]] && { _eat_prefix="${_eat_url%%/archive/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                        _eat_base="$_eat_prefix"
+                        _eat_rest="${_eat_url#*/archive/}"
+                        _eat_two_seg=1
+                    elif [[ "$_eat_url" == */tarball/* ]] && { _eat_prefix="${_eat_url%%/tarball/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                        printf -v "$_eat_tag_var" '%s' "${_eat_url#*/tarball/}"
+                        [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_prefix"
+                        return 0
+                    elif [[ "$_eat_url" == */zipball/* ]] && { _eat_prefix="${_eat_url%%/zipball/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                        printf -v "$_eat_tag_var" '%s' "${_eat_url#*/zipball/}"
+                        [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_prefix"
+                        return 0
+                    else
+                        return 1
+                    fi
+                    ;;
+            esac
+            ;;
+        *)
+            # Unresolved variable prefix without a visible scheme (e.g. $_base/archive/refs/tags/v1.0.0.tar.gz).
+            if [[ "$_eat_url" == */archive/refs/tags/* ]] && { _eat_prefix="${_eat_url%%/archive/refs/tags/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                _eat_base="$_eat_prefix"
+                _eat_rest="${_eat_url#*/archive/refs/tags/}"
+            elif [[ "$_eat_url" == */-/archive/*/* ]] && { _eat_prefix="${_eat_url%%/-/archive/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                _eat_base="$_eat_prefix"
+                _eat_rest="${_eat_url#*/-/archive/}"
+                printf -v "$_eat_tag_var" '%s' "${_eat_rest%%/*}"
+                [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+                return 0
+            elif [[ "$_eat_url" == */archive/* ]] && { _eat_prefix="${_eat_url%%/archive/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                _eat_base="$_eat_prefix"
+                _eat_rest="${_eat_url#*/archive/}"
+                _eat_two_seg=1
+            elif [[ "$_eat_url" == */tarball/* ]] && { _eat_prefix="${_eat_url%%/tarball/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                printf -v "$_eat_tag_var" '%s' "${_eat_url#*/tarball/}"
+                [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_prefix"
+                return 0
+            elif [[ "$_eat_url" == */zipball/* ]] && { _eat_prefix="${_eat_url%%/zipball/*}"; [[ "$_eat_prefix" == *'$'* || "$_eat_prefix" == *'`'* ]]; }; then
+                printf -v "$_eat_tag_var" '%s' "${_eat_url#*/zipball/}"
+                [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_prefix"
+                return 0
+            else
+                return 1
+            fi
+            ;;
+    esac
+    _aur_archive_rest_to_tag "$_eat_rest" "$_eat_two_seg" "$_eat_tag_var"
+    [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+}
+
+# Return 0 when the normalized repo ID of $1 matches any ID in the remaining args.
+_aur_repo_matches_any() {
+    local candidate="$1" norm_id="" proj_repo=""
+    shift
+    norm_id=$(_aur_normalize_repo_id "$candidate") || return 1
+    for proj_repo in "$@"; do
+        [[ "$norm_id" == "$proj_repo" ]] && return 0
+    done
     return 1
+}
+
+# Refuse a PKGBUILD.0 whose retained source= disagrees with package.source or the release tag.
+_aur_validate_recipe_source_tag() {
+    local pkgbuild="$1" kind="$2" expected_tag="$3"
+    local raw_entries="" parse_rc=0
+    raw_entries=$(_aur_pkgbuild_source_entries "$pkgbuild" "${PKGNAME:-}" "${PKGVER:-}") || parse_rc=$?
+    if (( parse_rc != 0 )); then
+        err "[aur] Could not parse source entries in $pkgbuild"
+        return 1
+    fi
+
+    local pkg_url=""
+    if [[ "$raw_entries" == url$'\t'* ]]; then
+        pkg_url="${raw_entries%%$'\n'*}"
+        pkg_url="${pkg_url#url$'\t'}"
+        if [[ "$raw_entries" == *$'\n'* ]]; then
+            raw_entries="${raw_entries#*$'\n'}"
+        else
+            raw_entries=""
+        fi
+    fi
+
+    local -a project_repos=()
+    local norm_id=""
+    if [[ -n "$pkg_url" ]] && norm_id=$(_aur_normalize_repo_id "$pkg_url"); then
+        project_repos+=("$norm_id")
+    fi
+    local gh_owner="${GH_USER:-}" gh_repo="${repo_name:-${REPO_NAME:-${PKGNAME:-}}}"
+    if [[ -n "$gh_owner" && -n "$gh_repo" ]] && norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${gh_repo}"); then
+        project_repos+=("$norm_id")
+    fi
+    if [[ -n "$gh_owner" && -n "${GH_REPO:-}" && "${GH_REPO:-}" != "$gh_repo" ]] &&
+        norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${GH_REPO}"); then
+        project_repos+=("$norm_id")
+    fi
+
+    # On dry runs before any version tag exists locally (or in tagless shallow clones),
+    # version_tag_name() falls back to v$PKGVER; accept bare $PKGVER archives too.
+    local allow_bare_tag=0
+    if [[ "$kind" == "archive" ]] && (( ${dry_run:-0} == 1 )) &&
+        [[ -n "${PROJECT_ROOT:-}" && -n "${PKGVER:-}" ]] &&
+        ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/v${PKGVER}" &&
+        ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/${PKGVER}"; then
+        allow_bare_tag=1
+    fi
+
+    local varname entry url entry_tag entry_repo_base is_proj check_archive entry_err
+    local has_remote=0 has_expected_tag=0 project_err="" other_err=""
+    local signed_tag_re_frag='^([^#?]+)#tag=([^#?&]+)\?signed$'
+    local signed_tag_re_query='^([^#?]+)\?signed#tag=([^#?&]+)$'
+
+    while IFS=$'\t' read -r varname entry; do
+        [[ -n "$varname" ]] || continue
+        url="${entry#*::}"
+        is_proj=0
+        check_archive=0
+        entry_err=""
+        case "$url" in
+            git+*|git://*)
+                has_remote=1
+                if _aur_repo_matches_any "$url" ${project_repos[@]+"${project_repos[@]}"}; then
+                    is_proj=1
+                fi
+                if [[ "$kind" != "signed-tag" ]]; then
+                    entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses a git VCS URL in ${kind} mode"
+                elif [[ "$url" =~ $signed_tag_re_frag || "$url" =~ $signed_tag_re_query ]]; then
+                    entry_tag="${BASH_REMATCH[2]}"
+                    if [[ "$entry_tag" == *'$'* || "$entry_tag" == *'`'* ]]; then
+                        entry_err="[aur] $pkgbuild ${varname} entry '${entry}' contains an unresolved variable; expected signed tag ${expected_tag}"
+                    elif [[ "$entry_tag" != "$expected_tag" ]]; then
+                        entry_err="[aur] $pkgbuild ${varname} fetches tag ${entry_tag}, which disagrees with release tag ${expected_tag}"
+                    else
+                        has_expected_tag=1
+                    fi
+                else
+                    entry_err="[aur] $pkgbuild ${varname} entry '${entry}' must fetch signed git tag ${expected_tag} (#tag=${expected_tag}?signed)"
+                fi
+                ;;
+            svn+*|hg+*|bzr+*|fossil+*)
+                has_remote=1
+                if _aur_repo_matches_any "$url" ${project_repos[@]+"${project_repos[@]}"}; then
+                    is_proj=1
+                fi
+                entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses an unsupported VCS URL in ${kind} mode"
+                ;;
+            */releases/download/*)
+                has_remote=1
+                if _aur_repo_matches_any "${url%%/releases/download/*}" ${project_repos[@]+"${project_repos[@]}"}; then
+                    is_proj=1
+                fi
+                entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses a release download URL in ${kind} mode"
+                ;;
+            *://*)
+                has_remote=1
+                entry_tag="" entry_repo_base=""
+                if _aur_extract_archive_tag "$url" entry_tag entry_repo_base; then
+                    check_archive=1
+                fi
+                ;;
+            */archive/*|*/tarball/*|*/zipball/*|*#tag=*)
+                entry_tag="" entry_repo_base=""
+                if _aur_extract_archive_tag "$url" entry_tag entry_repo_base; then
+                    has_remote=1
+                    check_archive=1
+                else
+                    is_proj=1
+                    entry_err="[aur] $pkgbuild ${varname} entry '${entry}' cannot be verified against release tag ${expected_tag}"
+                fi
+                ;;
+        esac
+        if (( check_archive )); then
+            if _aur_repo_matches_any "$entry_repo_base" ${project_repos[@]+"${project_repos[@]}"}; then
+                is_proj=1
+            fi
+            if [[ "$kind" != "archive" ]]; then
+                entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses an archive URL in ${kind} mode"
+            elif [[ "$entry_tag" == *'$'* || "$entry_tag" == *'`'* ]]; then
+                entry_err="[aur] $pkgbuild ${varname} entry '${entry}' contains an unresolved variable; expected tag ${expected_tag}"
+            elif [[ "$entry_tag" != "$expected_tag" ]] && [[ "$allow_bare_tag" != 1 || "$entry_tag" != "${PKGVER:-}" ]]; then
+                entry_err="[aur] $pkgbuild ${varname} fetches tag ${entry_tag}, which disagrees with release tag ${expected_tag}"
+            else
+                has_expected_tag=1
+            fi
+        fi
+        if [[ -n "$entry_err" ]]; then
+            if (( is_proj )); then
+                [[ -n "$project_err" ]] || project_err="$entry_err"
+            else
+                [[ -n "$other_err" ]] || other_err="$entry_err"
+            fi
+        fi
+    done <<< "$raw_entries"
+
+    if [[ -n "$project_err" ]]; then
+        err "$project_err"
+        return 1
+    fi
+    if (( ! has_remote )); then
+        err "[aur] $pkgbuild has no remote source URL for ${kind} mode (expected tag ${expected_tag})"
+        return 1
+    fi
+    if (( ! has_expected_tag )); then
+        if [[ -n "$other_err" ]]; then
+            err "$other_err"
+            return 1
+        fi
+        if [[ "$kind" == "signed-tag" ]] && (( ! ${dry_run:-0} )); then
+            err "[aur] $pkgbuild has no signed git tag source for tag ${expected_tag}"
+            return 1
+        fi
+    fi
+    return 0
 }
 
 # One tag for the asset check, the upload, and the source URL. Prefer v$PKGVER when that
@@ -1514,7 +2282,10 @@ mode_aur() {
     local source_kind="${PKG_SOURCE:-release}" RELEASE_TAG="" tag_signer="" verified_tag_oid=""
     case "$source_kind" in
         release) ;;
-        archive|signed-tag) RELEASE_TAG="$(version_tag_name)" ;;
+        archive|signed-tag)
+            RELEASE_TAG="$(version_tag_name)"
+            _aur_validate_recipe_source_tag "$PKGBUILD0" "$source_kind" "$RELEASE_TAG" || { _aur_release_lock; return 1; }
+            ;;
         *)
             _aur_release_lock
             err "[aur] Unknown package.source: $source_kind"

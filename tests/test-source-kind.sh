@@ -511,3 +511,484 @@ fi
 if ! grep -q 'requires local tag v1.0.0' "$tmp/run.err"; then
     fail "missing tag should name v1.0.0" "$tmp/run.err"
 fi
+
+run_mode_aur_only() {
+    local repo="$1"
+    local kind="$2"
+    local key="${3-$KEY}"
+    : > "$GH_LOG"
+    : > "$GPG_LOG"
+    : > "$UPD_LOG"
+    (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"
+        export PKGBUILD0="$repo/aur/PKGBUILD.0" PKGBUILD="$repo/aur/PKGBUILD" SRCINFO="$repo/aur/.SRCINFO"
+        export PKGNAME=testpkg REPO_NAME=testpkg GH_USER=testuser PKG_SOURCE="$kind"
+        export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log"
+        export color_enabled=0 dry_run=0 no_wait=1 ascii_armor=0
+        if [[ -n "$key" ]]; then
+            export GPG_KEY_ID="$key"
+        else
+            unset GPG_KEY_ID PKG_GPG_KEY
+        fi
+        cd "$repo" || exit 1
+        # shellcheck source=../lib/colors.sh
+        source "$ROOT/lib/colors.sh"
+        init_colors
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        mode_aur
+    ) >"$tmp/run.out" 2>"$tmp/run.err"
+}
+
+# Bare and prefixed tags pointing to different commits: cached or hand-written recipes
+# naming the bare tag must stop before verification or publication, while fresh
+# generation binds the rendered source, signature check, and remote check to v1.0.0.
+for kind in archive signed-tag; do
+    repo="$(new_repo "$kind-diverge")"
+    write_config "$repo" "$kind"
+    git -C "$repo" tag -a 1.0.0 -m 'bare on commit 1'
+    (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"
+        export PKGBUILD0="$repo/aur/PKGBUILD.0" PKGNAME=testpkg REPO_NAME=testpkg GH_USER=testuser
+        export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log" AURGEN_MODE=aur
+        export color_enabled=0 dry_run=0
+        cd "$repo" || exit 1
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0
+    ) >"$tmp/gen.out" 2>"$tmp/gen.err" || fail "$kind bare template setup failed" "$tmp/gen.err"
+
+    printf 'second commit\n' >> "$repo/README.md"
+    git -C "$repo" add README.md
+    git -C "$repo" commit -q -m 'second commit'
+    if [[ "$kind" == archive ]]; then
+        git -C "$repo" tag -a v1.0.0 -m 'prefixed on commit 2'
+        # shellcheck disable=SC2016 # makepkg variables must remain literal
+        expected='source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")'
+    else
+        signed_tag "$repo" v1.0.0 'prefixed on commit 2'
+        # shellcheck disable=SC2016 # makepkg variables must remain literal
+        expected='source=("$pkgname::git+$url.git#tag=v$pkgver?signed")'
+    fi
+    git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not push v1.0.0 for $kind-diverge"
+
+    rm -f "$repo/aur/PKGBUILD"
+    if run_mode_aur_only "$repo" "$kind"; then
+        fail "$kind accepted cached bare-tag PKGBUILD.0 while verifying v1.0.0" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+        || fail "$kind did not report the bare vs prefixed tag mismatch" "$tmp/run.err"
+    [[ ! -e "$repo/aur/PKGBUILD" ]] || fail "$kind wrote PKGBUILD after refusing disagreeing source"
+    [[ ! -s "$UPD_LOG" ]] || fail "$kind ran updpkgsums after refusing disagreeing source" "$UPD_LOG"
+    [[ ! -s "$GPG_LOG" ]] || fail "$kind ran gpg after refusing disagreeing source" "$GPG_LOG"
+
+    # Hand-written literal bare tag must be refused the same way.
+    if [[ "$kind" == archive ]]; then
+        sed -i 's|^source=.*|source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/1.0.0.tar.gz")|' "$repo/aur/PKGBUILD.0"
+    else
+        sed -i 's|^source=.*|source=("$pkgname::git+$url.git#tag=1.0.0?signed")|' "$repo/aur/PKGBUILD.0"
+    fi
+    if run_mode_aur_only "$repo" "$kind"; then
+        fail "$kind accepted hand-written literal bare-tag PKGBUILD.0 while verifying v1.0.0" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+        || fail "$kind did not report the literal bare-tag mismatch" "$tmp/run.err"
+
+    # Fresh generation aligns the emitted source with the verified v1.0.0 tag.
+    run_aur "$repo" || fail "$kind fresh run with divergent bare and prefixed tags failed"
+    grep -F -x -q "$expected" "$repo/aur/PKGBUILD" \
+        || fail "$kind fresh run did not emit source for verified v1.0.0" "$repo/aur/PKGBUILD"
+
+    # Reverse mismatch: recipe fetches v1.0.0 while only bare 1.0.0 exists locally.
+    git -C "$repo" tag -d v1.0.0 >/dev/null || fail "could not delete local v1.0.0"
+    if run_mode_aur_only "$repo" "$kind"; then
+        fail "$kind accepted v-prefixed PKGBUILD.0 when only bare 1.0.0 exists" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'fetches tag v1.0.0, which disagrees with release tag 1.0.0' "$tmp/run.err" \
+        || fail "$kind did not report v-prefixed vs bare tag mismatch" "$tmp/run.err"
+done
+
+# End-to-end bin/aurgen aur with a stale cached .PKGBUILD.0.stamp: adding v1.0.0 on
+# an ancestor commit leaves git describe on HEAD at 1.0.0, so aurgen_init reuses the
+# bare-tag template and mode_aur must refuse it before publication.
+for kind in archive signed-tag; do
+    repo="$(new_repo "$kind-stale-stamp")"
+    origin="$tmp/remotes/$kind-stale-stamp/testuser/testpkg.git"
+    git -C "$repo" remote set-url origin "https://github.com/testuser/testpkg.git"
+    git -C "$repo" config "url.$origin.insteadOf" "https://github.com/testuser/testpkg.git"
+    write_config "$repo" "$kind"
+    printf 'second commit\n' >> "$repo/README.md"
+    git -C "$repo" add README.md
+    git -C "$repo" commit -q -m 'second commit'
+    if [[ "$kind" == archive ]]; then
+        git -C "$repo" tag -a 1.0.0 -m 'bare on HEAD'
+    else
+        signed_tag "$repo" 1.0.0 'bare on HEAD'
+    fi
+    git -C "$repo" push -q origin refs/tags/1.0.0 || fail "could not push 1.0.0 for $kind-stale-stamp"
+    (
+        cd "$repo" || exit 1
+        PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n aur </dev/null
+    ) >"$tmp/run.out" 2>"$tmp/run.err" || fail "initial bin/aurgen aur failed for $kind-stale-stamp"
+    cp "$repo/aur/PKGBUILD" "$tmp/published-$kind"
+
+    # Tag the parent commit as v1.0.0 so git describe on HEAD still returns 1.0.0.
+    parent_commit="$(git -C "$repo" rev-parse HEAD~1)"
+    if [[ "$kind" == archive ]]; then
+        git -C "$repo" tag -a v1.0.0 "$parent_commit" -m 'prefixed on parent'
+    else
+        tagfile="$tmp/parent-tagobj"
+        cat > "$tagfile" << EOF
+object ${parent_commit}
+type commit
+tag v1.0.0
+tagger Test <t@example.com> 1700000000 +0000
+
+prefixed on parent
+
+-----BEGIN PGP SIGNATURE-----
+
+ZmFrZQ==
+-----END PGP SIGNATURE-----
+EOF
+        tagsha="$(git -C "$repo" hash-object -t tag -w "$tagfile")"
+        git -C "$repo" update-ref refs/tags/v1.0.0 "$tagsha"
+    fi
+    git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not push v1.0.0 for $kind-stale-stamp"
+
+    if (
+        cd "$repo" || exit 1
+        PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n aur </dev/null
+    ) >"$tmp/run.out" 2>"$tmp/run.err"; then
+        fail "bin/aurgen aur published $kind with stale bare-tag PKGBUILD.0 while verifying v1.0.0" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+        || fail "bin/aurgen aur ($kind) missed source-tag mismatch error" "$tmp/run.err"
+    cmp -s "$tmp/published-$kind" "$repo/aur/PKGBUILD" \
+        || fail "failed bin/aurgen aur ($kind) modified the previously published PKGBUILD"
+done
+
+# Hand-written recipes that omit ?signed, use the wrong source kind, or drop the git
+# tag source must be refused; a multi-line archive source with a local patch is accepted.
+repo="$(new_repo hand-checks)"
+write_config "$repo" signed-tag
+signed_tag "$repo" v1.0.0
+git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not push v1.0.0 for hand-checks"
+run_aur "$repo" || fail "hand-checks baseline signed-tag failed"
+
+cp "$repo/aur/PKGBUILD.0" "$tmp/hand-signed-ok"
+sed -i 's|\?signed||' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted a git tag source without ?signed" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'must fetch signed git tag v1.0.0' "$tmp/run.err" || fail "missing unsigned-source error" "$tmp/run.err"
+
+sed -i 's|^source=.*|source=("https://example.com/testpkg-1.0.0.tar.gz")|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted a plain HTTP tarball on a real run" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'has no signed git tag source for tag v1.0.0' "$tmp/run.err" || fail "missing plain-HTTP refusal" "$tmp/run.err"
+
+cp "$tmp/hand-signed-ok" "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted a git+ signed-tag source" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'uses a git VCS URL in archive mode' "$tmp/run.err" || fail "missing git-in-archive refusal" "$tmp/run.err"
+
+awk '
+    /^source=/ {
+        print "source=( # upstream archive (v-prefixed)"
+        print "    \"$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz\""
+        print "    '\''fix.patch'\''"
+        print ")"
+        next
+    }
+    { print }
+' "$tmp/hand-signed-ok" >| "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted an archive tag URL" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'uses an archive URL in signed-tag mode' "$tmp/run.err" || fail "missing archive-in-signed-tag refusal" "$tmp/run.err"
+run_mode_aur_only "$repo" archive || fail "archive rejected a valid multi-line source with companion patch"
+
+# A signed tag object pointing to a blob must be rejected and never pushed to origin.
+repo="$(new_repo signed-blob)"
+write_config "$repo" signed-tag
+blob_oid="$(git -C "$repo" rev-parse HEAD:README.md)"
+blob_tag="$tmp/signed-blob-tag"
+cat > "$blob_tag" << EOF
+object ${blob_oid}
+type blob
+tag v1.0.0
+tagger Test <t@example.com> 1700000000 +0000
+
+v1.0.0
+
+-----BEGIN PGP SIGNATURE-----
+
+ZmFrZQ==
+-----END PGP SIGNATURE-----
+EOF
+blob_tag_oid="$(git -C "$repo" hash-object -t tag -w "$blob_tag")"
+git -C "$repo" update-ref refs/tags/v1.0.0 "$blob_tag_oid"
+if AURGEN_PUSH_TAG=1 run_aur "$repo"; then
+    fail "signed-tag accepted a tag object pointing to a blob" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'Tag v1.0.0 does not point to a commit' "$tmp/run.err" || fail "missing non-commit signed-tag error" "$tmp/run.err"
+if git -C "$tmp/remotes/signed-blob/testuser/testpkg.git" rev-parse -q --verify refs/tags/v1.0.0 >/dev/null; then
+    fail "signed blob tag reached origin"
+fi
+
+# An archive tag pointing to a blob must never be pushed to origin during aur mode.
+repo="$(new_repo archive-blob)"
+write_config "$repo" archive
+printf '1.0.0\n' > "$repo/VERSION"
+blob_oid="$(git -C "$repo" rev-parse HEAD:README.md)"
+git -C "$repo" update-ref refs/tags/v1.0.0 "$blob_oid"
+if AURGEN_PUSH_TAG=1 run_aur "$repo"; then
+    fail "archive accepted a tag pointing to a blob" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'Local tag v1.0.0 does not point to a commit' "$tmp/run.err" || fail "missing non-commit archive-tag error" "$tmp/run.err"
+if git -C "$tmp/remotes/archive-blob/testuser/testpkg.git" rev-parse -q --verify refs/tags/v1.0.0 >/dev/null; then
+    fail "archive blob tag reached origin"
+fi
+
+# Restored hand-written PKGBUILD.0 forms:
+# 1) Query-before-fragment signed-tag URL (?signed#tag=v$pkgver, man 5 PKGBUILD).
+repo="$(new_repo hand-compat)"
+write_config "$repo" signed-tag
+signed_tag "$repo" v1.0.0
+git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not push v1.0.0 for hand-compat"
+run_aur "$repo" || fail "hand-compat baseline signed-tag failed"
+cp "$repo/aur/PKGBUILD.0" "$tmp/hand-compat-base"
+
+sed -i 's|#tag=v\$pkgver?signed|?signed#tag=v$pkgver|' "$repo/aur/PKGBUILD.0"
+run_mode_aur_only "$repo" signed-tag || fail "signed-tag rejected query-before-fragment ?signed#tag=v\$pkgver"
+sed -i 's|?signed#tag=v\$pkgver|?signed#tag=$pkgver|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted mismatched bare tag in ?signed#tag=\$pkgver" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing tag mismatch error for ?signed#tag=\$pkgver" "$tmp/run.err"
+
+# 2) Companion third-party submodules, archives, and release downloads alongside the project's source.
+awk '
+    /^source=/ {
+        print "source=("
+        print "    \"git+https://github.com/other/submod.git\""
+        print "    \"$pkgname::git+$url.git?signed#tag=v$pkgver\""
+        print "    \"helper-2.0.tar.gz::https://github.com/other/helper/archive/refs/tags/v2.0.0.tar.gz\""
+        print "    \"https://github.com/other/tool/releases/download/v3.0.0/tool.tar.gz\""
+        print ")"
+        next
+    }
+    { print }
+' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
+run_mode_aur_only "$repo" signed-tag || fail "signed-tag rejected companion third-party submodule/archive/release sources"
+
+# Dropping the project's signed-tag source must still reject a submodule-only recipe.
+awk '
+    /^source=/ {
+        print "source=(\"git+https://github.com/other/submod.git\")"
+        next
+    }
+    { print }
+' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted third-party submodule without project signed-tag source" "$repo/aur/PKGBUILD"
+fi
+
+# A mismatched tag on the project's own repository must still fail even with a matching third-party source.
+awk '
+    /^source=/ {
+        print "source=("
+        print "    \"helper::git+https://github.com/other/helper.git#tag=v$pkgver?signed\""
+        print "    \"$pkgname::git+$url.git#tag=$pkgver?signed\""
+        print ")"
+        next
+    }
+    { print }
+' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted mismatched project tag alongside matching third-party source" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing project tag mismatch error alongside third-party source" "$tmp/run.err"
+
+awk '
+    /^source=/ {
+        print "source=("
+        print "    \"https://github.com/other/tool/releases/download/v3.0.0/tool.tar.gz\""
+        print "    \"helper-2.0.tar.gz::https://github.com/other/helper/archive/refs/tags/v2.0.0.tar.gz\""
+        print "    \"git+https://github.com/other/submod.git\""
+        print "    \"$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz\""
+        print ")"
+        next
+    }
+    { print }
+' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
+run_mode_aur_only "$repo" archive || fail "archive rejected companion third-party release/archive/submodule sources"
+
+# 3) Standard AUR scalar variables (_pkgname, _repo, pkgbase, _tag), parameter expansions
+# (${pkgname#python-}, ${url%/}), and unresolved variables in the repo-path prefix only.
+cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=python-testpkg
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo package'
+arch=('any')
+_pkgname=${pkgname#python-}
+_repo=$_pkgname
+_tag="v$pkgver"
+url="https://github.com/testuser/$_repo/"
+license=('GPL-3.0-or-later')
+source=("$pkgname-$pkgver.tar.gz::${url%/}/archive/refs/tags/$_tag.tar.gz")
+b2sums=('SKIP')
+
+package() { :; }
+EOF
+run_mode_aur_only "$repo" archive || fail "archive rejected standard AUR variables and \${pkgname#python-}/\${url%/}"
+
+sed -i 's|_tag="v\$pkgver"|_tag="$pkgver"|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted mismatched bare _tag variable" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error for bare _tag variable" "$tmp/run.err"
+
+cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
+pkgbase=testpkg
+pkgname=('testpkg' 'testpkg-docs')
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo package'
+arch=('any')
+url="https://github.com/testuser/$pkgbase"
+license=('GPL-3.0-or-later')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+b2sums=('SKIP')
+
+package_testpkg() { :; }
+EOF
+run_mode_aur_only "$repo" archive || fail "archive rejected split package using pkgbase"
+
+# Unresolved variable in the repo path is allowed when the tag segment is resolved;
+# an unresolved variable in the tag segment itself is still refused.
+cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=testpkg
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo package'
+arch=('any')
+url="https://github.com/testuser/$_external_repo"
+license=('GPL-3.0-or-later')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+b2sums=('SKIP')
+
+package() { :; }
+EOF
+run_mode_aur_only "$repo" archive || fail "archive rejected unresolved variable in repo-path prefix with resolved tag"
+
+sed -i 's|^source=.*|source=("$pkgname::git+$url.git#tag=v$pkgver?signed")|' "$repo/aur/PKGBUILD.0"
+run_mode_aur_only "$repo" signed-tag || fail "signed-tag rejected unresolved variable in repo-path prefix with resolved tag"
+
+sed -i 's|#tag=v\$pkgver?signed|#tag=$_unset_tag?signed|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted unresolved variable in tag segment" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'contains an unresolved variable; expected signed tag v1.0.0' "$tmp/run.err" \
+    || fail "missing unresolved-tag error in signed-tag mode" "$tmp/run.err"
+
+# 4) GitHub two-segment archive URL ($url/archive/v$pkgver/$pkgname-$pkgver.tar.gz).
+awk '
+    /^source=/ {
+        print "source=(\"$url/archive/v$pkgver/$pkgname-$pkgver.tar.gz\")"
+        next
+    }
+    { print }
+' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
+run_mode_aur_only "$repo" archive || fail "archive rejected GitHub two-segment archive URL"
+
+sed -i 's|/archive/v\$pkgver/|/archive/$pkgver/|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted mismatched bare tag in two-segment archive URL" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error for bare two-segment archive URL" "$tmp/run.err"
+
+sed -i 's|/archive/\$pkgver/.*|/archive/refs/heads/main.tar.gz")|' "$repo/aur/PKGBUILD.0"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted branch archive refs/heads/main.tar.gz" "$repo/aur/PKGBUILD"
+fi
+
+# 5) Tagless repo dry-run (--dry-run aur, golden, test) accepts hand-written bare-tag archive
+# PKGBUILD.0 before any version tag exists locally, while rejecting wrong tags and real runs.
+repo="$(new_repo tagless-bare-dryrun)"
+origin="$tmp/remotes/tagless-bare-dryrun/testuser/testpkg.git"
+git -C "$repo" remote set-url origin "https://github.com/testuser/testpkg.git"
+git -C "$repo" config "url.$origin.insteadOf" "https://github.com/testuser/testpkg.git"
+write_config "$repo" archive
+printf '1.0.0\n' > "$repo/VERSION"
+cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=testpkg
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo package'
+arch=('any')
+url='https://github.com/testuser/testpkg'
+license=('GPL-3.0-or-later')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$pkgver.tar.gz")
+b2sums=('SKIP')
+
+package() { :; }
+EOF
+test_stub="$tmp/test-bin"
+mkdir -p "$test_stub"
+printf '#!/bin/bash\nexit 0\n' > "$test_stub/namcap"
+chmod +x "$test_stub/namcap"
+(
+    cd "$repo" || exit 1
+    PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" --dry-run aur </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err" || fail "tagless --dry-run aur rejected hand-written bare-tag archive"
+(
+    cd "$repo" || exit 1
+    PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" golden </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err" || fail "tagless aurgen golden rejected hand-written bare-tag archive"
+(
+    cd "$repo" || exit 1
+    PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" test </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err" || fail "tagless aurgen test rejected hand-written bare-tag archive"
+
+# Real (non-dry-run) aur mode in a tagless repo still rejects bare $pkgver against v1.0.0.
+if run_mode_aur_only "$repo" archive; then
+    fail "real archive run in tagless repo accepted bare tag against v1.0.0" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error on real archive run in tagless repo" "$tmp/run.err"
+
+# A wrong version tag is still rejected on a tagless dry run.
+cp "$repo/aur/PKGBUILD.0" "$tmp/tagless-bare-pkgbuild0"
+sed -i 's|/tags/\$pkgver\.tar\.gz|/tags/v0.9.0.tar.gz|' "$repo/aur/PKGBUILD.0"
+if (
+    cd "$repo" || exit 1
+    PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" --dry-run aur </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err"; then
+    fail "tagless --dry-run aur accepted unrelated tag v0.9.0" "$repo/aur/dry-run/PKGBUILD"
+fi
+grep -F -q 'fetches tag v0.9.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error for v0.9.0 on tagless dry run" "$tmp/run.err"
+
+# Once local tag v1.0.0 exists, even --dry-run aur rejects bare $pkgver.
+cp "$tmp/tagless-bare-pkgbuild0" "$repo/aur/PKGBUILD.0"
+git -C "$repo" tag -a v1.0.0 -m 'prefixed tag'
+if (
+    cd "$repo" || exit 1
+    PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" --dry-run aur </dev/null
+) >"$tmp/run.out" 2>"$tmp/run.err"; then
+    fail "--dry-run aur accepted bare tag when local v1.0.0 tag exists" "$repo/aur/dry-run/PKGBUILD"
+fi
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error when local v1.0.0 exists on dry run" "$tmp/run.err"
