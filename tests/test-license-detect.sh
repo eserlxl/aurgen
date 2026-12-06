@@ -149,6 +149,10 @@ expression_repo="$(new_repo expression)"
 printf '/* SPDX-License-Identifier: MIT\tOR Apache-2.0 */\r\n' >| "$expression_repo/LICENSE"
 run_gen "$expression_repo" expression || fail "gen_pkgbuild0 failed for SPDX expression" "$tmp/expression.err"
 grep -F -x -q "license=('MIT OR Apache-2.0')" "$expression_repo/aur/PKGBUILD.0" || fail "detected SPDX expression should be one license entry" "$expression_repo/aur/PKGBUILD.0"
+grep -F -x -q '# SPDX-License-Identifier: MIT OR Apache-2.0' "$expression_repo/aur/PKGBUILD.HEADER" || fail "detected SPDX expression header should keep its expression" "$expression_repo/aur/PKGBUILD.HEADER"
+grep -F -x -q '# SPDX-License-Identifier: MIT OR Apache-2.0' "$expression_repo/aur/PKGBUILD.0" || fail "generated PKGBUILD.0 should keep the detected SPDX expression in its header" "$expression_repo/aur/PKGBUILD.0"
+! grep -F -q 'the MIT License.' "$expression_repo/aur/PKGBUILD.HEADER" || fail "dual license header should not contain MIT boilerplate" "$expression_repo/aur/PKGBUILD.HEADER"
+! grep -F -q 'the Apache License 2.0.' "$expression_repo/aur/PKGBUILD.HEADER" || fail "dual license header should not contain Apache 2.0 boilerplate" "$expression_repo/aur/PKGBUILD.HEADER"
 
 bsd_repo="$(new_repo bsd)"
 cat "$bsd3" >| "$bsd_repo/LICENSE"
@@ -320,10 +324,55 @@ fi
 grep -F -x -q "license=('BSD-3-Clause')" "$bsd_override_repo/aur/PKGBUILD.0" || fail "configured BSD should override detection"
 grep -F -x -q '# SPDX-License-Identifier: BSD-3-Clause' "$bsd_override_repo/aur/PKGBUILD.HEADER" || fail "configured BSD header should keep its license id"
 
-for license in '' custom 'BSD-3-Clause OR MIT' 'Apache-2.0 OR MIT' $'BSD-3-Clause\n# injected'; do
+for license in \
+    'ISC' \
+    'GPL-2.0+' \
+    'MIT OR Apache-2.0' \
+    'BSD-3-Clause OR MIT' \
+    'Apache-2.0 OR MIT' \
+    '(MIT OR Apache-2.0) AND BSD-3-Clause' \
+    '((MIT OR Apache-2.0) AND (BSD-3-Clause OR ISC))' \
+    'GPL-2.0-only WITH Linux-syscall-note' \
+    'GPL-2.0+ WITH Autoconf-exception-2.0' \
+    'LicenseRef-custom' \
+    'DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2'; do
     AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")"
     gen_pkgbuild_header t t@example.com testpkg "$license"
-    grep -F -x -q '# SPDX-License-Identifier: Custom' "$AUR_DIR/PKGBUILD.HEADER" || fail "unknown or invalid header license should use Custom"
+    grep -F -x -q "# SPDX-License-Identifier: $license" "$AUR_DIR/PKGBUILD.HEADER" || fail "valid SPDX header license should be preserved: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
+    [[ "$(wc -l < "$AUR_DIR/PKGBUILD.HEADER")" -eq 6 ]] || fail "valid SPDX header should remain single-line: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
+    if [[ "$license" == 'Apache-2.0 OR MIT' ]]; then
+        ! grep -F -q 'Apache License 2.0' "$AUR_DIR/PKGBUILD.HEADER" || fail "Apache-2.0 OR MIT header contains Apache 2.0 boilerplate" "$AUR_DIR/PKGBUILD.HEADER"
+    fi
+done
+
+for license in \
+    '' \
+    'custom' \
+    'MIT OR custom' \
+    'MIT License' \
+    'MIT or Apache-2.0' \
+    'MIT OR' \
+    'OR MIT' \
+    'MIT OR OR Apache-2.0' \
+    '()' \
+    '(MIT OR Apache-2.0' \
+    'MIT OR Apache-2.0)' \
+    '(MIT OR Apache-2.0) WITH Linux-syscall-note' \
+    'GPL-2.0-only WITH (Linux-syscall-note)' \
+    'GPL-2.0-only WITH Linux-syscall-note WITH Extra' \
+    'MIT; echo injected' \
+    ' MIT OR Apache-2.0' \
+    'MIT OR Apache-2.0 ' \
+    $'BSD-3-Clause\n# injected' \
+    $'MIT\nOR Apache-2.0' \
+    $'MIT OR\nApache-2.0' \
+    $'MIT\rOR Apache-2.0' \
+    $'MIT\n'; do
+    AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")"
+    gen_pkgbuild_header t t@example.com testpkg "$license"
+    grep -F -x -q '# SPDX-License-Identifier: Custom' "$AUR_DIR/PKGBUILD.HEADER" || fail "unknown or invalid header license should use Custom: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
+    [[ "$(wc -l < "$AUR_DIR/PKGBUILD.HEADER")" -eq 6 ]] || fail "invalid or multiline header license should not add header lines: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
+    ! grep -F -q 'injected' "$AUR_DIR/PKGBUILD.HEADER" || fail "invalid header license leaked content into PKGBUILD.HEADER: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
 done
 
 # Turkish locale case-folding (bin/aurgen's LANG=tr_TR.UTF-8 LC_COLLATE=C state and direct LC_ALL)

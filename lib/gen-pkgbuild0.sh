@@ -41,6 +41,106 @@ fi
 unset _gen_pkgbuild0_dir
 init_colors
 
+# Check whether a value is a well-formed single-line SPDX license expression.
+_is_valid_spdx_expression() {
+    local LC_ALL=C
+    local expr="${1:-}"
+    local id_re='[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?'
+    local chars_re='^[A-Za-z0-9.+: ()-]+$'
+    local simple_id_re="^${id_re}\\+?$"
+    local lic_ref_re="^(DocumentRef-${id_re}:)?LicenseRef-${id_re}$"
+    local exc_id_re="^${id_re}$"
+    local add_ref_re="^(DocumentRef-${id_re}:)?AdditionRef-${id_re}$"
+
+    [[ -n "$expr" ]] || return 1
+    [[ "$expr" != *$'\n'* && "$expr" != *$'\r'* ]] || return 1
+    [[ "$expr" != ' '* && "$expr" != *' ' ]] || return 1
+    [[ "$expr" =~ $chars_re ]] || return 1
+
+    local -a words=()
+    IFS=' ' read -r -a words <<< "$expr" || return 1
+    (( ${#words[@]} > 0 )) || return 1
+
+    local state=operand depth=0 word core close_count
+    for word in "${words[@]}"; do
+        core="$word"
+        while [[ "$core" == '('* ]]; do
+            [[ "$state" == operand ]] || return 1
+            depth=$((depth + 1))
+            core="${core#(}"
+        done
+
+        close_count=0
+        while [[ "$core" == *')' ]]; do
+            close_count=$((close_count + 1))
+            core="${core%)}"
+        done
+
+        if [[ -n "$core" ]]; then
+            case "$state" in
+                operand)
+                    case "$core" in
+                        AND|OR|WITH|custom|AND+|OR+|WITH+|custom+)
+                            return 1
+                            ;;
+                        DocumentRef-*|LicenseRef-*)
+                            [[ "$core" =~ $lic_ref_re ]] || return 1
+                            ;;
+                        AdditionRef-*)
+                            return 1
+                            ;;
+                        *)
+                            [[ "$core" =~ $simple_id_re ]] || return 1
+                            ;;
+                    esac
+                    state=simple
+                    ;;
+                simple|compound)
+                    case "$core" in
+                        AND|OR)
+                            state=operand
+                            ;;
+                        WITH)
+                            [[ "$state" == simple ]] || return 1
+                            state=exception
+                            ;;
+                        *)
+                            return 1
+                            ;;
+                    esac
+                    ;;
+                exception)
+                    case "$core" in
+                        AND|OR|WITH|custom)
+                            return 1
+                            ;;
+                        DocumentRef-*|AdditionRef-*)
+                            [[ "$core" =~ $add_ref_re ]] || return 1
+                            ;;
+                        LicenseRef-*)
+                            return 1
+                            ;;
+                        *)
+                            [[ "$core" =~ $exc_id_re ]] || return 1
+                            ;;
+                    esac
+                    state=compound
+                    ;;
+            esac
+        fi
+
+        while (( close_count > 0 )); do
+            [[ "$state" == simple || "$state" == compound ]] || return 1
+            (( depth > 0 )) || return 1
+            depth=$((depth - 1))
+            state=compound
+            close_count=$((close_count - 1))
+        done
+    done
+
+    (( depth == 0 )) && [[ "$state" == simple || "$state" == compound ]]
+}
+
 # Generate PKGBUILD.HEADER if it does not exist, using project metadata and license info
 # Usage: gen_pkgbuild_header <USER_NAME> <GH_USER_EMAIL> <PROJECT_NAME> <LICENSE_TYPE> [header_file]
 gen_pkgbuild_header() {
@@ -85,8 +185,8 @@ EOF
 EOF
             ;;
         *)
-            local LC_ALL=C HEADER_LICENSE=Custom
-            if [[ "$LICENSE_TYPE" != custom && "$LICENSE_TYPE" =~ ^[A-Za-z0-9.+-]+$ ]]; then
+            local HEADER_LICENSE=Custom
+            if _is_valid_spdx_expression "$LICENSE_TYPE"; then
                 HEADER_LICENSE="$LICENSE_TYPE"
             fi
             cat > "$HEADER_FILE" <<EOF
