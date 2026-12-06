@@ -367,11 +367,36 @@ _git_safe_url_parts() {
 }
 
 _git_generate_srcinfo() {
-    # Let CLI recovery restore the previous files if either metadata write fails.
+    # Let CLI recovery restore the previous files if initial metadata generation fails.
     _AURGEN_ARTIFACTS_COMMITTED=0
-    generate_srcinfo || return 1
+    generate_srcinfo || return $?
     # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
     _AURGEN_ARTIFACTS_COMMITTED=1
+}
+
+_git_refresh_srcinfo() {
+    local _git_status=0
+    generate_srcinfo || _git_status=$?
+    if (( _git_status != 0 )); then
+        # Only let CLI recovery replace the restored pair when it has both prior files.
+        if (( ${_AURGEN_CLEANUP_STARTED:-0} && ${_AURGEN_HAD_PKGBUILD:-0} && ${_AURGEN_HAD_SRCINFO:-0} )) &&
+            [[ -n "${_AURGEN_RECOVERY_DIR:-}" && -f "$_AURGEN_RECOVERY_DIR/PKGBUILD" && -f "$_AURGEN_RECOVERY_DIR/.SRCINFO" ]]; then
+            # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
+            _AURGEN_ARTIFACTS_COMMITTED=0
+        fi
+        return "$_git_status"
+    fi
+    # shellcheck disable=SC2034 # Read by bin/aurgen failure recovery handler
+    _AURGEN_ARTIFACTS_COMMITTED=1
+}
+
+_git_restore_pkgbuild() {
+    local _git_backup="$1" _git_dest="$2"
+    if ! mv -fT -- "$_git_backup" "$_git_dest"; then
+        rm -f -- "$_git_backup"
+        err "[git] Failed to restore $_git_dest after build or metadata failure."
+        return 1
+    fi
 }
 
 mode_git() {
@@ -420,14 +445,33 @@ mode_git() {
     log "[git] PKGBUILD.git generated and copied to PKGBUILD."
     _git_generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
     if [[ "${build_only:-0}" == 1 && "${dry_run:-0}" == 0 ]]; then
+        local pkgbuild_dir saved_pkgbuild="" build_status=0 refresh_status=0
+        pkgbuild_dir=$(dirname -- "$PKGBUILD") || { exec {lock_fd}>&-; exit 1; }
+        saved_pkgbuild=$(mktemp -- "${pkgbuild_dir%/}/.aurgen-pkgbuild.XXXXXX") || { exec {lock_fd}>&-; exit 1; }
+        if ! cp -pT -- "$PKGBUILD" "$saved_pkgbuild"; then
+            rm -f -- "$saved_pkgbuild"
+            exec {lock_fd}>&-
+            exit 1
+        fi
         # Defer the deployment hint until .SRCINFO reflects makepkg's final pkgver.
         (
             exec {lock_fd}>&-
             # shellcheck disable=SC2329 # Called by install_pkg on success.
             _install_pkg_next_command() { :; }
             install_pkg "git"
-        ) || exit $?
-        _git_generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
+        ) || build_status=$?
+        if (( build_status != 0 )); then
+            _git_restore_pkgbuild "$saved_pkgbuild" "$PKGBUILD" || true
+            exec {lock_fd}>&-
+            exit "$build_status"
+        fi
+        _git_refresh_srcinfo || refresh_status=$?
+        if (( refresh_status != 0 )); then
+            _git_restore_pkgbuild "$saved_pkgbuild" "$PKGBUILD" || true
+            exec {lock_fd}>&-
+            exit "$refresh_status"
+        fi
+        rm -f -- "$saved_pkgbuild"
         exec {lock_fd}>&-
         _install_pkg_next_command git
     else

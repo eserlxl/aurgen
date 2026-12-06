@@ -614,12 +614,32 @@ update_checksums() {
 }
 generate_srcinfo() {
     # makepkg --printsrcinfo reads ./PKGBUILD in the working directory.
-    cd "$(dirname "$PKGBUILD")" || exit 1
+    cd -- "$(dirname -- "${PKGBUILD:-}")" || return 1
     copy_install_for_makepkg || return 1
-    rm -f "$SRCINFO" || exit 1
-    if ! makepkg --printsrcinfo > "$SRCINFO"; then
+    local _srcinfo_dir='.' _srcinfo_name="${SRCINFO:-}" _srcinfo_tmp _srcinfo_mask _srcinfo_mode _srcinfo_status=0
+    [[ -n "$_srcinfo_name" ]] || return 1
+    if [[ "$_srcinfo_name" == */* ]]; then
+        _srcinfo_dir="${_srcinfo_name%/*}"
+        _srcinfo_name="${_srcinfo_name##*/}"
+        [[ -n "$_srcinfo_dir" ]] || _srcinfo_dir='/'
+    fi
+    [[ -n "$_srcinfo_name" && "$_srcinfo_name" != . && "$_srcinfo_name" != .. ]] || return 1
+    _srcinfo_tmp=$(mktemp -- "${_srcinfo_dir%/}/.aurgen-srcinfo.XXXXXX") || return 1
+    makepkg --printsrcinfo >| "$_srcinfo_tmp" || _srcinfo_status=$?
+    if (( _srcinfo_status != 0 )); then
         err "[AURGen] makepkg --printsrcinfo failed."
-        rm -f "$SRCINFO"
+        rm -f -- "$_srcinfo_tmp"
+        return "$_srcinfo_status"
+    fi
+    if [[ -f "$SRCINFO" && ! -L "$SRCINFO" ]]; then
+        chmod --reference="$SRCINFO" -- "$_srcinfo_tmp" || { rm -f -- "$_srcinfo_tmp"; return 1; }
+    else
+        _srcinfo_mask=$(umask) || { rm -f -- "$_srcinfo_tmp"; return 1; }
+        printf -v _srcinfo_mode '%04o' $(( 0666 & ~8#$_srcinfo_mask ))
+        chmod "$_srcinfo_mode" -- "$_srcinfo_tmp" || { rm -f -- "$_srcinfo_tmp"; return 1; }
+    fi
+    if ! mv -fT -- "$_srcinfo_tmp" "$SRCINFO"; then
+        rm -f -- "$_srcinfo_tmp"
         return 1
     fi
 }

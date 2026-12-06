@@ -16,6 +16,7 @@ export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" 
 source "$ROOT/tests/fixture-env.sh" || exit 1
 unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH BUILT_VERSION FAIL_SRCINFO_VERSION \
+    FAIL_BUILD_STATUS FAIL_NAMCAP FAIL_SRCINFO_STATUS AURGEN_KEEP_PREV \
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 
 fail() {
@@ -38,6 +39,7 @@ cat > "$stub/makepkg" <<'EOF'
 case "$1" in
     -sf)
         sed -i "s/^pkgver=.*/pkgver=${BUILT_VERSION:?}/" PKGBUILD || exit 1
+        (( ${FAIL_BUILD_STATUS:-0} == 0 )) || exit "$FAIL_BUILD_STATUS"
         : >| demo-git.pkg.tar.zst ;;
     --packagelist) printf '%s\n' "$PWD/demo-git.pkg.tar.zst" ;;
     --printsrcinfo)
@@ -46,12 +48,21 @@ case "$1" in
             exit 1
         fi
         version=$(sed -n 's/^pkgver=//p' PKGBUILD) || exit 1
-        [[ "$version" != "${FAIL_SRCINFO_VERSION:-}" ]] || exit 1
+        if [[ "$version" == "${FAIL_SRCINFO_VERSION:-}" ]]; then
+            exit "${FAIL_SRCINFO_STATUS:-1}"
+        fi
         printf 'pkgbase = demo-git\n\tpkgver = %s\n' "$version" ;;
     *) exit 1 ;;
 esac
 EOF
-printf '#!/bin/bash\nexit 0\n' > "$stub/namcap"
+cat > "$stub/namcap" <<'EOF'
+#!/bin/bash
+if (( ${FAIL_NAMCAP:-0} )); then
+    printf 'demo-git E: stub namcap failure\n'
+    exit 1
+fi
+exit 0
+EOF
 chmod +x "$stub/makepkg" "$stub/namcap"
 
 export PATH="$stub:$PATH"
@@ -194,7 +205,26 @@ fi
     git_cli() {
         env -i HOME="$HOME" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
             BUILT_VERSION="$expect" FAIL_SRCINFO_VERSION="${FAIL_SRCINFO_VERSION:-}" \
+            FAIL_BUILD_STATUS="${FAIL_BUILD_STATUS:-}" FAIL_NAMCAP="${FAIL_NAMCAP:-}" \
+            FAIL_SRCINFO_STATUS="${FAIL_SRCINFO_STATUS:-}" AURGEN_KEEP_PREV="${AURGEN_KEEP_PREV:-}" \
             "$ROOT/bin/aurgen" -n "$@" git >| "$tmp/git.out" 2>| "$tmp/git.err"
+    }
+    assert_paired_vcs_files() {
+        local label="$1" pkg="$2" src="$3" expected_ver="${4:-}"
+        local pkg_ver="" src_ver=""
+        [[ -r "$pkg" && -s "$pkg" ]] || fail "$label left PKGBUILD missing or unreadable"
+        [[ -r "$src" && -s "$src" ]] || fail "$label left .SRCINFO missing or unreadable"
+        pkg_ver=$(sed -n 's/^pkgver=//p' "$pkg")
+        src_ver=$(sed -n 's/^\tpkgver = //p' "$src")
+        [[ -n "$pkg_ver" && "$pkg_ver" == "$src_ver" ]] \
+            || fail "$label left PKGBUILD ($pkg_ver) and .SRCINFO ($src_ver) unpaired"
+        if [[ -n "$expected_ver" && "$pkg_ver" != "$expected_ver" ]]; then
+            fail "$label expected version $expected_ver, got $pkg_ver"
+        fi
+        if compgen -G "$(dirname -- "$pkg")/.aurgen-pkgbuild.*" >/dev/null ||
+            compgen -G "$(dirname -- "$src")/.aurgen-srcinfo.*" >/dev/null; then
+            fail "$label left temporary backup or metadata files behind"
+        fi
     }
     git_cli || fail "git preparation failed"
     grep -Fxq $'\tpkgver = 1.2.3' aur/.SRCINFO || fail "prepared metadata has the wrong version"
@@ -204,14 +234,104 @@ fi
     grep -Fxq "pkgver=$expect" "$PKGBUILD" || fail "makepkg did not update pkgver"
     grep -Fxq $'\t'"pkgver = $expect" aur/.SRCINFO || fail ".SRCINFO did not pick up the built version"
     grep -Fxq 'Next: aurgen aur-init' "$tmp/git.out" || fail "git build-only lost the next command"
-    if FAIL_SRCINFO_VERSION="$expect" git_cli --build-only; then
-        fail "git build-only succeeded after final metadata generation failed"
-    fi
+    rc=0
+    FAIL_SRCINFO_VERSION="$expect" FAIL_SRCINFO_STATUS=23 git_cli --build-only || rc=$?
+    (( rc == 23 )) || fail "git build-only final metadata failure exited $rc (expected 23)"
     grep -Fq 'makepkg --printsrcinfo failed' "$tmp/git.err" || fail "missing metadata failure diagnostic"
     if grep -q '^Next:' "$tmp/git.out"; then
         fail "git build-only printed the next command after metadata generation failed"
     fi
     grep -Fxq $'\t'"pkgver = $expect" aur/.SRCINFO || fail "failed refresh lost the previous metadata"
+    assert_paired_vcs_files "CLI failed refresh with prior files" "$PKGBUILD" "$PWD/aur/.SRCINFO" "$expect"
+
+    # CLI failure after makepkg updates pkgver (build/check or namcap) must keep PKGBUILD and .SRCINFO paired.
+    rc=0
+    FAIL_BUILD_STATUS=17 git_cli --build-only || rc=$?
+    (( rc == 17 )) || fail "CLI failed build exited $rc (expected 17)"
+    if grep -q '^Next:' "$tmp/git.out"; then
+        fail "CLI failed build printed the next command"
+    fi
+    assert_paired_vcs_files "CLI failed build" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    rc=0
+    FAIL_NAMCAP=1 git_cli --build-only || rc=$?
+    (( rc == 1 )) || fail "CLI failed namcap exited $rc (expected 1)"
+    if grep -q '^Next:' "$tmp/git.out"; then
+        fail "CLI failed namcap printed the next command"
+    fi
+    assert_paired_vcs_files "CLI failed namcap" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    # Fresh CLI run without prior files must still leave paired PKGBUILD and .SRCINFO on build or refresh failure.
+    rm -f aur/PKGBUILD aur/.SRCINFO aur/PKGBUILD.prev aur/.SRCINFO.prev
+    rc=0
+    FAIL_SRCINFO_VERSION="$expect" FAIL_SRCINFO_STATUS=23 git_cli --build-only || rc=$?
+    (( rc == 23 )) || fail "CLI fresh failed refresh exited $rc (expected 23)"
+    assert_paired_vcs_files "CLI fresh failed refresh" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    # CLI run with only a prior PKGBUILD must not roll back to an unpaired single file on failed refresh.
+    rm -f aur/.SRCINFO
+    rc=0
+    FAIL_SRCINFO_VERSION="$expect" FAIL_SRCINFO_STATUS=23 git_cli --build-only || rc=$?
+    (( rc == 23 )) || fail "CLI partial-prior failed refresh exited $rc (expected 23)"
+    assert_paired_vcs_files "CLI partial-prior failed refresh" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    rm -f aur/PKGBUILD aur/.SRCINFO aur/PKGBUILD.prev aur/.SRCINFO.prev
+    rc=0
+    FAIL_BUILD_STATUS=17 git_cli --build-only || rc=$?
+    (( rc == 17 )) || fail "CLI fresh failed build exited $rc (expected 17)"
+    assert_paired_vcs_files "CLI fresh failed build" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    # AURGEN_KEEP_PREV=1 runs have no CLI recovery backup; build, namcap, and refresh failures must keep paired files.
+    git_cli --build-only || fail "git build-only setup for AURGEN_KEEP_PREV=1 failed"
+    rc=0
+    AURGEN_KEEP_PREV=1 FAIL_BUILD_STATUS=17 git_cli --build-only || rc=$?
+    (( rc == 17 )) || fail "AURGEN_KEEP_PREV=1 failed build exited $rc (expected 17)"
+    assert_paired_vcs_files "AURGEN_KEEP_PREV=1 failed build" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    rc=0
+    AURGEN_KEEP_PREV=1 FAIL_NAMCAP=1 git_cli --build-only || rc=$?
+    (( rc == 1 )) || fail "AURGEN_KEEP_PREV=1 failed namcap exited $rc (expected 1)"
+    assert_paired_vcs_files "AURGEN_KEEP_PREV=1 failed namcap" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    rc=0
+    AURGEN_KEEP_PREV=1 FAIL_SRCINFO_VERSION="$expect" FAIL_SRCINFO_STATUS=23 git_cli --build-only || rc=$?
+    (( rc == 23 )) || fail "AURGEN_KEEP_PREV=1 failed refresh exited $rc (expected 23)"
+    assert_paired_vcs_files "AURGEN_KEEP_PREV=1 failed refresh" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    # Direct mode_git callers also have no CLI recovery backup and must preserve status, permissions, and pairing.
+    direct_git_build() {
+        (
+            umask 0022
+            export PROJECT_ROOT="$PWD" AUR_DIR="$PWD/aur" OUT_DIR="$PWD/aur"
+            export PKGBUILD0="$PWD/aur/PKGBUILD.0" PKGBUILD="$PWD/aur/PKGBUILD" SRCINFO="$PWD/aur/.SRCINFO"
+            export BUILT_VERSION="$expect"
+            export dry_run=0 build_only=1
+            mode_git
+        ) >| "$tmp/git.out" 2>| "$tmp/git.err"
+    }
+    rm -f aur/PKGBUILD aur/PKGBUILD.git aur/.SRCINFO
+    rc=0
+    FAIL_BUILD_STATUS=17 direct_git_build || rc=$?
+    (( rc == 17 )) || fail "direct failed build exited $rc (expected 17)"
+    flock -n aur/.aurgen.lock true || fail "direct failed build left .aurgen.lock held"
+    assert_paired_vcs_files "direct failed build" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+    [[ "$(stat -c %a "$PKGBUILD")" == 644 && "$(stat -c %a "$PWD/aur/.SRCINFO")" == 644 ]] \
+        || fail "direct failed build changed file permissions ($(stat -c %a "$PKGBUILD") / $(stat -c %a "$PWD/aur/.SRCINFO"))"
+
+    rc=0
+    FAIL_NAMCAP=1 direct_git_build || rc=$?
+    (( rc == 1 )) || fail "direct failed namcap exited $rc (expected 1)"
+    flock -n aur/.aurgen.lock true || fail "direct failed namcap left .aurgen.lock held"
+    assert_paired_vcs_files "direct failed namcap" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+
+    rm -f aur/PKGBUILD aur/PKGBUILD.git aur/.SRCINFO
+    rc=0
+    FAIL_SRCINFO_VERSION="$expect" FAIL_SRCINFO_STATUS=23 direct_git_build || rc=$?
+    (( rc == 23 )) || fail "direct failed refresh exited $rc (expected 23)"
+    flock -n aur/.aurgen.lock true || fail "direct failed refresh left .aurgen.lock held"
+    assert_paired_vcs_files "direct failed refresh" "$PKGBUILD" "$PWD/aur/.SRCINFO" "1.2.3"
+    [[ "$(stat -c %a "$PKGBUILD")" == 644 && "$(stat -c %a "$PWD/aur/.SRCINFO")" == 644 ]] \
+        || fail "direct failed refresh changed file permissions ($(stat -c %a "$PKGBUILD") / $(stat -c %a "$PWD/aur/.SRCINFO"))"
 ) || exit 1
 
 # Each inline function must enter the checkout when invoked.
