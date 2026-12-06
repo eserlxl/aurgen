@@ -34,4 +34,7 @@ jobs:
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: Run ShellCheck on all shell files
-        run: git ls-files -z '*.sh' 'bin/*' 'scripts/*' | xargs -0 -r shellcheck --
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files -z '*.sh' 'bin/*' 'scripts/*' | xargs -0 -r shellcheck --

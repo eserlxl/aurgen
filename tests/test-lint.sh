@@ -306,21 +306,224 @@ if run_mode_lint "$dr_repo" "$tmp/nosc" >"$tmp/dr-bad.out" 2>"$tmp/dr-bad.err"; 
     fail "mode_lint missed a broken scriptlet named only by aur/dry-run/PKGBUILD.0" "$tmp/dr-bad.out"
 fi
 
-# The CI ShellCheck step skips an empty index and passes a spaced filename as one argument.
+# The CI ShellCheck step fails when tracked-file enumeration fails, skips an empty index,
+# and passes a spaced filename as one argument under the workflow's declared shell settings.
 (
-    cd "$empty_repo" || exit 1
-    export GIT_INDEX_FILE="$tmp/workflow-index" PATH="$tmp/stub:$PATH"
-    workflow_cmd="$(sed -n 's/^[[:space:]]*run: \(git ls-files .*\)$/\1/p' "$ROOT/.github/workflows/shellcheck.yml")"
+    export PATH="$tmp/stub:$PATH"
+    workflow_script="$tmp/workflow-step.sh"
+    python3 - "$ROOT/.github/workflows/shellcheck.yml" "$workflow_script" >|"$tmp/workflow-shell.nul" 2>|"$tmp/workflow-parse.err" <<'PY' \
+        || fail "could not parse ShellCheck workflow step" "$tmp/workflow-parse.err"
+import re, shlex, sys
+
+workflow_path, script_path = sys.argv[1], sys.argv[2]
+with open(workflow_path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+
+def strip_unquoted_comment(value):
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(value):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (idx == 0 or value[idx - 1].isspace()):
+                return value[:idx].rstrip()
+    return value.rstrip()
+
+def unquote_yaml_scalar(value):
+    value = strip_unquoted_comment(value).strip()
+    if re.fullmatch(r"'(?:[^']|'')*'", value):
+        return value[1:-1].replace("''", "'")
+    if re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+        return bytes(value[1:-1], "utf-8").decode("unicode_escape")
+    return value
+
+def read_block_scalar(src_lines, start_idx, parent_indent, header):
+    chomp = "strip" if "-" in header else ("keep" if "+" in header else "clip")
+    m = re.search(r"([1-9])", header)
+    block_indent = (parent_indent + int(m.group(1))) if m else None
+
+    block = []
+    idx = start_idx
+    while idx < len(src_lines):
+        line = src_lines[idx]
+        if line.strip() == "":
+            block.append("")
+            idx += 1
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent <= parent_indent:
+            break
+        if block_indent is None:
+            block_indent = indent
+        block.append(line[block_indent:] if len(line) >= block_indent else "")
+        idx += 1
+
+    if chomp == "strip":
+        while block and block[-1] == "":
+            block.pop()
+        text = "\n".join(block)
+    elif chomp == "keep":
+        text = "\n".join(block) + ("\n" if block else "")
+    else:
+        while block and block[-1] == "":
+            block.pop()
+        text = ("\n".join(block) + "\n") if block else ""
+    return text, idx
+
+workflow_default_shell = ""
+job_default_shell = ""
+steps = []
+current_step = None
+stack = []
+steps_indent = None
+step_item_indent = None
+
+i = 0
+while i < len(lines):
+    raw = lines[i]
+    stripped = raw.lstrip(" ")
+    if not stripped or stripped.startswith("#"):
+        i += 1
+        continue
+    indent = len(raw) - len(stripped)
+
+    while stack and stack[-1][0] >= indent:
+        stack.pop()
+
+    if steps_indent is not None and indent <= steps_indent:
+        steps_indent = None
+        step_item_indent = None
+        current_step = None
+
+    is_step_start = False
+    if steps_indent is not None and (stripped == "-" or stripped.startswith("- ")):
+        if step_item_indent is None or indent == step_item_indent:
+            step_item_indent = indent
+            current_step = {}
+            steps.append(current_step)
+            is_step_start = True
+            if stripped == "-":
+                i += 1
+                continue
+            rest = stripped[2:].lstrip(" ")
+            indent = indent + (len(stripped) - len(rest))
+            stripped = rest
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+
+    m = re.match(r"^([A-Za-z0-9_-]+)\s*:(?:\s+(.*))?$", stripped)
+    if not m:
+        i += 1
+        continue
+    key, val = m.group(1), m.group(2)
+
+    if val is None or strip_unquoted_comment(val).strip() == "":
+        stack.append((indent, key))
+        path = [k for _, k in stack]
+        if path == ["jobs", "shellcheck", "steps"]:
+            steps_indent = indent
+            step_item_indent = None
+            current_step = None
+        i += 1
+        continue
+
+    val_clean = strip_unquoted_comment(val).strip()
+    block_header = ""
+    if re.match(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?$", val_clean):
+        block_header = val_clean
+        parent_for_block = step_item_indent if is_step_start else indent
+        scalar, i = read_block_scalar(lines, i + 1, parent_for_block, val_clean)
+    else:
+        scalar = unquote_yaml_scalar(val)
+        i += 1
+
+    path = [k for _, k in stack] + [key]
+    if current_step is not None and stack and stack[-1] == (steps_indent, "steps"):
+        if key in ("name", "shell", "run", "uses"):
+            if key in ("shell", "run") and block_header and not block_header.startswith("|"):
+                raise SystemExit(f"unsupported YAML block scalar style for {key}: {block_header}")
+            current_step[key] = scalar
+    elif path == ["defaults", "run", "shell"]:
+        if block_header and not block_header.startswith("|"):
+            raise SystemExit(f"unsupported YAML block scalar style for shell: {block_header}")
+        workflow_default_shell = scalar
+    elif path == ["jobs", "shellcheck", "defaults", "run", "shell"]:
+        if block_header and not block_header.startswith("|"):
+            raise SystemExit(f"unsupported YAML block scalar style for shell: {block_header}")
+        job_default_shell = scalar
+
+matches = [s for s in steps if "git ls-files" in s.get("run", "")]
+if len(matches) != 1:
+    raise SystemExit(f"expected 1 ShellCheck git ls-files step, found {len(matches)}")
+step = matches[0]
+run_script = step["run"]
+if not run_script.endswith("\n"):
+    run_script += "\n"
+with open(script_path, "w", encoding="utf-8") as fh:
+    fh.write(run_script)
+
+declared_shell = step.get("shell") or job_default_shell or workflow_default_shell
+if not declared_shell:
+    # GitHub Actions Linux default when shell is omitted: bash -e {0} (without pipefail).
+    argv = ["bash", "-e", script_path]
+elif declared_shell == "bash":
+    # GitHub Actions built-in shell: bash runs bash --noprofile --norc -eo pipefail {0}.
+    argv = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path]
+elif declared_shell == "sh":
+    argv = ["sh", "-e", script_path]
+elif "{0}" in declared_shell:
+    argv = [script_path if tok == "{0}" else tok.replace("{0}", script_path) for tok in shlex.split(declared_shell)]
+else:
+    raise SystemExit(f"unsupported workflow shell declaration: {declared_shell!r}")
+
+sys.stdout.write("\0".join(argv) + "\0")
+PY
+    mapfile -d '' -t workflow_shell < "$tmp/workflow-shell.nul"
+    (( ${#workflow_shell[@]} > 0 )) || fail "ShellCheck workflow step command was empty"
+    [[ -s "$workflow_script" ]] || fail "ShellCheck workflow step script was empty"
+
     cat >| "$tmp/stub/shellcheck" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$#" "$@"
 EOF
+    chmod +x "$tmp/stub/shellcheck"
 
-    args="$(bash -o pipefail -c "$workflow_cmd")" || fail "ShellCheck workflow failed on an empty index"
+    cd "$empty_repo" || exit 1
+    export GIT_INDEX_FILE="$tmp/workflow-index"
+    args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
+        || fail "ShellCheck workflow failed on an empty index"
     [[ -z "$args" ]] || fail "ShellCheck workflow invoked shellcheck on an empty index"
 
     printf '#!/bin/bash\n' >| 'two words.sh'
     git add -- 'two words.sh' || fail "could not stage the spaced filename"
-    args="$(bash -o pipefail -c "$workflow_cmd")" || fail "ShellCheck workflow failed on the spaced filename"
+    args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
+        || fail "ShellCheck workflow failed on the spaced filename"
     [[ "$args" == $'2\n--\ntwo words.sh' ]] || fail "unexpected ShellCheck arguments [$args]"
+
+    no_git="$tmp/not-a-git-repo"
+    mkdir -p "$no_git"
+    if (
+        cd "$no_git" || exit 1
+        unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+        export GIT_CEILING_DIRECTORIES="$tmp"
+        env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}"
+    ) >|"$tmp/workflow-fail.out" 2>|"$tmp/workflow-fail.err"; then
+        fail "ShellCheck workflow passed when git ls-files failed" "$tmp/workflow-fail.err"
+    fi
+    [[ ! -s "$tmp/workflow-fail.out" ]] || fail "ShellCheck workflow invoked shellcheck after git ls-files failed" "$tmp/workflow-fail.out"
 ) || exit 1
