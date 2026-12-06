@@ -8,7 +8,7 @@
 
 # Both upload tests use the same on-disk model of a GitHub release.
 install_release_gh() {
-    cat >| "$1" <<'EOF'
+    cat >| "$1" <<'EOF' || return 1
 #!/bin/bash
 set -eu
 printf '%s\n' "$*" >> "$GH_LOG"
@@ -203,9 +203,13 @@ release_write_attempted() {
 
 set -uo pipefail
 
-ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-upload.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+if ! tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-upload.XXXXXX")" || [[ -z "$tmp" || "$tmp" == / || ! -d "$tmp" ]]; then
+    echo "Failed to create temporary directory" >&2
+    exit 1
+fi
+trap 'rm -rf -- "$tmp"' EXIT
+SCRIPT="$(realpath -- "$0")" || exit 1
+ROOT="$(dirname "$(dirname "$SCRIPT")")"
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 export TMPDIR="$tmp/tmp" GH_STATE="$tmp/remote" GH_LOG="$tmp/gh.log"
 export AUR_DIR="$tmp/local" PROJECT_ROOT="$tmp" RELEASE_TAG=1.0.0 GH_USER=example
@@ -214,13 +218,13 @@ export TARBALL_URL="https://github.com/example/demo/releases/download/$RELEASE_T
 export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log" color_enabled=0 DEBUG_LEVEL=0
 unset OUT_DIR AURGEN_RELEASE_NOTES_FILE AURGEN_OVERWRITE_ASSETS AURGEN_JSON ascii_armor
 stub="$tmp/bin"
-mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$AUR_DIR" "$GH_STATE"
-install_release_gh "$stub/gh"
-printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
-chmod +x "$stub/curl"
+mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$AUR_DIR" "$GH_STATE" || exit 1
+install_release_gh "$stub/gh" || exit 1
+printf '#!/bin/bash\nexit 22\n' > "$stub/curl" || exit 1
+chmod +x "$stub/curl" || exit 1
 sig="$TARBALL.sig"
-printf 'new archive\n' > "$AUR_DIR/$TARBALL"
-printf 'new signature\n' > "$AUR_DIR/$sig"
+printf 'new archive\n' > "$AUR_DIR/$TARBALL" || exit 1
+printf 'new signature\n' > "$AUR_DIR/$sig" || exit 1
 remote="$GH_STATE/$RELEASE_TAG"
 assets="$remote/assets"
 
@@ -262,6 +266,112 @@ expect_upload_failure() {
         fail "failed upload reported success or triggered the ERR trap"
     fi
 }
+
+# Allocation failure must stop before installing the trap, exporting fixture paths,
+# creating directories, writing stubs, or changing permissions.
+(
+    probe="$tmp/mktemp-fail"
+    probe_bin="$probe/bin"
+    probe_log="$probe/events.log"
+    probe_env="$probe/probe.env"
+    probe_out="$probe/child.out"
+    probe_err="$probe/child.err"
+    mkdir -p "$probe_bin" "$probe/valid-tmp" || exit 1
+
+    bash_bin="$(realpath -- "$BASH")" || exit 1
+    real_mktemp="$(command -v mktemp)" || exit 1
+    for tool in dirname realpath; do
+        tool_path="$(command -v "$tool")" || exit 1
+        ln -s "$tool_path" "$probe_bin/$tool" || exit 1
+    done
+
+    for tool in mkdir cat chmod rm; do
+        cat >| "$probe_bin/$tool" <<EOF
+#!/bin/bash
+printf '%s %s\n' "$tool" "\$*" >> "\$PROBE_LOG"
+exit 99
+EOF
+        chmod +x "$probe_bin/$tool" || exit 1
+    done
+
+    cat >| "$probe_env" <<'EOF'
+unset BASH_ENV
+_probe_debug() {
+    local redirect_re='>(&[^0-9-]|[^&])'
+    case "$BASH_COMMAND" in
+        trap\ *|export\ *|declare\ *-x*|mkdir\ *|install_release_gh\ *|chmod\ *|cat\ *|rm\ *)
+            printf 'blocked: %s\n' "$BASH_COMMAND" >> "$PROBE_LOG"
+            exit 99
+            ;;
+    esac
+    if [[ "$BASH_COMMAND" =~ $redirect_re ]]; then
+        printf 'blocked-redirect: %s\n' "$BASH_COMMAND" >> "$PROBE_LOG"
+        exit 99
+    fi
+}
+set -T
+trap _probe_debug DEBUG
+EOF
+
+    run_mktemp_probe() {
+        local label="$1" probe_tmpdir="$2" status=0
+        local -a leftover=()
+        : >| "$probe_log"
+        env -u SHELLOPTS -u BASHOPTS -u ENV \
+            BASH_ENV="$probe_env" \
+            PROBE_LOG="$probe_log" \
+            REAL_MKTEMP="$real_mktemp" \
+            TMPDIR="$probe_tmpdir" \
+            PATH="$probe_bin" \
+            "$bash_bin" "$SCRIPT" >| "$probe_out" 2>| "$probe_err" < /dev/null || status=$?
+        if (( status == 0 )); then
+            echo "$label: test-aur-upload unexpectedly succeeded" >&2
+            cat "$probe_log" "$probe_err" >&2
+            exit 1
+        fi
+        if (( status == 99 )); then
+            echo "$label: test-aur-upload attempted setup after mktemp failure" >&2
+            cat "$probe_log" "$probe_err" >&2
+            exit 1
+        fi
+        if [[ "$(< "$probe_log")" != mktemp ]]; then
+            echo "$label: unexpected operations logged during mktemp failure" >&2
+            cat "$probe_log" "$probe_err" >&2
+            exit 1
+        fi
+        shopt -s nullglob dotglob
+        leftover=("$probe/valid-tmp"/*)
+        shopt -u nullglob dotglob
+        if (( ${#leftover[@]} > 0 )); then
+            echo "$label: allocation failure left files in TMPDIR" >&2
+            exit 1
+        fi
+    }
+
+    cat >| "$probe_bin/mktemp" <<'EOF'
+#!/bin/bash
+printf 'mktemp\n' >> "$PROBE_LOG"
+exec "$REAL_MKTEMP" "$@"
+EOF
+    chmod +x "$probe_bin/mktemp" || exit 1
+    run_mktemp_probe "missing TMPDIR" "$probe/no-such-dir"
+
+    cat >| "$probe_bin/mktemp" <<'EOF'
+#!/bin/bash
+printf 'mktemp\n' >> "$PROBE_LOG"
+exit 1
+EOF
+    chmod +x "$probe_bin/mktemp" || exit 1
+    run_mktemp_probe "failing mktemp" "$probe/valid-tmp"
+
+    cat >| "$probe_bin/mktemp" <<'EOF'
+#!/bin/bash
+printf 'mktemp\n' >> "$PROBE_LOG"
+exit 0
+EOF
+    chmod +x "$probe_bin/mktemp" || exit 1
+    run_mktemp_probe "empty mktemp output" "$probe/valid-tmp"
+) || exit 1
 
 reset_release existing
 GH_FAIL_UPLOAD="$TARBALL" expect_upload_failure
