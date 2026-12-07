@@ -118,10 +118,10 @@ fi
 
 filter_pkgbuild_sources() { cat >/dev/null; }
 empty="$tmp/empty.tar.gz"
-if ! aur_create_tarball v1.0.0 "$empty"; then
+if ! TAR_OPTIONS=--gzip aur_create_tarball v1.0.0 "$empty"; then
     fail "empty filtered archive failed" "$AURGEN_ERROR_LOG"
 fi
-empty_listing=$(tar -tzf "$empty") || fail "empty filtered archive is not a readable tarball"
+empty_listing=$(gzip -dc "$empty" | tar -tf -) || fail "empty filtered archive is not a single-compressed valid tar"
 if [[ -n "$empty_listing" ]]; then
     fail "filtered-out tree should not be archived, got: ${empty_listing}"
 fi
@@ -189,6 +189,132 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     done
     tar -tzf "$tmp/large-a.tar.gz" | cmp - "$tmp/large.paths" || fail "oversized selection differs in content or order"
     cmp -s "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz" || fail "repeated oversized archives differ"
+) || exit 1
+
+# An earlier excluded %(describe) file, a large excluded blob and PERL_UNICODE=S must not
+# consume %(describe), spill excluded blobs into scratch, or skew multibyte tar padding,
+# both when selected paths fit in argv and when private exclusion rules are used.
+(
+    direct_repo="$tmp/direct-selection"
+    mkdir -p "$direct_repo/tools/dropped" "$direct_repo/outer/ignored"
+    git -C "$direct_repo" init -q
+    git -C "$direct_repo" config user.email "t@example.com"
+    git -C "$direct_repo" config user.name "t"
+    git -C "$direct_repo" config commit.gpgsign false
+    git -C "$direct_repo" config tag.gpgsign false
+    printf '%s\n' \
+        'a-excluded.txt export-subst -export-ignore' \
+        'z-describe.txt export-subst' \
+        'tools/version export-subst' \
+        'tools/ignored export-ignore' \
+        'outer/ignored export-ignore' > "$direct_repo/.gitattributes"
+    printf '%s\n' 'tools/info-subst export-subst' 'a-excluded.txt -export-ignore' > "$direct_repo/.git/info/attributes"
+    printf '$Format:%%(describe)$\n' > "$direct_repo/a-excluded.txt"
+    printf '$Format:%%(describe)$\n' > "$direct_repo/z-describe.txt"
+    printf 'café naïve résumé 日本語\n' > "$direct_repo/café.txt"
+    printf '$Format:%%H$\n' > "$direct_repo/tools/version"
+    printf '$Format:%%H$\n' > "$direct_repo/tools/info-subst"
+    chmod +x "$direct_repo/tools/version"
+    ln -s version "$direct_repo/tools/link"
+    : > "$direct_repo/tools/ignored"
+    : > "$direct_repo/tools/dropped/file"
+    : > "$direct_repo/outer/ignored/file"
+    : > "$direct_repo/outer/dropped"
+    head -c 4194304 /dev/zero > "$direct_repo/big-excluded.bin"
+    git -C "$direct_repo" add -- .gitattributes a-excluded.txt big-excluded.bin café.txt z-describe.txt tools outer
+    GIT_AUTHOR_DATE="@1700003000" GIT_COMMITTER_DATE="@1700003000" \
+        git -C "$direct_repo" commit -q -m direct
+    sub_oid=$(git -C "$direct_repo" rev-parse HEAD)
+    git -C "$direct_repo" update-index --add --cacheinfo "160000,${sub_oid},vendor/sub"
+    GIT_AUTHOR_DATE="@1700003000" GIT_COMMITTER_DATE="@1700003000" \
+        git -C "$direct_repo" commit -q -m direct-with-sub
+    git -C "$direct_repo" tag -a v5.0.0 -m "release v5.0.0"
+
+    export PROJECT_ROOT="$direct_repo"
+    export ARCHIVE_MTIME="--mtime=@1700003000"
+    filter_pkgbuild_sources() {
+        grep -vxF -e '.gitattributes' -e 'a-excluded.txt' -e 'big-excluded.bin' \
+            -e 'tools/dropped/file' -e 'outer/dropped' -e 'vendor/sub'
+    }
+
+    direct_out="$tmp/direct.tar.gz"
+    (
+        # 512 KiB file limit: far smaller than the 4 MiB excluded blob, sized for the selection.
+        ulimit -S -f 1024 || exit 1
+        PATH="$archive_bin" PERL_UNICODE=S GIT_GLOB_PATHSPECS=1 \
+            aur_create_tarball v5.0.0 "$direct_out" || exit 1
+    ) || fail "direct literal-path release archive failed" "$AURGEN_ERROR_LOG"
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" v5.0.0 -- \
+        café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt |
+        gzip -n | cmp - "$direct_out" || fail "direct release archive differs from Git's literal selection"
+    [[ "$(tar -xOzf "$direct_out" z-describe.txt)" == "v5.0.0" ]] \
+        || fail "excluded file consumed %(describe) in direct release archive"
+
+    # Oversized selection (> ARG_MAX): private exclusion rules must match literal pathspecs byte for byte.
+    awk 'BEGIN { for (i = 0; i < 700; i++) printf "p%0199d\n", i }' > "$tmp/oversized-sel.paths"
+    small_blob=$(git -C "$direct_repo" rev-parse v5.0.0:café.txt) || exit 1
+    big_tree=$( {
+        git -C "$direct_repo" ls-tree v5.0.0
+        sed "s/^/100644 blob ${small_blob}\t/" "$tmp/oversized-sel.paths"
+    } | git -C "$direct_repo" mktree) || exit 1
+    big_commit=$(GIT_AUTHOR_DATE="@1700003000" GIT_COMMITTER_DATE="@1700003000" \
+        git -C "$direct_repo" commit-tree "$big_tree" -m "oversized") || exit 1
+    git -C "$direct_repo" tag -a v6.0.0 "$big_commit" -m "release v6.0.0"
+
+    oversized_out="$tmp/oversized-rules.tar.gz"
+    (
+        ulimit -S -s 512 || exit 1
+        (( $(wc -c < "$tmp/oversized-sel.paths") > $(getconf ARG_MAX) )) || exit 1
+        ulimit -S -f 1024 || exit 1
+        PATH="$archive_bin" PERL_UNICODE=S \
+            aur_create_tarball v6.0.0 "$oversized_out" || exit 1
+    ) || fail "oversized release archive with private exclusion rules failed" "$AURGEN_ERROR_LOG"
+    mapfile -t oversized_ref_paths < <(
+        cat "$tmp/oversized-sel.paths"
+        printf '%s\n' café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt
+    )
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" v6.0.0 -- \
+        "${oversized_ref_paths[@]}" | gzip -n | cmp - "$oversized_out" \
+        || fail "oversized release archive differs from Git's literal selection"
+    [[ "$(tar -xOzf "$oversized_out" z-describe.txt)" == "v6.0.0" ]] \
+        || fail "excluded file consumed %(describe) in oversized release archive"
+    [[ "$(tar -xOzf "$oversized_out" tools/info-subst)" == "$big_commit" ]] \
+        || fail "existing info/attributes was not preserved in oversized release archive"
+
+    # Fallback tar processing when an excluded leaf exceeds Git's 2048-byte attributes line limit.
+    seg=$(printf 'd%.0s' {1..100})
+    ov_keep_blob=$(git -C "$direct_repo" rev-parse v5.0.0:café.txt) || exit 1
+    ov_sub=$(printf '100644 blob %s\tkeep.txt\n100644 blob %s\tdrop.txt\n' "$ov_keep_blob" "$ov_keep_blob" |
+        git -C "$direct_repo" mktree) || exit 1
+    ov_prefix=""
+    for (( depth = 0; depth < 21; depth++ )); do
+        ov_sub=$(printf '040000 tree %s\t%s\n' "$ov_sub" "$seg" | git -C "$direct_repo" mktree) || exit 1
+        ov_prefix+="${seg}/"
+    done
+    ov_keep_path="${ov_prefix}keep.txt"
+    ov_drop_path="${ov_prefix}drop.txt"
+    (( ${#ov_drop_path} > 2048 )) || exit 1
+    ov_tree=$( {
+        printf '040000 tree %s\tdeep\n' "$ov_sub"
+        printf '100644 blob %s\tcafé.txt\n' "$ov_keep_blob"
+        sed "s/^/100644 blob ${ov_keep_blob}\t/" "$tmp/oversized-sel.paths"
+    } | git -C "$direct_repo" mktree) || exit 1
+    ov_commit=$(GIT_AUTHOR_DATE="@1700003000" GIT_COMMITTER_DATE="@1700003000" \
+        git -C "$direct_repo" commit-tree "$ov_tree" -m "overflow") || exit 1
+    filter_pkgbuild_sources() { grep -vxF "deep/${ov_drop_path}"; }
+    ov_out="$tmp/overflow.tar.gz"
+    (
+        ulimit -S -s 512 || exit 1
+        PATH="$archive_bin" PERL_UNICODE=S \
+            aur_create_tarball "$ov_commit" "$ov_out" || exit 1
+    ) || fail "overflow fallback release archive failed" "$AURGEN_ERROR_LOG"
+    mapfile -t ov_ref_paths < <(
+        cat "$tmp/oversized-sel.paths"
+        printf '%s\n' café.txt "deep/${ov_keep_path}"
+    )
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" "$ov_commit" -- \
+        "${ov_ref_paths[@]}" | gzip -n | cmp - "$ov_out" \
+        || fail "overflow fallback archive differs from Git's literal selection under PERL_UNICODE=S"
 ) || exit 1
 
 # A tracked name with a newline would split into two archive paths; the archive is refused.
