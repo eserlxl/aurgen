@@ -137,20 +137,25 @@ aur_create_tarball() {
     aurgen_write_artifact "$2" _aur_write_tarball "$1"
 }
 
+# Define filter_pkgbuild_sources when this file is sourced without the metadata helpers.
+_aur_load_source_filter() {
+    local _meta_dir
+    declare -F filter_pkgbuild_sources >/dev/null 2>&1 && return 0
+    _meta_dir="${LIB_INSTALL_DIR:-}"
+    if [[ -z "$_meta_dir" || ! -f "$_meta_dir/project-metadata.sh" ]]; then
+        _meta_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+    fi
+    # shellcheck source=../project-metadata.sh
+    # shellcheck disable=SC1091
+    . "$_meta_dir/project-metadata.sh"
+}
+
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" scratch submodules _meta_dir
+    local mode="$1" selected="$2" scratch submodules
     shift 2
-    if ! declare -F filter_pkgbuild_sources >/dev/null 2>&1; then
-        _meta_dir="${LIB_INSTALL_DIR:-}"
-        if [[ -z "$_meta_dir" || ! -f "$_meta_dir/project-metadata.sh" ]]; then
-            _meta_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
-        fi
-        # shellcheck source=../project-metadata.sh
-        # shellcheck disable=SC1091
-        . "$_meta_dir/project-metadata.sh" || exit 1
-    fi
+    _aur_load_source_filter || exit 1
     scratch=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$scratch"' EXIT
     submodules="$scratch/submodules"
@@ -1375,11 +1380,19 @@ _aur_check_make_commands() {
     done
 }
 
+# Single-suffix rules go to the fifth array: '.c:' builds a goal only from goal.c.
 _aur_parse_makefile_targets() {
     local makefile="$1"
-    local -n _pmt_defined="$2" _pmt_patterns="$3" _pmt_uncertain="$4"
-    local line="" lhs="" rest="" word=""
-    local -a words=()
+    local -n _pmt_defined="$2" _pmt_patterns="$3" _pmt_uncertain="$4" _pmt_suffix_rules="$5"
+    local line="" lhs="" rest="" word="" first="" second=""
+    local -a words=() suffix_words=()
+    # GNU Make's built-in .SUFFIXES list. Make classifies suffix rules after reading
+    # every makefile, so the final list decides.
+    local -A suffixes=()
+    for word in .out .a .ln .o .c .cc .C .cpp .p .f .F .m .r .y .l .ym .yl .s .S .mod .sym .def .h \
+        .info .dvi .tex .texinfo .texi .txinfo .w .ch .web .sh .elc .el; do
+        suffixes["$word"]=1
+    done
     makefile="${makefile//$'\\\n'/ }"
     while IFS= read -r line || [[ -n "$line" ]]; do
         # A recipe line is not a rule, and a tabbed "include" is a shell command.
@@ -1408,23 +1421,145 @@ _aur_parse_makefile_targets() {
         fi
         # Words before the colon are the targets. ".PHONY: a" does not define a.
         read -ra words <<< "$lhs"
+        if [[ "${words[*]}" == .SUFFIXES ]]; then
+            # An empty .SUFFIXES clears the list; prerequisites append to it.
+            read -ra words <<< "${rest%%;*}"
+            (( ${#words[@]} )) || suffixes=()
+            for word in "${words[@]}"; do suffixes["$word"]=1; done
+            continue
+        fi
         for word in "${words[@]}"; do
             word="${word#./}"
             case "$word" in
                 '') ;;
                 *'$'*|*\\*|*'*'*|*'?'*|*'['*|.DEFAULT) _pmt_uncertain=dynamic ;;
                 *%*) _pmt_patterns+=("$word") ;;
-                *) _pmt_defined["$word"]=1 ;;
+                *)
+                    _pmt_defined["$word"]=1
+                    # A rule with prerequisites is an ordinary target, not a suffix rule.
+                    if [[ "$word" =~ ^\.[^/]+$ && "${rest%%;*}" =~ ^[[:space:]]*$ ]]; then
+                        suffix_words+=("$word")
+                    fi
+                    ;;
             esac
         done
     done <<< "$makefile"
+    for word in "${suffix_words[@]}"; do
+        if [[ -v 'suffixes[$word]' ]]; then
+            _pmt_suffix_rules+=("$word")
+            continue
+        fi
+        # .c.o is a double-suffix rule when both .c and .o are known suffixes.
+        for first in "${!suffixes[@]}"; do
+            [[ "$word" == "$first"?* ]] || continue
+            second="${word#"$first"}"
+            if [[ -v 'suffixes[$second]' ]]; then
+                _pmt_patterns+=("%$second")
+                break
+            fi
+        done
+    done
+}
+
+# Succeed when a directory above the repository path is a symbolic link at git_ref.
+# Git does not follow such links, so the path cannot be looked up in the tree.
+_aur_path_crosses_symlink() {
+    local path="$1" part ancestor="" entry
+    local -a parts=()
+    IFS=/ read -ra parts <<< "$path"
+    (( ${#parts[@]} > 1 )) || return 1
+    unset 'parts[-1]'
+    for part in "${parts[@]}"; do
+        [[ -n "$part" && "$part" != . ]] || continue
+        [[ "$part" != .. ]] || return 1
+        ancestor+="${ancestor:+/}$part"
+        entry=$(git -C "$PROJECT_ROOT" --literal-pathspecs ls-tree --full-tree "$git_ref" -- "$ancestor" 2>>"$AURGEN_ERROR_LOG") || return 1
+        case "$entry" in
+            "120000 "*) return 0 ;;
+            "040000 "*) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+
+# Whether the selected source mode delivers a tracked path at git_ref: 0 when it holds
+# the file (or a file under the directory), 1 when every such file is left out, 2 when
+# unknown. Read the tree and attributes directly, without git archive or tar, so Git LFS
+# filters and a missing tar do not matter. A release tarball keeps the files
+# filter_pkgbuild_sources selects, and git archive and the tag archive both drop
+# export-ignore paths. signed-tag checks out the whole tag.
+_aur_path_is_shipped() {
+    local path="$1" source_kind="${PKG_SOURCE:-release}" rec file ancestor gitlinks=0 i
+    local -a entries=() files=() query=() attrs=()
+    local -A queued=() ignored=()
+    case "$source_kind" in
+        signed-tag) return 0 ;;
+        release|archive) ;;
+        *) return 2 ;;
+    esac
+    mapfile -d '' entries < <(git -C "$PROJECT_ROOT" --literal-pathspecs ls-tree --full-tree -r -z "$git_ref" -- "$path" 2>>"$AURGEN_ERROR_LOG")
+    (( ${#entries[@]} )) || return 2
+    for rec in "${entries[@]}"; do
+        file="${rec#*$'\t'}"
+        # The source filter reads one path per line.
+        [[ "$file" != *$'\n'* ]] || return 2
+        # Release refuses a selected submodule, and GitHub's archive leaves it empty.
+        if [[ "$rec" == "160000 "* ]]; then
+            gitlinks=1
+            continue
+        fi
+        files+=("$file")
+    done
+    if [[ "$source_kind" == release ]] && (( ${#files[@]} )); then
+        # A subshell keeps the metadata helpers out of this shell. The empty last line
+        # shows that the filter ran.
+        mapfile -t files < <(_aur_load_source_filter 2>>"$AURGEN_ERROR_LOG" &&
+            printf '%s\n' "${files[@]}" | filter_pkgbuild_sources && printf '\n')
+        [[ ${#files[@]} -gt 0 && -z "${files[-1]}" ]] || return 2
+        unset 'files[-1]'
+    fi
+    if (( ! ${#files[@]} )); then
+        (( gitlinks )) && return 2
+        return 1
+    fi
+    # git archive tests each directory with a trailing slash, as in _aur_build_archive_exclusions.
+    for file in "${files[@]}"; do
+        ancestor="$file"
+        while [[ "$ancestor" == */* ]]; do
+            ancestor="${ancestor%/*}"
+            [[ ! -v 'queued[$ancestor/]' ]] || break
+            queued["$ancestor/"]=1
+            query+=("$ancestor/")
+        done
+        query+=("$file")
+    done
+    mapfile -d '' attrs < <(printf '%s\0' "${query[@]}" |
+        git -C "$PROJECT_ROOT" check-attr --source="$git_ref" --stdin -z export-ignore 2>>"$AURGEN_ERROR_LOG")
+    (( ${#attrs[@]} == 3 * ${#query[@]} )) || return 2
+    for (( i = 0; i < ${#attrs[@]}; i += 3 )); do
+        [[ "${attrs[i+2]}" != set ]] || ignored["${attrs[i]}"]=1
+    done
+    for file in "${files[@]}"; do
+        [[ ! -v 'ignored[$file]' ]] || continue
+        ancestor="$file"
+        while [[ "$ancestor" == */* ]]; do
+            ancestor="${ancestor%/*}"
+            [[ ! -v 'ignored[$ancestor/]' ]] || continue 2
+        done
+        return 0
+    done
+    (( gitlinks )) && return 2
+    return 1
 }
 
 _aur_check_makefile_targets() {
     local dir="$1" prefix="${1#/}" name found="" entry makefile target goal pattern match msg uncertain=""
+    local delivery="release tarball" left_out shipped
     shift
     local -A defined=()
-    local -a patterns=()
+    local -a patterns=() suffix_rules=()
+    [[ "${PKG_SOURCE:-release}" != archive ]] || delivery="tag archive"
     if [[ -z "$dir" ]]; then
         warn "[aur] Cannot determine the working directory for 'make $*' in check() at ${ref}."
         return 0
@@ -1440,19 +1575,44 @@ _aur_check_makefile_targets() {
             warn "[aur] Cannot read $found as a regular Makefile at ${ref} to verify 'make $*'."
             return 0
         fi
-        _aur_parse_makefile_targets "$makefile" defined patterns uncertain
+        _aur_parse_makefile_targets "$makefile" defined patterns uncertain suffix_rules
         break
     done
     for target in "$@"; do
         goal="${target#./}"
-        if [[ -n "$goal" && -v 'defined[$goal]' ]] || git -C "$PROJECT_ROOT" cat-file -e "${git_ref}:$prefix$goal" 2>/dev/null; then
+        left_out=""
+        if [[ -n "$goal" && -v 'defined[$goal]' ]]; then
+            continue
+        fi
+        if git -C "$PROJECT_ROOT" cat-file -e "${git_ref}:$prefix$goal" 2>/dev/null; then
+            # A file goal without a rule is up to date only if the source mode delivers it.
+            [[ -n "$goal" ]] || continue
+            shipped=0
+            _aur_path_is_shipped "$prefix$goal" || shipped=$?
+            case "$shipped" in
+                0) continue ;;
+                2)
+                    warn "[aur] Cannot verify that the ${delivery} delivers '$prefix$goal' for 'make ${target}' in check() at ${ref}."
+                    continue
+                    ;;
+            esac
+            # Without a tag, the release tree and its attributes are not final yet.
+            if [[ "$ref" == HEAD ]]; then
+                warn "[aur] Cannot verify that the ${delivery} delivers '$prefix$goal' for 'make ${target}' in check() before the release is tagged."
+                continue
+            fi
+            left_out=" The tracked ${prefix}${goal} is left out of the ${delivery}"
+            [[ "$delivery" == "tag archive" ]] || left_out+="; list it in package.keep"
+            left_out+=" or drop its export-ignore attribute."
+        elif _aur_path_crosses_symlink "$prefix$goal"; then
+            warn "[aur] Cannot verify '$target' in check() because its path at ${ref} goes through a symbolic link."
             continue
         fi
         if [[ -z "$found" ]]; then
-            err "[aur] check() runs 'make ${target}', but ${ref}${prefix:+:${prefix%/}} has no Makefile. Tag a release that contains it, or change package.check."
+            err "[aur] check() runs 'make ${target}', but ${ref}${prefix:+:${prefix%/}} has no Makefile.${left_out} Tag a release that contains it, or change package.check."
             exit 1
         fi
-        msg="[aur] check() runs 'make ${target}', but the ${found} at ${ref} has no '${target}' target. Tag a release that contains it, or change package.check."
+        msg="[aur] check() runs 'make ${target}', but the ${found} at ${ref} has no '${target}' target.${left_out} Tag a release that contains it, or change package.check."
         case "$uncertain" in
             include) warn "${msg} (it may come from an included file)"; continue ;;
             dynamic) warn "[aur] Cannot verify '$target' in check() because $found at ${ref} can generate dynamic targets."; continue ;;
@@ -1463,6 +1623,16 @@ _aur_check_makefile_targets() {
             [[ "$pattern" == */* ]] || match="${goal##*/}"
             if [[ "$match" == "${pattern%%\%*}"?*"${pattern#*%}" ]]; then
                 warn "[aur] The pattern rule '$pattern' in $found at ${ref} may supply the check() target '$target'."
+                continue 2
+            fi
+        done
+        # A single-suffix rule such as '.sh:' applies only when its source file is delivered.
+        for pattern in "${suffix_rules[@]}"; do
+            git -C "$PROJECT_ROOT" cat-file -e "${git_ref}:$prefix$goal$pattern" 2>/dev/null || continue
+            shipped=0
+            _aur_path_is_shipped "$prefix$goal$pattern" || shipped=$?
+            if (( shipped != 1 )) || [[ "$ref" == HEAD ]]; then
+                warn "[aur] The suffix rule '$pattern' in $found at ${ref} may build the check() target '$target' from $goal$pattern."
                 continue 2
             fi
         done
@@ -2939,7 +3109,10 @@ mode_aur() {
             exit 1
             ;;
     esac
-    aur_check_make_targets
+    # A --build-only --nocheck build never runs check().
+    if [[ "${build_only:-0}" != 1 || "${nocheck:-0}" != 1 ]]; then
+        aur_check_make_targets
+    fi
     if [[ "$source_kind" == "signed-tag" ]]; then
         _aur_verify_signed_tag "$RELEASE_TAG" tag_signer verified_tag_oid || { _aur_release_lock; return 1; }
     fi

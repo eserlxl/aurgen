@@ -519,3 +519,115 @@ commit_makefile "$repo" $'CHECKS := integration\n$(CHECKS):\n\t@true\n'
 git -C "$repo" tag v1.0.0
 check_command 'make integration' || fail "a variable-defined Make target should warn"
 grep -Fq 'dynamic target' "$tmp/run.out" || fail "expected a dynamic Makefile target warning"
+
+# A tracked file is an up-to-date goal only if the source mode delivers it. The release
+# filter drops README.md, and no rule creates it.
+repo="$(new_repo filtered-goal)"
+commit_makefile "$repo" $'all:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+write_config "$repo" "make README.md"
+if run_aur "$repo"; then
+    fail "a release check() running make README.md should fail when the filter drops README.md"
+fi
+grep -Fq "$(refuse_msg README.md | sed 's/ Tag a release.*//') The tracked README.md is left out of the release tarball; list it in package.keep" "$tmp/run.err" ||
+    fail "expected the refusal to name the filtered README.md"
+printf 'package:\n  check: make README.md\n  keep: [README.md]\n' > "$repo/aur/aurgen.install.yaml"
+run_aur "$repo" || fail "make README.md should pass when package.keep ships README.md"
+grep -Fq "README.md" "$tmp/run.out" && fail "a delivered README.md goal should not warn"
+# archive and signed-tag recipes enter the source directory before make.
+archive_cd='cd "${srcdir}/demo-$pkgver" && '
+signed_cd='cd "$srcdir/$pkgname" && '
+check_command "${signed_cd}make README.md" signed-tag || fail "a signed-tag checkout delivers every tracked file"
+[[ ! -s "$tmp/run.out" ]] || fail "a signed-tag checkout of README.md should not warn"
+check_command 'make Makefile' || fail "a delivered file goal should pass"
+[[ ! -s "$tmp/run.out" ]] || fail "a delivered file goal should not warn"
+check_command "${archive_cd}make README.md" archive || fail "the tag archive keeps README.md without export-ignore"
+[[ ! -s "$tmp/run.out" ]] || fail "the tag archive's README.md goal should not warn"
+
+# export-ignore removes a file from the release tarball and from the tag archive. A
+# directory rule applies to the files under it.
+repo="$(new_repo export-ignored-goal)"
+mkdir -p "$repo/data/sub"
+printf 'x\n' > "$repo/data/sub/table.txt"
+printf 'y\n' > "$repo/notes.txt"
+printf '/data/ export-ignore\n/notes.txt export-ignore\n' > "$repo/.gitattributes"
+git -C "$repo" add .gitattributes data notes.txt
+commit_makefile "$repo" $'all:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+for source_kind in release archive; do
+    for goal in notes.txt data/sub/table.txt data; do
+        cd_prefix=""
+        [[ "$source_kind" != archive ]] || cd_prefix="$archive_cd"
+        if check_command "${cd_prefix}make $goal" "$source_kind"; then
+            fail "$source_kind should refuse the export-ignored goal $goal"
+        fi
+        grep -Fq "has no '$goal' target. The tracked $goal is left out of the" "$tmp/run.err" ||
+            fail "$source_kind should name the export-ignored goal $goal"
+    done
+done
+grep -Fq 'left out of the tag archive or drop its export-ignore attribute.' "$tmp/run.err" ||
+    fail "the tag archive refusal should not suggest package.keep"
+check_command "${signed_cd}make data" signed-tag || fail "signed-tag ignores export-ignore"
+[[ ! -s "$tmp/run.out" ]] || fail "a signed-tag directory goal should not warn"
+# Make reads goals relative to the shell directory.
+check_command "${archive_cd}cd data && make sub/table.txt" archive && fail "a subdirectory goal should use the directory prefix"
+grep -Fq 'The tracked data/sub/table.txt is left out of the tag archive' "$tmp/run.err" ||
+    fail "the subdirectory refusal should name the repository path"
+
+# Without a tag, the release tree is not final, so a left-out file only warns.
+repo="$(new_repo filtered-goal-head)"
+commit_makefile "$repo" $'all:\n\t@true\n'
+check_command 'make README.md' || fail "a left-out file at the HEAD fallback should only warn"
+grep -Fq "Cannot verify that the release tarball delivers 'README.md'" "$tmp/run.out" ||
+    fail "expected a warning for the left-out file at the HEAD fallback"
+
+# Make cannot see a goal reached through a symbolic link in the tree.
+repo="$(new_repo symlinked-goal)"
+mkdir -p "$repo/real"
+printf 'z\n' > "$repo/real/file.txt"
+ln -s real "$repo/link"
+git -C "$repo" add real link
+commit_makefile "$repo" $'all:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+check_command 'make link/file.txt' || fail "a goal through a symbolic link should only warn"
+grep -Fq "goes through a symbolic link" "$tmp/run.out" || fail "expected a symbolic link warning"
+check_command 'make real/missing.txt' && fail "a missing goal under a real directory should still fail"
+
+# .SUFFIXES rules: .c.o is the pattern %.o, and .in builds a goal only from goal.in.
+repo="$(new_repo suffix-rules)"
+printf 'tool\n' > "$repo/tool.in"
+git -C "$repo" add tool.in
+commit_makefile "$repo" $'.SUFFIXES: .in .md\n.in:\n\tcp $< $@\n.md:\n\tcp $< $@\n.c.o:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+check_command 'make tool' || fail "a single-suffix rule with its source file should warn"
+grep -Fq "suffix rule '.in'" "$tmp/run.out" || fail "expected a single-suffix rule warning"
+# The release filter drops README.md, so the .md rule has no source in the tarball.
+check_command 'make README' && fail "a single-suffix rule whose source is left out should not supply README"
+grep -Fq "$(refuse_msg README)" "$tmp/run.err" || fail "expected a refusal for README"
+check_command 'cd "$srcdir/$pkgname" && make README' signed-tag || fail "a signed-tag checkout has README.md for the .md rule"
+grep -Fq "suffix rule '.md'" "$tmp/run.out" || fail "expected a .md suffix rule warning"
+check_command 'make main.o' || fail "a double-suffix rule should warn like a pattern rule"
+grep -Fq "pattern rule '%.o'" "$tmp/run.out" || fail "expected the double-suffix rule as %.o"
+check_command 'make other' && fail "a single-suffix rule without other.in should not supply other"
+grep -Fq "$(refuse_msg other)" "$tmp/run.err" || fail "expected a refusal for other"
+check_command 'make .c.o' || fail "a suffix rule target is still a defined name"
+repo="$(new_repo cleared-suffixes)"
+printf 'gen\n' > "$repo/gen.x"
+git -C "$repo" add gen.x
+commit_makefile "$repo" $'.SUFFIXES:\n.SUFFIXES: .x\n.c.o:\n\t@true\n.x: dep\n\t@true\n'
+git -C "$repo" tag v1.0.0
+check_command 'make main.o' && fail "an empty .SUFFIXES makes .c.o an ordinary target"
+grep -Fq "$(refuse_msg main.o)" "$tmp/run.err" || fail "expected a refusal for main.o"
+# A rule with prerequisites is an ordinary target even when its name is a known suffix.
+check_command 'make gen' && fail "'.x: dep' is not a suffix rule for gen"
+grep -Fq "$(refuse_msg gen)" "$tmp/run.err" || fail "expected a refusal for gen"
+
+# --build-only --nocheck never runs check(), so its Make targets are not checked.
+repo="$(new_repo nocheck-build)"
+commit_makefile "$repo" $'all:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+write_config "$repo" "make missing-target"
+build_only=1 nocheck=1 run_aur "$repo"
+grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" && fail "--build-only --nocheck should skip the check() target check"
+nocheck=1 run_aur "$repo" && fail "--nocheck without --build-only should still check targets"
+grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" || fail "expected the missing target without --build-only"
