@@ -787,6 +787,18 @@ _config_validate_args() {
     fi
 }
 
+# Point aur/.gitignore's hook exception at the configuration just saved.
+# A read-only ignore file does not fail the action that already wrote the config.
+_config_refresh_aur_gitignore() {
+    declare -F aurgen_refresh_aur_gitignore >/dev/null || return 0
+    [[ -n "${AUR_DIR:-}" && -d "$AUR_DIR" ]] || return 0
+    _init_config_in_aur_dir "$AUR_DIR" || return 0
+    if ! aurgen_refresh_aur_gitignore "$1" 2>/dev/null; then
+        warn "[config] Cannot update $AUR_DIR/.gitignore; stage the install hook with 'git add -f' if needed"
+    fi
+    return 0
+}
+
 # Config mode implementation
 mode_config() {
     _config_validate_args "$@" || return 1
@@ -797,6 +809,7 @@ mode_config() {
     case "$action" in
         generate|gen|g)
             if generate_default_config "$config_file"; then
+                _config_refresh_aur_gitignore "$config_file"
                 echo -e "${GREEN}[config] Configuration file generated successfully.${RESET}" >&2
             else
                 return 1
@@ -804,6 +817,7 @@ mode_config() {
             ;;
         edit|e)
             _config_edit_file "$config_file" || return 1
+            _config_refresh_aur_gitignore "$config_file"
             ;;
         show|s|list|l)
             if [[ -n "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" ]]; then
@@ -868,11 +882,13 @@ mode_config() {
                 fi
                 rm -f "$config_file" || return 1
                 generate_default_config "$config_file" || return 1
+                _config_refresh_aur_gitignore "$config_file"
                 echo -e "${GREEN}[config] Configuration file reset to defaults.${RESET}" >&2
                 printf '%b[config] Restore the previous version with: git checkout -- %q%b\n' "$CYAN" "$config_file" "$RESET" >&2
             else
                 echo -e "${YELLOW}[config] No configuration file found. Generating default configuration...${RESET}" >&2
                 generate_default_config "$config_file" || return 1
+                _config_refresh_aur_gitignore "$config_file"
                 echo -e "${GREEN}[config] Configuration file generated.${RESET}" >&2
             fi
             ;;
@@ -880,6 +896,7 @@ mode_config() {
             if ! config_import "${1:-$AUR_DIR/PKGBUILD}" "$config_file"; then
                 return 1
             fi
+            _config_refresh_aur_gitignore "$config_file"
             ;;
         detect)
             if (( ${AURGEN_JSON:-0} )); then
@@ -903,6 +920,7 @@ mode_config() {
                 if ! config_import "$aur_dir/PKGBUILD" "$config_file"; then
                     return 1
                 fi
+                _config_refresh_aur_gitignore "$config_file"
                 return 0
             fi
             _config_collect_detected 1 || return 1
@@ -921,6 +939,7 @@ mode_config() {
                 --optdepends "$(printf '%s\n' "${_CFG_DETECT_OPT_ITEMS[@]+"${_CFG_DETECT_OPT_ITEMS[@]}"}")" || return 1
             load_aurgen_config || return 1
             validate_config || return 1
+            _config_refresh_aur_gitignore "$config_file"
             echo -e "${GREEN}[config] Tailored configuration initialized at $config_file.${RESET}" >&2
             ;;
         help|h|--help|-h)

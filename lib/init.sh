@@ -59,11 +59,38 @@ _init_needs_aur_dir() {
         generate|gen|g|edit|e|reset|r|import|i|init) ;;
         *) return 1 ;;
     esac
+    _init_config_in_aur_dir "$aur_dir"
+}
+
+# True when the selected configuration file lives inside $1 (the default one always does).
+_init_config_in_aur_dir() {
     [[ -z "${AURGEN_CONFIG_FILE:-}" ]] && return 0
     local cfg_real aur_real
     cfg_real="$(realpath -m -- "$AURGEN_CONFIG_FILE")"
-    aur_real="$(realpath -m -- "$aur_dir")"
+    aur_real="$(realpath -m -- "$1")"
     [[ "$cfg_real" == "${aur_real%/}/"* ]]
+}
+
+# Print package.install from a configuration file without touching the caller's globals.
+_init_config_hook() (
+    load_aurgen_config "$1" >/dev/null 2>&1 || exit 1
+    printf '%s' "${PKG_INSTALL:-}"
+)
+
+# Sync aur/.gitignore with the saved project configuration. The selected file
+# ($1) stands in only while aur/aurgen.install.yaml does not exist. An invalid
+# source keeps the current rules.
+aurgen_refresh_aur_gitignore() {
+    local selected="${1:-}" source="" hook=""
+    if [[ -f "$AUR_DIR/aurgen.install.yaml" ]]; then
+        source="$AUR_DIR/aurgen.install.yaml"
+    elif [[ -n "$selected" && -f "$selected" ]]; then
+        source="$selected"
+    fi
+    if [[ -n "$source" ]]; then
+        hook=$(_init_config_hook "$source") || return 0
+    fi
+    _init_update_aur_gitignore "$AUR_DIR/.gitignore" "$hook"
 }
 
 # Refresh only complete aurgen templates. Extra project rules make the file custom.
@@ -327,13 +354,30 @@ aurgen_init() {
     local config_loaded=0
     if load_aurgen_config "$config_file"; then
         config_loaded=1
-        if [[ -n "$ignore_file" ]]; then
-            _init_update_aur_gitignore "$ignore_file" "${PKG_INSTALL:-}" || exit 1
-        fi
     elif [[ "${AURGEN_MODE:-}" == "config" ]]; then
         warn "[aurgen] $(basename "$config_file") is invalid; config mode continues so you can fix it"
     else
         exit 1
+    fi
+    if [[ -n "$ignore_file" ]]; then
+        if (( template_isolated )); then
+            # A preview's hook (alternate or imported config) never reaches the
+            # project's rules. A preview of the saved config syncs them with it,
+            # as a real run would; otherwise only a missing file is seeded.
+            local saved_config="$AUR_DIR/aurgen.install.yaml"
+            if [[ -f "$saved_config" ]] && { [[ -z "${AURGEN_CONFIG_FILE:-}" ]] ||
+                    [[ "$(realpath -m -- "$AURGEN_CONFIG_FILE")" == "$(realpath -m -- "$saved_config")" ]]; }; then
+                aurgen_refresh_aur_gitignore || exit 1
+            elif [[ ! -e "$ignore_file" && ! -L "$ignore_file" ]]; then
+                aurgen_refresh_aur_gitignore || exit 1
+            fi
+        elif [[ "${AURGEN_MODE:-}" == "config" ]]; then
+            # The action may still change the config; mode_config refreshes after saving.
+            aurgen_refresh_aur_gitignore "$config_file" ||
+                warn "[aurgen] Cannot update $ignore_file; config mode continues"
+        else
+            _init_update_aur_gitignore "$ignore_file" "${PKG_INSTALL:-}" || exit 1
+        fi
     fi
     # Checked before PKGBUILD.0 generation asks for a signing key: a release
     # source uploads its tarball and signature before any build could run.

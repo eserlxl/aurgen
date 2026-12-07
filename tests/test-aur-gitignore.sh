@@ -48,9 +48,11 @@ prepare_repo() {
     "$real_git" -C "$repo" remote add origin "https://github.com/example/tmpCleaner.git"
 }
 
+# run_init REPO LABEL [VAR=value...]: the assignments override the defaults below.
 run_init() {
     local repo="$1"
     local label="$2"
+    shift 2
     (
         cd "$repo" || exit 1
         export PATH="$stub:$PATH"
@@ -61,6 +63,10 @@ run_init() {
         export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
         export DEBUG_LEVEL=0
         export color_enabled=0
+        local assignment
+        for assignment in "$@"; do
+            export "${assignment?}"
+        done
         unset PKGNAME
         unset REPO_NAME
         # shellcheck source=../lib/init.sh
@@ -144,3 +150,134 @@ run_init "$custom" custom || fail "aurgen_init failed when aur/.gitignore alread
 if ! cmp -s "$tmp/custom-rules" "$custom/aur/.gitignore"; then
     fail "existing aur/.gitignore was overwritten" "$custom/aur/.gitignore"
 fi
+
+run_cli() {
+    local repo="$1" label="$2"
+    shift 2
+    (cd "$repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n "$@" </dev/null) >"$tmp/$label.out" 2>"$tmp/$label.err"
+}
+
+# The editor writes the hook named in $AURGEN_TEST_HOOK into the config it opens.
+cat > "$stub/set-hook" <<'EOF'
+#!/bin/bash
+printf 'package:\n  install: %s\n' "$AURGEN_TEST_HOOK" > "$1"
+EOF
+chmod +x "$stub/set-hook"
+
+# config edit: the hook configured by the edit itself can be staged right away.
+edited="$tmp/edited"
+prepare_repo "$edited"
+mkdir -p "$edited/aur"
+printf 'package:\n' > "$edited/aur/aurgen.install.yaml"
+touch "$edited/aur/edited.install"
+EDITOR="$stub/set-hook" AURGEN_TEST_HOOK=edited.install run_cli "$edited" edit config edit ||
+    fail "config edit failed" "$tmp/edit.err"
+"$real_git" -C "$edited" add -- aur/edited.install 2>/dev/null ||
+    fail "config edit: the newly configured hook is still ignored" "$edited/aur/.gitignore"
+
+# A read-only ignore file keeps the saved config and exit 0, with a warning.
+chmod a-w "$edited/aur/.gitignore"
+cp "$edited/aur/.gitignore" "$tmp/edited-rules"
+EDITOR="$stub/set-hook" AURGEN_TEST_HOOK=other.install run_cli "$edited" edit-ro config edit ||
+    fail "config edit failed on a read-only aur/.gitignore" "$tmp/edit-ro.err"
+chmod u+w "$edited/aur/.gitignore"
+grep -Fq 'install: other.install' "$edited/aur/aurgen.install.yaml" || fail "read-only ignore file: the edit was lost"
+cat "$tmp/edit-ro.out" "$tmp/edit-ro.err" > "$tmp/edit-ro.all"
+grep -Fq "Cannot update $edited/aur/.gitignore" "$tmp/edit-ro.all" || fail "read-only ignore file: no warning" "$tmp/edit-ro.err"
+cmp -s "$tmp/edited-rules" "$edited/aur/.gitignore" || fail "read-only ignore file changed" "$edited/aur/.gitignore"
+
+# config edit leaves custom rules alone.
+cp "$tmp/custom-rules" "$edited/aur/.gitignore"
+EDITOR="$stub/set-hook" AURGEN_TEST_HOOK=third.install run_cli "$edited" edit-custom config edit ||
+    fail "config edit failed with custom rules" "$tmp/edit-custom.err"
+cmp -s "$tmp/custom-rules" "$edited/aur/.gitignore" || fail "config edit overwrote custom rules" "$edited/aur/.gitignore"
+
+# config import: the imported hook can be staged right away.
+imported="$tmp/imported"
+prepare_repo "$imported"
+mkdir -p "$imported/aur"
+cat > "$imported/aur/PKGBUILD" <<'EOF'
+pkgname=tmpcleaner
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Temporary file cleaner"
+arch=('any')
+license=('GPL-3.0-or-later')
+install=imported.install
+source=()
+package() {
+    make install DESTDIR="$pkgdir" PREFIX=/usr
+}
+EOF
+touch "$imported/aur/imported.install"
+run_cli "$imported" import config import || fail "config import failed" "$tmp/import.err"
+grep -Fq 'imported.install' "$imported/aur/aurgen.install.yaml" ||
+    fail "config import did not record package.install" "$imported/aur/aurgen.install.yaml"
+"$real_git" -C "$imported" add -- aur/imported.install 2>/dev/null ||
+    fail "config import: the imported hook is still ignored" "$imported/aur/.gitignore"
+
+# config reset: the obsolete exception goes away.
+reset="$tmp/reset"
+prepare_repo "$reset"
+mkdir -p "$reset/aur"
+printf 'package:\n  install: old.install\n' > "$reset/aur/aurgen.install.yaml"
+touch "$reset/aur/old.install"
+run_init "$reset" reset-init || fail "aurgen_init failed before reset" "$tmp/reset-init.err"
+"$real_git" -C "$reset" add -- aur
+"$real_git" -C "$reset" -c user.name=t -c user.email=t@example.invalid commit -q -m config || fail "could not commit the reset fixture"
+run_cli "$reset" reset config reset || fail "config reset failed" "$tmp/reset.err"
+"$real_git" -C "$reset" check-ignore --no-index -q -- aur/old.install ||
+    fail "config reset: the obsolete hook still has an exception" "$reset/aur/.gitignore"
+
+# An alternate-config preview never writes its hook into the project's ignore file.
+preview="$tmp/preview"
+prepare_repo "$preview"
+mkdir -p "$preview/aur"
+printf 'package:\n  install: saved.install\n' > "$preview/aur/aurgen.install.yaml"
+printf 'package:\n  install: alt.install\n' > "$preview/alt.yaml"
+touch "$preview/aur/saved.install" "$preview/aur/alt.install"
+cp "$ROOT/aur/.gitignore" "$preview/aur/.gitignore"
+cp "$preview/aur/.gitignore" "$tmp/preview-rules"
+run_init "$preview" preview-alt AURGEN_MODE=golden AURGEN_CONFIG_FILE="$preview/alt.yaml" ||
+    fail "golden preview failed with an alternate config" "$tmp/preview-alt.err"
+cmp -s "$tmp/preview-rules" "$preview/aur/.gitignore" ||
+    fail "alternate-config preview changed aur/.gitignore" "$preview/aur/.gitignore"
+
+# A first preview seeds a missing file from the saved project config.
+rm -f "$preview/aur/.gitignore"
+run_init "$preview" preview-seed AURGEN_MODE=golden AURGEN_CONFIG_FILE="$preview/alt.yaml" ||
+    fail "golden preview failed without aur/.gitignore" "$tmp/preview-seed.err"
+[[ -f "$preview/aur/.gitignore" ]] || fail "first preview did not create aur/.gitignore" "$tmp/preview-seed.err"
+rc=0
+"$real_git" -C "$preview" check-ignore --no-index -q -- aur/saved.install || rc=$?
+(( rc == 1 )) || fail "seeded aur/.gitignore lacks the saved hook (check-ignore exit $rc)" "$preview/aur/.gitignore"
+"$real_git" -C "$preview" check-ignore --no-index -q -- aur/alt.install ||
+    fail "seeded aur/.gitignore took the preview's hook" "$preview/aur/.gitignore"
+
+# A hand-edited saved hook reaches an existing template during a dry run or golden preview.
+for preview_mode in local golden; do
+    handed="$tmp/handed-$preview_mode"
+    prepare_repo "$handed"
+    mkdir -p "$handed/aur"
+    cp "$ROOT/aur/.gitignore" "$handed/aur/.gitignore"
+    printf 'package:\n  install: hand.install\n' > "$handed/aur/aurgen.install.yaml"
+    touch "$handed/aur/hand.install"
+    run_init "$handed" "handed-$preview_mode" AURGEN_MODE="$preview_mode" dry_run=1 ||
+        fail "$preview_mode preview failed with a hand-edited hook" "$tmp/handed-$preview_mode.err"
+    "$real_git" -C "$handed" add -- aur/hand.install 2>/dev/null ||
+        fail "$preview_mode preview: the hand-edited hook is still ignored" "$handed/aur/.gitignore"
+done
+
+# A dry run still migrates a legacy template, using the saved hook.
+legacy_dry="$tmp/legacy-dry"
+prepare_repo "$legacy_dry"
+mkdir -p "$legacy_dry/aur"
+printf '%s\n' '*' '!.gitignore' '!PKGBUILD' '!.SRCINFO' '!*.install' '!aurgen.install.yaml' > "$legacy_dry/aur/.gitignore"
+printf 'package:\n  install: kept.install\n' > "$legacy_dry/aur/aurgen.install.yaml"
+touch "$legacy_dry/aur/kept.install" "$legacy_dry/aur/other.install"
+run_init "$legacy_dry" legacy-dry AURGEN_MODE=local dry_run=1 ||
+    fail "dry run failed on a legacy aur/.gitignore" "$tmp/legacy-dry.err"
+"$real_git" -C "$legacy_dry" check-ignore --no-index -q -- aur/other.install ||
+    fail "dry run did not migrate the legacy aur/.gitignore" "$legacy_dry/aur/.gitignore"
+"$real_git" -C "$legacy_dry" add -- aur/kept.install 2>/dev/null ||
+    fail "dry run migration dropped the saved hook" "$legacy_dry/aur/.gitignore"
