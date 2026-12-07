@@ -1068,8 +1068,13 @@ _aur_check_make_commands() {
         signed-tag) source_root+='/$pkgname'; cwd="" ;;
     esac
     local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=() subshell_dirs=()
+    # Brace groups record their entry and list directories for a following & or |.
+    # if frames record whether branches split, an else, the condition's failure path,
+    # and the merged ends of finished branches. case states are word, pattern or body.
+    local -a group_cwds=() group_lists=() if_split=() if_else=() if_fail=() if_ends=() case_states=()
     local tok="" ch next sep prev_sep="" closer operand="" doc line
-    local success failure skipped=- list_dir="$cwd" pipeline=0
+    local success failure skipped=- list_dir="$cwd" pipeline=0 swap ends
+    local cond_success="$cwd" cond_failure="$cwd" in_cond=0 negate=0 group_closed=0 closed_cwd="" closed_list=""
     local in_tok=0 in_sq=0 in_dq=0 escaped=0 quoted=0 expands=0 braces=1 conditional=0 redir i n=${#body}
     for (( i = 0; i < n; i++ )); do
         ch="${body:i:1}"
@@ -1106,7 +1111,12 @@ _aur_check_make_commands() {
             '<('|'>(') (( in_dq )) || closer=')' ;;
             '`'*) closer='`' ;;
             '('*)
-                if (( ! in_dq && ${#closers[@]} )) && [[ "${closers[-1]}" == ')' ]]; then closer=')'; fi
+                if (( ! in_dq && ${#closers[@]} )) && [[ "${closers[-1]}" == ')' ]]; then
+                    closer=')'
+                # The words of an array assignment are data, not a subshell.
+                elif (( ! in_dq && ! ${#closers[@]} && in_tok && ! quoted )) && [[ "$tok" =~ ^[A-Za-z_][A-Za-z0-9_]*\+?=$ ]]; then
+                    closer=')'
+                fi
                 ;;
         esac
         if [[ -n "$closer" ]]; then
@@ -1172,14 +1182,90 @@ _aur_check_make_commands() {
             if [[ "$operand" == '<<' || "$operand" == '<<-' ]]; then
                 heredocs+=("$operand $tok")
             elif [[ -z "$operand" ]]; then
-                if (( ! quoted && ! ${#cmd_args[@]} )); then
+                if (( ${#case_states[@]} )) && [[ "${case_states[-1]}" != body ]]; then
+                    # The case word and its patterns are not commands.
+                    if (( ! quoted )); then
+                        case "${case_states[-1]} $tok" in
+                            'word in') case_states[-1]=pattern ;;
+                            'pattern esac')
+                                unset 'case_states[-1]'
+                                (( conditional == 0 )) || conditional=$((conditional - 1))
+                                ;;
+                        esac
+                    fi
+                    in_tok=0
+                elif (( ! quoted && ! ${#cmd_args[@]} )); then
                     case "$tok" in
-                        '{') braces=$((braces + 1)); in_tok=0 ;;
-                        '}') braces=$((braces - 1)); (( braces )) || return 0; in_tok=0 ;;
-                        if|while|until) conditional=$((conditional + 1)); in_tok=0 ;;
-                        for|case|select) conditional=$((conditional + 1)) ;;
-                        fi|done|'esac') (( conditional == 0 )) || conditional=$((conditional - 1)) ;;
-                        then|do|else|elif|'!') in_tok=0 ;;
+                        '{')
+                            braces=$((braces + 1)) negate=0 in_tok=0
+                            group_cwds+=("$cwd")
+                            if (( ! pipeline )) && [[ "$prev_sep" != '&&' && "$prev_sep" != '||' ]]; then
+                                group_lists+=("$cwd")
+                            else
+                                group_lists+=("$list_dir")
+                            fi
+                            ;;
+                        '}')
+                            braces=$((braces - 1)); (( braces )) || return 0; in_tok=0
+                            if (( ${#group_cwds[@]} )); then
+                                closed_cwd="${group_cwds[-1]}" closed_list="${group_lists[-1]}" group_closed=1
+                                unset 'group_cwds[-1]' 'group_lists[-1]'
+                            fi
+                            ;;
+                        if)
+                            conditional=$((conditional + 1)) in_tok=0 in_cond=1
+                            cond_success="$cwd" cond_failure="$cwd"
+                            if_split+=(0) if_else+=(0) if_fail+=("") if_ends+=(-)
+                            ;;
+                        while|until) conditional=$((conditional + 1)); in_tok=0 ;;
+                        for|select) conditional=$((conditional + 1)) ;;
+                        case) conditional=$((conditional + 1)) in_tok=0; case_states+=(word) ;;
+                        fi)
+                            (( conditional == 0 )) || conditional=$((conditional - 1))
+                            if (( ${#if_split[@]} )); then
+                                if (( if_split[-1] )); then
+                                    ends="${if_ends[-1]}"
+                                    _aur_merge_check_dirs ends "$cwd"
+                                    # Without else, the failed condition skips every branch.
+                                    (( if_else[-1] )) || _aur_merge_check_dirs ends "${if_fail[-1]}"
+                                    cwd="$ends"
+                                fi
+                                unset 'if_split[-1]' 'if_else[-1]' 'if_fail[-1]' 'if_ends[-1]'
+                            fi
+                            in_cond=0
+                            ;;
+                        done) (( conditional == 0 )) || conditional=$((conditional - 1)) ;;
+                        'esac')
+                            (( conditional == 0 )) || conditional=$((conditional - 1))
+                            if (( ${#case_states[@]} )); then unset 'case_states[-1]'; fi
+                            ;;
+                        then)
+                            in_tok=0
+                            if (( ${#if_split[@]} )); then
+                                in_cond=0
+                                # Split branches only when the condition itself changes directory.
+                                if (( ${#if_split[@]} == conditional )) && [[ "$cond_success" != "$cond_failure" ]]; then
+                                    if_split[-1]=1
+                                fi
+                                if (( if_split[-1] )); then if_fail[-1]="$cond_failure" cwd="$cond_success"; fi
+                            fi
+                            ;;
+                        else|elif)
+                            in_tok=0
+                            if (( ${#if_split[@]} )); then
+                                ends="${if_ends[-1]}"
+                                _aur_merge_check_dirs ends "$cwd"
+                                if_ends[-1]="$ends"
+                                if (( if_split[-1] )); then cwd="${if_fail[-1]}"; fi
+                                if [[ "$tok" == else ]]; then
+                                    if_else[-1]=1
+                                else
+                                    in_cond=1 cond_success="$cwd" cond_failure="$cwd"
+                                fi
+                            fi
+                            ;;
+                        do) in_tok=0 ;;
+                        '!') in_tok=0 negate=1 ;;
                     esac
                 fi
                 # Only an adjacent, unquoted descriptor belongs to the redirection.
@@ -1203,19 +1289,29 @@ _aur_check_make_commands() {
                 else
                     if (( pipeline )); then
                         success="$cwd" pipeline=0
-                    elif (( conditional )); then
-                        _aur_merge_check_dirs success "$cwd"
-                    elif [[ "${cmd_args[0]}" == return || "${cmd_args[0]}" == exit ]]; then
-                        success=- failure=-
-                    elif [[ -n "$success" && "$success" != "$cwd" && "$sep" != '||' ]]; then
-                        # An unguarded cd to a known tree establishes the new directory.
-                        failure=-
+                    else
+                        # ! swaps the paths: ! cd dir succeeds where cd failed.
+                        if (( negate )); then swap="$success" success="$failure" failure="$swap"; fi
+                        if (( conditional )); then
+                            # An if condition that changes directory splits its branches at then.
+                            if (( ! in_cond || ${#if_split[@]} != conditional )); then
+                                _aur_merge_check_dirs success "$cwd"
+                                _aur_merge_check_dirs failure "$cwd"
+                            fi
+                        elif [[ "${cmd_args[0]}" == return || "${cmd_args[0]}" == exit ]]; then
+                            success=- failure=-
+                        elif [[ -n "$success" && "$success" != "$cwd" && "$sep" != '||' ]]; then
+                            # An unguarded cd to a known tree establishes the new directory.
+                            failure=-
+                        fi
                     fi
+                    negate=0
                     # The other branch of && or || skipped this command entirely.
                     case "$prev_sep" in
                         '&&') _aur_merge_check_dirs failure "$skipped" ;;
                         '||') _aur_merge_check_dirs success "$skipped" ;;
                     esac
+                    cond_success="$success" cond_failure="$failure"
                     case "$sep" in
                         '&&') cwd="$success" skipped="$failure" ;;
                         '||') cwd="$failure" skipped="$success" ;;
@@ -1225,10 +1321,21 @@ _aur_check_make_commands() {
                     prev_sep="$sep"
                 fi
                 cmd_args=() cmd_expands=()
+            elif (( group_closed )); then
+                # A brace group run in the background or in a pipeline is a subshell.
+                case "$sep" in
+                    '&') cwd="$closed_list" prev_sep='&' cond_success="$closed_list" cond_failure="$closed_list" ;;
+                    '|'|'|&') cwd="$closed_cwd" pipeline=1 ;;
+                esac
             fi
+            group_closed=0
+            # In a case pattern, ( and ) delimit the pattern instead of a subshell.
+            if (( ${#case_states[@]} )) && [[ "${case_states[-1]}" == pattern ]]; then sep="pattern$sep"; fi
             case "$sep" in
+                'pattern)') case_states[-1]=body; sep=')' ;;
+                pattern*) sep="${sep#pattern}" ;;
                 '(')
-                    success="$cwd"
+                    success="$cwd" negate=0
                     if [[ "$prev_sep" == '&&' || "$prev_sep" == '||' ]]; then _aur_merge_check_dirs success "$skipped"; fi
                     subshell_dirs+=("$success")
                     prev_sep=""
@@ -1238,7 +1345,16 @@ _aur_check_make_commands() {
                         cwd="${subshell_dirs[-1]}"
                         unset 'subshell_dirs[-1]'
                     fi
+                    cond_success="$cwd" cond_failure="$cwd"
                     prev_sep=""
+                    ;;
+                ';')
+                    # ;; ;& and ;;& end a case branch; the next word is a pattern.
+                    if (( ${#case_states[@]} )) && [[ "${case_states[-1]}" == body && ( "$next" == ';' || "$next" == '&' ) ]]; then
+                        case_states[-1]=pattern
+                        sep=";$next"
+                        [[ "${body:i:3}" != ';;&' ]] || sep=';;&'
+                    fi
                     ;;
                 $'\n')
                     for doc in "${heredocs[@]}"; do

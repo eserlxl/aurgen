@@ -481,6 +481,30 @@ if check_command 'cd "${srcdir}/demo-$pkgver" && make -C tests root-only' archiv
 fi
 grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" || fail "expected the archive subdirectory Makefile"
 
+# Array words are data, a negated cd swaps its paths, and a background group is a subshell.
+for check_cmd in 'args=(make missing); make check' 'local -a args=(make "missing" $(echo x)) && make check' \
+    '! cd tests && make root-only' '! cd tests || make unit' 'if ! cd tests; then make root-only; fi' \
+    'if cd tests; then make unit; else make root-only; fi' '{ cd tests; } & make root-only' \
+    '{ cd tests; make unit; } | cat; make root-only' '(case "$1" in (a) make check;; esac); make root-only'; do
+    check_command "$check_cmd" || fail "'$check_cmd' should use the directory where each make runs"
+    [[ ! -s "$tmp/run.out" ]] || fail "'$check_cmd' should check every make without warnings"
+done
+if check_command 'args=(make check) && make missing'; then
+    fail "a missing target after an array assignment should fail"
+fi
+grep -Fq "$(refuse_msg missing)" "$tmp/run.err" || fail "expected the missing target after the array assignment"
+for check_cmd in '! cd tests || make root-only' 'if cd tests; then make root-only; fi' \
+    'if ! cd tests; then :; else make root-only; fi' '{ cd tests; } && make root-only' \
+    '(cd tests; case "$1" in a) make unit;; esac; make root-only)'; do
+    if check_command "$check_cmd"; then
+        fail "'$check_cmd' should fail for a target found only at the root"
+    fi
+    grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" ||
+        fail "'$check_cmd' should name the tagged subdirectory Makefile"
+done
+check_command 'if [ -d tests ]; then cd tests; fi; make root-only' || fail "a directory test condition should stay conservative"
+grep -Fq 'working directory' "$tmp/run.out" || fail "expected a warning after a test-guarded directory change"
+
 check_command 'cd "$build_dir" && make missing' || fail "an unknown working directory should warn"
 grep -Fq 'working directory' "$tmp/run.out" || fail "expected an unknown working directory warning"
 check_command 'probe && cd tests; make root-only' || fail "a directory change that can be skipped should warn"
