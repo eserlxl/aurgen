@@ -1983,6 +1983,41 @@ if grep -Eq 'optdepends suggestion: (jq|gnupg) ' "$tmp/guard24.err"; then
     fail "a missing-tool failure suggested an optional dependency" "$tmp/guard24.err"
 fi
 
+# A branch that exits zero on a missing tool leaves only the paths that have it after fi,
+# and a bare return after : succeeds. A return ends only its function, a case arm exit
+# ends only that arm, and a bare exit after another command still fails.
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+if ! command -v jq >/dev/null 2>&1; then
+    echo "jq is missing, skipping" >&2
+    exit 0
+fi
+jq .
+show() {
+    if ! command -v gpg >/dev/null; then
+        :
+        return
+    fi
+    gpg --version
+}
+fetch() {
+    command -v curl >/dev/null || return 0
+    curl --version
+}
+curl -fsS https://example.com
+if ! command -v xz >/dev/null; then
+    case "$mode" in strict) exit 0 ;; esac
+    echo "continuing without xz"
+fi
+xz -d a.xz
+if ! command -v wget >/dev/null; then echo "wget is required" >&2; exit; fi
+wget https://example.com
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on successful missing-tool exits" "$tmp/guard24.err"
+[[ "${got24% }" == "bash curl wget xz" ]] || fail "wrong dependencies after successful missing-tool exits (got: $got24)"
+grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "a tool skipped by exit 0 lost its suggestion" "$tmp/guard24.err"
+grep -Fq 'optdepends suggestion: gnupg gpg' "$tmp/guard24.err" || fail "a tool skipped by : and return lost its suggestion" "$tmp/guard24.err"
+
 cat >| "$repo24/bin/run.sh" <<'EOF'
 #!/bin/bash
 jq() { :; }

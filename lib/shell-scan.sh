@@ -815,7 +815,7 @@ _shell_command_text() {
         esac
         _is_shell_keyword "$word" || break
         case "$word" in
-            if|then|elif|else|fi|while|until|do|done|!|'{'|'}') printf '%s\n' "$word" ;;
+            if|then|elif|else|fi|while|until|do|done|case|"esac"|function|!|'{'|'}') printf '%s\n' "$word" ;;
         esac
         segment="${segment#"$word"}"
         segment="${segment#"${segment%%[![:space:]]*}"}"
@@ -882,6 +882,66 @@ _shell_command_usage() {
             success[depth] = on_success
             failure[depth] = on_failure
             pending[depth] = 1
+            known[depth] = 0
+        }
+        # Probe IDs present in both lists.
+        function intersect(a, b,    n, i, w, have, kept) {
+            n = split(b, w)
+            for (i = 1; i <= n; i++) have[w[i]] = 1
+            n = split(a, w)
+            for (i = 1; i <= n; i++)
+                if (w[i] in have) kept = kept " " w[i]
+            return kept
+        }
+        function add_facts(facts,    n, i, w, have, current) {
+            n = split(branch[depth], w)
+            for (i = 1; i <= n; i++) have[w[i]] = 1
+            n = split(facts, w)
+            for (i = 1; i <= n; i++)
+                if (!(w[i] in have)) { have[w[i]] = 1; current = current " " w[i] }
+            branch[depth] = branch[depth] current
+        }
+        function in_function(    d) {
+            for (d = depth; d > 0; d--)
+                if (block[d] == "function" || block[d] == "fsub") return 1
+            return 0
+        }
+        # A bare exit or return inherits the last status. It is known to be
+        # zero only after && or after a plain : or true on its own.
+        function exit_fails() {
+            if (NF > 1) return $2 !~ /^0+$/
+            if ($0 != $1 || piped[depth] || op[depth] == "||") return 1
+            if (op[depth] == "&&") return 0
+            return !known[depth]
+        }
+        # A compound or exit that just ended at this depth: code after it runs
+        # only on the paths that continue. A case arm boundary is not visible
+        # here, so nothing carries into a case body.
+        function leave(facts, ends) {
+            if (block[depth] == "case") return
+            if (op[depth] == "") {
+                after[depth] = facts
+                ending[depth] = ends
+            } else if (ends) cond_end[depth] = 1
+        }
+        function commit() {
+            if (block[depth] != "case") {
+                add_facts(after[depth])
+                if (ending[depth]) dead[depth] = 1
+                # A || exit continues only when the left side passed, a && exit only when it failed.
+                if (cond_end[depth])
+                    add_facts(signed_ids(op[depth] == "||" ? yes[depth] : no[depth], 1))
+            }
+            after[depth] = ""
+            ending[depth] = cond_end[depth] = piped[depth] = 0
+        }
+        # Remember the facts of an if arm that reaches its fi. Only probes every
+        # continuing arm shares hold after fi.
+        function close_arm() {
+            finish()
+            if (dead[depth]) return
+            carry[depth] = arms[depth] ? intersect(carry[depth], signed_ids(branch[depth], 1)) : signed_ids(branch[depth], 1)
+            arms[depth]++
         }
         function signed_ids(facts, sign,    n, ids, i, kept) {
             n = split(facts, ids)
@@ -892,6 +952,7 @@ _shell_command_usage() {
         # All words of a wrapped command or pipeline share the same branch.
         # Its final command supplies the status at the next list separator.
         function finish(    passed, failed, sign) {
+            commit()
             if (!pending[depth]) return
             passed = negated[depth] ? failure[depth] : success[depth]
             failed = negated[depth] ? success[depth] : failure[depth]
@@ -913,14 +974,57 @@ _shell_command_usage() {
             branch[depth] = facts
             yes[depth] = no[depth] = op[depth] = ""
             pending[depth] = negated[depth] = 0
+            after[depth] = carry[depth] = ""
+            dead[depth] = ending[depth] = cond_end[depth] = piped[depth] = known[depth] = 0
+            arms[depth] = has_else[depth] = 0
         }
         BEGIN { depth = 0 }
+        # A wrapper word stands alone on the line before the command it runs.
+        # A name() line without a body opens it at the next { or (.
+        { was_wrapped = wrapped; wrapped = 0 }
+        $0 != ";" { opens_body = body_next; body_next = 0 }
         $0 == ";" { finish(); next }
         $0 == "&&" || $0 == "||" { finish(); op[depth] = $0; next }
-        $0 == "|" { pending[depth] = 0; next }
+        $0 == "|" {
+            # Every stage of a pipeline runs in a subshell and its status is unknown.
+            pending[depth] = known[depth] = ending[depth] = cond_end[depth] = 0
+            after[depth] = ""
+            piped[depth] = 1
+            next
+        }
         $0 == "!" { negated[depth] = !negated[depth]; next }
-        $0 == "if" || $0 == "while" || $0 == "until" || $0 == "for" || $0 == "select" ||
-        $0 == "{" || $0 == "(" { push($0, context()); next }
+        $0 == "function" { header_next = 1; next }
+        $0 == "case" { push("case", context()); next }
+        $0 == "esac" {
+            if (block[depth] == "case") {
+                finish()
+                depth--
+            }
+            set_status("", "")
+            next
+        }
+        $0 == "{" || $0 == "(" { push(opens_body ? "function" : $0, context()); next }
+        $0 == "if" || $0 == "while" || $0 == "until" || $0 == "for" || $0 == "select" { push($0, context()); next }
+        # A function body is its own scope: a return there and the facts it
+        # implies end with the body.
+        header_next || /^[A-Za-z_][A-Za-z0-9_.:+@-]*[ ]*\([ ]*\)/ {
+            header_next = 0
+            rest = $0
+            sub(/^[^ ({]+[ ]*/, "", rest)
+            sub(/^\([ ]*\)[ ]*/, "", rest)
+            if (rest ~ /^\{/) push("function", context())
+            else if (rest ~ /^\(/) {
+                # f() (cd x) closes on the same line; a body that runs on closes at a later ")".
+                if (gsub(/\)/, ")", rest) < gsub(/\(/, "(", rest)) push("fsub", context())
+            } else if (rest == "") body_next = 1
+            set_status("", "")
+            next
+        }
+        block[depth] == "fsub" && /^\)/ {
+            depth--
+            set_status("", "")
+            next
+        }
         $0 == "$(" || $0 == "`" {
             if (!pending[depth]) set_status("", "")
             push("substitution", context())
@@ -931,11 +1035,29 @@ _shell_command_usage() {
             otherwise[depth] = branch[depth] " " (block[depth] == "until" ? yes[depth] : no[depth])
             branch[depth] = branch[depth] " " (block[depth] == "until" ? no[depth] : yes[depth])
             yes[depth] = no[depth] = ""
+            dead[depth] = known[depth] = 0
             next
         }
         $0 == "else" || $0 == "elif" {
+            if (block[depth] == "if") {
+                close_arm()
+                if ($0 == "else") has_else[depth] = 1
+            }
             branch[depth] = otherwise[depth]
             yes[depth] = no[depth] = ""
+            dead[depth] = known[depth] = 0
+            next
+        }
+        $0 == "fi" && block[depth] == "if" {
+            close_arm()
+            # Without else, a false condition skips every arm and continues.
+            if (!has_else[depth]) {
+                carry[depth] = arms[depth] ? intersect(carry[depth], signed_ids(otherwise[depth], 1)) : signed_ids(otherwise[depth], 1)
+                arms[depth]++
+            }
+            depth--
+            leave(arms[depth + 1] ? carry[depth + 1] : "", !arms[depth + 1])
+            set_status("", "")
             next
         }
         $0 == "fi" || $0 == "done" {
@@ -945,9 +1067,14 @@ _shell_command_usage() {
         }
         $0 == "}" {
             if (block[depth] == "substitution") depth--
-            else if (block[depth] == "{" || block[depth] == "(") {
+            else if (block[depth] == "function") {
+                depth--
+                set_status("", "")
+            } else if (block[depth] == "{" || block[depth] == "(") {
                 finish()
                 depth--
+                # A { } group runs in this shell; a ( ) subshell keeps its exits.
+                if (block[depth + 1] == "{") leave(signed_ids(branch[depth + 1], 1), dead[depth + 1])
                 set_status(yes[depth + 1], no[depth + 1])
             }
             next
@@ -959,10 +1086,16 @@ _shell_command_usage() {
             for (i = 1; i <= count; i++) {
                 id = ids[i]
                 if (id > 0 && ((id, name) in tested)) guarded = 1
-                if (id < 0 && ($1 == "exit" || $1 == "return") && $2 !~ /^0+$/)
+                if (id < 0 && ($1 == "exit" || $1 == "return") && exit_fails())
                     required[-id] = 1
             }
             if (name != "") print (guarded ? "guarded" : "call"), $1
+            # An exit, or a return inside a function, ends this branch; in a
+            # pipeline stage it ends only that subshell.
+            if (($1 == "exit" || ($1 == "return" && in_function())) && !piped[depth] && !was_wrapped) {
+                if (op[depth] == "") ending[depth] = 1
+                else cond_end[depth] = 1
+            }
 
             args = probe_args(name)
             if (args != "") {
@@ -971,6 +1104,9 @@ _shell_command_usage() {
                 for (i = 1; i <= count; i++) tested[last, command_name(words[i])] = 1
                 set_status(last, -last)
             } else set_status("", "")
+            if (NF == 1 && name ~ /^(nohup|nice|timeout|sudo|env|stdbuf|xargs)$/) wrapped = 1
+            # A plain : or true always succeeds; a redirection, wrapper or pipeline may not.
+            known[depth] = NF == 1 && ($1 == ":" || name == "true") && !was_wrapped && !piped[depth] && !negated[depth]
         }
         END {
             for (id = 1; id <= last; id++) {
