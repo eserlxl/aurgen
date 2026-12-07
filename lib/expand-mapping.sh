@@ -341,14 +341,102 @@ generate_expanded_mapping() {
     echo "Analysis log saved to: $ANALYSIS_LOG"
 }
 
+_resolve_mapping_target() {
+    local mapping_path="$1"
+    local checkout_root="$2"
+    local -n _resolved_target="$3"
+    local target rel_target
+
+    if ! IFS= read -r -d '' target < <(realpath -eqz -- "$mapping_path"); then
+        echo "[expand-mapping] Mapping library target could not be resolved: $mapping_path" >&2
+        return 1
+    fi
+    if [[ ! -f "$target" || -L "$target" ]]; then
+        echo "[expand-mapping] Mapping library target is not a regular file: $target" >&2
+        return 1
+    fi
+    if ! IFS= read -r -d '' rel_target < <(realpath -ez --relative-base="$checkout_root" -- "$target"); then
+        echo "[expand-mapping] Mapping library target could not be checked against checkout $checkout_root: $target" >&2
+        return 1
+    fi
+    if [[ -z "$rel_target" || "$rel_target" == /* || "$rel_target" == . || "$rel_target" == .. || "$rel_target" == ../* ]]; then
+        echo "[expand-mapping] Refusing to update mapping library target outside checkout $checkout_root: $target" >&2
+        return 1
+    fi
+    _resolved_target="$target"
+}
+
+_acl_has_extended_entries() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            ''|'#'*|user::*|group::*|other::*) ;;
+            *) return 0 ;;
+        esac
+    done <<< "$1"
+    return 1
+}
+
+_preserve_mapping_attributes() {
+    local target_file="$1"
+    local staged_file="$2"
+    local has_getfacl=0
+    local target_acl staged_acl target_meta staged_meta target_ls staged_ls
+
+    chown --reference="$target_file" -- "$staged_file" || return 1
+
+    if command -v getfacl >/dev/null 2>&1; then
+        has_getfacl=1
+        target_acl=$(getfacl -pncE -- "$target_file") || return 1
+        staged_acl=$(getfacl -pncE -- "$staged_file") || return 1
+        if [[ -z "$target_acl" || -z "$staged_acl" ]]; then
+            echo "[expand-mapping] Could not read ACL for $target_file" >&2
+            return 1
+        fi
+        if _acl_has_extended_entries "$target_acl" || _acl_has_extended_entries "$staged_acl"; then
+            setfacl -n --set-file=- -- "$staged_file" <<< "$target_acl" || return 1
+        fi
+    else
+        target_ls=$(ls -ld -- "$target_file") || return 1
+        staged_ls=$(ls -ld -- "$staged_file") || return 1
+        if [[ "${target_ls%% *}" == *+ || "${staged_ls%% *}" == *+ ]]; then
+            echo "[expand-mapping] getfacl is required to preserve ACLs on $target_file" >&2
+            return 1
+        fi
+    fi
+
+    chmod --reference="$target_file" -- "$staged_file" || return 1
+
+    target_meta=$(stat -c '%u:%g %04a' -- "$target_file") || return 1
+    staged_meta=$(stat -c '%u:%g %04a' -- "$staged_file") || return 1
+    if [[ "$staged_meta" != "$target_meta" ]]; then
+        echo "[expand-mapping] Could not preserve ownership or mode on $target_file" >&2
+        return 1
+    fi
+    if (( has_getfacl )); then
+        staged_acl=$(getfacl -pncE -- "$staged_file") || return 1
+        if [[ "$staged_acl" != "$target_acl" ]]; then
+            echo "[expand-mapping] Could not preserve ACL on $target_file" >&2
+            return 1
+        fi
+    fi
+}
+
 _apply_expanded_mapping_locked() {
     local tool_mapping_file="$1"
-    local backup_file="$2"
-    local new_mapping_file="$3"
+    local checkout_root="$2"
+    local backup_file="$3"
+    local new_mapping_file="$4"
+    local target_file target_dir target_name
     local line mapping tool package existing_tool found
-    
+
+    _resolve_mapping_target "$tool_mapping_file" "$checkout_root" target_file || return 1
+    target_dir="${target_file%/*}"
+    target_name="${target_file##*/}"
+    [[ -n "$target_dir" ]] || target_dir=/
+
     # Create backup
-    cp --preserve=mode -- "$tool_mapping_file" "$backup_file" || return 1
+    cp --preserve=mode -- "$target_file" "$backup_file" || return 1
     
     # Read existing mappings
     local existing_mappings=()
@@ -459,20 +547,20 @@ EOF
     echo "  Total mappings after merge: $merged_count"
     echo "  Added mappings: $added_count"
     
-    # Prepare a sibling, then let the updating shell commit the rename.
+    # Prepare a sibling beside the resolved target, then let the updating shell commit the rename.
     local staged
     staged=$(
         local sibling
-        sibling=$(mktemp -- "$LIB_DIR/.tool-mapping.sh.XXXXXX") || exit 1
+        sibling=$(mktemp -- "${target_dir%/}/.${target_name}.XXXXXX") || exit 1
         trap 'rm -f -- "$sibling"' EXIT
         trap 'exit 1' HUP INT TERM PIPE
         cp -- "$new_mapping_file" "$sibling" >&2 &&
             bash -n -- "$sibling" >&2 &&
-            chmod --reference="$tool_mapping_file" -- "$sibling" >&2 &&
+            _preserve_mapping_attributes "$target_file" "$sibling" >&2 &&
             printf '%s\n' "$sibling" &&
             trap - EXIT
     ) || return 1
-    if ! mv -fT -- "$staged" "$tool_mapping_file"; then
+    if ! mv -fT -- "$staged" "$target_file"; then
         rm -f -- "$staged"
         return 1
     fi
@@ -483,7 +571,16 @@ EOF
 # Apply expanded mapping to tool-mapping.sh
 apply_expanded_mapping() {
     local -x LC_ALL=C LANGUAGE=C
-    local tool_mapping_file="$LIB_DIR/tool-mapping.sh"
+    local lib_dir checkout_root
+    if ! IFS= read -r -d '' lib_dir < <(realpath -ez -- "$LIB_DIR"); then
+        echo "[expand-mapping] Mapping library directory could not be resolved: $LIB_DIR" >&2
+        return 1
+    fi
+    checkout_root="$lib_dir"
+    if [[ "$lib_dir" == */lib && "$lib_dir" != /lib ]]; then
+        checkout_root="${lib_dir%/lib}"
+    fi
+    local tool_mapping_file="${lib_dir%/}/tool-mapping.sh"
     # A direct caller can apply the same input again. Keep the first recovery copy.
     if [[ -e "$TEMP_DIR/tool-mapping.sh.backup" ]]; then
         start_mapping_update "$MAPPING_OUTPUT" || return 1
@@ -491,11 +588,11 @@ apply_expanded_mapping() {
     local backup_file="$TEMP_DIR/tool-mapping.sh.backup"
     local new_mapping_file="$TEMP_DIR/new-tool-mapping.sh"
 
-    # Hold a stable per-checkout lock from backup creation through rename.
+    # Hold a stable per-checkout lock from target resolution through rename.
     local lock_fd rc=0
-    exec {lock_fd}<"$LIB_DIR" || return 1
+    exec {lock_fd}<"$lib_dir" || return 1
     if flock "$lock_fd"; then
-        _apply_expanded_mapping_locked "$tool_mapping_file" "$backup_file" "$new_mapping_file" || rc=$?
+        _apply_expanded_mapping_locked "$tool_mapping_file" "$checkout_root" "$backup_file" "$new_mapping_file" || rc=$?
         flock -u "$lock_fd" || true
     else
         rc=1

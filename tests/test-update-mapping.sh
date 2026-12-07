@@ -461,6 +461,167 @@ for pair in custom-tool:custom-pkg custom.tool+1:custom-pkg+1 added-tool:added-p
     [[ "$got" == "${pair#*:}" ]] || fail "update without sed mapped ${pair%%:*} to [$got], want ${pair#*:}"
 done
 
+# Updating through an in-checkout symlink preserves its link text, stages beside the
+# target, and keeps the target's owner, group, mode and named ACL.
+sym_checkout="$tmp/sym-checkout"
+cp -a "$repo" "$sym_checkout"
+mkdir -p "$sym_checkout/shared" "$sym_checkout/tmp" "$sym_checkout/bin"
+sym_target="$sym_checkout/shared/tool-mapping.real.sh"
+cat >| "$sym_target" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        sym-tool) echo "sym-pkg" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+sym_uid="$(id -u)"
+sym_gid="$(id -g)"
+for candidate_gid in $(id -G); do
+    if [[ "$candidate_gid" != "$sym_gid" ]] && chgrp "$candidate_gid" -- "$sym_target" 2>/dev/null; then
+        break
+    fi
+done
+chmod 2750 "$sym_target" || fail "could not set mode on symlinked mapping target"
+setfacl -m "u:${sym_uid}:r--,g:${sym_gid}:r-x,g::---,m::r-x" "$sym_target" ||
+    fail "could not set named ACL on symlinked mapping target"
+ln "$sym_target" "$sym_checkout/original-target"
+rm -f "$sym_checkout/lib/tool-mapping.sh"
+ln -s '../shared/tool-mapping.real.sh' "$sym_checkout/lib/tool-mapping.sh"
+sym_target_real="$(realpath -e -- "$sym_target")"
+sym_meta_before="$(stat -c '%u:%g %04a' -- "$sym_target")"
+sym_acl_before="$(getfacl -pncE -- "$sym_target")"
+real_chown="$(command -v chown)"
+cat >| "$sym_checkout/bin/chown" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$sym_checkout/chown.log"
+exec "$real_chown" "\$@"
+EOF
+chmod +x "$sym_checkout/bin/chown"
+if ! PATH="$sym_checkout/bin:$PATH" TMPDIR="$sym_checkout/tmp" TEST_OWNER="sym-owner" \
+    "$sym_checkout/scripts/update-mapping" expand >| "$sym_checkout/out" 2>&1; then
+    fail "update-mapping failed through an in-checkout symlink" "$sym_checkout/out"
+fi
+[[ -L "$sym_checkout/lib/tool-mapping.sh" ]] || fail "updating destroyed the mapping symlink"
+[[ "$(readlink -- "$sym_checkout/lib/tool-mapping.sh")" == '../shared/tool-mapping.real.sh' ]] ||
+    fail "updating changed the mapping symlink text"
+[[ ! "$sym_target" -ef "$sym_checkout/original-target" ]] ||
+    fail "updating through symlink rewrote the target inode in place"
+[[ "$(stat -c '%u:%g %04a' -- "$sym_target")" == "$sym_meta_before" ]] ||
+    fail "updating through symlink changed target owner, group, or mode"
+[[ "$(getfacl -pncE -- "$sym_target")" == "$sym_acl_before" ]] ||
+    fail "updating through symlink changed target named ACL"
+grep -Fq -- "--reference=$sym_target_real -- ${sym_target_real%/*}/.tool-mapping.real.sh." "$sym_checkout/chown.log" ||
+    fail "updater did not stage beside the resolved target and preserve ownership" "$sym_checkout/chown.log"
+if compgen -G "$sym_checkout/shared/.tool-mapping.real.sh.*" >/dev/null ||
+    compgen -G "$sym_checkout/lib/.tool-mapping.sh.*" >/dev/null; then
+    fail "updating through symlink left a staged library behind"
+fi
+for pair in sym-tool:sym-pkg getopt:sym-owner; do
+    got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$sym_checkout/lib/tool-mapping.sh" "${pair%%:*}") ||
+        fail "could not use mapping library through symlink"
+    [[ "$got" == "${pair#*:}" ]] || fail "symlinked update mapped ${pair%%:*} to [$got], want ${pair#*:}"
+done
+
+# A directory default ACL does not leak an extended ACL onto a target that has none.
+setfacl -d -m "u:${sym_uid}:rwx" "$sym_checkout/shared" || fail "could not set default ACL on shared dir"
+setfacl -b "$sym_target" || fail "could not strip ACL on target"
+chmod 0750 "$sym_target" || fail "could not reset mode on target"
+plain_acl_before="$(getfacl -pncE -- "$sym_target")"
+if ! (
+    export TMPDIR="$sym_checkout/tmp-plain"
+    mkdir -p "$TMPDIR"
+    # shellcheck source=/dev/null
+    source "$sym_checkout/lib/expand-mapping.sh" || exit 1
+    printf '%s\n' 'plain-tool:plain-pkg' >| "$MAPPING_OUTPUT"
+    apply_expanded_mapping
+) >| "$sym_checkout/plain.out" 2>&1; then
+    fail "updating target in a default-ACL directory failed" "$sym_checkout/plain.out"
+fi
+[[ "$(getfacl -pncE -- "$sym_target")" == "$plain_acl_before" ]] ||
+    fail "directory default ACL leaked onto updated mapping target"
+[[ "$(readlink -- "$sym_checkout/lib/tool-mapping.sh")" == '../shared/tool-mapping.real.sh' ]] ||
+    fail "second symlinked update changed the mapping symlink text"
+
+# A symlink target outside the checkout (including a sibling sharing a path prefix) is refused.
+ext_checkout="$tmp/ext-checkout"
+ext_outside="$tmp/ext-checkout-outside"
+cp -a "$repo" "$ext_checkout"
+mkdir -p "$ext_outside" "$ext_checkout/tmp"
+ext_target="$ext_outside/tool-mapping.sh"
+cat >| "$ext_target" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        ext-tool) echo "ext-pkg" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+cp "$ext_target" "$tmp/ext-target.want"
+ln "$ext_target" "$tmp/ext-target.orig"
+rm -f "$ext_checkout/lib/tool-mapping.sh"
+ln -s '../../ext-checkout-outside/tool-mapping.sh' "$ext_checkout/lib/tool-mapping.sh"
+if TMPDIR="$ext_checkout/tmp" "$ext_checkout/scripts/update-mapping" expand >| "$ext_checkout/out" 2>&1; then
+    fail "update-mapping accepted an external symlink target" "$ext_checkout/out"
+fi
+grep -Fq 'outside checkout' "$ext_checkout/out" ||
+    fail "external symlink refusal did not explain the checkout boundary" "$ext_checkout/out"
+[[ -L "$ext_checkout/lib/tool-mapping.sh" && "$(readlink -- "$ext_checkout/lib/tool-mapping.sh")" == '../../ext-checkout-outside/tool-mapping.sh' ]] ||
+    fail "external symlink was modified during refusal"
+cmp -s "$tmp/ext-target.want" "$ext_target" || fail "external symlink target content was modified"
+[[ "$ext_target" -ef "$tmp/ext-target.orig" ]] || fail "external symlink target inode was replaced"
+if compgen -G "$ext_outside/.tool-mapping.sh.*" >/dev/null || compgen -G "$ext_checkout/lib/.tool-mapping.sh.*" >/dev/null; then
+    fail "refused external target left a staged library behind"
+fi
+
+# Failing to preserve ownership, mode, or ACL stops before replacement and cleans up.
+attr_checkout="$tmp/attr-fail"
+cp -a "$repo" "$attr_checkout"
+mkdir -p "$attr_checkout/shared" "$attr_checkout/tmp"
+attr_target="$attr_checkout/shared/tool-mapping.real.sh"
+cat >| "$attr_target" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        attr-tool) echo "attr-pkg" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+chmod 0750 "$attr_target" || fail "could not set mode on attribute-failure target"
+setfacl -m "u:${sym_uid}:r--" "$attr_target" || fail "could not set ACL on attribute-failure target"
+cp "$attr_target" "$attr_checkout/want"
+ln "$attr_target" "$attr_checkout/orig"
+rm -f "$attr_checkout/lib/tool-mapping.sh"
+ln -s '../shared/tool-mapping.real.sh' "$attr_checkout/lib/tool-mapping.sh"
+attr_meta_before="$(stat -c '%u:%g %04a' -- "$attr_target")"
+attr_acl_before="$(getfacl -pncE -- "$attr_target")"
+for failed_tool in chown chmod setfacl getfacl; do
+    if (
+        export TMPDIR="$attr_checkout/tmp-$failed_tool"
+        mkdir -p "$TMPDIR"
+        # shellcheck source=/dev/null
+        source "$attr_checkout/lib/expand-mapping.sh" || exit 1
+        printf '%s\n' 'blocked-tool:blocked-pkg' >| "$MAPPING_OUTPUT"
+        eval "${failed_tool}() { return 1; }"
+        apply_expanded_mapping
+    ) >| "$attr_checkout/$failed_tool.out" 2>&1; then
+        fail "apply_expanded_mapping succeeded when $failed_tool failed" "$attr_checkout/$failed_tool.out"
+    fi
+    [[ -L "$attr_checkout/lib/tool-mapping.sh" && "$(readlink -- "$attr_checkout/lib/tool-mapping.sh")" == '../shared/tool-mapping.real.sh' ]] ||
+        fail "$failed_tool failure damaged the mapping symlink"
+    cmp -s "$attr_checkout/want" "$attr_target" || fail "$failed_tool failure modified target content"
+    [[ "$attr_target" -ef "$attr_checkout/orig" ]] || fail "$failed_tool failure replaced the target inode"
+    [[ "$(stat -c '%u:%g %04a' -- "$attr_target")" == "$attr_meta_before" ]] || fail "$failed_tool failure changed target metadata"
+    [[ "$(getfacl -pncE -- "$attr_target")" == "$attr_acl_before" ]] || fail "$failed_tool failure changed target ACL"
+    if compgen -G "$attr_checkout/shared/.tool-mapping.real.sh.*" >/dev/null ||
+        compgen -G "$attr_checkout/lib/.tool-mapping.sh.*" >/dev/null; then
+        fail "$failed_tool failure left a staged library behind"
+    fi
+done
+
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"
 rm -f "$mapping"
