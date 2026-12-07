@@ -215,6 +215,38 @@ fi
 # Later checks call get_aur_status again and expect a match.
 write_srcinfo "$SRCINFO" "1.2.3" "1"
 
+# Static recipe references: the candidate indices a PKGBUILD may name, read the way
+# makepkg --printsrcinfo reads install= and source*= without running the recipe.
+assert_recipe_refs() {
+    local label="$1" want="$2" recipe="$3" got
+    shift 3
+    printf '%s\n' "$recipe" >| "$tmp/refs.PKGBUILD"
+    got="$(_aur_recipe_hook_references "$tmp/refs.PKGBUILD" "$@" | tr '\n' ' ')"
+    if [[ "$got" != "$want" ]]; then
+        echo "recipe references ($label): got '$got', expected '$want'"
+        cat "$tmp/refs.PKGBUILD"
+        exit 1
+    fi
+}
+assert_recipe_refs literal '1 ' $'pkgname=demopkg\ninstall=old.install' old.install new.install
+assert_recipe_refs pkgname '1 ' $'pkgname=demopkg\ninstall="$pkgname.install"' demopkg.install old.install
+assert_recipe_refs split '2 3 ' $'pkgname=(a b)\npkgbase=base\npackage_b() {\n  install=$pkgname.install\n}\npackage_a() { install="${pkgbase}.install"; }' \
+    a.install b.install base.install x.install
+assert_recipe_refs pkgbase-default '1 ' $'pkgname=(a b)\npackage_b() {\n  install=$pkgbase.install\n}' a.install b.install
+assert_recipe_refs package-each '1 2 ' $'pkgname=(a)\npkgname+=(b)\npackage() {\n  install=$pkgname.install\n}' a.install b.install c.install
+assert_recipe_refs ops '1 ' $'_pkgname=Foo-Bar\npkgname=${_pkgname,,}\ninstall=${pkgname//-/_}.install' foo_bar.install old.install
+assert_recipe_refs local-source '1 ' $'pkgname=x\nsource=(./old.install sub/new.install)' old.install new.install
+assert_recipe_refs unresolved-source '1 ' $'pkgname=x\nsource=("$_hook")' old.install
+assert_recipe_refs conditional '1 ' $'pkgname=x\nif true; then install=old.install; fi' old.install
+assert_recipe_refs top-level-call '1 ' $'pkgname=x\nprepare() { :; }\nprepare' old.install
+assert_recipe_refs eval '1 ' $'pkgname=x\neval "install=old.install"' old.install
+# Synced recipes keep a definite prediction: URLs, function-local code, the install command.
+assert_recipe_refs urls '' $'pkgname=x\nsource=("https://e.com/$pkgname-1.tar.gz"{,.sig} "old.install::https://x/y" fix.patch "${_u}.tar.gz")' old.install
+assert_recipe_refs function-scope '' $'pkgname=x\nprepare() {\n  source venv/bin/activate\n  for name in a b; do source+=(old.install); done\n  export -n source\n  [[ $x == !(foo) || $y =~ a|b ]] && eval x\n}' old.install
+assert_recipe_refs install-command '' $'pkgname=x\npackage() {\n  install -Dm644 old.install "$pkgdir/x"\n}' old.install
+assert_recipe_refs comment '' $'pkgname=x\n# install=old.install\npkgdesc="source install"' old.install
+assert_recipe_refs heredoc '' $'pkgname=x\nbuild() {\n  cat <<EOF\n{\nEOF\n}\ninstall=new.install' old.install
+
 
 assert_web_line() {
     local name="$1"
@@ -336,6 +368,21 @@ cp "$cli_clone/PKGBUILD" "$proj/aur/PKGBUILD"
 printf 'post_remove() { :; }\n' > "$cli_clone/old.install"
 git -C "$cli_clone" add old.install
 assert_aur_status cli-stale-hook 3 'stale install scriptlet old.install will be deleted'
+# Complete metadata decides alone, so an edit that uses the tracked hook again makes the
+# saved .SRCINFO stale: status must not promise the deletion.
+printf 'pkgname = demopkg\n' >> "$proj/aur/.SRCINFO"
+assert_aur_status cli-stale-hook-complete 3 'stale install scriptlet old.install will be deleted'
+printf "pkg\ninstall='old.install'\n" >| "$proj/aur/PKGBUILD"
+clone_state_before="$(git -C "$cli_clone" status --porcelain)"
+assert_aur_status cli-reused-hook 3 'install scriptlet old.install is not in .SRCINFO, but PKGBUILD may use it'
+if grep -F -q 'old.install will be deleted' "$tmp/cli-reused-hook.out" \
+    || [[ "$(git -C "$cli_clone" status --porcelain)" != "$clone_state_before" ]]; then
+    echo "status promised to delete a hook the edited recipe uses, or changed the clone"
+    cat "$tmp/cli-reused-hook.out"
+    exit 1
+fi
+printf 'pkg\n' >| "$proj/aur/PKGBUILD"
+write_srcinfo "$proj/aur/.SRCINFO" "1.2.3" "1"
 git -C "$cli_clone" rm -q --cached -- old.install
 git -C "$cli_clone" add PKGBUILD .SRCINFO
 git -C "$cli_clone" commit -q -m init

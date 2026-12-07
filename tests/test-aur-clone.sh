@@ -220,6 +220,24 @@ if ! dry_run=1 deploy_to_aur demopkg >|"$tmp/deploy.out" 2>&1 \
 fi
 printf '%s\n' $'\tinstall = new.install' '' 'pkgname = demopkg' >> "$SRCINFO"
 
+# Without a clone the preview is a first deploy. An existing path that is not a readable
+# clone must not pass as one with nothing tracked.
+if ! AUR_REPO_DIR="$tmp/no-clones" dry_run=1 deploy_to_aur demopkg >|"$tmp/first.out" 2>&1 \
+    || ! grep -Fxq 'new file: new.install' "$tmp/first.out"; then
+    echo "preview without a clone did not show a first deploy"
+    cat "$tmp/first.out"
+    exit 1
+fi
+mkdir -p "$tmp/corrupt-clones/demopkg"
+printf 'gitdir: %s\n' "$tmp/corrupt-clones/missing.git" >| "$tmp/corrupt-clones/demopkg/.git"
+if AUR_REPO_DIR="$tmp/corrupt-clones" dry_run=1 deploy_to_aur demopkg >|"$tmp/corrupt.out" 2>&1 \
+    || ! grep -Fq "Cannot list tracked install files: $tmp/corrupt-clones/demopkg exists" "$tmp/corrupt.out"; then
+    echo "preview of an uninspectable clone did not fail with the stale-file error"
+    cat "$tmp/corrupt.out"
+    exit 1
+fi
+rm -rf -- "$tmp/corrupt-clones"
+
 # A deploy launched by a source hook must fetch, commit and push from the AUR clone.
 source_repo="$tmp/source"
 prepare_clone "$source_repo" source.install
