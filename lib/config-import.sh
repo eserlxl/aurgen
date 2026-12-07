@@ -22,12 +22,131 @@ _import_has_package_section() {
     grep -q -E '^package:[[:space:]]*(#.*)?$' "$config_file"
 }
 
+# Drop the userinfo, which can hold a password or token, from a scheme URL.
+_import_public_url() {
+    local LC_ALL=C url="$1"
+    if [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@(.*)$ ]]; then
+        url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+    printf '%s\n' "$url"
+}
+
+# Give the sandbox read-only Git metadata for the checkout whose root is $1.
+# A private gitdir built in the host directory $2 holds HEAD (attached or
+# detached), that branch, the tags, the staged index, a credential-free
+# remote.origin.url, core.abbrev and the active submodules. Objects and shallow
+# are read-only mounts of the repository's own, so nothing is fetched or copied.
+# Host config, hooks, logs, FETCH_HEAD, other branches and worktrees stay out.
+# Appends bwrap mounts to the caller's git_mounts and the checkout to safe_dirs.
+# $3 marks a submodule of an approved checkout: its reads carry that approval.
+_import_git_view() {
+    local LC_ALL=C
+    local top="$1" scratch="$2" nested="${3:-}"
+    local out view slot dest gitdir objects index shallow format ref head value item path name
+    local -a git=(git -C "$top") lines=() mounts=() specs=()
+    local -A names=() matched=()
+    [[ -n "$nested" ]] && git=(git -c "safe.directory=$top" -C "$top")
+    [[ -e "$top/.git" && ! -L "$top/.git" ]] || return 1
+    out="$("${git[@]}" rev-parse --path-format=absolute --show-toplevel --git-dir \
+        --git-path objects --git-path index --git-path shallow --show-object-format 2>/dev/null)" || return 1
+    mapfile -t lines <<< "$out"
+    (( ${#lines[@]} == 6 )) && [[ "${lines[0]}" == "$top" && -d "${lines[2]}" ]] || return 1
+    gitdir="${lines[1]}" objects="${lines[2]}" index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
+
+    slot="${#safe_dirs[@]}"
+    view="$scratch/git-$slot"
+    rm -rf -- "$view"
+    mkdir -p -- "$view/objects" "$view/refs/heads" "$view/refs/tags" || return 1
+    ref="$("${git[@]}" symbolic-ref -q HEAD)" || ref=""
+    head="$("${git[@]}" rev-parse -q --verify 'HEAD^{commit}')" || head=""
+    if [[ -n "$ref" ]]; then
+        printf 'ref: %s\n' "$ref" > "$view/HEAD" || return 1
+    else
+        [[ -n "$head" ]] || return 1
+        printf '%s\n' "$head" > "$view/HEAD" || return 1
+    fi
+    {
+        if [[ -n "$ref" && -n "$head" ]]; then
+            printf '%s %s\n' "$head" "$ref"
+        fi
+        "${git[@]}" for-each-ref --format='%(objectname) %(refname)' refs/tags/
+    } > "$view/packed-refs" || return 1
+
+    git config -f "$view/config" core.repositoryformatversion 1 || return 1
+    git config -f "$view/config" core.bare false || return 1
+    git config -f "$view/config" extensions.objectformat "$format" || return 1
+    if value="$("${git[@]}" config --get core.abbrev)"; then
+        git config -f "$view/config" core.abbrev "$value" || return 1
+    fi
+    if value="$("${git[@]}" config --get remote.origin.url)"; then
+        git config -f "$view/config" remote.origin.url "$(_import_public_url "$value")" || return 1
+    fi
+    if [[ -f "$index" ]]; then
+        cp -- "$index" "$view/index" || return 1
+        # A split index keeps its base entries in a shared file beside it.
+        for item in "$gitdir"/sharedindex.*; do
+            [[ ! -f "$item" ]] || cp -- "$item" "$view/" || return 1
+        done
+    fi
+
+    if [[ -d "$top/.git" ]]; then
+        dest="$top/.git"
+    else
+        # A linked worktree or submodule names its gitdir in a .git file.
+        dest="/run/aurgen-git/$slot"
+        printf 'gitdir: %s\n' "$dest" > "$scratch/gitfile-$slot" || return 1
+    fi
+    mounts=(--ro-bind "$view" "$dest" --ro-bind "$objects" "$dest/objects")
+    if [[ -f "$shallow" ]]; then
+        : > "$view/shallow" || return 1
+        mounts+=(--ro-bind "$shallow" "$dest/shallow")
+    fi
+    [[ "$dest" == "$top/.git" ]] || mounts+=(--ro-bind "$scratch/gitfile-$slot" "$top/.git")
+    git_mounts+=("${mounts[@]}")
+    safe_dirs+=("$top")
+
+    # Each active, checked-out submodule gets a view of its own, in the same
+    # order of precedence Git uses: submodule.<name>.active, then the
+    # submodule.active pathspecs, then submodule.<name>.url.
+    [[ -f "$top/.gitmodules" ]] || return 0
+    while IFS= read -r -d '' item; do
+        value="${item%%$'\n'*}"
+        value="${value#submodule.}"
+        names["${item#*$'\n'}"]="${value%.path}"
+    done < <(git config -f "$top/.gitmodules" -z --get-regexp '^submodule\..*\.path$')
+    (( ${#names[@]} )) || return 0
+    out="$("${git[@]}" config --get-all submodule.active)" && mapfile -t specs <<< "$out"
+    if (( ${#specs[@]} )); then
+        while IFS= read -r -d '' path; do
+            matched["$path"]=1
+        done < <("${git[@]}" ls-files -z -- "${specs[@]}")
+    fi
+    while IFS= read -r -d '' item; do
+        [[ "$item" == 160000\ * ]] || continue
+        path="${item#*$'\t'}"
+        name="${names[$path]:-}"
+        [[ -n "$name" ]] || continue
+        if ! value="$("${git[@]}" config --type=bool --get "submodule.$name.active")"; then
+            if (( ${#specs[@]} )); then
+                value="${matched[$path]:+true}"
+            elif "${git[@]}" config --get "submodule.$name.url" >/dev/null; then
+                value=true
+            fi
+        fi
+        [[ "$value" == true ]] || continue
+        if _import_git_view "$top/$path" "$scratch" 1; then
+            git config -f "$view/config" "submodule.$name.active" true || return 1
+        fi
+    done < <("${git[@]}" ls-files -s -z)
+}
+
 # Evaluate top-level metadata with only the system tools and read-only inputs.
 _import_source_pkgbuild() {
-    local pkgbuild recipe_dir project_root workdir script
+    local pkgbuild recipe_dir project_root workdir script scratch i status=0
     recipe_dir="$(realpath -e -- "$(dirname -- "$1")")" || return 1
     project_root="$(realpath -e -- "${PROJECT_ROOT:-$recipe_dir}")" || return 1
     local -a inputs=(--ro-bind "$project_root" "$project_root")
+    local -a git_mounts=() safe_dirs=() git_env=()
     # In-project recipes use the read-only tree. Only an explicitly named
     # external recipe gets a separate file mount.
     pkgbuild="$(realpath -s -- "$1")" || return 1
@@ -106,12 +225,27 @@ for _import_fn in "${_import_functions[@]}"; do
 done
 EOF
 )
+    # Recipes may describe the checkout with Git. A linked worktree's gitdir
+    # lies outside the project, so give every checkout a private view instead.
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-import-git.XXXXXX")" || return 1
+    if command -v git >/dev/null 2>&1 && ! _import_git_view "$project_root" "$scratch"; then
+        git_mounts=()
+        safe_dirs=()
+    fi
+    # The host accepted these checkouts. Inside the sandbox their owner may
+    # map to nobody, so carry that approval as command-line safe.directory.
+    for i in "${!safe_dirs[@]}"; do
+        git_env+=(--setenv "GIT_CONFIG_KEY_$i" safe.directory --setenv "GIT_CONFIG_VALUE_$i" "${safe_dirs[i]}")
+    done
+    (( ${#safe_dirs[@]} == 0 )) || git_env+=(--setenv GIT_CONFIG_COUNT "${#safe_dirs[@]}")
     # makepkg defines CARCH. A top-level $CARCH must be set under set -u.
     bwrap --unshare-all --new-session --die-with-parent --clearenv \
         --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
-        --dev /dev --proc /proc --tmpfs /tmp "${inputs[@]}" --chdir "$workdir" \
-        --setenv PATH /usr/bin:/bin --setenv CARCH "$(uname -m)" \
-        -- /bin/bash --noprofile --norc -c "$script" _ "$pkgbuild" </dev/null
+        --dev /dev --proc /proc --tmpfs /tmp "${inputs[@]}" "${git_mounts[@]}" --chdir "$workdir" \
+        --setenv PATH /usr/bin:/bin --setenv CARCH "$(uname -m)" "${git_env[@]}" \
+        -- /bin/bash --noprofile --norc -c "$script" _ "$pkgbuild" </dev/null || status=$?
+    rm -rf -- "$scratch"
+    return "$status"
 }
 
 # Non-comment body lines of a sourced function. declare -f appends ";" to every

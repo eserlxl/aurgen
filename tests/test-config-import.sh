@@ -178,6 +178,81 @@ fi
 [[ ! -e "$HOME/import-description" ]] || { echo "import wrote to the caller's home"; exit 1; }
 grep -Fxq "  description: 'isolated metadata'" "$isolated_repo/aur/aurgen.install.yaml" || { echo "lost metadata computed in the sandbox"; exit 1; }
 
+# A recipe can describe the selected checkout with Git, also from a linked worktree whose
+# gitdir lies outside the project, but sees no other part of the repository.
+meta_git() {
+    git -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false -c protocol.file.allow=always "$@"
+}
+# Usage: write_meta_recipe <checkout> <branch> <hidden branch> <file> <staged> <describe> <submodule head>
+write_meta_recipe() {
+    mkdir -p "$1/aur" || return 1
+    {
+        printf 'branch=%q hidden=%q file=%q staged=%q describe=%q sub_head=%q\n' "${@:2}"
+        cat <<'EOF'
+pkgname=gitmeta
+pkgdesc="rev $(git rev-parse --short HEAD)"
+gitdir=$(git rev-parse --absolute-git-dir)
+[[ "$(git symbolic-ref HEAD)" == "refs/heads/$branch" ]] || { echo "lost the attached branch" >&2; exit 1; }
+[[ "$(git describe --tags)" == "$describe" ]] || { echo "git describe differs" >&2; exit 1; }
+[[ "$(git rev-list --count HEAD)" == 2 ]] || { echo "git rev-list differs" >&2; exit 1; }
+git ls-tree --full-tree --name-only HEAD | grep -Fx "$file" >/dev/null || { echo "git ls-tree lost $file" >&2; exit 1; }
+[[ "$(git diff --cached --name-only)" == "$staged" ]] || { echo "lost the staged entries" >&2; exit 1; }
+[[ "$(git config --get remote.origin.url)" == https://github.com/example/meta.git ]] || { echo "origin URL differs" >&2; exit 1; }
+[[ -z "$sub_head" || "$(git -C ../mod rev-parse HEAD)" == "$sub_head" ]] || { echo "lost the submodule" >&2; exit 1; }
+! git rev-parse -q --verify "refs/heads/$hidden" >/dev/null || { echo "another branch is visible" >&2; exit 1; }
+[[ -z "$(git config --get aurgen.secret)" ]] || { echo "the repository config is visible" >&2; exit 1; }
+[[ -z "$(git config --get aurgen.home)" ]] || { echo "the caller's Git config is visible" >&2; exit 1; }
+[[ "$(git worktree list --porcelain | grep -c '^worktree ')" == 1 ]] || { echo "sibling worktrees are visible" >&2; exit 1; }
+[[ ! -e "$gitdir/hooks" && ! -e "$gitdir/logs" && ! -e "$gitdir/FETCH_HEAD" ]] || { echo "repository state is visible" >&2; exit 1; }
+! git tag probe 2>/dev/null || { echo "the repository is writable" >&2; exit 1; }
+! touch ../probe 2>/dev/null || { echo "the checkout is writable" >&2; exit 1; }
+EOF
+    } >| "$1/aur/PKGBUILD"
+}
+meta="$tmp/git-meta"
+meta_main="$meta/main"
+meta_linked="$meta/linked"
+mkdir -p "$meta" || exit 1
+printf '[aurgen]\n\thome = leak\n' > "$HOME/.gitconfig" || exit 1
+{
+    meta_git init -q -b main "$meta/sub" &&
+        printf 'sub\n' > "$meta/sub/s" && meta_git -C "$meta/sub" add s && meta_git -C "$meta/sub" commit -q -m sub &&
+        meta_git init -q -b main "$meta_main" &&
+        printf 'a\n' > "$meta_main/a" && meta_git -C "$meta_main" add a && meta_git -C "$meta_main" commit -q -m A &&
+        meta_git -C "$meta_main" tag v1 &&
+        meta_git -C "$meta_main" worktree add -q -b linked "$meta_linked" v1 &&
+        meta_git -C "$meta_main" submodule add -q "$meta/sub" mod &&
+        printf 'b\n' > "$meta_main/b" && meta_git -C "$meta_main" add b && meta_git -C "$meta_main" commit -q -m B &&
+        meta_git -C "$meta_main" branch other &&
+        meta_git -C "$meta_main" config core.abbrev 12 &&
+        meta_git -C "$meta_main" config aurgen.secret hush &&
+        meta_git -C "$meta_main" remote add origin https://user:token@github.com/example/meta.git &&
+        : > "$meta_main/.git/FETCH_HEAD" && : > "$meta_main/.git/hooks/probe" &&
+        printf 'w\n' > "$meta_linked/w" && meta_git -C "$meta_linked" add w && meta_git -C "$meta_linked" commit -q -m W &&
+        printf 'staged\n' > "$meta_linked/staged" && meta_git -C "$meta_linked" add staged
+} || { echo "could not set up the Git metadata checkouts"; exit 1; }
+write_meta_recipe "$meta_main" main linked b "" "v1-1-g$(git -C "$meta_main" rev-parse --short=12 HEAD)" \
+    "$(git -C "$meta/sub" rev-parse HEAD)" || exit 1
+write_meta_recipe "$meta_linked" linked main w staged "v1-1-g$(git -C "$meta_linked" rev-parse --short=12 HEAD)" "" || exit 1
+[[ "$(git -C "$meta_main" rev-parse HEAD)" != "$(git -C "$meta_linked" rev-parse HEAD)" ]] || exit 1
+for checkout in "$meta_main" "$meta_linked"; do
+    if ! (
+        export PROJECT_ROOT="$checkout" AUR_DIR="$checkout/aur"
+        cd "$AUR_DIR" || exit 1
+        mode_config import
+    ) >"$tmp/meta.out" 2>"$tmp/meta.err"; then
+        echo "could not import Git metadata from the ${checkout##*/} checkout"
+        cat "$tmp/meta.err"
+        exit 1
+    fi
+    expected="rev $(git -C "$checkout" rev-parse --short HEAD)"
+    grep -Fxq "  description: '$expected'" "$checkout/aur/aurgen.install.yaml" ||
+        { echo "imported the wrong revision from the ${checkout##*/} checkout"; cat "$checkout/aur/aurgen.install.yaml"; exit 1; }
+done
+[[ ! -e "$meta_main/probe" && ! -e "$meta_linked/probe" ]] || { echo "the recipe wrote to the checkout"; exit 1; }
+[[ -z "$(git -C "$meta_main" tag -l probe)" ]] || { echo "the recipe wrote to the repository"; exit 1; }
+rm -f "$HOME/.gitconfig"
+
 # A config that already has package: must come back byte for byte.
 refuse_dir="$tmp/refuse/aur"
 mkdir -p "$refuse_dir" || exit 1
