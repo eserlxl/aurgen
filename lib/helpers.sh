@@ -880,6 +880,189 @@ _run_package_build() {
     return "$status"
 }
 
+_aurgen_stat() {
+    if command -v stat >/dev/null 2>&1; then
+        LC_ALL=C TZ=UTC0 stat "$@"
+    else
+        LC_ALL=C TZ=UTC0 command -p stat "$@"
+    fi
+}
+
+_aurgen_canonical_pkg_path() {
+    local pkg="$1" pkg_dir="." pkg_base="$1" real_dir
+    if [[ "$pkg" == */* ]]; then
+        pkg_dir="${pkg%/*}"
+        [[ -n "$pkg_dir" ]] || pkg_dir='/'
+        pkg_base="${pkg##*/}"
+    fi
+    if real_dir=$(cd -- "$pkg_dir" 2>/dev/null && pwd -P); then
+        printf '%s/%s\n' "${real_dir%/}" "$pkg_base"
+    else
+        printf '%s\n' "$pkg"
+    fi
+}
+
+# Resolve the effective PKGDEST directory that makepkg/makechrootpkg writes to.
+_makepkg_output_dir() {
+    local startdir="$PWD" makepkg_conf="" flag rest
+    local -a args=("$@")
+    local i=0
+    while (( i < ${#args[@]} )); do
+        flag="${args[$i]}"
+        if [[ "$flag" == --* ]]; then
+            case "$flag" in
+                --d|--di|--dir)
+                    if (( i + 1 < ${#args[@]} )); then
+                        i=$((i + 1))
+                        startdir="${args[$i]}"
+                    fi
+                    ;;
+                --co|--con|--conf|--confi|--config)
+                    if (( i + 1 < ${#args[@]} )); then
+                        i=$((i + 1))
+                        makepkg_conf="${args[$i]}"
+                    fi
+                    ;;
+                --k|--ke|--key)
+                    if (( i + 1 < ${#args[@]} )); then
+                        i=$((i + 1))
+                    fi
+                    ;;
+            esac
+        elif [[ "$flag" == -* ]]; then
+            rest="${flag#-}"
+            while [[ -n "$rest" ]]; do
+                case "${rest:0:1}" in
+                    D)
+                        rest="${rest:1}"
+                        if [[ -n "$rest" ]]; then
+                            startdir="$rest"
+                        elif (( i + 1 < ${#args[@]} )); then
+                            i=$((i + 1))
+                            startdir="${args[$i]}"
+                        fi
+                        break
+                        ;;
+                    p)
+                        rest="${rest:1}"
+                        if [[ -z "$rest" && $((i + 1)) -lt ${#args[@]} ]]; then
+                            i=$((i + 1))
+                        fi
+                        break
+                        ;;
+                    *)
+                        rest="${rest:1}"
+                        ;;
+                esac
+            done
+        fi
+        i=$((i + 1))
+    done
+    if [[ "$startdir" != /* ]]; then
+        startdir="${PWD%/}/$startdir"
+    fi
+    local real_startdir
+    if real_startdir=$(cd -- "$startdir" 2>/dev/null && pwd -P); then
+        startdir="$real_startdir"
+    fi
+    local pkgdest=""
+    if [[ -v PKGDEST ]]; then
+        pkgdest="$PKGDEST"
+    else
+        pkgdest=$(
+            set +E +e +u +C
+            trap - ERR
+            shopt -s nullglob
+            shopt -u failglob
+            cd -- "$startdir" 2>/dev/null || true
+            unset PKGDEST
+            local _aurgen_conf="${makepkg_conf:-${MAKEPKG_CONF:-/etc/makepkg.conf}}"
+            local _aurgen_dropin _aurgen_user_conf=""
+            if [[ -r "$_aurgen_conf" ]]; then
+                # shellcheck disable=SC1090
+                source "$_aurgen_conf" >/dev/null 2>&1
+            fi
+            if [[ "$_aurgen_conf" == "/etc/makepkg.conf" ]]; then
+                for _aurgen_dropin in /etc/makepkg.conf.d/*.conf; do
+                    if [[ -r "$_aurgen_dropin" ]]; then
+                        # shellcheck disable=SC1090
+                        source "$_aurgen_dropin" >/dev/null 2>&1
+                    fi
+                done
+                if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+                    _aurgen_user_conf="$XDG_CONFIG_HOME/pacman/makepkg.conf"
+                elif [[ -n "${HOME:-}" ]]; then
+                    _aurgen_user_conf="$HOME/.config/pacman/makepkg.conf"
+                fi
+                if [[ -n "$_aurgen_user_conf" && -r "$_aurgen_user_conf" ]]; then
+                    # shellcheck disable=SC1090
+                    source "$_aurgen_user_conf" >/dev/null 2>&1
+                elif [[ -n "${HOME:-}" && -r "$HOME/.makepkg.conf" ]]; then
+                    # shellcheck disable=SC1091
+                    source "$HOME/.makepkg.conf" >/dev/null 2>&1
+                fi
+            fi
+            printf '%s\n' "${PKGDEST:-}"
+        ) || pkgdest=""
+    fi
+    if [[ -n "$pkgdest" ]]; then
+        if [[ "$pkgdest" != /* ]]; then
+            pkgdest="${startdir%/}/$pkgdest"
+        fi
+        printf '%s\n' "$pkgdest"
+    else
+        printf '%s\n' "$startdir"
+    fi
+}
+
+# Record device, inode and change time for existing package files before building.
+_aurgen_snapshot_pkg_dir() {
+    local -n _aurgen_pkg_snapshot="$1"
+    local dir="$2"
+    _aurgen_pkg_snapshot=()
+    [[ -n "$dir" && -d "$dir" ]] || return 0
+    local real_dir
+    real_dir=$(cd -- "$dir" 2>/dev/null && pwd -P) || return 0
+    local -a candidates=() files=()
+    local had_nullglob=0 had_failglob=0 f id path
+    if shopt -q nullglob; then
+        had_nullglob=1
+    fi
+    if shopt -q failglob; then
+        had_failglob=1
+    fi
+    shopt -u failglob
+    shopt -s nullglob
+    candidates=("${real_dir%/}"/*.pkg.tar*)
+    if (( ! had_nullglob )); then
+        shopt -u nullglob
+    fi
+    if (( had_failglob )); then
+        shopt -s failglob
+    fi
+    if (( ${#candidates[@]} == 0 )); then
+        return 0
+    fi
+    for f in "${candidates[@]}"; do
+        if [[ "$f" == *.sig || "$f" == *.asc ]]; then
+            continue
+        fi
+        if [[ -f "$f" ]]; then
+            files+=("$f")
+        fi
+    done
+    if (( ${#files[@]} == 0 )); then
+        return 0
+    fi
+    local offset=0 chunk_size=500
+    while (( offset < ${#files[@]} )); do
+        while IFS= read -r -d '' id && IFS= read -r -d '' path; do
+            _aurgen_pkg_snapshot["$path"]="$id"
+        done < <(_aurgen_stat -L --printf='%d:%i:%z\0%n\0' -- "${files[@]:offset:chunk_size}" 2>/dev/null || true)
+        offset=$((offset + chunk_size))
+    done
+}
+
 install_pkg() {
     local mode="$1"
     local orig_mode="$mode"
@@ -895,8 +1078,17 @@ install_pkg() {
     fi
     case "$mode" in
         local)
-            local -a extra_build_flags=()
+            local -a extra_build_flags=() list_flags=() pkgs=()
+            local -A pre_pkg_state=()
+            local check_packages=0 pkg_output_dir=""
             _validate_and_collect_makepkg_flags extra_build_flags || return 1
+            if [[ "${build_only:-0}" == 1 ]]; then
+                # Options such as -p and -D also determine which outputs to list.
+                list_flags=("${extra_build_flags[@]}")
+            fi
+            if [[ "${build_only:-0}" == 1 ]] || command -v namcap >/dev/null 2>&1; then
+                check_packages=1
+            fi
             if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
                 if [[ ! -d "$AURGEN_CHROOT_DIR/root" ]]; then
                     err "[install_pkg] Chroot root directory missing: $AURGEN_CHROOT_DIR/root"
@@ -906,23 +1098,29 @@ install_pkg() {
                     err "[install_pkg] makechrootpkg is required for chroot builds (install devtools)."
                     return 1
                 fi
+                if (( check_packages )); then
+                    pkg_output_dir=$(_makepkg_output_dir ${list_flags[@]+"${list_flags[@]}"})
+                    _aurgen_snapshot_pkg_dir pre_pkg_state "$pkg_output_dir"
+                fi
                 warn "[install_pkg] Building in chroot: $AURGEN_CHROOT_DIR"
                 if (( ${#extra_build_flags[@]} > 0 )); then
                     _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
                 else
                     _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
                 fi
-                if [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
+                if (( ! check_packages )); then
                     _install_pkg_next_command "$orig_mode"
                     return 0
                 fi
-            elif [[ "${build_only:-0}" != 1 ]] && ! command -v namcap >/dev/null 2>&1; then
+            elif (( ! check_packages )); then
                 warn "[install_pkg] Running makepkg -sif for local install."
                 # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
                 _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
                 _install_pkg_next_command "$orig_mode"
                 return 0
             else
+                pkg_output_dir=$(_makepkg_output_dir ${list_flags[@]+"${list_flags[@]}"})
+                _aurgen_snapshot_pkg_dir pre_pkg_state "$pkg_output_dir"
                 if [[ "${build_only:-0}" == 1 ]]; then
                     warn "[install_pkg] --build-only: running makepkg -sf."
                 else
@@ -932,24 +1130,30 @@ install_pkg() {
             fi
             # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
             # stale package left in the build directory is not checked.
-            local list pkg failed=0
-            local -a list_flags=() pkgs=()
-            if [[ "${build_only:-0}" == 1 ]]; then
-                # Options such as -p and -D also determine which outputs to list.
-                list_flags=("${extra_build_flags[@]}")
-            fi
-            list=$(makepkg --packagelist "${list_flags[@]}") || {
+            local list pkg pkg_key pkg_id failed=0
+            list=$(makepkg --packagelist ${list_flags[@]+"${list_flags[@]}"}) || {
                 err "[install_pkg] makepkg --packagelist failed."
                 return 1
             }
             while IFS= read -r pkg; do
                 [[ -n "$pkg" ]] || continue
                 if [[ ! -f "$pkg" ]]; then
-                    if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" "${list_flags[@]}"; then
+                    if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"}; then
                         continue
                     fi
                     err "[install_pkg] Missing expected package file: $pkg"
                     return 1
+                fi
+                pkg_key=$(_aurgen_canonical_pkg_path "$pkg")
+                if [[ -n "${pre_pkg_state[$pkg_key]+x}" ]]; then
+                    pkg_id=$(_aurgen_stat -L -c '%d:%i:%z' -- "$pkg") || {
+                        err "[install_pkg] Failed to inspect expected package file: $pkg"
+                        return 1
+                    }
+                    if [[ "$pkg_id" == "${pre_pkg_state[$pkg_key]}" ]]; then
+                        err "[install_pkg] Stale expected package file was not rebuilt: $pkg"
+                        return 1
+                    fi
                 fi
                 pkgs+=("$pkg")
             done <<< "$list"

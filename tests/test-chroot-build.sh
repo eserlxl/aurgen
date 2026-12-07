@@ -39,15 +39,16 @@ export CHROOT_TRACE="$tmp/chroot-args"
 export MAKEPKG_TRACE="$tmp/makepkg-args"
 export NAMCAP_TRACE="$tmp/namcap-args"
 export PACMAN_TRACE="$tmp/pacman-args"
-export BUILT="$tmp/PKGDEST dir/demo-1.0-1-any.pkg.tar.zst"
-export SPLIT="$tmp/PKGDEST dir/demo-docs-1.0-1-any.pkg.tar.zst"
+export PKGDEST="$tmp/PKGDEST dir"
+export BUILT="$PKGDEST/demo-1.0-1-any.pkg.tar.zst"
+export SPLIT="$PKGDEST/demo-docs-1.0-1-any.pkg.tar.zst"
 export PKGNAME=demo
 export color_enabled=0
 export dry_run=0 build_only=0
 export DEBUG_LEVEL=0
 : >| "$AURGEN_LOG"
 : >| "$AURGEN_ERROR_LOG"
-unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS OMIT_SPLIT NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS AURGEN_CONFIG_FILE AURGEN_JSON nocheck AURGEN_NOCHECK
+unset TEST_LOG_FILE TEST_ERRORS BUILD_STATUS LIST_STATUS OMIT_SPLIT NAMCAP_LEVEL AURGEN_MAKEPKG_FLAGS AURGEN_CONFIG_FILE AURGEN_JSON nocheck AURGEN_NOCHECK MAKEPKG_CONF
 
 # shellcheck source=../lib/helpers.sh
 source "$ROOT/lib/helpers.sh"
@@ -80,7 +81,9 @@ case "$1" in
         ;;
     -sf|-sif)
         printf 'pkg\n' >| "$BUILT"
-        printf 'pkg\n' >| "$SPLIT"
+        if [[ ${OMIT_SPLIT:-0} != 1 ]]; then
+            printf 'pkg\n' >| "$SPLIT"
+        fi
         ;;
     -i) ;;
     *) exit 99 ;;
@@ -172,6 +175,13 @@ SPLIT="${BUILT%/*}/chroot-base-debug-1.0-1-any.pkg.tar.zst" OMIT_SPLIT=1 \
     build_only=1 AURGEN_MAKEPKG_FLAGS=-pPKGBUILD-local run_local || fail "build-only chroot without debug symbols failed"
 [[ -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'--packagelist -pPKGBUILD-local\n--printsrcinfo -pPKGBUILD-local' && ! -s "$PACMAN_TRACE" ]] || fail "build-only chroot without namcap must check outputs from the selected PKGBUILD"
 
+reset_trace
+if build_only=1 OMIT_SPLIT=1 run_local; then
+    fail "chroot build-only accepted a stale split package without namcap"
+fi
+grep -Fq -- "$SPLIT" "$tmp/err" || fail "stale chroot build-only split package was not named"
+[[ ! -s "$NAMCAP_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "stale chroot build-only split must stop before checks or install"
+
 rm -f "$SPLIT"
 if build_only=1 OMIT_SPLIT=1 run_local; then
     fail "chroot build-only accepted a missing split package without namcap"
@@ -192,8 +202,36 @@ reset_trace
 AURGEN_CHROOT_DIR='' run_local || fail "empty chroot must use host build"
 [[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "empty chroot must keep host behavior"
 
-# --nocheck and AURGEN_MAKEPKG_FLAGS forwarding + validation
+# Same-version split left in PKGDEST must fail host build before namcap or install.
+reset_trace
+if OMIT_SPLIT=1 run_local; then
+    fail "host build accepted a stale split package"
+fi
+grep -Fq -- "$SPLIT" "$tmp/err" || fail "stale host split package was not named"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist' ]] || fail "stale host split must stop before makepkg -i"
+[[ ! -s "$NAMCAP_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "stale host split must stop before namcap or install"
+
+reset_trace
+run_local || fail "host rebuild of both packages failed"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "host rebuild must check and install"
+[[ "$(cat "$NAMCAP_TRACE")" == "$BUILT"$'\n'"$SPLIT" ]] || fail "host rebuild must check both packages"
+
+# Same-version split left in PKGDEST must fail chroot build before namcap.
 export AURGEN_CHROOT_DIR="$tmp/chroot dir"
+reset_trace
+if OMIT_SPLIT=1 run_local; then
+    fail "chroot build accepted a stale split package"
+fi
+grep -Fq -- "$SPLIT" "$tmp/err" || fail "stale chroot split package was not named"
+[[ "$(cat "$MAKEPKG_TRACE")" == '--packagelist' ]] || fail "stale chroot split must only list packages once"
+[[ ! -s "$NAMCAP_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "stale chroot split must stop before namcap or install"
+
+reset_trace
+run_local || fail "chroot rebuild of both packages failed"
+[[ "$(cat "$NAMCAP_TRACE")" == "$BUILT"$'\n'"$SPLIT" ]] || fail "chroot rebuild must check both packages"
+[[ ! -s "$PACMAN_TRACE" ]] || fail "chroot rebuild must not install with pacman"
+
+# --nocheck and AURGEN_MAKEPKG_FLAGS forwarding + validation
 reset_trace
 nocheck=1 AURGEN_MAKEPKG_FLAGS="--cleanbuild --noconfirm" run_local || fail "chroot with --nocheck and flags failed"
 [[ "$(cat "$CHROOT_TRACE")" == $'<-c>\n<-r>\n<'"$AURGEN_CHROOT_DIR"$'>\n<-->\n<--nocheck>\n<--cleanbuild>\n<--noconfirm>' ]] || fail "chroot flags mismatch: $(cat "$CHROOT_TRACE")"

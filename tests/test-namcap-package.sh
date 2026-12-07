@@ -30,12 +30,13 @@ export color_enabled=0
 export DEBUG_LEVEL=0
 export PKGNAME=demo
 export dry_run=0 build_only=0
-unset AURGEN_CHROOT_DIR AURGEN_NOCHECK nocheck AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS TEST_LOG_FILE TEST_ERRORS
+unset AURGEN_CHROOT_DIR AURGEN_NOCHECK nocheck AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS TEST_LOG_FILE TEST_ERRORS MAKEPKG_CONF EMIT_PACKAGES
 : > "$AURGEN_ERROR_LOG"
 : > "$AURGEN_LOG"
 : > "$trace"
 pkgdest="$tmp/PKGDEST dir"
 mkdir -p "$pkgdest"
+export PKGDEST="$pkgdest"
 built="$pkgdest/${PKGNAME}-1.0-1-any.pkg.tar.zst"
 stale="$tmp/${PKGNAME}-0.9-1-any.pkg.tar.zst"
 printf 'old\n' > "$stale"
@@ -55,7 +56,14 @@ cat > "$stub/makepkg" <<EOF
 #!/bin/bash
 printf '%s\\n' "\$*" >> "$trace"
 if [[ "\$1" == "-sf" ]]; then
-    printf 'pkg\\n' > "$built"
+    if [[ -n "\${EMIT_PACKAGES:-}" ]]; then
+        while IFS= read -r _pkg; do
+            [[ -n "\$_pkg" ]] || continue
+            printf 'pkg\\n' > "\$_pkg"
+        done <<< "\$EMIT_PACKAGES"
+    else
+        printf 'pkg\\n' > "$built"
+    fi
 elif [[ "\$1" == "--packagelist" ]]; then
     printf '%s\\n' "\$PACKAGE_LIST"
 elif [[ "\$1" == "--printsrcinfo" ]]; then
@@ -127,9 +135,8 @@ fi
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only should check only the built package"
 grep -F ' W: ' "$tmp/build-w.out" >/dev/null || fail "build-only W: line was not shown"
 
-printf 'pkg\n' > "$debug_pkg"
 : >| "$tmp/namcap-args"
-build_only=1 install_pkg local >|"$tmp/debug.out" 2>|"$tmp/debug.err" || fail "built debug package failed"
+EMIT_PACKAGES="$PACKAGE_LIST" build_only=1 install_pkg local >|"$tmp/debug.out" 2>|"$tmp/debug.err" || fail "built debug package failed"
 [[ "$(cat "$tmp/namcap-args")" == "$PACKAGE_LIST" ]] || fail "namcap should check the built debug package"
 rm -f "$debug_pkg"
 PACKAGE_LIST="$built"
@@ -142,6 +149,78 @@ for name in demo-docs demo-debug demo-suite-debug-tools demo-suite-debug; do
     fi
     grep -Fq -- "Missing expected package file: $split" "$tmp/partial.err" || fail "missing split package was not named"
 done
+
+# A same-version split left in PKGDEST must fail before namcap or installation
+# when the current build emits only the main package, and succeed once rebuilt.
+split="$pkgdest/demo-docs-1.0-1-any.pkg.tar.zst"
+printf 'old-main\n' > "$built"
+printf 'old-split\n' > "$split"
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+    install_pkg local >|"$tmp/stale-host.out" 2>|"$tmp/stale-host.err"; then
+    fail "host install accepted a stale same-version split package"
+fi
+grep -Fq -- "$split" "$tmp/stale-host.err" || fail "stale host split package was not named"
+[[ "$(cat "$trace")" == $'-sf\n--packagelist' ]] || fail "stale host split should stop before makepkg -i"
+[[ ! -s "$tmp/namcap-args" ]] || fail "stale host split should stop before namcap"
+
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+    build_only=1 install_pkg local >|"$tmp/stale-build-only.out" 2>|"$tmp/stale-build-only.err"; then
+    fail "build-only accepted a stale same-version split package"
+fi
+grep -Fq -- "$split" "$tmp/stale-build-only.err" || fail "stale build-only split package was not named"
+[[ ! -s "$tmp/namcap-args" ]] || fail "stale build-only split should stop before namcap"
+
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if ! EMIT_PACKAGES="$built"$'\n'"$split" PACKAGE_LIST="$built"$'\n'"$split" \
+    PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+    install_pkg local >|"$tmp/rebuilt-host.out" 2>|"$tmp/rebuilt-host.err"; then
+    fail "rebuilding both main and split packages should succeed"
+fi
+[[ "$(cat "$trace")" == $'-sf\n--packagelist\n-i' ]] || fail "rebuilt split should build, list, and install"
+[[ "$(cat "$tmp/namcap-args")" == "$built"$'\n'"$split" ]] || fail "namcap should check both rebuilt packages"
+
+# Effective output directory configured via makepkg.conf (PKGDEST unset in env).
+mkdir -p "$XDG_CONFIG_HOME/pacman"
+printf 'PKGDEST=%q\n' "$pkgdest" > "$XDG_CONFIG_HOME/pacman/makepkg.conf"
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if (
+    unset PKGDEST
+    PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+        install_pkg local
+) >|"$tmp/stale-conf.out" 2>|"$tmp/stale-conf.err"; then
+    fail "host install accepted a stale split from makepkg.conf PKGDEST"
+fi
+grep -Fq -- "$split" "$tmp/stale-conf.err" || fail "stale makepkg.conf split package was not named"
+[[ ! -s "$tmp/namcap-args" ]] || fail "stale makepkg.conf split should stop before namcap"
+if grep -Fx -- '-i' "$trace" >/dev/null; then
+    fail "stale makepkg.conf split should stop before makepkg -i"
+fi
+rm -f "$XDG_CONFIG_HOME/pacman/makepkg.conf"
+
+# Effective output directory defaulting to PWD when PKGDEST is empty.
+cwd_built="$tmp/${PKGNAME}-1.0-1-any.pkg.tar.zst"
+cwd_split="$tmp/demo-docs-1.0-1-any.pkg.tar.zst"
+printf 'old-main\n' > "$cwd_built"
+printf 'old-split\n' > "$cwd_split"
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if PKGDEST='' EMIT_PACKAGES="$cwd_built" PACKAGE_LIST="$cwd_built"$'\n'"$cwd_split" \
+    PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+    install_pkg local >|"$tmp/stale-cwd.out" 2>|"$tmp/stale-cwd.err"; then
+    fail "host install accepted a stale split in PWD"
+fi
+grep -Fq -- "$cwd_split" "$tmp/stale-cwd.err" || fail "stale PWD split package was not named"
+[[ ! -s "$tmp/namcap-args" ]] || fail "stale PWD split should stop before namcap"
+if grep -Fx -- '-i' "$trace" >/dev/null; then
+    fail "stale PWD split should stop before makepkg -i"
+fi
+rm -f "$cwd_built" "$cwd_split" "$split"
 
 # A namcap that crashes prints no finding line; the package was not checked.
 cat > "$stub/namcap" <<'EOF'
