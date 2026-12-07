@@ -622,6 +622,137 @@ for failed_tool in chown chmod setfacl getfacl; do
     fi
 done
 
+# Both mapping guides document per-run backups and restore the selected checkout's exact pre-update
+# bytes when two checkouts share TMPDIR alongside a stale backup at the legacy shared path.
+restore_tmp="$tmp/restore-guide"
+mkdir -p "$restore_tmp"
+mkdir -m 700 "$restore_tmp/aurgen-mapping"
+cat >| "$restore_tmp/aurgen-mapping/tool-mapping.sh.backup" <<'EOF'
+#!/bin/bash
+# Stale legacy backup left at the shared path by an older checkout.
+map_tool_to_package() {
+    case "$1" in
+        stale-tool) echo "stale-pkg" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+cp "$restore_tmp/aurgen-mapping/tool-mapping.sh.backup" "$restore_tmp/stale.backup"
+
+for name in checkout-wf checkout-exp; do
+    cp -a "$repo" "$restore_tmp/$name"
+    cat >| "$restore_tmp/$name/lib/tool-mapping.sh" <<EOF
+#!/bin/bash
+# Original pre-update bytes for $name
+map_tool_to_package() {
+    case "\$1" in
+        ${name}-tool) echo "${name}-pkg" ;;
+        *) echo "\$1" ;;
+    esac
+}
+EOF
+    cp "$restore_tmp/$name/lib/tool-mapping.sh" "$restore_tmp/$name.orig"
+done
+
+if ! TMPDIR="$restore_tmp" TEST_OWNER="wf-owner" \
+    "$restore_tmp/checkout-wf/scripts/update-mapping" workflow >| "$restore_tmp/checkout-wf.out" 2>&1; then
+    fail "workflow failed with shared TMPDIR and stale legacy backup" "$restore_tmp/checkout-wf.out"
+fi
+if ! TMPDIR="$restore_tmp" TEST_OWNER="exp-owner" \
+    "$restore_tmp/checkout-exp/scripts/update-mapping" expand >| "$restore_tmp/checkout-exp.out" 2>&1; then
+    fail "expand failed with shared TMPDIR and stale legacy backup" "$restore_tmp/checkout-exp.out"
+fi
+
+cmp -s "$restore_tmp/stale.backup" "$restore_tmp/aurgen-mapping/tool-mapping.sh.backup" ||
+    fail "mapping updates overwrote the legacy backup path"
+for name in checkout-wf checkout-exp; do
+    if cmp -s "$restore_tmp/$name.orig" "$restore_tmp/$name/lib/tool-mapping.sh"; then
+        fail "$name update did not change lib/tool-mapping.sh" "$restore_tmp/$name.out"
+    fi
+    cp "$restore_tmp/$name/lib/tool-mapping.sh" "$restore_tmp/$name.updated"
+done
+
+restore_scratch="$(realpath "$restore_tmp/aurgen-mapping")"
+wf_restore_cmd=$(awk '/^To restore from backup:$/ { getline; print; exit }' "$restore_tmp/checkout-wf.out")
+[[ "$wf_restore_cmd" == *'cp -- '* && "$wf_restore_cmd" == *'/update.'*'/tool-mapping.sh.backup'* ]] ||
+    fail "workflow did not print a per-run restore command" "$restore_tmp/checkout-wf.out"
+exp_backup=$(sed -n 's/^.*Backup saved to: //p' "$restore_tmp/checkout-exp.out")
+exp_run_dir="${exp_backup%/*}"
+[[ -f "$exp_backup" && "${exp_run_dir%/*}" -ef "$restore_scratch" && "${exp_run_dir##*/}" == update.* ]] ||
+    fail "expand did not print a per-run backup path" "$restore_tmp/checkout-exp.out"
+wf_backup=$(sed -n 's/^.*Backup saved to: //p' "$restore_tmp/checkout-wf.out")
+wf_run_dir="${wf_backup%/*}"
+[[ -f "$wf_backup" && "${wf_run_dir%/*}" -ef "$restore_scratch" && "${wf_run_dir##*/}" == update.* && "$wf_backup" != "$exp_backup" ]] ||
+    fail "checkouts sharing TMPDIR did not isolate their per-run backups" "$restore_tmp/checkout-wf.out"
+
+output_files_section=$(awk '
+    /^## Output Files$/ { in_sec = 1; next }
+    in_sec && /^## / { exit }
+    in_sec { print }
+' "$ROOT/doc/MAPPING-EXPANSION.md")
+grep -Fq 'aurgen-mapping/update.XXXXXX' <<< "$output_files_section" ||
+    fail "doc/MAPPING-EXPANSION.md Output Files does not identify the per-run update.XXXXXX directory"
+grep -qi 'per-run' <<< "$output_files_section" ||
+    fail "doc/MAPPING-EXPANSION.md Output Files does not identify the per-run directory"
+
+restore_placeholder='${RESTORE_BACKUP}'
+for guide in "$ROOT/doc/MAPPING-EXPANSION.md" "$ROOT/doc/MAPPING-SYSTEM.md"; do
+    guide_name="${guide#"$ROOT"/}"
+    if grep -Fq 'aurgen-mapping/tool-mapping.sh.backup' "$guide"; then
+        fail "$guide_name still references the legacy shared backup path"
+    fi
+    restore_section=$(awk '
+        /^### Restore from Backup$/ { in_sec = 1; next }
+        in_sec && /^##/ { exit }
+        in_sec { print }
+    ' "$guide")
+    [[ -n "$restore_section" ]] || fail "$guide_name is missing the Restore from Backup section"
+    if ! grep -Fq 'workflow' <<< "$restore_section" ||
+        ! grep -Fq 'To restore from backup:' <<< "$restore_section"; then
+        fail "$guide_name Restore from Backup does not point to workflow's printed restore command"
+    fi
+    if ! grep -Fq 'expand' <<< "$restore_section" ||
+        ! grep -Fq 'Backup saved to:' <<< "$restore_section"; then
+        fail "$guide_name Restore from Backup does not point to expand's printed backup path"
+    fi
+
+    guide_cp_cmd=$(awk '
+        /^```bash$/ { in_code = 1; next }
+        in_code && /^```$/ { exit }
+        in_code && $0 !~ /^[[:space:]]*(#|$)/ { print; exit }
+    ' <<< "$restore_section")
+    [[ -n "$guide_cp_cmd" ]] ||
+        fail "$guide_name Restore from Backup has no restore command example"
+
+    cp "$restore_tmp/checkout-wf.updated" "$restore_tmp/checkout-wf/lib/tool-mapping.sh"
+    cp "$restore_tmp/checkout-exp.updated" "$restore_tmp/checkout-exp/lib/tool-mapping.sh"
+
+    if ! (
+        cd "$restore_tmp" || exit 1
+        export TMPDIR="$restore_tmp"
+        bash -c "$wf_restore_cmd"
+    ) >| "$restore_tmp/restore-wf.out" 2>&1; then
+        fail "workflow restore command from $guide_name failed" "$restore_tmp/restore-wf.out"
+    fi
+    cmp -s "$restore_tmp/checkout-wf.orig" "$restore_tmp/checkout-wf/lib/tool-mapping.sh" ||
+        fail "following $guide_name for workflow did not restore checkout-wf's exact pre-update bytes"
+    cmp -s "$restore_tmp/checkout-exp.updated" "$restore_tmp/checkout-exp/lib/tool-mapping.sh" ||
+        fail "restoring checkout-wf modified checkout-exp"
+
+    run_expand_restore="${guide_cp_cmd//<backup-path>/$restore_placeholder}"
+    if ! (
+        cd "$restore_tmp/checkout-exp" || exit 1
+        export TMPDIR="$restore_tmp" RESTORE_BACKUP="$exp_backup"
+        bash -c "$run_expand_restore"
+    ) >| "$restore_tmp/restore-exp.out" 2>&1; then
+        fail "expand restore command from $guide_name failed" "$restore_tmp/restore-exp.out"
+    fi
+    cmp -s "$restore_tmp/checkout-exp.orig" "$restore_tmp/checkout-exp/lib/tool-mapping.sh" ||
+        fail "following $guide_name for expand did not restore checkout-exp's exact pre-update bytes"
+    cmp -s "$restore_tmp/checkout-wf.orig" "$restore_tmp/checkout-wf/lib/tool-mapping.sh" ||
+        fail "restoring checkout-exp modified checkout-wf"
+done
+
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"
 rm -f "$mapping"

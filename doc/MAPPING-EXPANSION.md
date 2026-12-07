@@ -50,11 +50,11 @@ Expansion only adds tools that have no mapping yet:
 
 ## Output Files
 
-Scratch files live under `${TMPDIR:-/tmp}/aurgen-mapping/`:
+Each update run creates a private per-run directory `${TMPDIR:-/tmp}/aurgen-mapping/update.XXXXXX/` containing its scratch files:
 
 - **`expanded-mapping.txt`** - Raw expanded mappings
 - **`analysis.log`** - Detailed analysis log
-- **`tool-mapping.sh.backup`** - Backup of original mapping
+- **`tool-mapping.sh.backup`** - Backup of original mapping for that run
 - **`new-tool-mapping.sh`** - The generated mapping, before it is copied over `lib/tool-mapping.sh`
 - **`workflow.log`** - Log of the `scripts/update-mapping` run
 
@@ -98,10 +98,13 @@ The updated mapping replaces the repository's `lib/tool-mapping.sh` in place.
 
 ### Restore from Backup
 
-If you need to restore the original mapping:
+Each update run saves its backup in a per-run directory (`${TMPDIR:-/tmp}/aurgen-mapping/update.XXXXXX/tool-mapping.sh.backup`), so restore from the backup printed by that run:
+
+- After `./scripts/update-mapping workflow`, run the exact `cp -- ...` command printed under `To restore from backup:`.
+- After `./scripts/update-mapping expand`, copy the exact path printed after `Backup saved to:` back over `lib/tool-mapping.sh`:
 
 ```bash
-cp "${TMPDIR:-/tmp}/aurgen-mapping/tool-mapping.sh.backup" lib/tool-mapping.sh
+cp -- "<backup-path>" lib/tool-mapping.sh
 ```
 
 ### Git Rollback
