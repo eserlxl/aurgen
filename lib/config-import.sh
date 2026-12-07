@@ -31,27 +31,68 @@ _import_public_url() {
     printf '%s\n' "$url"
 }
 
-# Give the sandbox read-only Git metadata for the checkout whose root is $1.
+# Print the credential-free remote.origin.url of the checkout that the Git
+# command "$@" addresses. Tracing stays off while the raw value is in scope,
+# so a DEBUG_LEVEL=2 run never writes the host's token to stderr.
+_import_origin_url() {
+    { local restore=""; [[ "$-" != *x* ]] || restore=1; set +x; } 2>/dev/null
+    local value status=0
+    if value="$("$@" config --get remote.origin.url 2>/dev/null)"; then
+        _import_public_url "$value"
+    else
+        status=1
+    fi
+    [[ -z "$restore" ]] || set -x
+    return "$status"
+}
+
+# Copy the files Git tracks under $1, including those of initialized
+# submodules, into the new directory $2. Untracked and ignored files and every
+# .git stay out, so private files in the checkout never reach the sandbox.
+_import_tracked_snapshot() {
+    local LC_ALL=C
+    local root="$1" snap="$2" path
+    local -a files=()
+    command -v git >/dev/null 2>&1 || return 1
+    mkdir -p -- "$snap" || return 1
+    git -C "$root" ls-files -z --recurse-submodules > "$snap.list" || return 1
+    while IFS= read -r -d '' path; do
+        case "/$path/" in */.git/*) continue ;; esac
+        if [[ -L "$root/$path" || -f "$root/$path" ]]; then
+            files+=("$path")
+        elif [[ -d "$root/$path" ]]; then
+            # A submodule that is not checked out keeps its empty directory.
+            mkdir -p -- "$snap/$path" || return 1
+        fi
+    done < "$snap.list"
+    (( ${#files[@]} )) || return 0
+    printf '%s\0' "${files[@]}" |
+        (cd -- "$root" && xargs -0 cp -P --preserve=mode,timestamps --parents -t "$snap" --)
+}
+
+# Give the sandbox read-only Git metadata for the checkout whose root is $1
+# and whose tracked files the sandbox sees in the snapshot directory $3.
 # A private gitdir built in the host directory $2 holds HEAD (attached or
 # detached), that branch, the tags, the staged index, a credential-free
-# remote.origin.url, core.abbrev and the active submodules. Objects and shallow
-# are read-only mounts of the repository's own, so nothing is fetched or copied.
-# Host config, hooks, logs, FETCH_HEAD, other branches and worktrees stay out.
+# remote.origin.url, core.abbrev, core.filemode and the active submodules.
+# Objects and shallow are read-only mounts of the repository's own, so nothing
+# is fetched or copied. Host config, hooks, logs, FETCH_HEAD, other branches
+# and worktrees stay out.
 # Appends bwrap mounts to the caller's git_mounts and the checkout to safe_dirs.
-# $3 marks a submodule of an approved checkout: its reads carry that approval.
+# $4 marks a submodule of an approved checkout: its reads carry that approval.
 _import_git_view() {
     local LC_ALL=C
-    local top="$1" scratch="$2" nested="${3:-}"
-    local out view slot dest gitdir objects index shallow format ref head value item path name
-    local -a git=(git -C "$top") lines=() mounts=() specs=()
-    local -A names=() matched=()
+    local top="$1" scratch="$2" snap="$3" nested="${4:-}"
+    local out view slot dest objects index shallow format ref head value item path name
+    local -a git=(git -C "$top") lines=() mounts=() specs=() snapgit=()
+    local -A names=() matched=() dirty=()
     [[ -n "$nested" ]] && git=(git -c "safe.directory=$top" -C "$top")
     [[ -e "$top/.git" && ! -L "$top/.git" ]] || return 1
     out="$("${git[@]}" rev-parse --path-format=absolute --show-toplevel --git-dir \
         --git-path objects --git-path index --git-path shallow --show-object-format 2>/dev/null)" || return 1
     mapfile -t lines <<< "$out"
     (( ${#lines[@]} == 6 )) && [[ "${lines[0]}" == "$top" && -d "${lines[2]}" ]] || return 1
-    gitdir="${lines[1]}" objects="${lines[2]}" index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
+    objects="${lines[2]}" index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
 
     slot="${#safe_dirs[@]}"
     view="$scratch/git-$slot"
@@ -78,23 +119,41 @@ _import_git_view() {
     if value="$("${git[@]}" config --get core.abbrev)"; then
         git config -f "$view/config" core.abbrev "$value" || return 1
     fi
-    if value="$("${git[@]}" config --get remote.origin.url)"; then
-        git config -f "$view/config" remote.origin.url "$(_import_public_url "$value")" || return 1
+    if value="$(_import_origin_url "${git[@]}")"; then
+        git config -f "$view/config" remote.origin.url "$value" || return 1
     fi
+    value="$("${git[@]}" config --type=bool --get core.filemode)" || value=true
+    git config -f "$view/config" core.filemode "$value" || return 1
+
+    # The sandbox sees the snapshot, not the checkout. Index the tracked
+    # entries, staged ones included, against the snapshot's files with only the
+    # configuration the sandbox has. A path that is clean in the checkout but
+    # differs in the snapshot (a Git LFS or core.autocrlf filter, the host's
+    # core.filemode) stays clean for git describe --dirty and git status.
+    snapgit=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$view/index"
+        GIT_OBJECT_DIRECTORY="$objects" git --git-dir="$view" --work-tree="$snap")
     if [[ -f "$index" ]]; then
-        cp -- "$index" "$view/index" || return 1
-        # A split index keeps its base entries in a shared file beside it.
-        for item in "$gitdir"/sharedindex.*; do
-            [[ ! -f "$item" ]] || cp -- "$item" "$view/" || return 1
-        done
+        "${git[@]}" ls-files --stage -z | "${snapgit[@]}" update-index -z --index-info || return 1
+        "${snapgit[@]}" update-index -q --refresh >/dev/null 2>&1 || :
+        out="$scratch/dirty-$slot"
+        "${git[@]}" diff-files --name-only -z > "$out" || return 1
+        while IFS= read -r -d '' path; do
+            dirty["$path"]=1
+        done < "$out"
+        "${snapgit[@]}" diff-files --name-only -z > "$out" || return 1
+        while IFS= read -r -d '' path; do
+            [[ -n "${dirty[$path]:-}" ]] || printf '%s\0' "$path"
+        done < "$out" | "${snapgit[@]}" update-index -z --assume-unchanged --stdin || return 1
     fi
 
     if [[ -d "$top/.git" ]]; then
         dest="$top/.git"
+        mkdir -p -- "$snap/.git" || return 1
     else
         # A linked worktree or submodule names its gitdir in a .git file.
         dest="/run/aurgen-git/$slot"
         printf 'gitdir: %s\n' "$dest" > "$scratch/gitfile-$slot" || return 1
+        : > "$snap/.git" || return 1
     fi
     mounts=(--ro-bind "$view" "$dest" --ro-bind "$objects" "$dest/objects")
     if [[ -f "$shallow" ]]; then
@@ -134,7 +193,8 @@ _import_git_view() {
             fi
         fi
         [[ "$value" == true ]] || continue
-        if _import_git_view "$top/$path" "$scratch" 1; then
+        [[ -d "$snap/$path" ]] || continue
+        if _import_git_view "$top/$path" "$scratch" "$snap/$path" 1; then
             git config -f "$view/config" "submodule.$name.active" true || return 1
         fi
     done < <("${git[@]}" ls-files -s -z)
@@ -142,21 +202,42 @@ _import_git_view() {
 
 # Evaluate top-level metadata with only the system tools and read-only inputs.
 _import_source_pkgbuild() {
-    local pkgbuild recipe_dir project_root workdir script scratch i status=0
+    local pkgbuild recipe_dir project_root workdir script scratch snapshot="" i status=0
     recipe_dir="$(realpath -e -- "$(dirname -- "$1")")" || return 1
     project_root="$(realpath -e -- "${PROJECT_ROOT:-$recipe_dir}")" || return 1
     local -a inputs=(--ro-bind "$project_root" "$project_root")
     local -a git_mounts=() safe_dirs=() git_env=()
-    # In-project recipes use the read-only tree. Only an explicitly named
-    # external recipe gets a separate file mount.
     pkgbuild="$(realpath -s -- "$1")" || return 1
-    if [[ "$pkgbuild" == "$project_root"/* ]]; then
-        pkgbuild="${recipe_dir%/}/${1##*/}"
-    else
-        inputs+=(--ro-bind "$1" "$pkgbuild")
-    fi
     workdir="$(pwd -P)" || return 1
     [[ "$workdir" == "$project_root"/* ]] || workdir="$project_root"
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-import-git.XXXXXX")" || return 1
+    # In a Git checkout the recipe reads a read-only snapshot of the tracked
+    # files. A tree outside Git has no such list and stays readable as is.
+    if _import_tracked_snapshot "$project_root" "$scratch/tree" 2>/dev/null; then
+        snapshot="$scratch/tree"
+        inputs=(--ro-bind "$snapshot" "$project_root")
+    elif [[ -e "$project_root/.git" || -L "$project_root/.git" ]]; then
+        printf '[config] Cannot list the files Git tracks in %s\n' "$project_root" >&2
+        rm -rf -- "$scratch"
+        return 1
+    fi
+    # In-project recipes are read from the tree, also before they are tracked.
+    # Only an explicitly named external recipe gets a separate file mount.
+    if [[ "$pkgbuild" == "$project_root"/* ]]; then
+        pkgbuild="${recipe_dir%/}/${1##*/}"
+        if [[ -n "$snapshot" ]] && ! {
+            mkdir -p -- "$snapshot${recipe_dir#"$project_root"}" "$snapshot${workdir#"$project_root"}" &&
+                cp --remove-destination -- "$pkgbuild" "$snapshot${pkgbuild#"$project_root"}"
+        }; then
+            rm -rf -- "$scratch"
+            return 1
+        fi
+    else
+        inputs+=(--ro-bind "$1" "$pkgbuild")
+        if [[ -n "$snapshot" ]]; then
+            mkdir -p -- "$snapshot${workdir#"$project_root"}" || { rm -rf -- "$scratch"; return 1; }
+        fi
+    fi
 
     script=$(cat <<'EOF'
 set -euo pipefail
@@ -227,8 +308,7 @@ EOF
 )
     # Recipes may describe the checkout with Git. A linked worktree's gitdir
     # lies outside the project, so give every checkout a private view instead.
-    scratch="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-import-git.XXXXXX")" || return 1
-    if command -v git >/dev/null 2>&1 && ! _import_git_view "$project_root" "$scratch"; then
+    if [[ -n "$snapshot" ]] && ! _import_git_view "$project_root" "$scratch" "$snapshot"; then
         git_mounts=()
         safe_dirs=()
     fi
@@ -924,7 +1004,7 @@ config_import() {
 
     archive_repo="${REPO_NAME:-$pkg_name}"
     if [[ -n "${PROJECT_ROOT:-}" && ( -n "$pkg_url" || ${#sources[@]} -gt 0 ) ]]; then
-        origin_url=$(git -C "$PROJECT_ROOT" config --get remote.origin.url 2>/dev/null || true)
+        origin_url=$(_import_origin_url git -C "$PROJECT_ROOT" || true)
         if [[ "$origin_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
             archive_repo="${BASH_REMATCH[2]%.git}"
             default_gh_url="https://github.com/${BASH_REMATCH[1]}/$archive_repo"

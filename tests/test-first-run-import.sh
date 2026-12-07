@@ -142,3 +142,23 @@ if run_preview; then
 fi
 grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "preview did not report the invalid edit"
 [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "re-import wrote aur/aurgen.install.yaml"
+
+# A first-run import gives the recipe the public origin and only the tracked
+# files, so a credential reaches neither the imported YAML nor the output.
+git -C "$repo" remote set-url origin "https://user:first-run-token-456@github.com/eserlxl/tmpCleaner.git" || exit 1
+printf 'first-run-token-456\n' > "$repo/credentials.txt" || exit 1
+rm -rf "$repo/aur/dry-run" || exit 1
+{
+    cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"
+    cat <<'EOF'
+url=$(git config --get remote.origin.url)
+[[ "$url" == https://github.com/eserlxl/tmpCleaner.git ]] || { echo "origin URL differs: $url" >&2; exit 1; }
+url=${url%.git}
+[[ ! -e "$(git rev-parse --show-toplevel)/credentials.txt" ]] || { echo "an untracked file is visible" >&2; exit 1; }
+EOF
+} >| "$repo/aur/PKGBUILD" || exit 1
+DEBUG_LEVEL=1 run_preview || fail "first-run import failed with a credential in the origin"
+[[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "first-run import did not write aur/dry-run/aurgen.install.yaml"
+if grep -rFq first-run-token-456 "$repo/aur/dry-run" "$tmp/git.out" "$tmp/git.err"; then
+    fail "first-run import wrote the origin credential"
+fi

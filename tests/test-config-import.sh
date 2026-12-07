@@ -253,6 +253,105 @@ done
 [[ -z "$(git -C "$meta_main" tag -l probe)" ]] || { echo "the recipe wrote to the repository"; exit 1; }
 rm -f "$HOME/.gitconfig"
 
+# The sandbox sees a snapshot of the tracked files only. Its index keeps the
+# staged entries and reports the checkout's dirty state, also when a filter or
+# core.filemode=false makes a clean file differ from its blob.
+snap_repo="$tmp/snap-repo"
+snap_scratch="$tmp/snap-scratch"
+{
+    meta_git init -q -b main "$tmp/snap-sub" &&
+        printf 'sub\n' > "$tmp/snap-sub/s" && meta_git -C "$tmp/snap-sub" add s && meta_git -C "$tmp/snap-sub" commit -q -m sub &&
+        meta_git init -q -b main "$snap_repo" &&
+        printf 'a\nb\n' > "$snap_repo/crlf" && printf 'x\n' > "$snap_repo/exe" && chmod +x "$snap_repo/exe" &&
+        printf 'plain\n' > "$snap_repo/plain" && printf 'ignored\n' > "$snap_repo/.gitignore" &&
+        meta_git -C "$snap_repo" add -A && meta_git -C "$snap_repo" commit -q -m A && meta_git -C "$snap_repo" tag v1 &&
+        meta_git -C "$snap_repo" submodule add -q "$tmp/snap-sub" mod && meta_git -C "$snap_repo" commit -q -m sub &&
+        meta_git -C "$snap_repo" config core.autocrlf true && meta_git -C "$snap_repo" config core.filemode false &&
+        rm "$snap_repo/crlf" && meta_git -C "$snap_repo" checkout -q -- crlf && cmp -s "$snap_repo/crlf" <(printf 'a\r\nb\r\n') &&
+        chmod -x "$snap_repo/exe" && printf 'token\n' > "$snap_repo/private" && printf 'token\n' > "$snap_repo/ignored"
+} || { echo "could not set up the snapshot checkout"; exit 1; }
+# Build the snapshot and its Git views in $snap_scratch. bwrap would bind the
+# submodule's gitfile and objects over these mount points; link them here.
+snapshot_view() {
+    rm -rf "$snap_scratch" && mkdir -p "$snap_scratch" || return 1
+    # shellcheck disable=SC2034 # _import_git_view appends to both
+    safe_dirs=() git_mounts=()
+    _import_tracked_snapshot "$snap_repo" "$snap_scratch/tree" &&
+        _import_git_view "$snap_repo" "$snap_scratch" "$snap_scratch/tree" &&
+        [[ -f "$snap_scratch/gitfile-1" && ! -s "$snap_scratch/tree/mod/.git" ]] &&
+        printf 'gitdir: %s\n' "$snap_scratch/git-1" >| "$snap_scratch/tree/mod/.git" &&
+        rmdir "$snap_scratch/git-1/objects" &&
+        ln -s "$snap_repo/.git/modules/mod/objects" "$snap_scratch/git-1/objects"
+}
+snap_git() {
+    GIT_OBJECT_DIRECTORY="$snap_repo/.git/objects" git --git-dir="$snap_scratch/git-0" --work-tree="$snap_scratch/tree" "$@"
+}
+snapshot_view || { echo "could not build the tracked snapshot"; exit 1; }
+for item in crlf exe plain .gitignore mod/s; do
+    [[ -f "$snap_scratch/tree/$item" ]] || { echo "the snapshot lost the tracked file $item"; exit 1; }
+done
+[[ ! -e "$snap_scratch/tree/private" && ! -e "$snap_scratch/tree/ignored" ]] || { echo "the snapshot holds untracked files"; exit 1; }
+[[ "$(snap_git config --get core.filemode)" == false ]] || { echo "the snapshot lost core.filemode"; exit 1; }
+[[ "$(snap_git describe --tags --dirty)" == "$(git -C "$snap_repo" describe --tags --dirty)" ]] &&
+    [[ "$(snap_git describe --tags --dirty)" != *-dirty ]] ||
+    { echo "a clean checkout looks dirty in the snapshot"; snap_git status --short; exit 1; }
+[[ -z "$(snap_git diff-index --name-only HEAD)" && -z "$(snap_git status --porcelain --ignore-submodules)" ]] ||
+    { echo "the snapshot index reports clean files as changed"; snap_git status --short; exit 1; }
+printf 'edit\n' >> "$snap_repo/plain" && printf 'staged\n' > "$snap_repo/staged" && meta_git -C "$snap_repo" add staged || exit 1
+snapshot_view || { echo "could not rebuild the tracked snapshot"; exit 1; }
+[[ "$(snap_git describe --tags --dirty)" == *-dirty ]] || { echo "the snapshot hid a changed file"; exit 1; }
+[[ "$(snap_git diff --cached --name-only)" == staged && "$(snap_git diff --name-only)" == plain ]] ||
+    { echo "the snapshot index lost the checkout's changes"; snap_git status --short; exit 1; }
+
+# A recipe that derives its homepage from Git gets the public URL and cannot
+# read an untracked credential file. A traced import keeps the token out of
+# the YAML and stderr.
+priv="$tmp/private-checkout"
+{
+    meta_git init -q -b main "$priv" &&
+        printf 'tracked\n' > "$priv/notes" && meta_git -C "$priv" add notes && meta_git -C "$priv" commit -q -m init &&
+        meta_git -C "$priv" remote add origin https://user:import-token-123@github.com/example/private-checkout.git &&
+        mkdir -p "$priv/aur"
+} || { echo "could not set up the private checkout"; exit 1; }
+printf 'import-token-123\n' > "$priv/credentials.txt" || exit 1
+public_origin="$( (set -x; _import_origin_url git -C "$priv") 2>|"$tmp/origin.err")" || { echo "could not read the origin"; exit 1; }
+[[ "$public_origin" == https://github.com/example/private-checkout.git ]] || { echo "the origin kept its credential: $public_origin"; exit 1; }
+grep -Fq _import_origin_url "$tmp/origin.err" || { echo "the origin read was not traced"; exit 1; }
+! grep -Fq import-token-123 "$tmp/origin.err" || { echo "tracing wrote the origin credential"; exit 1; }
+cat >| "$priv/aur/PKGBUILD" <<'EOF'
+pkgname=private-checkout
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='private checkout'
+arch=('any')
+url=$(git config --get remote.origin.url)
+license=('MIT')
+[[ "$url" == https://github.com/example/private-checkout.git ]] || { echo "origin URL differs" >&2; exit 1; }
+[[ "$(< ../notes)" == tracked ]] || { echo "lost a tracked file" >&2; exit 1; }
+[[ ! -e ../credentials.txt ]] || { echo "an untracked file is visible" >&2; exit 1; }
+package() {
+  make install DESTDIR="$pkgdir" PREFIX=/usr
+}
+EOF
+if ! (
+    export PROJECT_ROOT="$priv" AUR_DIR="$priv/aur"
+    cd "$AUR_DIR" || exit 1
+    set -x
+    mode_config import
+) >|"$tmp/priv.out" 2>|"$tmp/priv.err"; then
+    echo "could not import a recipe that derives its homepage from Git"
+    cat "$tmp/priv.err"
+    exit 1
+fi
+grep -Fq 'github.com/example/private-checkout.git' "$priv/aur/aurgen.install.yaml" ||
+    { echo "lost the homepage derived from Git"; cat "$priv/aur/aurgen.install.yaml"; exit 1; }
+grep -Fq '_import_git_view' "$tmp/priv.err" || { echo "the import was not traced"; exit 1; }
+if grep -Fq import-token-123 "$priv/aur/aurgen.install.yaml" "$tmp/priv.out" "$tmp/priv.err"; then
+    echo "the import wrote the origin credential"
+    grep -Fn import-token-123 "$priv/aur/aurgen.install.yaml" "$tmp/priv.out" "$tmp/priv.err"
+    exit 1
+fi
+
 # A config that already has package: must come back byte for byte.
 refuse_dir="$tmp/refuse/aur"
 mkdir -p "$refuse_dir" || exit 1
