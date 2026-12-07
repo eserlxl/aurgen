@@ -57,6 +57,208 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
         }
         return s
     }
+    # Shell scope scanner: feed every physical line to scope_line(), which returns L_fn and sets
+    #   L_fn    1 when the line belongs to a function (header, body or closer)
+    #   L_hdr   1 on a function header line (its name in L_name)
+    #   L_open  1 when the function body opens on this line, L_close 1 when it closes
+    #   L_top   1 when the line starts a top-level command
+    #   L_code  1 when the line starts in shell code, not in a heredoc body or a quoted string
+    #   L_depth nesting depth at line start inside a function (1 is the body level)
+    #   L_cond  1 when the line starts inside a compound command or continues a list
+    # The context stack holds { group, ( subshell or substitution, r array, a arithmetic,
+    # c case, p parameter expansion, and the quote kinds sq, ", A (ANSI-C) and B (backquote).
+    function scope_reset() {
+        sc_stk = ""; sc_fn = 0; sc_kw = 0; sc_cont = 0; sc_hd_n = 0; sc_hd_i = 0
+    }
+    function sc_top() { return substr(sc_stk, length(sc_stk)) }
+    function sc_push(c) { sc_stk = sc_stk c }
+    function sc_pop(    c) {
+        c = sc_top()
+        sc_stk = substr(sc_stk, 1, length(sc_stk) - 1)
+        if (sc_fn == 2 && length(sc_stk) == 0 && (c == "{" || c == "(")) {
+            sc_fn = 0
+            L_close = 1
+        }
+    }
+    function sc_open(c) {
+        if (sc_fn == 1 && sc_stk == "") {
+            sc_fn = 2
+            L_open = 1
+        }
+        sc_push(c)
+    }
+    # Consume a $-expansion starting at i; return the index of its last consumed character.
+    function sc_dollar(s, i,    c, n) {
+        c = substr(s, i + 1, 1)
+        if (c == "(" && substr(s, i + 2, 1) == "(") { sc_push("a"); return i + 2 }
+        if (c == "(") { sc_push("("); sc_cmd = 1; return i + 1 }
+        if (c == "{") { sc_push("p"); return i + 1 }
+        if (c == sq) { sc_push("A"); return i + 1 }
+        if (c == "\"") { sc_push("\""); return i + 1 }
+        if (c ~ /[@*#?$!0-9-]/) return i + 1
+        n = length(s)
+        while (i < n && substr(s, i + 1, 1) ~ /[A-Za-z0-9_]/) i++
+        return i
+    }
+    # Record a heredoc delimiter whose operator << starts at i; return the last consumed index.
+    function sc_heredoc(s, i,    j, n, c, d, strip) {
+        n = length(s); j = i + 2; strip = 0; d = ""
+        if (substr(s, j, 1) == "-") { strip = 1; j++ }
+        while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
+        for (; j <= n; j++) {
+            c = substr(s, j, 1)
+            if (c == sq) {
+                for (j++; j <= n && substr(s, j, 1) != sq; j++) d = d substr(s, j, 1)
+            } else if (c == "\"") {
+                for (j++; j <= n && substr(s, j, 1) != "\""; j++) {
+                    if (substr(s, j, 1) == "\\") j++
+                    d = d substr(s, j, 1)
+                }
+            } else if (c == "\\") {
+                j++; d = d substr(s, j, 1)
+            } else if (c ~ /[[:space:];&|()<>]/) {
+                break
+            } else {
+                d = d c
+            }
+        }
+        if (d != "") {
+            sc_hd_d[++sc_hd_n] = d
+            sc_hd_t[sc_hd_n] = strip
+        }
+        return j - 1
+    }
+    function sc_word(w) {
+        if (sc_top() == "c" && sc_casein && w == "in") { sc_casein = 0; sc_cmd = 1; return }
+        if (!sc_cmd) return
+        sc_cmd = 0
+        if (w == "{") { sc_open("{"); sc_cmd = 1 }
+        else if (w == "}") { if (sc_top() == "{") sc_pop() }
+        else if (w ~ /^(if|while|until)$/) { sc_kw++; sc_cmd = 1 }
+        else if (w ~ /^(for|select)$/) sc_kw++
+        else if (w ~ /^(fi|done)$/) { if (sc_kw > 0) sc_kw-- }
+        else if (w ~ /^(then|do|else|elif|!|time)$/) sc_cmd = 1
+        else if (w == "case") { sc_push("c"); sc_casein = 1 }
+        else if (w == "esac") { if (sc_top() == "c") sc_pop() }
+    }
+    function sc_lex(s, i,    n, c, top, w, j, lastop) {
+        n = length(s); lastop = 0
+        for (; i <= n; i++) {
+            c = substr(s, i, 1)
+            top = sc_top()
+            if (top == sq) { if (c == sq) sc_pop(); continue }
+            if (top == "A" || top == "B") {
+                if (c == "\\") i++
+                else if ((top == "A" && c == sq) || (top == "B" && c == bq)) sc_pop()
+                continue
+            }
+            if (top == "\"" || top == "p") {
+                if (c == "\\") i++
+                else if (top == "\"" && c == "\"") sc_pop()
+                else if (top == "p" && c == "}") sc_pop()
+                else if (top == "p" && c == "\"") sc_push("\"")
+                else if (top == "p" && c == sq && substr(sc_stk, length(sc_stk) - 1, 1) != "\"") sc_push(sq)
+                else if (c == bq) sc_push("B")
+                # Inside double quotes, a $ before a single or double quote is a literal $.
+                else if (c == "$" && !(top == "\"" && (substr(s, i + 1, 1) == "\"" || substr(s, i + 1, 1) == sq))) i = sc_dollar(s, i)
+                continue
+            }
+            # Shell code: top-level, group, subshell, substitution, array, arithmetic or case.
+            if (c ~ /[[:space:]]/) continue
+            if (c == "\\") {
+                if (i == n) lastop = 1
+                else { i++; sc_cmd = 0; lastop = 0 }
+                continue
+            }
+            if (c == "#" && top != "a" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:];&|()]/)) break
+            lastop = 0
+            if (c == sq) { sc_push(sq); sc_cmd = 0; continue }
+            if (c == "\"") { sc_push("\""); sc_cmd = 0; continue }
+            if (c == bq) { sc_push("B"); sc_cmd = 0; continue }
+            if (c == "$") { i = sc_dollar(s, i); sc_cmd = 0; continue }
+            if (c == "(") {
+                if (i > 1 && substr(s, i - 1, 1) == "=") sc_push("r")
+                else if (top == "c" && sc_cmd) { }
+                else if (sc_cmd && substr(s, i + 1, 1) == "(") { sc_push("a"); i++ }
+                else { sc_open("("); sc_cmd = 1; continue }
+                sc_cmd = 0
+                continue
+            }
+            if (c == ")") {
+                if (top == "(" || top == "r") sc_pop()
+                else if (top == "a" && substr(s, i + 1, 1) == ")") { sc_pop(); i++ }
+                else if (top == "c") { sc_cmd = 1; continue }
+                sc_cmd = 0
+                continue
+            }
+            if (c == ";") {
+                if (substr(s, i + 1, 1) ~ /[;&]/) i++
+                if (substr(s, i + 1, 1) == "&") i++
+                sc_cmd = 1
+                continue
+            }
+            if (c == "&" || c == "|") {
+                if (c == "&" && substr(s, i + 1, 1) == ">") { i++; continue }
+                if (substr(s, i + 1, 1) ~ /[&|]/) i++
+                sc_cmd = 1; lastop = 1
+                continue
+            }
+            if (c == "<" || c == ">") {
+                if (substr(s, i + 1, 1) == "(") { i++; sc_push("("); sc_cmd = 1; continue }
+                if (c == "<" && substr(s, i, 3) == "<<<") { i += 2; continue }
+                if (c == "<" && substr(s, i + 1, 1) == "<" && top != "a") { i = sc_heredoc(s, i); continue }
+                continue
+            }
+            for (j = i; j <= n && substr(s, j, 1) !~ /[[:space:];&|()<>"$\\]/ && substr(s, j, 1) != sq && substr(s, j, 1) != bq; j++) { }
+            w = substr(s, i, j - i)
+            if (j > n || substr(s, j, 1) ~ /[[:space:];&|()<>]/) sc_word(w)
+            else sc_cmd = 0
+            i = j - 1
+        }
+        sc_cont = (lastop && !sc_quoted())
+    }
+    # True when the scanner sits inside a quoted string or a parameter expansion.
+    function sc_quoted(    t) {
+        t = sc_top()
+        return (t == sq || t == "\"" || t == "A" || t == "B" || t == "p")
+    }
+    function scope_line(s,    t, top, start, name_re) {
+        if (bq == "") bq = sprintf("%c", 96)
+        L_hdr = 0; L_open = 0; L_close = 0; L_name = ""
+        L_depth = length(sc_stk)
+        L_top = 0
+        L_cond = 1
+        if (sc_hd_i > 0) {
+            L_fn = (sc_fn > 0); L_code = 0
+            t = s
+            if (sc_hd_t[sc_hd_i]) sub(/^\t+/, "", t)
+            if (t == sc_hd_d[sc_hd_i] && ++sc_hd_i > sc_hd_n) { sc_hd_i = 0; sc_hd_n = 0 }
+            return L_fn
+        }
+        top = sc_top()
+        L_code = (top == "" || top ~ /[{(rac]/)
+        L_cond = (sc_kw > 0 || sc_cont || index(sc_stk, "c") > 0)
+        L_fn = (sc_fn > 0)
+        start = 1
+        sc_cmd = (L_code && top != "r" && top != "a")
+        if (sc_fn == 0 && sc_stk == "") {
+            L_top = 1
+            name_re = "][:space:]|&;()<>$\"\\\\={}" sq bq
+            name_re = "[^" name_re "#][^" name_re "]*"
+            if (match(s, "^[[:space:]]*function[[:space:]]+" name_re "([[:space:]]*\\([[:space:]]*\\))?") ||
+                match(s, "^[[:space:]]*" name_re "[[:space:]]*\\([[:space:]]*\\)")) {
+                L_name = substr(s, RSTART, RLENGTH)
+                start = RSTART + RLENGTH
+                sub(/^[[:space:]]*(function[[:space:]]+)?/, "", L_name)
+                sub(/[[:space:]]*(\([[:space:]]*\))?$/, "", L_name)
+                L_hdr = 1; L_fn = 1; L_top = 0
+                sc_fn = 1; sc_kw = 0; sc_cmd = 1
+            }
+        }
+        sc_lex(s, start)
+        if (sc_hd_n > 0 && !sc_quoted()) sc_hd_i = 1
+        return L_fn
+    }
 '
 
 # Return 0 when a top-level depends=(...) array in $1 already lists git or git[<>=]...
@@ -71,8 +273,7 @@ _git_depends_has_git() {
                 if (v == "git" || v ~ /^git[<>=]/) found = 1
             }
         }
-        /^(build|check|package|prepare|pkgver)\(\)/ { in_fn = 1; next }
-        in_fn { if (/^}[[:space:]]*$/) in_fn = 0; next }
+        { in_scope = scope_line($0); top_line = L_top }
         in_dep {
             line = strip_comment($0)
             closed = (unquoted($0) ~ /\)[[:space:]]*$/)
@@ -81,6 +282,8 @@ _git_depends_has_git() {
             if (closed) in_dep = 0
             next
         }
+        # Function bodies, heredocs and multi-line strings are not top-level metadata.
+        in_scope || !top_line { next }
         /^[[:space:]]*depends[[:space:]]*=[[:space:]]*\(/ {
             line = strip_comment($0)
             sub(/^[[:space:]]*depends[[:space:]]*=[[:space:]]*\(/, "", line)
@@ -102,50 +305,72 @@ _git_write_pkgbuild() {
     LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
-        # A cd into the source root: its first component names the version or the
-        # package, as write_source_cd writes it. cd "$srcdir/vendor" is not one.
-        function is_root_cd(line,    comp) {
-            if (line !~ /^[[:space:]]*cd "\$srcdir\//) return 0
-            comp = line
-            sub(/^[[:space:]]*cd "\$srcdir\//, "", comp)
-            sub(/[\/"].*$/, "", comp)
-            return (comp ~ /pkgver/ || comp == "$pkgname" || comp == "${pkgname}")
+        # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
+        # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
+        function cd_parts(line,    p, i, n, c, d) {
+            if (match(line, /^[[:space:]]*cd "\$srcdir\//)) CD_BRACED = 0
+            else if (match(line, /^[[:space:]]*cd "\$\{srcdir\}\//)) CD_BRACED = 1
+            else return 0
+            p = RLENGTH
+            CD_PRE = substr(line, 1, p)
+            n = length(line); d = 0
+            for (i = p + 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (c == "\\") { i++; continue }
+                if (d == 0 && (c == "/" || c == "\"")) break
+                if (c == "{" && substr(line, i - 1, 1) == "$") d++
+                else if (c == "}" && d > 0) d--
+            }
+            CD_COMP = substr(line, p + 1, i - p - 1)
+            CD_REST = substr(line, i)
+            return 1
+        }
+        # A primary archive root: the package or repo name, optionally followed by its version.
+        function primary_root(comp,    t) {
+            t = comp
+            gsub(/\$\{_?pkgver[^}]*\}/, "$pkgver", t)
+            gsub(/\$_pkgver/, "$pkgver", t)
+            gsub(/\$\{(_?pkgname|pkgbase)\}/, "$pkgname", t)
+            gsub(/\$(_pkgname|pkgbase)/, "$pkgname", t)
+            if (match(t, /[-_]v?\$pkgver$/)) t = substr(t, 1, RSTART - 1)
+            return (t == "$pkgname" || t == pkgname_short || t == repo_name)
+        }
+        # A cd into the source root. In a phase its first component names the version or the
+        # package, as write_source_cd writes it; cd "$srcdir/vendor" is not one. A helper only
+        # enters the primary package root, never a staging tree such as stage-$pkgver.
+        function is_root_cd(line, phase) {
+            if (!cd_parts(line)) return 0
+            if (!phase) return primary_root(CD_COMP)
+            return (CD_COMP ~ /pkgver/ || CD_COMP == "$pkgname" || CD_COMP == "${pkgname}")
         }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
-        # Without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written template
-        # (its first command) is the source cd; a later one is left alone.
-        function flush_func(    i, has_cd, first_cd, insert_at, line) {
+        # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
+        # template (its first command) is the source cd; a later one is left alone. A braced
+        # root cd only stands for the entry cd when it runs unconditionally at body level.
+        # Helpers only get their root cds rewritten.
+        function flush_func(    i, has_cd, insert_at, line, rw) {
             has_cd = 0
-            first_cd = 0
             for (i = 1; i <= nbuf; i++) {
-                if (is_root_cd(buf[i])) {
-                    has_cd = 1
+                if (bcode[i] && is_root_cd(buf[i], fphase)) {
+                    rw[i] = 1
+                    if (!CD_BRACED || (bdepth[i] == 1 && !bcond[i])) has_cd = 1
                 }
             }
-            if (!has_cd) {
-                for (i = 2; i <= nbuf; i++) {
-                    if (buf[i] ~ /^[[:space:]]*(#.*)?$/ || buf[i] ~ /^[[:space:]]*\{[[:space:]]*$/) continue
-                    if (buf[i] ~ /^[[:space:]]*cd "\$srcdir\//) {
+            if (fphase && !has_cd) {
+                for (i = (fopen ? fopen + 1 : 2); i <= nbuf; i++) {
+                    if (buf[i] ~ /^[[:space:]]*(#.*)?$/) continue
+                    if (bcode[i] && buf[i] ~ /^[[:space:]]*cd "\$srcdir\// && cd_parts(buf[i])) {
                         has_cd = 1
-                        first_cd = i
+                        rw[i] = 1
                     }
                     break
                 }
             }
             insert_at = 0
-            if (!has_cd) {
-                for (i = 1; i <= nbuf; i++) {
-                    if (buf[i] ~ /\{/) {
-                        insert_at = i
-                        break
-                    }
-                }
-            }
+            if (fphase && !has_cd) insert_at = (fopen ? fopen : 1)
             for (i = 1; i <= nbuf; i++) {
                 line = buf[i]
-                if (has_cd && (i == first_cd || is_root_cd(line))) {
-                    sub(/cd "\$srcdir\/[^"\/]*/, "cd \"$srcdir/" repo_name, line)
-                }
+                if (rw[i] && cd_parts(line)) line = CD_PRE repo_name CD_REST
                 print line
                 if (i == insert_at) {
                     print "    cd \"$srcdir/" repo_name "\""
@@ -153,7 +378,18 @@ _git_write_pkgbuild() {
             }
             nbuf = 0
             in_func = 0
+            fopen = 0
             delete buf
+            delete bcode
+            delete bdepth
+            delete bcond
+        }
+        # Buffer one function line with its scanner state.
+        function buffer_line(line, code, depth, cond) {
+            buf[++nbuf] = line
+            bcode[nbuf] = code
+            bdepth[nbuf] = depth
+            bcond[nbuf] = cond
         }
         function arr_has_pkg(name,    i, body, n, k, tok, val) {
             for (i = 1; i <= nabuf; i++) {
@@ -217,27 +453,44 @@ _git_write_pkgbuild() {
                 flush_arr()
             }
         }
-        # Recognize function headers and bodies on both passes.
-        function function_line(u) {
-            if (u ~ /^[[:space:]]*function[[:space:]]+/ ||
-                u ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/) {
-                in_shell_fn = (u !~ /\{.*\}[[:space:]]*;?[[:space:]]*$/)
-                return 1
-            }
-            if (!in_shell_fn) return 0
-            if (u ~ /^[[:space:]]*}[[:space:]]*;?[[:space:]]*$/) in_shell_fn = 0
-            return 1
-        }
         BEGIN { sums = "b2sums=(\"SKIP\")" }
-        FNR == 1 { in_shell_fn = 0 }
+        # Recognize function scope on both passes.
+        FNR == 1 { scope_reset() }
         # Index top-level arrays first. A checksum can precede its matching source.
         NR == FNR {
+            if (scope_line($0) || !L_top) next
             u = unquoted($0)
-            if (function_line(u)) next
             if (u ~ /^[[:space:]]*(provides|conflicts|makedepends|source_[a-zA-Z0-9_]+\+?)[[:space:]]*=[[:space:]]*\(/) {
                 match(u, /[a-zA-Z0-9_]+/)
                 top_arrays[substr(u, RSTART, RLENGTH)] = 1
             }
+            next
+        }
+        { scope_line($0) }
+        # Buffer each function until its real closer. Phases enter the clone; helpers keep
+        # their layout and only have their root cds translated.
+        L_hdr {
+            in_func = 1
+            nbuf = 0
+            fopen = 0
+            fphase = ($0 ~ /^(prepare|build|check|package)\(\)/)
+            u = unquoted($0)
+            # Buffer phase commands after the opening brace just like other body lines.
+            if (fphase && match(u, /^[a-z]+\(\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
+                buffer_line(substr($0, 1, index($0, "{")), 0, 0, 1)
+                buffer_line("    " substr($0, RLENGTH + 1), 1, 1, 0)
+                fopen = 1
+            } else {
+                buffer_line($0, 0, 0, 1)
+                if (L_open) fopen = nbuf
+            }
+            if (L_close) flush_func()
+            next
+        }
+        in_func {
+            buffer_line($0, L_code, L_depth, L_cond)
+            if (L_open) fopen = nbuf
+            if (L_close) flush_func()
             next
         }
         # Skip all lines of a multi-line source=(...) array until its closing ")"
@@ -281,32 +534,6 @@ _git_write_pkgbuild() {
             }
             next
         }
-        /^(prepare|build|check|package)\(\)/ {
-            if (in_func) {
-                flush_func()
-            }
-            in_func = 1
-            nbuf = 0
-            delete buf
-            u = unquoted($0)
-            # Buffer commands after the opening brace just like other body lines.
-            if (match(u, /^[a-z]+\(\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
-                buf[++nbuf] = substr($0, 1, index($0, "{"))
-                buf[++nbuf] = "    " substr($0, RLENGTH + 1)
-                if (u ~ /[;&][[:space:]]*}[[:space:]]*;?[[:space:]]*$/) {
-                    flush_func()
-                }
-                next
-            }
-        }
-        in_func {
-            buf[++nbuf] = $0
-            if ($0 ~ /^}[[:space:]]*$/) {
-                flush_func()
-            }
-            next
-        }
-        function_line(unquoted($0)) { print; next }
         # Only retained architecture sources keep their original checksum arrays.
         /^[[:space:]]*[a-zA-Z0-9_]*sums(_[a-zA-Z0-9_]+\+?)?=/ {
             name = $0

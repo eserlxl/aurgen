@@ -1005,3 +1005,138 @@ run_git || fail "mode_git failed on a literal source cd"
 assert_repo_cd package
 pkg_cds="$(awk '/^package\(\)/ { f = 1; next } f && /^}/ { exit } f && /^[[:space:]]*cd / { n++ } END { print n + 0 }' "$PKGBUILD")"
 [[ "$pkg_cds" == 1 ]] || fail "a literal source cd left $pkg_cds cd lines in package()"
+
+# Braced ${srcdir} archive paths enter the clone in phases and hyphenated helpers, keeping
+# their subdirectory. Helper scope ends only at the real closer, so a helper-local
+# source_x86_64 does not keep an orphan checksum, and heredoc or string text stays literal.
+cat >| "$PKGBUILD0" <<'PKG'
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('x86_64' 'aarch64')
+url='https://github.com/example/demo'
+license=('GPL-3.0-or-later')
+depends=()
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source_aarch64=('arm.patch')
+b2sums=('SKIP')
+sha256sums_x86_64=('orphan')
+sha256sums_aarch64=('armsum')
+
+_demo-helper() {
+    source_x86_64=('helper-only.patch')
+    cd "${srcdir}/${pkgname}-${pkgver}/tools"
+    cd "${srcdir}/stage-$pkgver"
+    cd "$srcdir/$pkgname-$_pkgver/doc"
+    make -j${JOBS:-$(nproc)}
+    cat > notes <<'EOF'
+cd "${srcdir}/${pkgname}-${pkgver}"
+}
+EOF
+    depends=(git)
+}
+
+build() {
+    cd "${srcdir}/${pkgname}-${pkgver%.*}/sub"
+    msg="text
+}
+cd \"$srcdir/$pkgname-$pkgver\""
+    _demo-helper
+}
+
+check() (
+    cd "$srcdir/$pkgname-${pkgver//./_}/t"
+    case "$CARCH" in
+        x86_64) echo x86 ;;
+    esac
+)
+
+prepare() {
+    if [[ -d "${srcdir}/${pkgname}-${pkgver}" ]]; then
+        cd "${srcdir}/${pkgname}-${pkgver}"
+    fi
+}
+
+package() {
+    cd "${srcdir}/build"
+    install -Dm644 x "$pkgdir/x"
+}
+PKG
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on braced srcdir paths and a hyphenated helper"
+bash -n "$PKGBUILD" || fail "braced srcdir PKGBUILD failed bash -n"
+# Print a function body without its header and closer; functions here end at a blank line.
+fn_body() {
+    awk -v fn="$1" '
+        index($0, fn "()") == 1 { f = 1; next }
+        f && /^$/ { exit }
+        f { print }
+    ' "$PKGBUILD" | sed '$d'
+}
+helper_body="$(fn_body _demo-helper)"
+grep -Fqx '    cd "${srcdir}/upstream-demo/tools"' <<<"$helper_body" || fail "hyphenated helper did not enter the clone subdirectory"
+grep -Fqx '    cd "${srcdir}/stage-$pkgver"' <<<"$helper_body" || fail "helper rewrote a staging cd"
+grep -Fqx '    cd "$srcdir/upstream-demo/doc"' <<<"$helper_body" || fail "helper did not translate a \$_pkgver archive cd"
+grep -Fqx 'cd "${srcdir}/${pkgname}-${pkgver}"' <<<"$helper_body" || fail "helper heredoc text was rewritten"
+grep -Fqx '    make -j${JOBS:-$(nproc)}' <<<"$helper_body" || fail "helper body lost a nested expansion"
+grep -Fqx '    depends=(git)' <<<"$helper_body" || fail "helper scope ended at a heredoc closer"
+grep -Fqx 'makedepends=(git)' "$PKGBUILD" || fail "helper-local depends=(git) counted as a top-level dependency"
+[[ "$(grep -c '^    cd ' <<<"$helper_body")" == 3 ]] || fail "helper received an entry cd"
+build_body="$(fn_body build)"
+[[ "$(sed -n '1p' <<<"$build_body")" == '    cd "${srcdir}/upstream-demo/sub"' ]] || fail "build() braced archive cd did not enter the clone subdirectory"
+[[ "$(grep -c '^    cd ' <<<"$build_body")" == 1 ]] || fail "build() received a second entry cd"
+grep -Fqx 'cd \"$srcdir/$pkgname-$pkgver\""' <<<"$build_body" || fail "build() string text was rewritten"
+check_body="$(fn_body check)"
+[[ "$(sed -n '1p' <<<"$check_body")" == '    cd "$srcdir/upstream-demo/t"' ]] || fail "subshell check() lost the clone subdirectory"
+prepare_body="$(fn_body prepare)"
+[[ "$(sed -n '1p' <<<"$prepare_body")" == '    cd "$srcdir/upstream-demo"' ]] || fail "a conditional braced cd suppressed the prepare() entry cd"
+grep -Fqx '        cd "${srcdir}/upstream-demo"' <<<"$prepare_body" || fail "prepare() conditional braced cd was not rewritten"
+package_body="$(fn_body package)"
+[[ "$(sed -n '1p' <<<"$package_body")" == '    cd "$srcdir/upstream-demo"' ]] || fail "package() did not receive an entry cd"
+grep -Fqx '    cd "${srcdir}/build"' <<<"$package_body" || fail "unrelated braced cd in package() was rewritten"
+braced_sourced=$(bash --noprofile --norc -c '
+    source "$1" || exit 1
+    declare -p sha256sums_x86_64 >/dev/null 2>&1 && { echo "orphan sha256sums_x86_64 survived"; exit 1; }
+    printf "%s %s\n" "${source_aarch64[*]}" "${sha256sums_aarch64[*]}"
+' bash "$PKGBUILD") || fail "braced srcdir PKGBUILD: ${braced_sourced}"
+[[ "$braced_sourced" == "arm.patch armsum" ]] || fail "real aarch64 source and checksum pair was lost: ${braced_sourced}"
+
+# A double-quoted string ending in $ holds a literal $, not a $" locale string, so each phase
+# still closes at its own } and every later phase archive cd enters the clone.
+cat >| "$PKGBUILD0" <<'PKG'
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('x86_64')
+url='https://github.com/example/demo'
+license=('GPL-3.0-or-later')
+depends=()
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+b2sums=('SKIP')
+
+build() {
+    cd "$srcdir/demo-$pkgver"
+    grep -q "^${pkgname}$" names
+    [[ $x == *"$" ]] && echo 'dollar'
+}
+
+check() {
+    cd "$srcdir/demo-$pkgver"
+    printf '%s\n' "a $'b'"
+}
+
+package() {
+    cd "$srcdir/demo-$pkgver"
+    install -Dm644 x "$pkgdir/x"
+}
+PKG
+run_git || fail "mode_git failed on a string ending in a dollar sign"
+bash -n "$PKGBUILD" || fail "dollar-string PKGBUILD failed bash -n"
+assert_repo_cd build
+assert_repo_cd check
+assert_repo_cd package
+grep -Fqx '    grep -q "^${pkgname}$" names' "$PKGBUILD" || fail "string ending in a dollar sign was altered"
+grep -Fqx '    [[ $x == *"$" ]] && echo '"'dollar'" "$PKGBUILD" || fail "pattern ending in a dollar sign was altered"
+grep -Fqx "    printf '%s\\n' \"a \$'b'\"" "$PKGBUILD" || fail "string holding a dollar quote was altered"
+[[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase after a string ending in a dollar sign kept its archive cd"
