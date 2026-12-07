@@ -773,10 +773,187 @@ git -C "$clean_cfg_repo" commit -q -m init
             exit 1
         fi
     done
+
+    # Recognize --help and -h in the config action position without a preceding --.
+    for flag in --help -h; do
+        for extra in 'surplus operand' "$flag" --version; do
+            if diagnostic=$("$ROOT/bin/aurgen" config "$flag" "$extra" 2>&1 >/dev/null); then
+                echo "config $flag $extra accepted a surplus operand"
+                exit 1
+            fi
+            if [[ "$diagnostic" != *"Unknown argument for '$flag': $extra"* ]]; then
+                echo "config $flag $extra did not identify the surplus operand"
+                echo "$diagnostic"
+                exit 1
+            fi
+            if [[ -e aur || -e "$XDG_STATE_HOME" ]]; then
+                echo "config $flag $extra created files or state logs"
+                exit 1
+            fi
+        done
+        if diagnostic=$("$ROOT/bin/aurgen" -n config "$flag" surplus 2>&1 >/dev/null); then
+            echo "-n config $flag surplus accepted a surplus operand"
+            exit 1
+        fi
+        if [[ "$diagnostic" != *"Unknown argument for '$flag': surplus"* || -e aur || -e "$XDG_STATE_HOME" ]]; then
+            echo "-n config $flag surplus failed validation or created state logs"
+            echo "$diagnostic"
+            exit 1
+        fi
+        if diagnostic=$("$ROOT/bin/aurgen" config -n "$flag" surplus 2>&1 >/dev/null); then
+            echo "config -n $flag surplus accepted a surplus operand"
+            exit 1
+        fi
+        if [[ "$diagnostic" != *"Unknown argument for '$flag': surplus"* || -e aur || -e "$XDG_STATE_HOME" ]]; then
+            echo "config -n $flag surplus failed validation or created state logs"
+            echo "$diagnostic"
+            exit 1
+        fi
+        if diagnostic=$(DRY_RUN=1 "$ROOT/bin/aurgen" config "$flag" surplus 2>&1 >/dev/null); then
+            echo "DRY_RUN=1 config $flag surplus accepted a surplus operand"
+            exit 1
+        fi
+        if [[ "$diagnostic" != *"Unknown argument for '$flag': surplus"* || -e aur || -e "$XDG_STATE_HOME" ]]; then
+            echo "DRY_RUN=1 config $flag surplus failed validation or created state logs"
+            echo "$diagnostic"
+            exit 1
+        fi
+        if diagnostic=$(AURGEN_LOG="$tmp/arity-out.log" AURGEN_ERROR_LOG="$tmp/arity-err.log" \
+            "$ROOT/bin/aurgen" config "$flag" surplus 2>&1 >/dev/null); then
+            echo "config $flag surplus with explicit logs accepted a surplus operand"
+            exit 1
+        fi
+        if [[ "$diagnostic" != *"Unknown argument for '$flag': surplus"* || -e "$tmp/arity-out.log" || -e "$tmp/arity-err.log" ]]; then
+            echo "config $flag surplus created explicit log files"
+            echo "$diagnostic"
+            exit 1
+        fi
+    done
 ) || exit 1
 
+assert_config_help_output() {
+    local label="$1" out="$2" err="$3" expected_aur="$4"
+    if ! grep -Fq "AURGen Install Configuration Management" "$err" ||
+        ! grep -Fq "Usage: aurgen config <action>" "$err" ||
+        ! grep -Fq "  $expected_aur/aurgen.install.yaml" "$err" ||
+        ! grep -Fq "  $expected_aur/aurgen.install.yaml.example" "$err" ||
+        grep -Fq "Usage: aurgen <mode> [options]" "$out"; then
+        echo "$label did not display expected config help"
+        cat "$out" "$err"
+        exit 1
+    fi
+}
+
 # Run exact non-mutating and out-of-aur -c cases directly
-(cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config help) >|"$tmp/clean-help.out" 2>|"$tmp/clean-help.err" || { echo "config help failed"; exit 1; }
+clean_cfg_root="$(git -C "$clean_cfg_repo" rev-parse --show-toplevel)"
+for action in help h --help -h; do
+    (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/clean-cfghelp.out" 2>|"$tmp/clean-cfghelp.err" || {
+        echo "config $action failed"
+        cat "$tmp/clean-cfghelp.err"
+        exit 1
+    }
+    assert_config_help_output "config $action" "$tmp/clean-cfghelp.out" "$tmp/clean-cfghelp.err" "$clean_cfg_root/aur"
+
+    # Config help actions are read-only and must succeed under DRY_RUN=1 or -d/--dry-run.
+    (cd "$clean_cfg_repo" && DRY_RUN=1 "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/clean-cfghelp-envdry.out" 2>|"$tmp/clean-cfghelp-envdry.err" || {
+        echo "DRY_RUN=1 config $action failed"
+        cat "$tmp/clean-cfghelp-envdry.err"
+        exit 1
+    }
+    assert_config_help_output "DRY_RUN=1 config $action" "$tmp/clean-cfghelp-envdry.out" "$tmp/clean-cfghelp-envdry.err" "$clean_cfg_root/aur"
+
+    (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n -d config "$action") >|"$tmp/clean-cfghelp-d.out" 2>|"$tmp/clean-cfghelp-d.err" || {
+        echo "-d config $action failed"
+        cat "$tmp/clean-cfghelp-d.err"
+        exit 1
+    }
+    assert_config_help_output "-d config $action" "$tmp/clean-cfghelp-d.out" "$tmp/clean-cfghelp-d.err" "$clean_cfg_root/aur"
+done
+for flag in --help -h; do
+    (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n --dry-run config "$flag") >|"$tmp/clean-cfghelp-dry.out" 2>|"$tmp/clean-cfghelp-dry.err" || {
+        echo "--dry-run config $flag failed"
+        cat "$tmp/clean-cfghelp-dry.err"
+        exit 1
+    }
+    assert_config_help_output "--dry-run config $flag" "$tmp/clean-cfghelp-dry.out" "$tmp/clean-cfghelp-dry.err" "$clean_cfg_root/aur"
+
+    (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config -d "$flag") >|"$tmp/clean-cfghelp-cd.out" 2>|"$tmp/clean-cfghelp-cd.err" || {
+        echo "config -d $flag failed"
+        cat "$tmp/clean-cfghelp-cd.err"
+        exit 1
+    }
+    assert_config_help_output "config -d $flag" "$tmp/clean-cfghelp-cd.out" "$tmp/clean-cfghelp-cd.err" "$clean_cfg_root/aur"
+
+    (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config "$flag" --dry-run) >|"$tmp/clean-cfghelp-afterd.out" 2>|"$tmp/clean-cfghelp-afterd.err" || {
+        echo "config $flag --dry-run failed"
+        cat "$tmp/clean-cfghelp-afterd.err"
+        exit 1
+    }
+    assert_config_help_output "config $flag --dry-run" "$tmp/clean-cfghelp-afterd.out" "$tmp/clean-cfghelp-afterd.err" "$clean_cfg_root/aur"
+done
+
+# Config help works outside a git repo, in a repo without a GitHub origin, and without git installed.
+outside_git="$tmp/outside-git"
+mkdir -p "$outside_git"
+for action in help h --help -h; do
+    (cd "$outside_git" && "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/outside-cfghelp.out" 2>|"$tmp/outside-cfghelp.err" || {
+        echo "config $action outside a git repo failed"
+        cat "$tmp/outside-cfghelp.err"
+        exit 1
+    }
+    assert_config_help_output "outside-git config $action" "$tmp/outside-cfghelp.out" "$tmp/outside-cfghelp.err" "aur"
+done
+[[ ! -e "$outside_git/aur" ]] || { echo "config help outside git repo created aur/"; exit 1; }
+
+non_gh_repo="$tmp/non-gh-repo"
+mkdir -p "$non_gh_repo"
+git -C "$non_gh_repo" init -q -b main
+non_gh_root="$(git -C "$non_gh_repo" rev-parse --show-toplevel)"
+for action in help h --help -h; do
+    (cd "$non_gh_repo" && "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/noremote-cfghelp.out" 2>|"$tmp/noremote-cfghelp.err" || {
+        echo "config $action in repo without origin failed"
+        cat "$tmp/noremote-cfghelp.err"
+        exit 1
+    }
+    assert_config_help_output "no-origin config $action" "$tmp/noremote-cfghelp.out" "$tmp/noremote-cfghelp.err" "$non_gh_root/aur"
+done
+git -C "$non_gh_repo" remote add origin "https://gitlab.com/example/non-gh.git"
+for action in help h --help -h; do
+    (cd "$non_gh_repo" && "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/gitlab-cfghelp.out" 2>|"$tmp/gitlab-cfghelp.err" || {
+        echo "config $action in non-GitHub repo failed"
+        cat "$tmp/gitlab-cfghelp.err"
+        exit 1
+    }
+    assert_config_help_output "non-GitHub config $action" "$tmp/gitlab-cfghelp.out" "$tmp/gitlab-cfghelp.err" "$non_gh_root/aur"
+done
+[[ ! -e "$non_gh_repo/aur" ]] || { echo "config help in non-GitHub repo created aur/"; exit 1; }
+
+no_git_bin="$tmp/no-git-bin"
+mkdir -p "$no_git_bin"
+for tool in bash getopt tr dirname realpath mkdir chmod mktemp; do
+    ln -s "$(command -v "$tool")" "$no_git_bin/$tool"
+done
+for action in help h --help -h; do
+    (cd "$clean_cfg_repo" && PATH="$no_git_bin" "$ROOT/bin/aurgen" -n config "$action") >|"$tmp/nogit-cfghelp.out" 2>|"$tmp/nogit-cfghelp.err" || {
+        echo "config $action without git installed failed"
+        cat "$tmp/nogit-cfghelp.err"
+        exit 1
+    }
+    assert_config_help_output "no-git config $action" "$tmp/nogit-cfghelp.out" "$tmp/nogit-cfghelp.err" "aur"
+done
+
+# -c takes 'config' as its file argument, so --help remains global help.
+(cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n -c config --help) >|"$tmp/clean-globalhelp.out" 2>|"$tmp/clean-globalhelp.err" || {
+    echo "-c config --help failed"
+    cat "$tmp/clean-globalhelp.err"
+    exit 1
+}
+if ! grep -Fq "Usage: aurgen <mode> [options]" "$tmp/clean-globalhelp.out" ||
+    grep -Fq "AURGen Install Configuration Management" "$tmp/clean-globalhelp.err"; then
+    echo "-c config --help did not display global help"
+    cat "$tmp/clean-globalhelp.out" "$tmp/clean-globalhelp.err"
+    exit 1
+fi
 (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config show) >|"$tmp/clean-show.out" 2>|"$tmp/clean-show.err" || { echo "config show failed"; exit 1; }
 (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config show effective) >|"$tmp/clean-eff.out" 2>|"$tmp/clean-eff.err" || { echo "config show effective failed"; exit 1; }
 (cd "$clean_cfg_repo" && "$ROOT/bin/aurgen" -n config validate) >|"$tmp/clean-val.out" 2>|"$tmp/clean-val.err" || { echo "config validate failed"; exit 1; }

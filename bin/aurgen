@@ -265,7 +265,8 @@ if (( getopt_probe != 4 )); then
 fi
 trap - ERR
 set +e
-getopt_output=$(getopt --shell bash -o nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,json,non-interactive,maxdepth:,version -- "$@")
+# Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
+getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,json,non-interactive,maxdepth:,version -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR
@@ -275,7 +276,9 @@ if (( getopt_status != 0 )); then
     exit 1
 fi
 eval set -- "$getopt_output"
-while true; do
+positional=()
+config_help_action=0
+while (( $# > 0 )); do
     case "$1" in
         -n|--no-color)
             # shellcheck disable=SC2034 # Used in sourced scripts
@@ -318,19 +321,36 @@ while true; do
             # shellcheck disable=SC2034 # Used in sourced scripts
             maxdepth="$2"; shift 2 ;;
         -h|--help)
-            init_run_logs
-            help; exit 0 ;;
+            if (( config_help_action )) || { (( ${#positional[@]} == 1 )) && [[ "${positional[0]}" == "config" ]]; }; then
+                config_help_action=1
+                positional+=("$1"); shift
+            else
+                init_run_logs
+                help; exit 0
+            fi ;;
         -v|--version)
-            init_run_logs
-            echo "aurgen version $AURGEN_VERSION"
-            exit 0 ;;
+            if (( config_help_action )); then
+                positional+=("$1"); shift
+            else
+                init_run_logs
+                echo "aurgen version $AURGEN_VERSION"
+                exit 0
+            fi ;;
         --usage)
-            init_run_logs
-            usage; exit 0 ;;
+            if (( config_help_action )); then
+                positional+=("$1"); shift
+            else
+                init_run_logs
+                usage; exit 0
+            fi ;;
         --)
-            shift; break ;;
-        *)
+            shift
+            positional+=("$@")
+            break ;;
+        -?*)
             printf '%bUnknown option: %b%s%b\n' "${RED:-}" "${CYAN:-}" "$1" "${RESET:-}" >&2; help; exit 1 ;;
+        *)
+            positional+=("$1"); shift ;;
     esac
     # No need to call init_colors here
     # We'll call it once after all flags are parsed
@@ -338,6 +358,8 @@ while true; do
     # and color variables are initialized accordingly
     # (see below)
 done
+set -- ${positional[@]+"${positional[@]}"}
+unset positional config_help_action
 
 # find fails on a bad -maxdepth inside a process substitution, so lint would
 # report no files and exit 0.
@@ -567,10 +589,10 @@ if (( dry_run )) && [[ "$MODE" == "golden" ]]; then
     err "[golden] golden has no dry run: it cleans and regenerates aur/ outputs"
     exit 1
 fi
-# config's writing actions have no dry run; show, validate and detect only read.
+# config's writing actions have no dry run; show, validate, detect and help only read.
 if (( dry_run )) && [[ "$MODE" == "config" ]]; then
     case "${AURGEN_CONFIG_ACTION:-}" in
-        show|s|list|l|validate|v|detect) ;;
+        show|s|list|l|validate|v|detect|help|h|--help|-h) ;;
         *)
             err "[config] config ${AURGEN_CONFIG_ACTION:-} has no dry run: it writes aur/aurgen.install.yaml. Use config detect to preview."
             exit 1
@@ -583,6 +605,20 @@ export AURGEN_MODE="$MODE"
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
     err "Bash ≥ 4.4 required" >&2
     exit 1
+fi
+if [[ "$MODE" == "config" ]]; then
+    case "${AURGEN_CONFIG_ACTION:-}" in
+        help|h|--help|-h)
+            if command -v git >/dev/null 2>&1 && git_root=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -n "$git_root" ]]; then
+                AUR_DIR="$git_root/aur"
+            else
+                AUR_DIR="aur"
+            fi
+            status=0
+            mode_config "${CONFIG_ARGS[@]}" || status=$?
+            exit "$status"
+            ;;
+    esac
 fi
 if [[ "$MODE" == "doctor" ]]; then
     status=0
