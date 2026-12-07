@@ -1381,16 +1381,192 @@ aur_check_make_targets() {
     warn "[aur] Cannot resolve the source revision to verify check() Make targets."
 }
 
+# Verify an OpenPGP-signed tag object directly with the configured gpg program and
+# automatic key retrieval disabled, avoiding executable wrapper scripts under TMPDIR
+# (which fail with EACCES when /tmp or TMPDIR is mounted noexec).
+_aur_verify_tag_object_offline() {
+    local tag_oid="$1" err_log="$2"
+    local work_dir="" tag_file="" payload_file="" sig_file="" cfg_file="" gpg_err_file=""
+    work_dir="$(command -p mktemp -d -t aurgen-gpg-verify.XXXXXX 2>>"$err_log")" || return 1
+    [[ "$work_dir" == /* ]] || work_dir="$PWD/$work_dir"
+    tag_file="$work_dir/tag"
+    payload_file="$work_dir/payload"
+    sig_file="$work_dir/sig"
+    cfg_file="$work_dir/cfg"
+    gpg_err_file="$work_dir/gpg.err"
+
+    local rc=0 split_rc=0 cfg_rc=0 min_trust_rc=0 verify_rc=0 parse_rc=0
+    local gpg_prog="gpg" cfg_entry="" min_trust_raw="" min_trust=0
+    local verify_out="" signer=""
+
+    if ! git -C "$PROJECT_ROOT" cat-file tag "$tag_oid" >| "$tag_file" 2>>"$err_log"; then
+        rc=2
+    fi
+
+    if (( rc == 0 )); then
+        # Split the raw tag object at the final OpenPGP signature header, matching git parse_signature().
+        AURGEN_PAYLOAD_FILE="$payload_file" AURGEN_SIG_FILE="$sig_file" \
+            LC_ALL=C awk '
+                { lines[NR] = $0 }
+                /^-----BEGIN PGP SIGNATURE-----/ { sig_start = NR }
+                END {
+                    if (!sig_start) exit 3
+                    payload = ENVIRON["AURGEN_PAYLOAD_FILE"]
+                    sig = ENVIRON["AURGEN_SIG_FILE"]
+                    printf "" > payload
+                    for (i = 1; i < sig_start; i++) printf "%s\n", lines[i] > payload
+                    for (i = sig_start; i <= NR; i++) printf "%s\n", lines[i] > sig
+                    if (close(payload) != 0 || close(sig) != 0) exit 1
+                }
+            ' "$tag_file" 2>>"$err_log" || split_rc=$?
+        if (( split_rc == 3 )); then
+            rc=2
+        elif (( split_rc != 0 )); then
+            rc=1
+        fi
+    fi
+
+    if (( rc == 0 )); then
+        git -C "$PROJECT_ROOT" config --null --get-regexp '^gpg\.(openpgp\.)?program$' >| "$cfg_file" 2>>"$err_log" || cfg_rc=$?
+        if (( cfg_rc == 0 )); then
+            while IFS= read -r -d '' cfg_entry; do
+                if [[ "$cfg_entry" != *$'\n'* ]]; then
+                    printf "error: missing value for '%s'\n" "$cfg_entry" >>"$err_log"
+                    rc=1
+                    break
+                fi
+                gpg_prog="${cfg_entry#*$'\n'}"
+            done < "$cfg_file"
+            if (( rc == 0 )) && [[ -z "$gpg_prog" ]]; then
+                printf 'error: empty gpg program configured\n' >>"$err_log"
+                rc=1
+            fi
+        elif (( cfg_rc != 1 )); then
+            rc=1
+        fi
+    fi
+
+    if (( rc == 0 )); then
+        min_trust_raw="$(git -C "$PROJECT_ROOT" config --get gpg.minTrustLevel 2>>"$err_log")" || min_trust_rc=$?
+        if (( min_trust_rc == 0 )); then
+            case "${min_trust_raw,,}" in
+                undefined) min_trust=0 ;;
+                never) min_trust=1 ;;
+                marginal) min_trust=2 ;;
+                fully) min_trust=3 ;;
+                ultimate) min_trust=4 ;;
+                *)
+                    printf "error: invalid value for 'gpg.mintrustlevel': '%s'\n" "$min_trust_raw" >>"$err_log"
+                    rc=1
+                    ;;
+            esac
+        elif (( min_trust_rc != 1 )); then
+            rc=1
+        fi
+    fi
+
+    if (( rc == 0 )); then
+        verify_out="$(
+            exec 2>|"$gpg_err_file"
+            cd -- "$PROJECT_ROOT" || exit 1
+            exec -- "$gpg_prog" \
+                --no-auto-key-retrieve \
+                --no-auto-key-import \
+                --disable-dirmngr \
+                --keyid-format=long \
+                --status-fd=1 \
+                --verify "$sig_file" - < "$payload_file"
+        )" || verify_rc=$?
+        if (( verify_rc != 0 )); then
+            rc=1
+        else
+            signer="$(LC_ALL=C awk -v min_trust="$min_trust" '
+                BEGIN {
+                    newsig = 0
+                    exclusive = 0
+                    status = ""
+                    trust = 0
+                    signer = ""
+                }
+                { sub(/\r$/, "") }
+                !/^\[GNUPG:\] / { next }
+                {
+                    tok = $2
+                    if (tok == "NEWSIG") {
+                        newsig++
+                        next
+                    }
+                    if (tok == "GOODSIG" || tok == "BADSIG" || tok == "ERRSIG" || tok == "EXPSIG" || tok == "EXPKEYSIG" || tok == "REVKEYSIG") {
+                        exclusive++
+                        if (newsig == 1) status = tok
+                        next
+                    }
+                    if (newsig != 1) next
+                    if (tok == "VALIDSIG") {
+                        signer = (NF >= 12 ? $12 : $3)
+                    } else if (tok == "TRUST_UNDEFINED") {
+                        trust = 0
+                    } else if (tok == "TRUST_NEVER") {
+                        trust = 1
+                    } else if (tok == "TRUST_MARGINAL") {
+                        trust = 2
+                    } else if (tok == "TRUST_FULLY") {
+                        trust = 3
+                    } else if (tok == "TRUST_ULTIMATE") {
+                        trust = 4
+                    }
+                }
+                END {
+                    if (newsig != 1 || exclusive != 1) exit 1
+                    if (status != "GOODSIG" && status != "EXPKEYSIG") exit 1
+                    if (trust < min_trust) exit 1
+                    if (signer !~ /^[[:xdigit:]]+$/) exit 1
+                    print signer
+                }
+            ' <<< "$verify_out")" || parse_rc=$?
+            if (( parse_rc != 0 )); then
+                rc=1
+            fi
+        fi
+        if (( rc != 0 )); then
+            [[ -z "$verify_out" ]] || printf '%s\n' "$verify_out" >>"$err_log"
+            [[ ! -s "$gpg_err_file" ]] || cat -- "$gpg_err_file" >>"$err_log"
+        fi
+    fi
+
+    rm -rf -- "$work_dir"
+    if (( rc == 0 )); then
+        printf '%s\n' "$signer"
+    fi
+    return "$rc"
+}
+
 # Print the verified signer fingerprint for a local tag object.
+# Pass --offline to disable GnuPG automatic key retrieval for this invocation.
 # Return 2 if the object lacks an OpenPGP tag signature, 1 if verification fails.
 aur_verify_tag_object() {
-    local tag_oid="$1" verify_out
-    if ! git -C "$PROJECT_ROOT" cat-file tag "$tag_oid" 2>>"$AURGEN_ERROR_LOG" |
+    local offline=0
+    while (( $# > 0 )); do
+        case "$1" in
+            --offline) offline=1; shift ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
+    done
+    local tag_oid="${1:-}" verify_out="" verify_rc=0
+    local err_log="${AURGEN_ERROR_LOG:-/dev/null}"
+    [[ -n "$tag_oid" ]] || return 1
+    if ! git -C "$PROJECT_ROOT" cat-file tag "$tag_oid" 2>>"$err_log" |
         grep '^-----BEGIN PGP SIGNATURE-----' >/dev/null; then
         return 2
     fi
-    if ! verify_out="$(git -C "$PROJECT_ROOT" verify-tag --raw "$tag_oid" 2>&1)"; then
-        printf '%s\n' "$verify_out" >>"$AURGEN_ERROR_LOG"
+    if (( offline )); then
+        _aur_verify_tag_object_offline "$tag_oid" "$err_log" || return $?
+        return 0
+    fi
+    verify_out="$(git -C "$PROJECT_ROOT" verify-tag --raw "$tag_oid" 2>&1)" || verify_rc=$?
+    if (( verify_rc != 0 )); then
+        printf '%s\n' "$verify_out" >>"$err_log"
         return 1
     fi
     # VALIDSIG gives the signing fingerprint first and the primary fingerprint in field 12 when present.

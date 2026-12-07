@@ -10,7 +10,19 @@ set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-doctor.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+ks_pid=""
+cleanup() {
+    if [[ -n "$ks_pid" ]]; then
+        kill "$ks_pid" 2>/dev/null || true
+        wait "$ks_pid" 2>/dev/null || true
+    fi
+    local gpg_dir
+    for gpg_dir in "$tmp/gnupg-signer" "$tmp/gnupg-verifier" "$tmp/gnupg-noexec-unk"; do
+        [[ -d "$gpg_dir" ]] && gpgconf --homedir "$gpg_dir" --kill all >/dev/null 2>&1 || true
+    done
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
@@ -1083,6 +1095,232 @@ printf 'include extra.mk\nall:\n\t@true\n' > "$ct_repo/Makefile"
 git -C "$ct_repo" -c commit.gpgsign=false commit -q -am "include"
 (cd "$ct_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ct-inc.out" 2>|"$tmp/ct-inc.err" || true
 grep -Eq '\[WARN\][[:space:]]+Check target:.*may come from an included file' "$tmp/ct-inc.out" || fail "doctor did not warn about a check target an included Makefile may define" "$tmp/ct-inc.out"
+
+# Offline doctor must not retrieve or import keys even when GnuPG automatic key retrieval is enabled.
+real_gpg="$(command -v gpg || true)"
+[[ -n "$real_gpg" ]] || fail "required host helper missing: gpg"
+real_gpg_bin="$tmp/real-gpg-bin"
+cp -a "$base_bin" "$real_gpg_bin"
+ln -sf "$real_gpg" "$real_gpg_bin/gpg"
+
+signer_gnupg="$tmp/gnupg-signer"
+verifier_gnupg="$tmp/gnupg-verifier"
+mkdir -m 700 "$signer_gnupg" "$verifier_gnupg"
+if ! gpg --homedir "$signer_gnupg" --batch --passphrase '' --quick-gen-key 'Tag Signer <tag-signer@example.com>' default default never >|"$tmp/ks-keygen.out" 2>&1; then
+    fail "could not generate ephemeral tag signing key" "$tmp/ks-keygen.out"
+fi
+signer_fpr="$(gpg --homedir "$signer_gnupg" --batch --with-colons --list-secret-keys 'tag-signer@example.com' 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
+[[ -n "$signer_fpr" ]] || fail "could not read ephemeral tag signing key fingerprint"
+gpg --homedir "$signer_gnupg" --armor --export "$signer_fpr" >|"$tmp/signer-pub.asc" 2>|"$tmp/ks-export.err" || fail "could not export ephemeral public key" "$tmp/ks-export.err"
+
+signed_offline_repo="$tmp/signed-offline-repo"
+cp -a "$ready_repo" "$signed_offline_repo"
+rm -f "$signed_offline_repo/aur/PKGBUILD" "$signed_offline_repo/aur/PKGBUILD.0" "$signed_offline_repo/aur/.SRCINFO"
+cat >| "$signed_offline_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  name: ready-demo
+  source: signed-tag
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+  exclude: []
+EOF
+if ! GNUPGHOME="$signer_gnupg" git -C "$signed_offline_repo" -c user.signingkey="$signer_fpr" tag -s v1.2.3 -m 'v1.2.3' >|"$tmp/ks-tag.out" 2>&1; then
+    fail "could not create real signed tag fixture" "$tmp/ks-tag.out"
+fi
+
+ks_log="$tmp/keyserver.log"
+ks_port_file="$tmp/keyserver.port"
+: >| "$ks_log"
+python3 - "$tmp/signer-pub.asc" "$ks_log" "$ks_port_file" <<'PY' &
+import http.server, socketserver, sys
+
+pub = open(sys.argv[1], "rb").read()
+log_path = sys.argv[2]
+port_path = sys.argv[3]
+
+class ReusableTCPServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+class KeyserverHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(self.path + "\n")
+            fh.flush()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pgp-keys")
+        self.send_header("Content-Length", str(len(pub)))
+        self.end_headers()
+        self.wfile.write(pub)
+
+    def log_message(self, format, *args):
+        pass
+
+server = ReusableTCPServer(("127.0.0.1", 0), KeyserverHandler)
+with open(port_path, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+ks_pid=$!
+for _ in $(seq 1 50); do
+    [[ -s "$ks_port_file" ]] && break
+    sleep 0.1
+done
+ks_port="$(cat "$ks_port_file" 2>/dev/null || true)"
+[[ "$ks_port" =~ ^[0-9]+$ ]] || fail "local keyserver fixture did not start"
+
+cat >| "$verifier_gnupg/gpg.conf" <<EOF
+auto-key-retrieve
+keyserver-options auto-key-retrieve
+keyserver hkp://127.0.0.1:${ks_port}
+EOF
+cat >| "$verifier_gnupg/dirmngr.conf" <<EOF
+keyserver hkp://127.0.0.1:${ks_port}
+disable-ipv6
+EOF
+
+# Unknown signer: offline doctor must fail verification without requesting or importing the key.
+unk_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-unk.out" 2>|"$tmp/ks-unk.err" || unk_rc=$?
+(( unk_rc != 0 )) || fail "offline doctor passed an unknown signed-tag signer with auto-key-retrieve enabled" "$tmp/ks-unk.out"
+grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/ks-unk.out" || fail "offline doctor did not report signature verification failure for unknown signer" "$tmp/ks-unk.out"
+[[ ! -s "$ks_log" ]] || fail "offline doctor requested a key from the keyserver" "$ks_log"
+if grep -q '^pub:' < <(gpg --homedir "$verifier_gnupg" --batch --with-colons --list-keys 2>/dev/null); then
+    fail "offline doctor imported a key into the fixture keyring"
+fi
+
+unk_json_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" --json doctor
+) >|"$tmp/ks-unk.json" 2>|"$tmp/ks-unk-json.err" || unk_json_rc=$?
+(( unk_json_rc != 0 )) || fail "offline --json doctor passed an unknown signed-tag signer" "$tmp/ks-unk.json"
+python3 - "$tmp/ks-unk.json" <<'PY' || fail "offline --json doctor report invalid for unknown signer" "$tmp/ks-unk.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    report = json.load(fh)
+checks = {check["label"]: check for check in report["checks"]}
+assert report["ready"] is False, report
+assert checks["Release tag"]["level"] == "FAIL", checks["Release tag"]
+assert "signature verification failed" in checks["Release tag"]["detail"], checks["Release tag"]
+PY
+[[ ! -s "$ks_log" ]] || fail "offline --json doctor requested a key from the keyserver" "$ks_log"
+if grep -q '^pub:' < <(gpg --homedir "$verifier_gnupg" --batch --with-colons --list-keys 2>/dev/null); then
+    fail "offline --json doctor imported a key into the fixture keyring"
+fi
+
+# Configured gpg.openpgp.program is still honored while keeping verification offline.
+custom_gpg_log="$tmp/custom-gpg.log"
+: >| "$custom_gpg_log"
+cat >| "$tmp/custom-gpg" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$custom_gpg_log"
+exec "$real_gpg" "\$@"
+EOF
+chmod +x "$tmp/custom-gpg"
+git -C "$signed_offline_repo" config gpg.openpgp.program "$tmp/custom-gpg"
+custom_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-custom.out" 2>|"$tmp/ks-custom.err" || custom_rc=$?
+git -C "$signed_offline_repo" config --unset gpg.openpgp.program
+(( custom_rc != 0 )) || fail "offline doctor with custom gpg.openpgp.program passed unknown signer" "$tmp/ks-custom.out"
+[[ -s "$custom_gpg_log" ]] || fail "offline doctor ignored configured gpg.openpgp.program" "$tmp/ks-custom.err"
+[[ ! -s "$ks_log" ]] || fail "offline doctor with custom gpg.openpgp.program requested a key" "$ks_log"
+if grep -q '^pub:' < <(gpg --homedir "$verifier_gnupg" --batch --with-colons --list-keys 2>/dev/null); then
+    fail "offline doctor with custom gpg.openpgp.program imported a key"
+fi
+
+# Known signer already in the fixture keyring verifies successfully with automatic retrieval still enabled.
+gpg --homedir "$verifier_gnupg" --batch --import "$tmp/signer-pub.asc" >|"$tmp/ks-import.out" 2>&1 || fail "could not import signer key into fixture keyring" "$tmp/ks-import.out"
+known_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-known.out" 2>|"$tmp/ks-known.err" || known_rc=$?
+(( known_rc == 0 )) || fail "offline doctor failed for signer already in keyring" "$tmp/ks-known.out"
+grep -Eq '\[PASS\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3$' "$tmp/ks-known.out" || fail "offline doctor did not pass Release tag for known signer" "$tmp/ks-known.out"
+[[ ! -s "$ks_log" ]] || fail "offline doctor contacted keyserver for signer already in keyring" "$ks_log"
+
+# Offline tag verification honors gpg.minTrustLevel just like git verify-tag.
+git -C "$signed_offline_repo" config gpg.minTrustLevel fully
+trust_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-trust.out" 2>|"$tmp/ks-trust.err" || trust_rc=$?
+git -C "$signed_offline_repo" config --unset gpg.minTrustLevel
+(( trust_rc != 0 )) || fail "offline doctor ignored gpg.minTrustLevel=fully for an untrusted signer" "$tmp/ks-trust.out"
+grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/ks-trust.out" || fail "offline doctor did not report verification failure under gpg.minTrustLevel=fully" "$tmp/ks-trust.out"
+
+# Offline tag verification must work when TMPDIR is mounted noexec (no executed files under TMPDIR).
+noexec_tmp="$tmp/noexec-tmp"
+mkdir -p "$noexec_tmp"
+noexec_bin="$tmp/noexec-bin"
+cp -a "$real_gpg_bin" "$noexec_bin"
+rm -f "$noexec_bin/chmod" "$noexec_bin/git"
+real_git="$(command -v git)"
+real_chmod="$(command -v chmod)"
+real_find="$(command -v find)"
+cat >| "$noexec_bin/chmod" <<EOF
+#!/bin/bash
+"$real_chmod" "\$@"
+rc=\$?
+"$real_find" "$noexec_tmp" -type f -exec "$real_chmod" a-x -- {} + 2>/dev/null || true
+exit \$rc
+EOF
+cat >| "$noexec_bin/git" <<EOF
+#!/bin/bash
+"$real_find" "$noexec_tmp" -type f -exec "$real_chmod" a-x -- {} + 2>/dev/null || true
+exec "$real_git" "\$@"
+EOF
+chmod +x "$noexec_bin/chmod" "$noexec_bin/git"
+
+noexec_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    TMPDIR="$noexec_tmp" GNUPGHOME="$verifier_gnupg" PATH="$noexec_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-noexec.out" 2>|"$tmp/ks-noexec.err" || noexec_rc=$?
+(( noexec_rc == 0 )) || fail "offline doctor failed for valid signed tag when TMPDIR disallows execution" "$tmp/ks-noexec.out"
+grep -Eq '\[PASS\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3$' "$tmp/ks-noexec.out" || fail "offline doctor did not pass Release tag under noexec TMPDIR" "$tmp/ks-noexec.out"
+[[ ! -s "$ks_log" ]] || fail "offline doctor contacted keyserver under noexec TMPDIR" "$ks_log"
+[[ -z "$(find "$noexec_tmp" -mindepth 1)" ]] || fail "offline doctor left temporary files under TMPDIR"
+
+# Unknown signer under noexec TMPDIR still fails without contacting the keyserver or importing keys.
+noexec_unk_gnupg="$tmp/gnupg-noexec-unk"
+mkdir -m 700 "$noexec_unk_gnupg"
+cp "$verifier_gnupg/gpg.conf" "$verifier_gnupg/dirmngr.conf" "$noexec_unk_gnupg/"
+noexec_unk_rc=0
+(
+    cd "$signed_offline_repo" || exit 1
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+    TMPDIR="$noexec_tmp" GNUPGHOME="$noexec_unk_gnupg" PATH="$noexec_bin" "$ROOT/bin/aurgen" -n doctor
+) >|"$tmp/ks-noexec-unk.out" 2>|"$tmp/ks-noexec-unk.err" || noexec_unk_rc=$?
+gpgconf --homedir "$noexec_unk_gnupg" --kill all >/dev/null 2>&1 || true
+(( noexec_unk_rc != 0 )) || fail "offline doctor passed unknown signer under noexec TMPDIR" "$tmp/ks-noexec-unk.out"
+grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/ks-noexec-unk.out" || fail "offline doctor did not report verification failure for unknown signer under noexec TMPDIR" "$tmp/ks-noexec-unk.out"
+[[ ! -s "$ks_log" ]] || fail "offline doctor requested a key under noexec TMPDIR" "$ks_log"
+if grep -q '^pub:' < <(gpg --homedir "$noexec_unk_gnupg" --batch --with-colons --list-keys 2>/dev/null); then
+    fail "offline doctor imported a key under noexec TMPDIR"
+fi
+[[ -z "$(find "$noexec_tmp" -mindepth 1)" ]] || fail "offline doctor left temporary files under TMPDIR after failure"
+
+kill "$ks_pid" 2>/dev/null || true
+wait "$ks_pid" 2>/dev/null || true
+ks_pid=""
+gpgconf --homedir "$signer_gnupg" --kill all >/dev/null 2>&1 || true
+gpgconf --homedir "$verifier_gnupg" --kill all >/dev/null 2>&1 || true
 
 echo "PASS test-doctor.sh"
 

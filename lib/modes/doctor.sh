@@ -373,7 +373,7 @@ _doctor_check_signing() {
             release_tag="${tag_pkgver}"
         fi
         if [[ -n "$release_tag" && "$source_kind" == signed-tag ]]; then
-            aur_verify_tag_object "$tag_oid" >/dev/null || verify_rc=$?
+            aur_verify_tag_object --offline "$tag_oid" >/dev/null || verify_rc=$?
         fi
         if [[ -z "$release_tag" ]]; then
             _doctor_emit WARN "Release tag" "no local tag v${tag_pkgver} (package.source=$source_kind builds from it)"
