@@ -200,6 +200,60 @@ filter_pkgbuild_sources() {
     done
 }
 
+# The source a generated PKGBUILD builds from: release (the default), archive or signed-tag.
+pkg_source_mode() {
+    case "${PKG_SOURCE:-}" in
+        archive|signed-tag) printf '%s\n' "$PKG_SOURCE" ;;
+        *) printf 'release\n' ;;
+    esac
+}
+
+# Tracked files the active source mode ships, one per line. A release tarball holds the
+# filtered local files. archive and signed-tag build from a full checkout of the tag; its
+# aur/ holds generated output, left out unless kept so regenerating it changes nothing.
+# package.exclude paths stay out of dependency detection in every mode.
+pkg_shipped_source_files() {
+    local file
+    if [[ "$(pkg_source_mode)" == release ]]; then
+        aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources
+        return
+    fi
+    aurgen_ls_files "$PROJECT_ROOT" | while IFS= read -r file; do
+        if ! pkg_path_is_kept "$file" && { [[ "$file" == aur/* ]] || pkg_path_is_excluded "$file"; }; then
+            continue
+        fi
+        printf '%s\n' "$file"
+    done
+}
+
+# Whether the tracked-file dependency scan of a full checkout skips <path>: tests and docs
+# in every mode, and, unless kept, dot-paths and build or vendor trees, which the release
+# filter drops too. Usage: pkg_checkout_path_is_unscanned <repo-path>
+pkg_checkout_path_is_unscanned() {
+    case "$1" in
+        tests/*|test/*|doc/*|docs/*) return 0 ;;
+    esac
+    pkg_path_is_kept "$1" && return 1
+    case "$1" in
+        aur/*|.*|*/.*|build/*|dist/*|out/*|target/*|node_modules/*|coverage/*) return 0 ;;
+    esac
+    return 1
+}
+
+# The files a PKGBUILD.0 stamp covers: the release filter's output, or in a checkout mode
+# the shipped files the dependency scan reads, so edits to tests, docs, CI or dotfiles
+# (aurgen rewrites .gitattributes itself) leave PKGBUILD.0 current.
+pkgbuild0_stamp_files() {
+    local file
+    if [[ "$(pkg_source_mode)" == release ]]; then
+        pkg_shipped_source_files
+        return
+    fi
+    pkg_shipped_source_files | while IFS= read -r file; do
+        pkg_checkout_path_is_unscanned "$file" || printf '%s\n' "$file"
+    done
+}
+
 # Print <repo-path> as a .gitattributes pattern that matches only that path: anchored with
 # a leading /, glob characters escaped (git reads every line as a wildmatch pattern, while
 # filter_pkgbuild_sources compares literal paths), then C-quoted when it holds a space,
@@ -456,7 +510,7 @@ pkgbuild0_has_configured_install() {
 # Checksums of the files baked into PKGBUILD.0, one per line.
 # A missing file is a blank line so creating it later still mismatches.
 # VERSION is included because, without a tag, it is pkgver.
-# The filtered index records cover staged or committed changes to scanned source files.
+# The index records of the files the source mode scans cover staged or committed changes.
 # The latest tag (pkgver) and the aurgen version (generator output) follow,
 # so a new release tag or an aurgen upgrade regenerates PKGBUILD.0.
 # Usage: pkgbuild0_input_stamp [config_file] [header_file]
@@ -489,13 +543,13 @@ pkgbuild0_input_stamp() {
     done
     # Outside a git work tree there are no index records; the stamp then hashes an empty list.
     # core.quotePath=off: a quoted non-ASCII name would match nothing in the second call.
-    scanned=$(aurgen_ls_files "$PROJECT_ROOT" 2>/dev/null | filter_pkgbuild_sources \
+    scanned=$(pkgbuild0_stamp_files 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" ls-files -s -- 2>/dev/null) || scanned=""
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"
     # The index records miss an edit that is not staged yet, which local mode still packages;
     # the worktree diff of the same files covers it and is empty, so cheap, on a clean tree.
-    scanned=$(aurgen_ls_files "$PROJECT_ROOT" 2>/dev/null | filter_pkgbuild_sources \
+    scanned=$(pkgbuild0_stamp_files 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" diff --no-ext-diff --no-color --binary -- 2>/dev/null) || scanned=""
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"

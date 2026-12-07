@@ -865,20 +865,61 @@ _runtime_install_cleanup() {
     exit "$status"
 }
 
-# Emit the current working-tree entries shipped by local packaging as NUL-delimited paths.
-_runtime_packaged_files() {
-    local rel
-    if ! declare -F filter_pkgbuild_sources >/dev/null; then
+_runtime_need_metadata() {
+    if ! declare -F pkg_shipped_source_files >/dev/null; then
         # Standalone callers may not have loaded the packaging filter yet.
         # shellcheck source=/dev/null
         source "$_detect_deps_lib_dir/project-metadata.sh" || return 1
     fi
-    aurgen_ls_files "$PROJECT_ROOT" "$@" | filter_pkgbuild_sources |
-        while IFS= read -r rel; do
-            if [[ -f "$PROJECT_ROOT/$rel" || -L "$PROJECT_ROOT/$rel" ]]; then
-                printf '%s\0' "$rel"
-            fi
-        done
+}
+
+# Read newline-separated project paths on stdin; print, NUL-delimited, the files and
+# symlinks whose directory is that same directory on disk. A tracked directory replaced
+# by a symlink would otherwise lead the scan into whatever tree the link names.
+_runtime_physical_entries() {
+    perl -MCwd=abs_path -e '
+        my $root = shift;
+        my $real = abs_path($root);
+        exit 0 unless defined $real;
+        my %same;
+        while (my $rel = <STDIN>) {
+            chomp $rel;
+            next if $rel eq "";
+            if ($rel =~ m{^(.*)/}) {
+                my $dir = $1;
+                unless (exists $same{$dir}) {
+                    my $path = abs_path("$root/$dir");
+                    $same{$dir} = (defined $path && $path eq "$real/$dir") ? 1 : 0;
+                }
+                next unless $same{$dir};
+            }
+            print "$rel\0" if -l "$root/$rel" || -f "$root/$rel";
+        }
+    ' "$PROJECT_ROOT"
+}
+
+# The tracked entries the active source mode ships, selected once per scan.
+_RUNTIME_PACKAGED=()
+_RUNTIME_PACKAGED_READY=0
+_runtime_packaged_load() {
+    local rel
+    _runtime_need_metadata || return 1
+    _RUNTIME_PACKAGED=()
+    while IFS= read -r -d '' rel; do
+        _RUNTIME_PACKAGED+=("$rel")
+    done < <(pkg_shipped_source_files 2>/dev/null | _runtime_physical_entries)
+    _RUNTIME_PACKAGED_READY=1
+}
+
+# Emit the shipped working-tree entries, optionally only those under [prefix/], NUL-delimited.
+_runtime_packaged_files() {
+    local prefix="${1:-}" rel
+    (( _RUNTIME_PACKAGED_READY )) || _runtime_packaged_load || return 1
+    for rel in ${_RUNTIME_PACKAGED[@]+"${_RUNTIME_PACKAGED[@]}"}; do
+        if [[ -z "$prefix" || "$rel" == "$prefix"* ]]; then
+            printf '%s\0' "$rel"
+        fi
+    done
 }
 
 # The copy goes to <private mktemp dir>/src. That dir is never deleted and re-created,
@@ -953,17 +994,29 @@ _runtime_try_install() {
 
 # Copy-rule sources are what package() installs when there is no install target.
 _runtime_fill_copy_rules() {
-    local rule src excludes exclude path in_work_tree
+    local rule src excludes exclude path in_work_tree root_real real prefix
     local found=0
     local -a rules=() exclude_array=() patterns=()
     declare -F get_copy_directories >/dev/null 2>&1 || return 1
     mapfile -t rules < <(get_copy_directories)
     (( ${#rules[@]} )) || return 1
+    root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 1
     in_work_tree=$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null) || in_work_tree=false
     for rule in "${rules[@]}"; do
         [[ -z "$rule" ]] && continue
         IFS=':' read -r src _ _ excludes <<< "$rule"
-        [[ -n "$src" && -d "$PROJECT_ROOT/$src" ]] || continue
+        [[ -n "$src" ]] || continue
+        # A copy root may link to another project directory, whose tracked files are
+        # listed under the target's path. A root resolving outside the project is not scanned.
+        real=$(realpath -e -- "$PROJECT_ROOT/$src" 2>/dev/null) || continue
+        [[ -d "$real" ]] || continue
+        if [[ "$real" == "$root_real" ]]; then
+            prefix=""
+        elif [[ "$real" == "$root_real"/* ]]; then
+            prefix="${real#"$root_real"/}/"
+        else
+            continue
+        fi
         found=1
         patterns=()
         IFS=',' read -ra exclude_array <<< "$excludes"
@@ -977,15 +1030,15 @@ _runtime_fill_copy_rules() {
             [[ -L "$PROJECT_ROOT/$path" ]] && continue
             for exclude in "${patterns[@]}"; do
                 case "$path" in
-                    "$src"/$exclude/*) continue 2 ;;
+                    "$prefix"$exclude/*) continue 2 ;;
                 esac
             done
             _RUNTIME_FILES+=("$PROJECT_ROOT/$path")
         done < <(
             if [[ "$in_work_tree" == true ]]; then
-                _runtime_packaged_files -- "$src/"
+                _runtime_packaged_files "$prefix"
             else
-                cd -- "$PROJECT_ROOT" && find "./$src" -type f -print0
+                cd -- "$PROJECT_ROOT" && find "./$prefix" -type f -print0
             fi
         )
     done
@@ -993,18 +1046,37 @@ _runtime_fill_copy_rules() {
 }
 
 _runtime_fill_tracked() {
-    local file
+    local file path real root_real full_checkout=0
+    root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 0
+    [[ "$(pkg_source_mode)" == release ]] || full_checkout=1
     while IFS= read -r -d '' file; do
         case "$file" in
             tests/*|test/*|doc/*|docs/*) continue ;;
         esac
-        [[ -f "$PROJECT_ROOT/$file" && -r "$PROJECT_ROOT/$file" ]] || continue
-        _RUNTIME_FILES+=("$PROJECT_ROOT/$file")
+        # A full checkout also carries generated, CI, editor and build trees that are
+        # not part of the program; the release filter already drops them.
+        if (( full_checkout )) && pkg_checkout_path_is_unscanned "$file"; then
+            continue
+        fi
+        path="$PROJECT_ROOT/$file"
+        if [[ -L "$path" ]]; then
+            real=$(realpath -e -- "$path" 2>/dev/null) || continue
+            [[ "$real" == "$root_real"/* ]] || continue
+        fi
+        [[ -f "$path" && -r "$path" ]] || continue
+        _RUNTIME_FILES+=("$path")
     done < <(_runtime_packaged_files)
 }
 
 _runtime_collect_files() {
     _RUNTIME_FILES=()
+    # Select the shipped files here, so the subshells below share one selection.
+    _RUNTIME_PACKAGED_READY=0
+    if [[ "$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
+        _runtime_packaged_load || return 1
+    else
+        _runtime_need_metadata || return 1
+    fi
     if _runtime_try_install; then
         warn "[detect_runtime_deps] source: installed files" >&2
         return 0
@@ -1067,7 +1139,9 @@ _runtime_script_kind() {
 # depends for shipped scripts: shebang interpreter, mapped shell commands, and
 # python-<module> only when that name is in the mapping table. An install
 # target is scanned from the files it installs; otherwise copy-rule sources;
-# otherwise tracked files except tests/, test/, doc/ and docs/. A presence check
+# otherwise tracked files except tests/, test/, doc/ and docs/. Each source mode scans
+# the files it ships: release the filtered tree, archive and signed-tag the checkout,
+# and only entries physically inside the project are opened. A presence check
 # suggests an optdepend unless its missing branch fails. Unguarded calls still
 # contribute depends. Configured PKG_DEPENDS are listed first.
 # A !name entry in PKG_DEPENDS drops name from the detected set without

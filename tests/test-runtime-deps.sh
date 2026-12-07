@@ -2091,3 +2091,108 @@ for unwanted in patch zip; do
 done
 # A heredoc that never closes would hide everything after it, the real curl call too.
 [[ " $got26 " == *" curl "* ]] || fail "a fake heredoc marker hid the commands after it (got: $got26)"
+
+# Each source mode scans the files it ships, and nothing outside the project is opened:
+# not through a tracked directory replaced by a symlink, a tracked symlink to an external
+# file, or a copy root linking out. An in-project linked copy root lists its target's files.
+outside27="$tmp/outside-tree"
+repo27="$tmp/repo-scan-inputs"
+mkdir -p "$outside27/tools" "$repo27/tools" "$repo27/scripts/share" "$repo27/bin" "$repo27/.github" "$repo27/aur" \
+    "$repo27/examples" "$repo27/docs"
+printf '#!/bin/sh\nrsync -a a b\naurgen_outside_sentinel\n' > "$outside27/tools/run.sh"
+printf '#!/bin/sh\njq .\n' > "$repo27/tools/run.sh"
+printf '#!/bin/sh\nwget -q x\n' > "$repo27/scripts/share/fetch.sh"
+# The release filter drops *.bin; a checkout ships it, and its shebang marks it a script.
+printf '#!/bin/sh\ncurl -fsS x\n' > "$repo27/bin/vcs-only.bin"
+# package.exclude keeps examples/ out of dependency detection in every source mode.
+printf '#!/bin/sh\npatch -p1 < x\n' > "$repo27/examples/demo.sh"
+printf 'notes\n' > "$repo27/docs/notes.txt"
+printf '#!/bin/sh\nzip -r a b\n' > "$repo27/.github/ci.sh"
+printf '#!/bin/sh\nunzip a\n' > "$repo27/aur/helper.sh"
+ln -s scripts/share "$repo27/share"
+ln -s "$outside27/tools" "$repo27/ext"
+ln -s "$outside27/tools/run.sh" "$repo27/bin/outside-link"
+git -C "$repo27" init -q
+git -C "$repo27" add .
+git -C "$repo27" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
+rm -rf "$repo27/tools"
+ln -s "$outside27/tools" "$repo27/tools"
+
+# Usage: scan27 <package.source> <kept path or empty> [copy rule...]
+scan27() {
+    local source="$1" keep27="$2"
+    shift 2
+    (
+        export PATH="$stub:$PATH" PROJECT_ROOT="$repo27"
+        cd "$ROOT" || exit 1
+        # shellcheck source=../lib/detect-deps.sh
+        source lib/detect-deps.sh || exit 1
+        declare -F warn >/dev/null || warn() { printf '%s\n' "$*" >&2; }
+        cd "$repo27" || exit 1
+        # shellcheck disable=SC2034 # read by the source selection
+        PKG_SOURCE="$source" PKG_EXCLUDE=(examples/) PKG_KEEP=(${keep27:+"$keep27"})
+        rules27=("$@")
+        if (( ${#rules27[@]} )); then
+            get_copy_directories() { printf '%s\n' "${rules27[@]}"; }
+        fi
+        detect_runtime_deps
+    )
+}
+
+check_outside27() {
+    local label="$1" got="$2" errfile="$3"
+    [[ " $got " != *" rsync "* ]] || fail "$label: a file outside the project contributed rsync (got: $got)"
+    ! grep -F -q aurgen_outside_sentinel "$errfile" || fail "$label: a file outside the project produced a diagnostic" "$errfile"
+}
+
+got27="$(scan27 '' '' 2>"$tmp/scan27a.err")" || fail "release tracked scan failed" "$tmp/scan27a.err"
+check_outside27 "release tracked scan" "$got27" "$tmp/scan27a.err"
+[[ " $got27 " == *" wget "* ]] || fail "release tracked scan missed a shipped script (got: $got27)"
+for unwanted in curl zip unzip patch; do
+    [[ " $got27 " != *" $unwanted "* ]] || fail "release tracked scan read a file the release does not ship: $unwanted (got: $got27)"
+done
+
+got27="$(scan27 '' '' 'share:usr/share/demo::' 'ext:usr/lib/demo::' 2>"$tmp/scan27b.err")" || fail "copy-rule scan failed" "$tmp/scan27b.err"
+grep -F -q '[detect_runtime_deps] source: copy rules' "$tmp/scan27b.err" || fail "copy-rule scan did not use the copy rules" "$tmp/scan27b.err"
+check_outside27 "copy-rule scan" "$got27" "$tmp/scan27b.err"
+[[ " $got27 " == *" wget "* ]] || fail "an in-project linked copy root contributed nothing (got: $got27)"
+
+# Outside a git work tree the copy roots are walked on disk; a root linking out stays unread.
+cp -a "$repo27" "$tmp/repo-scan-inputs-nongit"
+rm -rf "$tmp/repo-scan-inputs-nongit/.git"
+got27="$(repo27="$tmp/repo-scan-inputs-nongit" scan27 '' '' 'share:usr/share/demo::' 'ext:usr/lib/demo::' 2>"$tmp/scan27e.err")" || fail "non-git copy-rule scan failed" "$tmp/scan27e.err"
+check_outside27 "non-git copy-rule scan" "$got27" "$tmp/scan27e.err"
+[[ " $got27 " == *" wget "* ]] || fail "a non-git linked copy root contributed nothing (got: $got27)"
+
+got27="$(scan27 signed-tag '' 2>"$tmp/scan27c.err")" || fail "signed-tag tracked scan failed" "$tmp/scan27c.err"
+check_outside27 "signed-tag tracked scan" "$got27" "$tmp/scan27c.err"
+[[ " $got27 " == *" curl "* && " $got27 " == *" wget "* ]] || fail "signed-tag scan missed a script its checkout ships (got: $got27)"
+for unwanted in zip unzip patch; do
+    [[ " $got27 " != *" $unwanted "* ]] || fail "signed-tag scan read a CI, aur/ or excluded script: $unwanted (got: $got27)"
+done
+
+got27="$(scan27 archive aur/helper.sh 2>"$tmp/scan27d.err")" || fail "archive tracked scan failed" "$tmp/scan27d.err"
+[[ " $got27 " == *" curl "* && " $got27 " == *" unzip "* ]] || fail "archive scan dropped a shipped or kept script (got: $got27)"
+[[ " $got27 " != *" patch "* ]] || fail "archive scan read a package.exclude path (got: $got27)"
+
+# The PKGBUILD.0 stamp follows the files the scan reads: in a checkout mode a shipped-only
+# script counts, while regenerated aur/ output, CI, docs and excluded paths do not.
+stamp27() (
+    export PROJECT_ROOT="$repo27" AUR_DIR="$repo27/aur"
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh" || exit 1
+    # shellcheck disable=SC2034 # read by the source selection
+    PKG_SOURCE=signed-tag PKG_EXCLUDE=(examples/)
+    pkgbuild0_input_stamp /dev/null /dev/null
+)
+stamp27_before="$(stamp27)" || fail "stamp failed"
+printf 'echo regenerated\n' >> "$repo27/aur/helper.sh"
+[[ "$(stamp27)" == "$stamp27_before" ]] || fail "a change under aur/ invalidated a signed-tag PKGBUILD.0 stamp"
+printf 'echo changed\n' >> "$repo27/.github/ci.sh"
+[[ "$(stamp27)" == "$stamp27_before" ]] || fail "a CI script invalidated a signed-tag PKGBUILD.0 stamp"
+printf 'more\n' >> "$repo27/docs/notes.txt"
+[[ "$(stamp27)" == "$stamp27_before" ]] || fail "a docs/ edit invalidated a signed-tag PKGBUILD.0 stamp"
+printf 'echo changed\n' >> "$repo27/examples/demo.sh"
+[[ "$(stamp27)" == "$stamp27_before" ]] || fail "a package.exclude path invalidated a signed-tag PKGBUILD.0 stamp"
+printf 'echo changed\n' >> "$repo27/bin/vcs-only.bin"
+[[ "$(stamp27)" != "$stamp27_before" ]] || fail "a script the signed-tag checkout ships did not change the stamp"
