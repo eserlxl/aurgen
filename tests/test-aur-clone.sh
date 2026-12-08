@@ -834,8 +834,25 @@ fi
     done
 ) || exit 1
 
-# 3) Confirmed aur-init reinitialization keeps the previous clone on failure
+# A noninteractive preview takes the real run's default "no" and skips an existing valid clone.
 before_head="$(git -C "$clone" rev-parse HEAD)"
+: >| "$GIT_CLONE_LOG"
+if ! (
+    # shellcheck source=../lib/modes/aur-init.sh
+    source "$ROOT/lib/modes/aur-init.sh"
+    have_tty() { return 1; }
+    export FAIL_AUR_CLONE=0 dry_run=1
+    mode_aur_init </dev/null
+) >|"$tmp/reinit-dry-notty.out" 2>&1 \
+    || ! grep -Fq 'Skipping initialization - repository already exists' "$tmp/reinit-dry-notty.out" \
+    || grep -Fq 'Dry run: would' "$tmp/reinit-dry-notty.out" || [[ -s "$GIT_CLONE_LOG" ]] \
+    || [[ "$(git -C "$clone" rev-parse HEAD)" != "$before_head" ]]; then
+    echo "noninteractive aur-init preview did not skip the existing clone like the real run"
+    cat "$tmp/reinit-dry-notty.out"
+    exit 1
+fi
+
+# 3) Confirmed aur-init reinitialization keeps the previous clone on failure
 if (
     # shellcheck source=../lib/modes/aur-init.sh
     source "$ROOT/lib/modes/aur-init.sh"
@@ -894,6 +911,29 @@ if [[ ! -f "$clone" || "$(cat "$clone")" != "important non-git file" ]]; then
     echo "dry-run removed colliding non-git path"
     exit 1
 fi
+if ! grep -Fq "[aur-init] Dry run: would remove $clone" "$tmp/collide-dry.out"; then
+    echo "confirmed dry-run collision did not describe the replacement"
+    cat "$tmp/collide-dry.out"
+    exit 1
+fi
+# Without a TTY, preview and real run both decline the collision with the same status.
+for preview in 1 0; do
+    collide_rc=0
+    (
+        # shellcheck source=../lib/modes/aur-init.sh
+        source "$ROOT/lib/modes/aur-init.sh"
+        have_tty() { return 1; }
+        export FAIL_AUR_CLONE=0 dry_run="$preview"
+        mode_aur_init </dev/null
+    ) >|"$tmp/collide-notty-$preview.out" 2>&1 || collide_rc=$?
+    if (( collide_rc != 1 )) || ! grep -Fq "is not an AUR git repository" "$tmp/collide-notty-$preview.out" \
+        || grep -Fq 'Dry run: would' "$tmp/collide-notty-$preview.out" \
+        || [[ ! -f "$clone" || "$(cat "$clone")" != "important non-git file" ]]; then
+        echo "noninteractive aur-init did not decline the collision (dry_run=$preview, rc=$collide_rc)"
+        cat "$tmp/collide-notty-$preview.out"
+        exit 1
+    fi
+done
 # Declining to replace a colliding path leaves no AUR repository: aur-init must fail.
 if (
     # shellcheck source=../lib/modes/aur-init.sh

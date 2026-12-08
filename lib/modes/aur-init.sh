@@ -60,16 +60,15 @@ _aur_init_package() {
             prompt_msg="Do you want to replace it? This will remove the existing path. [y/N] "
         fi
 
-        if (( ! dry_run )) || have_tty; then
-            prompt "$prompt_msg" reinit_choice n
-            if [[ ! "$reinit_choice" =~ ^[Yy]$ ]]; then
-                if (( collision )); then
-                    err "[aur-init] Not initialized: $aur_repo_path is not an AUR git repository; move it away or rerun and replace it"
-                    return 1
-                fi
-                log "[aur-init] Skipping initialization - repository already exists"
-                return 0
+        # A preview takes the same decision as the real run; without a TTY it is the default "no".
+        prompt "$prompt_msg" reinit_choice n
+        if [[ ! "$reinit_choice" =~ ^[Yy]$ ]]; then
+            if (( collision )); then
+                err "[aur-init] Not initialized: $aur_repo_path is not an AUR git repository; move it away or rerun and replace it"
+                return 1
             fi
+            log "[aur-init] Skipping initialization - repository already exists"
+            return 0
         fi
         if (( dry_run )); then
             log "[aur-init] Dry run: would remove $aur_repo_path after confirmation"

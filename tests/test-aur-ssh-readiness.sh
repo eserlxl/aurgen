@@ -206,6 +206,22 @@ export dry_run=1
 export SSH_STUB_MODE="unexpected"
 : >| "$SSH_ARGV_LOG"
 : >| "$GIT_ARGV_LOG"
+# The stubbed clone left a non-Git entry, so the preview must decline it as the real run does.
+# The old expectation (preview announces replacement) was wrong: without a TTY the real run declines.
+collision_entry="$AUR_REPO_DIR/$PKGNAME"
+if [[ ! -d "$collision_entry" || -e "$collision_entry/.git" ]]; then
+    echo "test setup: expected a non-Git entry at $collision_entry"
+    exit 1
+fi
+if mode_aur_init >|"$tmp/dry.out" 2>|"$tmp/dry.err" </dev/null \
+    || ! grep -F -q "[aur-init] Not initialized: $collision_entry is not an AUR git repository" "$tmp/dry.err" \
+    || grep -F -q "Dry run: would" "$tmp/dry.out" || [[ ! -d "$collision_entry" ]]; then
+    echo "noninteractive dry run did not decline the non-Git collision like the real run"
+    cat "$tmp/dry.out"
+    cat "$tmp/dry.err"
+    exit 1
+fi
+rm -rf -- "$collision_entry"
 if ! mode_aur_init >|"$tmp/dry.out" 2>|"$tmp/dry.err"; then
     echo "dry run failed"
     cat "$tmp/dry.out"
