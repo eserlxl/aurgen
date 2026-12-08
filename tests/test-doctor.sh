@@ -1308,6 +1308,50 @@ if grep -q '^pub:' < <(gpg --homedir "$verifier_gnupg" --batch --with-colons --l
     fail "offline doctor with custom gpg.openpgp.program imported a key"
 fi
 
+# With both gpg.openpgp.program and gpg.program set, offline doctor runs the same program
+# git verify-tag runs for the repo, in either config order. The stubs never reach real gpg,
+# so neither verifier can retrieve or import a key.
+for gp_name in openpgp legacy; do
+    cat >| "$tmp/gp-$gp_name" <<EOF
+#!/bin/bash
+printf '%s\n' "$gp_name" >> "$tmp/gp-run.log"
+cat >/dev/null
+exit 1
+EOF
+    chmod +x "$tmp/gp-$gp_name"
+done
+for gp_order in openpgp-first legacy-first; do
+    if [[ "$gp_order" == openpgp-first ]]; then
+        git -C "$signed_offline_repo" config gpg.openpgp.program "$tmp/gp-openpgp"
+        git -C "$signed_offline_repo" config gpg.program "$tmp/gp-legacy"
+    else
+        git -C "$signed_offline_repo" config gpg.program "$tmp/gp-legacy"
+        git -C "$signed_offline_repo" config gpg.openpgp.program "$tmp/gp-openpgp"
+    fi
+    : >| "$tmp/gp-run.log"
+    (
+        cd "$signed_offline_repo" || exit 1
+        GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" git verify-tag v1.2.3
+    ) >|"$tmp/gp-git.out" 2>&1 || true
+    gp_git_ran="$(<"$tmp/gp-run.log")"
+    : >| "$tmp/gp-run.log"
+    gp_rc=0
+    (
+        cd "$signed_offline_repo" || exit 1
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+        GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+    ) >|"$tmp/gp-doctor.out" 2>|"$tmp/gp-doctor.err" || gp_rc=$?
+    gp_doctor_ran="$(<"$tmp/gp-run.log")"
+    git -C "$signed_offline_repo" config --unset gpg.openpgp.program
+    git -C "$signed_offline_repo" config --unset gpg.program
+    [[ "$gp_git_ran" == openpgp || "$gp_git_ran" == legacy ]] ||
+        fail "git verify-tag ran no configured gpg program ($gp_order)" "$tmp/gp-git.out"
+    [[ "$gp_doctor_ran" == "$gp_git_ran" ]] ||
+        fail "offline doctor ran '$gp_doctor_ran' but git verify-tag ran '$gp_git_ran' ($gp_order)" "$tmp/gp-doctor.err"
+    (( gp_rc != 0 )) || fail "offline doctor passed with a failing gpg program ($gp_order)" "$tmp/gp-doctor.out"
+done
+[[ ! -s "$ks_log" ]] || fail "gpg program precedence checks requested a key" "$ks_log"
+
 # Known signer already in the fixture keyring verifies successfully with automatic retrieval still enabled.
 gpg --homedir "$verifier_gnupg" --batch --import "$tmp/signer-pub.asc" >|"$tmp/ks-import.out" 2>&1 || fail "could not import signer key into fixture keyring" "$tmp/ks-import.out"
 known_rc=0
