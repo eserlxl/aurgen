@@ -125,8 +125,14 @@ pkg_path_is_excluded() {
 # Filter files for PKGBUILD source array, applying all recommended exclusions
 # shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_pkgbuild_sources() {
-    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path=""
+    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path="" readme_path=""
     local -A gitlinks=()
+    # The readme a PEP 517 manifest names ships unless package.exclude names it:
+    # the build backend aborts without it. Only when the generated build runs
+    # that backend; a Makefile or CMake build never reads the manifest.
+    if [[ "$(detect_buildsys "${PROJECT_ROOT:-.}")" == python-pep517 ]]; then
+        readme_path=$(pyproject_readme_path "${PROJECT_ROOT:-.}")
+    fi
     # Git lists gitlinks (mode 160000) without a trailing slash; match them as
     # directories against slash-terminated keep/exclude and built-in directory
     # rules without applying directory rules to regular files or file-only rules
@@ -171,6 +177,10 @@ filter_pkgbuild_sources() {
             esac
         fi
         if pkg_path_is_excluded "$file" || { (( is_gitlink )) && pkg_path_is_excluded "$dir_path"; }; then
+            continue
+        fi
+        if (( ! is_gitlink )) && [[ -n "$readme_path" && "$file" == "$readme_path" ]]; then
+            printf '%s\n' "$file"
             continue
         fi
         # Exclude directories

@@ -523,6 +523,69 @@ pyproject_is_pep517() {
     grep -Eq '^[[:space:]]*\[(build-system|project)\][[:space:]]*(#.*)?$' "$file"
 }
 
+# Print the repo-relative readme file a PEP 517 pyproject.toml under <root> names in
+# [project] readme: the string form, the inline {file = "..."} table or a
+# [project.readme] table's file key. Only for build backends that abort when that
+# file is missing (hatchling, flit-core, pdm-backend), so the release filter keeps
+# it; other backends (setuptools only warns) print nothing, which leaves release
+# tarballs they already built unchanged. Prints nothing for an absolute path or
+# one containing "..".
+# Usage: pyproject_readme_path <root>
+pyproject_readme_path() {
+    local -x LC_ALL=C
+    local file="$1/pyproject.toml" path
+    pyproject_is_pep517 "$file" || return 0
+    case "$(_toml_extract "$file" "build-system" "build-backend" "scalar")" in
+        hatchling.build|flit_core.buildapi|pdm.backend) ;;
+        *) return 0 ;;
+    esac
+    path=$(awk '
+        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
+        function unquote(s,   q) {
+            q = substr(s, 1, 1)
+            if (q != "\"" && q != "\047") return ""
+            s = substr(s, 2)
+            if (index(s, q) == 0) return ""
+            return substr(s, 1, index(s, q) - 1)
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            t = trim(line)
+            if (substr(t, 1, 1) == "[") {
+                hdr = t
+                sub(/[ \t]*#.*$/, "", hdr)
+                gsub(/[ \t]/, "", hdr)
+                section = hdr
+                next
+            }
+            pos = index(t, "=")
+            if (pos == 0) next
+            key = trim(substr(t, 1, pos - 1))
+            val = trim(substr(t, pos + 1))
+            if (section == "[project]" && key == "readme") {
+                if (substr(val, 1, 1) == "{") {
+                    if (match(val, /[{,][ \t]*file[ \t]*=[ \t]*/)) {
+                        print unquote(substr(val, RSTART + RLENGTH))
+                    }
+                } else {
+                    print unquote(val)
+                }
+                exit
+            }
+            if (section == "[project.readme]" && key == "file") {
+                print unquote(val)
+                exit
+            }
+        }
+    ' "$file" 2>/dev/null) || return 0
+    while [[ "$path" == ./* ]]; do
+        path="${path#./}"
+    done
+    [[ -n "$path" && "$path" != /* && "$path" != *..* && "$path" != *$'\n'* ]] || return 0
+    printf '%s\n' "$path"
+}
+
 _toml_extract() {
     local -x LC_ALL=C
     local file="$1" sec="$2" key="$3" kind="$4"

@@ -378,3 +378,98 @@ EOF
 else
     printf 'SKIP: tr_TR.UTF-8 unavailable\n'
 fi
+
+# 6. Release file selection keeps the readme a PEP 517 manifest names (the backend
+# aborts without it); other *.md files, non-Python projects and excluded readmes stay out.
+release_files() {
+    local repo="$1"
+    shift
+    (
+        export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" LC_ALL=C
+        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources.
+        PKG_EXCLUDE=("$@")
+        # shellcheck source=../lib/project-metadata.sh
+        # shellcheck disable=SC1091
+        source "$ROOT/lib/project-metadata.sh" || exit 1
+        aurgen_ls_files "$repo" | filter_pkgbuild_sources
+    )
+}
+
+readme_repo() {
+    local name="$1" readme_lines="$2" backend="${3:-hatchling.build}" repo
+    repo="$(new_repo "$name")"
+    {
+        printf '[build-system]\nrequires = ["%s"]\nbuild-backend = "%s"\n\n' "${backend%%.*}" "$backend"
+        printf '[project]\nname = "%s"\nversion = "1.0.0"\n%s\n' "$name" "$readme_lines"
+    } > "$repo/pyproject.toml"
+    mkdir -p "$repo/doc"
+    printf 'notes\n' > "$repo/CHANGES.md"
+    printf 'doc readme\n' > "$repo/doc/README.md"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m readme
+    printf '%s\n' "$repo"
+}
+
+selection_has() {
+    grep -qxF -- "$2" <<< "$1"
+}
+
+repo_rd="$(readme_repo readme-string 'readme = "README.md"')"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-string"
+selection_has "$sel" README.md || fail "release selection dropped the pyproject readme README.md"
+selection_has "$sel" pyproject.toml || fail "release selection dropped pyproject.toml"
+! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md, which no manifest names"
+! selection_has "$sel" doc/README.md || fail "release selection kept doc/README.md, which no manifest names"
+sel="$(release_files "$repo_rd" README.md)" || fail "release selection failed with exclude"
+! selection_has "$sel" README.md || fail "package.exclude did not drop the pyproject readme"
+
+repo_rd="$(readme_repo readme-table 'readme = { content-type = "text/markdown", file = "./doc/README.md" }')"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-table"
+selection_has "$sel" doc/README.md || fail "release selection dropped the inline-table pyproject readme"
+! selection_has "$sel" README.md || fail "release selection kept README.md, which the manifest does not name"
+
+repo_rd="$(readme_repo readme-section "$(printf '\n[project.readme]\nfile = %s\ncontent-type = "text/markdown"' "'README.md'")")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-section"
+selection_has "$sel" README.md || fail "release selection dropped the [project.readme] file"
+
+n=0
+for bad in '"../README.md"' '"/README.md"' '"doc/../README.md"'; do
+    n=$((n + 1))
+    repo_rd="$(readme_repo "readme-bad-$n" "readme = $bad")"
+    sel="$(release_files "$repo_rd")" || fail "release selection failed for readme = $bad"
+    ! selection_has "$sel" README.md || fail "release selection honoured readme = $bad"
+done
+
+repo_rd="$(readme_repo readme-none '')"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-none"
+! selection_has "$sel" README.md || fail "release selection kept README.md for a pyproject without readme"
+
+repo_rd="$(new_repo readme-make)"
+printf 'all:\n\ttrue\n' > "$repo_rd/Makefile"
+printf '[tool.other]\nreadme = "README.md"\n' > "$repo_rd/pyproject.toml"
+git -C "$repo_rd" add -A
+git -C "$repo_rd" commit -q -m make
+sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-make"
+! selection_has "$sel" README.md || fail "release selection kept README.md in a Makefile project"
+
+# Backends that abort without the readme keep it; setuptools only warns, so its
+# release tarball (possibly already published) stays byte-identical without it.
+for backend in flit_core.buildapi pdm.backend; do
+    repo_rd="$(readme_repo "readme-${backend%%.*}" 'readme = "README.md"' "$backend")"
+    sel="$(release_files "$repo_rd")" || fail "release selection failed for $backend"
+    selection_has "$sel" README.md || fail "release selection dropped the $backend readme"
+done
+repo_rd="$(readme_repo readme-setuptools 'readme = "README.md"' setuptools.build_meta)"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for setuptools"
+! selection_has "$sel" README.md || fail "release selection kept README.md for setuptools, changing its release tarball"
+
+# A Makefile or CMake build next to a hatchling manifest never runs the backend,
+# so its release tarball stays as before.
+for marker in Makefile CMakeLists.txt; do
+    repo_rd="$(readme_repo "readme-hatch-$marker" 'readme = "README.md"')"
+    printf '# build\n' > "$repo_rd/$marker"
+    git -C "$repo_rd" add -A
+    git -C "$repo_rd" commit -q -m marker
+    sel="$(release_files "$repo_rd")" || fail "release selection failed for hatchling with $marker"
+    ! selection_has "$sel" README.md || fail "release selection kept README.md for a $marker build"
+done
