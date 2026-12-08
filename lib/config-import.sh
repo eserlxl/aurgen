@@ -457,6 +457,17 @@ emit_array source
 for _import_var in "${!source_@}"; do
     emit_array "$_import_var"
 done
+# Generation writes no per-architecture metadata arrays; report them so the
+# import can stop instead of dropping them. Only the recipe's arch entries count.
+for _import_arch in "${arch[@]-}"; do
+    [[ -n "$_import_arch" ]] || continue
+    for _import_var in depends makedepends checkdepends optdepends conflicts provides replaces; do
+        _import_var="${_import_var}_$_import_arch"
+        if builtin declare -p "$_import_var" >/dev/null 2>&1; then
+            builtin printf 'a arch_fields %s\n' "$(b64 "$_import_var")"
+        fi
+    done
+done
 for _import_fn in "${_import_functions[@]}"; do
     case "$_import_fn" in
         build|check|package|prepare) emit_s "${_import_fn}_fn" "$(builtin declare -f -- "$_import_fn")" ;;
@@ -1092,7 +1103,7 @@ config_import() {
     local -a arch=() license=() depends=() optdepends=() makedepends=() checkdepends=()
     local -a conflicts=() groups=() provides=() replaces=() options=() backup=() sources=() source_keys=()
     local -a install_vars=() post_package=() prepare=() validpgpkeys=() kept=() detected_deps=()
-    local -a saved_depends=() saved_vars=()
+    local -a saved_depends=() saved_vars=() arch_fields=()
     local -A detected_set=() helpers=()
 
     if [[ ! -f "$pkgbuild" ]]; then
@@ -1143,6 +1154,7 @@ config_import() {
             a)
                 case "$key" in
                     helpers) helpers["$payload"]=1 ;;
+                    arch_fields) arch_fields+=("$payload") ;;
                     arch) arch+=("$payload") ;;
                     license) license+=("$payload") ;;
                     depends) depends+=("$payload") ;;
@@ -1164,6 +1176,11 @@ config_import() {
 
     if [[ -z "$pkg_name" ]]; then
         echo -e "${RED}[config] PKGBUILD has no pkgname: $pkgbuild${RESET}" >&2
+        return 1
+    fi
+
+    if (( ${#arch_fields[@]} )); then
+        printf '[config] Cannot import %s: %s cannot be regenerated\n' "$pkgbuild" "${arch_fields[*]}" >&2
         return 1
     fi
 

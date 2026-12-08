@@ -2039,6 +2039,33 @@ EOF
 assert_sources_rejected 'different.sig::prep-import-1.0.0.tar.gz.sig' \
     'https://example.invalid/prep-import-1.0.0.tar.gz.asc' 'source_aarch64 entry prep-import-1.0.0.tar.gz.sig'
 
+# Generation writes no per-architecture metadata arrays, so such a recipe is refused
+# instead of losing the dependency; a variable named after no arch entry is ignored.
+write_prep_pkgbuild ''
+cat >> "$prep_repo/aur/PKGBUILD" <<'EOF'
+arch=(x86_64 aarch64)
+depends_note='not an architecture'
+EOF
+cp "$prep_repo/aur/PKGBUILD" "$tmp/arch-fields.PKGBUILD" || exit 1
+for field in depends makedepends checkdepends optdepends conflicts provides replaces; do
+    cp "$tmp/arch-fields.PKGBUILD" "$prep_repo/aur/PKGBUILD" || exit 1
+    printf '%s_aarch64=(arm-only)\n' "$field" >> "$prep_repo/aur/PKGBUILD"
+    assert_sources_rejected "${field}_aarch64 cannot be regenerated"
+done
+cp "$tmp/arch-fields.PKGBUILD" "$prep_repo/aur/PKGBUILD" || exit 1
+printf '%s\n' 'depends_x86_64=(lib32-glibc)' >> "$prep_repo/aur/PKGBUILD"
+assert_sources_rejected depends_x86_64
+cp "$tmp/arch-fields.PKGBUILD" "$prep_repo/aur/PKGBUILD" || exit 1
+rm -f "$prep_repo/aur/aurgen.install.yaml"
+if ! message="$(
+    export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+    mode_config import 2>&1 && load_aurgen_config && [[ "${PKG_ARCH[*]}" == "x86_64 aarch64" ]]
+)"; then
+    echo "a recipe without per-architecture arrays did not import"
+    echo "$message"
+    exit 1
+fi
+
 write_prep_pkgbuild '  cd "$srcdir/$pkgname-$pkgver"
   patch -Np1 -i ../fix.patch
   cd docs'
