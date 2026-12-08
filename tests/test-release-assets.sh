@@ -39,7 +39,9 @@ cat > "$stub/makepkg" << 'EOF'
 case "$*" in
     '--printsrcinfo -p PKGBUILD') step=source ;;
     --printsrcinfo) step=metadata ;;
-    --verifysource) step=verify ;;
+    # Source verification ignores the host architecture and cached packages, so the old bare
+    # --verifysource call was wrong: real makepkg rejects a foreign-arch or already-built recipe.
+    '--verifysource --ignorearch --force') step=verify ;;
     *) exit 0 ;;
 esac
 if [[ "${FAIL_RECIPE_STEP:-}" == "$step" ]]; then

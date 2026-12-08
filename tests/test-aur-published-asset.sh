@@ -51,9 +51,35 @@ export PUBLISHED_SIG="$tmp/published-tarball.tar.gz.sig"
 mkdir -p "$GH_STATE"
 printf 'fake-sig\n' >| "$PUBLISHED_SIG"
 
+export MAKEPKG_LOG="$tmp/makepkg.log"
+# Model the checks real makepkg makes before it verifies sources: the recipe's arch must
+# include the host's (x86_64 here) unless --ignorearch, and a package already in PKGDEST
+# stops the run unless --force.
 cat > "$stub/makepkg" << 'EOF'
 #!/bin/bash
-exit 0
+[[ " $* " == *' --verifysource '* ]] || exit 0
+printf '%s\n' "$*" >> "$MAKEPKG_LOG"
+ignorearch=0
+force=0
+for arg in "$@"; do
+    case "$arg" in
+        -A|--ignorearch) ignorearch=1 ;;
+        -f|--force) force=1 ;;
+    esac
+done
+source ./PKGBUILD || exit 1
+carch=x86_64
+if (( ! ignorearch )) && [[ " ${arch[*]} " != *" $carch "* && " ${arch[*]} " != *' any '* ]]; then
+    echo "==> ERROR: $pkgname is not available for the '$carch' architecture." >&2
+    exit 1
+fi
+pkgarch="$carch"
+[[ "${arch[*]}" == any ]] && pkgarch=any
+if (( ! force )) && [[ -f "${PKGDEST:-$PWD}/$pkgname-$pkgver-$pkgrel-$pkgarch.pkg.tar.zst" ]]; then
+    echo "==> ERROR: A package has already been built. (use -f to overwrite)" >&2
+    exit 13
+fi
+exit "${MAKEPKG_VERIFY_STATUS:-0}"
 EOF
 
 cat > "$stub/updpkgsums" << 'EOF'
@@ -335,6 +361,44 @@ grep -F -q 'https://github.com/example/demo/releases/download/v1.0.0/demo-1.0.0.
 grep -F -q "b2sums=('pinned' 'SKIP')" "$repo/aur/PKGBUILD" \
     || fail "PKGBUILD should contain the pinned checksums after verification" "$repo/aur/PKGBUILD"
 assert_tmpdir_clean "verified asset reuse"
+
+# Source verification ignores the host architecture. The old call failed on a valid
+# foreign-arch recipe because real makepkg checks arch before it verifies sources.
+cp -f "$repo/aur/PKGBUILD.0" "$tmp/PKGBUILD.0.orig"
+sed -i "s/^arch=.*/arch=('aarch64')/" "$repo/aur/PKGBUILD.0"
+reset_pkgbuild
+: > "$MAKEPKG_LOG"
+if ! GPG_STATUS=0 run_aur; then
+    fail "a valid foreign-architecture recipe failed source verification" "$tmp/aur.err"
+fi
+grep -Fq -- '--verifysource' "$MAKEPKG_LOG" || fail "the foreign-architecture run skipped source verification" "$MAKEPKG_LOG"
+cp -f "$tmp/PKGBUILD.0.orig" "$repo/aur/PKGBUILD.0"
+
+# A binary of this release already in PKGDEST does not stop source verification. The old
+# call failed because real makepkg refuses an already-built package before verifying.
+# reset_pkgbuild leaves pkgrel=1 as the published recipe, so this run builds pkgrel 2.
+mkdir -p "$tmp/pkgdest"
+printf 'cached-binary-bytes\n' >| "$tmp/pkgdest/demo-1.0.0-2-x86_64.pkg.tar.zst"
+cp -f "$tmp/pkgdest/demo-1.0.0-2-x86_64.pkg.tar.zst" "$tmp/cached-binary.orig"
+reset_pkgbuild
+: > "$MAKEPKG_LOG"
+if ! PKGDEST="$tmp/pkgdest" GPG_STATUS=0 run_aur; then
+    fail "a release with its binary already in PKGDEST failed source verification" "$tmp/aur.err"
+fi
+grep -Fxq 'pkgrel=2' "$repo/aur/PKGBUILD" || fail "the cached package does not name this release's pkgrel" "$repo/aur/PKGBUILD"
+grep -Fq -- '--verifysource' "$MAKEPKG_LOG" || fail "the cached-package run skipped source verification" "$MAKEPKG_LOG"
+cmp -s "$tmp/cached-binary.orig" "$tmp/pkgdest/demo-1.0.0-2-x86_64.pkg.tar.zst" \
+    || fail "source verification changed the cached package"
+
+# A bad archive or signature still stops the run before metadata is written.
+rm -f "$repo/aur/.SRCINFO"
+reset_pkgbuild
+if MAKEPKG_VERIFY_STATUS=1 GPG_STATUS=0 run_aur; then
+    fail "aur continued after makepkg rejected the release sources" "$tmp/aur.out"
+fi
+grep -Fq 'could not verify the release archive and signature' "$tmp/aur.err" \
+    || fail "a source verification failure was not reported" "$tmp/aur.err"
+[[ ! -e "$repo/aur/.SRCINFO" ]] || fail "aur generated .SRCINFO after source verification failed"
 
 # 3. Published tarball matches, but gpg stub exits 1 (old/mismatched signature): stop before updpkgsums and name the signature file.
 cp -f "$tmp/exact-local.tar.gz" "$PUBLISHED_TARBALL"

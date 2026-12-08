@@ -3028,7 +3028,10 @@ _aur_prepare_release_sources() {
         log "[aur] Added missing b2sums=('SKIP' 'SKIP') to PKGBUILD."
     fi
     update_checksums || return 1
-    if (( ! dry_run )) && ! (cd "$out" && makepkg --verifysource); then
+    # Only the sources are checked here: the host's architecture and a package already
+    # built in PKGDEST must not reject a valid release. --verifysource exits before any
+    # build, so --force leaves a cached package untouched.
+    if (( ! dry_run )) && ! (cd "$out" && makepkg --verifysource --ignorearch --force); then
         err "[aur] makepkg could not verify the release archive and signature."
         return 1
     fi
