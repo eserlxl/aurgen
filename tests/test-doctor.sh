@@ -813,6 +813,75 @@ assert "AUR clone" in checks and "Remote tag" not in checks, checks
 PY
 done
 
+# Write the tag object RAW with the trailing-data variant CASE to OUT.
+trailing_tag_cases=(text no-newline crlf blank-lines dup-footer pgp-block pgp-message ssh x509 no-footer)
+write_trailing_tag() {
+    local tt_case="$1" raw="$2" out="$3"
+    if [[ "$tt_case" == no-footer ]]; then
+        grep -v '^-----END PGP SIGNATURE-----$' "$raw" >| "$out"
+        return
+    fi
+    cp "$raw" "$out"
+    case "$tt_case" in
+        text) printf 'trailing data\n' >> "$out" ;;
+        no-newline) printf 'trailing data' >> "$out" ;;
+        crlf) printf 'trailing data\r\n' >> "$out" ;;
+        blank-lines) printf '\n\n' >> "$out" ;;
+        dup-footer) printf -- '-----END PGP SIGNATURE-----\n' >> "$out" ;;
+        pgp-block) printf -- '-----BEGIN PGP SIGNATURE-----\n\nAAAA\n-----END PGP SIGNATURE-----\n' >> "$out" ;;
+        pgp-message) printf -- '-----BEGIN PGP MESSAGE-----\n\nAAAA\n-----END PGP MESSAGE-----\n' >> "$out" ;;
+        ssh) printf -- '-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n' >> "$out" ;;
+        x509) printf -- '-----BEGIN SIGNED MESSAGE-----\nAAAA\n-----END SIGNED MESSAGE-----\n' >> "$out" ;;
+    esac
+}
+
+# Offline verification hands gpg the same payload and signature bytes as git verify-tag,
+# including data after the signature footer; a non-OpenPGP final header reaches no gpg.
+cat >| "$tmp/capture-gpg" <<'EOF'
+#!/bin/bash
+sig=""
+while (( $# > 0 )); do
+    [[ "$1" == --verify ]] && sig="$2"
+    shift
+done
+cat -- "$sig" >| "$TT_CAPTURE.sig"
+cat >| "$TT_CAPTURE.payload"
+exit 1
+EOF
+chmod +x "$tmp/capture-gpg"
+git -C "$tag_repo" config gpg.openpgp.program "$tmp/capture-gpg"
+fake_tag_oid="$(git -C "$tag_repo" rev-parse refs/tags/v1.2.3)"
+git -C "$tag_repo" cat-file tag "$fake_tag_oid" >| "$tmp/tc-raw" || fail "could not read signed-tag fixture"
+tc_gpg_runs=0
+tc_gpg_skips=0
+for tt_case in "${trailing_tag_cases[@]}"; do
+    write_trailing_tag "$tt_case" "$tmp/tc-raw" "$tmp/tc-$tt_case"
+    tt_oid="$(git -C "$tag_repo" hash-object -t tag -w --stdin < "$tmp/tc-$tt_case" 2>"$tmp/tc-hash.err")" ||
+        fail "could not write $tt_case tag object" "$tmp/tc-hash.err"
+    git -C "$tag_repo" update-ref refs/tags/v1.2.3 "$tt_oid" || fail "could not point v1.2.3 at the $tt_case tag object"
+    rm -f "$tmp/tc-git".* "$tmp/tc-aurgen".*
+    TT_CAPTURE="$tmp/tc-git" git -C "$tag_repo" verify-tag refs/tags/v1.2.3 >|"$tmp/tc-git.out" 2>&1 &&
+        fail "git verify-tag accepted the $tt_case tag object with a failing gpg program" "$tmp/tc-git.out"
+    tc_rc=0
+    (cd "$tag_repo" && TT_CAPTURE="$tmp/tc-aurgen" PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/tc-doctor.out" 2>|"$tmp/tc-doctor.err" || tc_rc=$?
+    (( tc_rc != 0 )) || fail "doctor passed the $tt_case tag object with a failing gpg program" "$tmp/tc-doctor.out"
+    grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/tc-doctor.out" ||
+        fail "doctor did not fail signature verification for the $tt_case tag object" "$tmp/tc-doctor.out"
+    if [[ -e "$tmp/tc-git.sig" ]]; then
+        tc_gpg_runs=$((tc_gpg_runs + 1))
+        cmp -s "$tmp/tc-git.sig" "$tmp/tc-aurgen.sig" ||
+            fail "offline verification passed gpg a different signature than git verify-tag for the $tt_case tag object" "$tmp/tc-aurgen.sig"
+        cmp -s "$tmp/tc-git.payload" "$tmp/tc-aurgen.payload" ||
+            fail "offline verification passed gpg a different payload than git verify-tag for the $tt_case tag object" "$tmp/tc-aurgen.payload"
+    else
+        tc_gpg_skips=$((tc_gpg_skips + 1))
+        [[ ! -e "$tmp/tc-aurgen.sig" ]] || fail "offline verification ran gpg on the $tt_case tag object that git verifies with another backend" "$tmp/tc-aurgen.sig"
+    fi
+done
+git -C "$tag_repo" update-ref refs/tags/v1.2.3 "$fake_tag_oid" || fail "could not restore the signed-tag fixture"
+git -C "$tag_repo" config --unset gpg.openpgp.program
+(( tc_gpg_runs > 0 && tc_gpg_skips > 0 )) || fail "trailing-data capture cases did not cover both backends (gpg=$tc_gpg_runs other=$tc_gpg_skips)"
+
 # 9. Context-aware Next: command at the end of local, git, and aur (dry-run and real run, with and without AUR clone)
 next_bin="$tmp/next-bin"
 cp -a "$base_bin" "$next_bin"
@@ -1262,6 +1331,43 @@ trust_rc=0
 git -C "$signed_offline_repo" config --unset gpg.minTrustLevel
 (( trust_rc != 0 )) || fail "offline doctor ignored gpg.minTrustLevel=fully for an untrusted signer" "$tmp/ks-trust.out"
 grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/ks-trust.out" || fail "offline doctor did not report verification failure under gpg.minTrustLevel=fully" "$tmp/ks-trust.out"
+
+# Tag objects with data after the signature footer (or without a footer) get the same
+# accept/reject verdict from offline doctor as from git verify-tag.
+signed_tag_oid="$(git -C "$signed_offline_repo" rev-parse refs/tags/v1.2.3)"
+git -C "$signed_offline_repo" cat-file tag "$signed_tag_oid" >| "$tmp/tt-raw" || fail "could not read signed tag object"
+grep -q '^-----END PGP SIGNATURE-----$' "$tmp/tt-raw" || fail "signed tag fixture has no signature footer" "$tmp/tt-raw"
+tt_accepts=0
+tt_rejects=0
+for tt_case in "${trailing_tag_cases[@]}"; do
+    tt_file="$tmp/tt-$tt_case"
+    write_trailing_tag "$tt_case" "$tmp/tt-raw" "$tt_file"
+    tt_oid="$(git -C "$signed_offline_repo" hash-object -t tag -w --stdin < "$tt_file" 2>"$tmp/tt-hash.err")" ||
+        fail "could not write $tt_case tag object" "$tmp/tt-hash.err"
+    git -C "$signed_offline_repo" update-ref refs/tags/v1.2.3 "$tt_oid" || fail "could not point v1.2.3 at the $tt_case tag object"
+    git_rc=0
+    GNUPGHOME="$verifier_gnupg" git -C "$signed_offline_repo" verify-tag refs/tags/v1.2.3 >|"$tmp/tt-git.out" 2>&1 || git_rc=$?
+    tt_rc=0
+    (
+        cd "$signed_offline_repo" || exit 1
+        unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+        GNUPGHOME="$verifier_gnupg" PATH="$real_gpg_bin" "$ROOT/bin/aurgen" -n doctor
+    ) >|"$tmp/tt-doctor.out" 2>|"$tmp/tt-doctor.err" || tt_rc=$?
+    if (( git_rc == 0 )); then
+        tt_accepts=$((tt_accepts + 1))
+        grep -Eq '\[PASS\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3$' "$tmp/tt-doctor.out" ||
+            fail "offline doctor rejected the $tt_case tag object that git verify-tag accepts" "$tmp/tt-doctor.out"
+        (( tt_rc == 0 )) || fail "offline doctor failed for the $tt_case tag object that git verify-tag accepts" "$tmp/tt-doctor.out"
+    else
+        tt_rejects=$((tt_rejects + 1))
+        grep -Eq '\[FAIL\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3 signature verification failed' "$tmp/tt-doctor.out" ||
+            fail "offline doctor accepted the $tt_case tag object that git verify-tag rejects" "$tmp/tt-doctor.out"
+    fi
+done
+git -C "$signed_offline_repo" update-ref refs/tags/v1.2.3 "$signed_tag_oid" || fail "could not restore the signed v1.2.3 tag"
+# Both verdicts occur, so the comparison is not vacuous.
+(( tt_accepts > 0 && tt_rejects > 0 )) || fail "trailing-data tag cases did not cover both verdicts (accepts=$tt_accepts rejects=$tt_rejects)"
+[[ ! -s "$ks_log" ]] || fail "offline doctor contacted keyserver for trailing-data tag objects" "$ks_log"
 
 # Offline tag verification must work when TMPDIR is mounted noexec (no executed files under TMPDIR).
 noexec_tmp="$tmp/noexec-tmp"

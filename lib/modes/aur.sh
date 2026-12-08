@@ -1683,31 +1683,41 @@ _aur_verify_tag_object_offline() {
 
     local rc=0 split_rc=0 cfg_rc=0 min_trust_rc=0 verify_rc=0 parse_rc=0
     local gpg_prog="gpg" cfg_entry="" min_trust_raw="" min_trust=0
-    local verify_out="" signer=""
+    local verify_out="" signer="" sig_offset=""
 
     if ! git -C "$PROJECT_ROOT" cat-file tag "$tag_oid" >| "$tag_file" 2>>"$err_log"; then
         rc=2
     fi
 
     if (( rc == 0 )); then
-        # Split the raw tag object at the final OpenPGP signature header, matching git parse_signature().
-        AURGEN_PAYLOAD_FILE="$payload_file" AURGEN_SIG_FILE="$sig_file" \
-            LC_ALL=C awk '
-                { lines[NR] = $0 }
-                /^-----BEGIN PGP SIGNATURE-----/ { sig_start = NR }
-                END {
-                    if (!sig_start) exit 3
-                    payload = ENVIRON["AURGEN_PAYLOAD_FILE"]
-                    sig = ENVIRON["AURGEN_SIG_FILE"]
-                    printf "" > payload
-                    for (i = 1; i < sig_start; i++) printf "%s\n", lines[i] > payload
-                    for (i = sig_start; i <= NR; i++) printf "%s\n", lines[i] > sig
-                    if (close(payload) != 0 || close(sig) != 0) exit 1
-                }
-            ' "$tag_file" 2>>"$err_log" || split_rc=$?
+        # Find the byte offset of the last line starting with any signature header git knows,
+        # matching git parse_signed_buffer(): git verifies everything from that line through
+        # EOF (trailing data after the footer included) with the backend of that header.
+        # A final x509 or SSH header is not OpenPGP, so it fails like the online path.
+        sig_offset="$(LC_ALL=C awk '
+            index($0, "-----BEGIN PGP SIGNATURE-----") == 1 || index($0, "-----BEGIN PGP MESSAGE-----") == 1 {
+                found = 1; openpgp = 1; start = offset
+            }
+            index($0, "-----BEGIN SIGNED MESSAGE-----") == 1 || index($0, "-----BEGIN SSH SIGNATURE-----") == 1 {
+                found = 1; openpgp = 0; start = offset
+            }
+            { offset += length($0) + 1 }
+            END {
+                if (!found) exit 3
+                if (!openpgp) exit 4
+                print start
+            }
+        ' "$tag_file" 2>>"$err_log")" || split_rc=$?
         if (( split_rc == 3 )); then
             rc=2
-        elif (( split_rc != 0 )); then
+        elif (( split_rc == 4 )); then
+            printf 'error: tag signature is not an OpenPGP signature\n' >>"$err_log"
+            rc=1
+        elif (( split_rc != 0 )) || [[ ! "$sig_offset" =~ ^[0-9]+$ ]]; then
+            rc=1
+        # Copy bytes, not lines, so a signature without a final newline reaches gpg unchanged.
+        elif ! head -c "$sig_offset" -- "$tag_file" >| "$payload_file" 2>>"$err_log" ||
+            ! tail -c "+$((sig_offset + 1))" -- "$tag_file" >| "$sig_file" 2>>"$err_log"; then
             rc=1
         fi
     fi
