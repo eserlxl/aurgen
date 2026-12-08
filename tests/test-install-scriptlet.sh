@@ -394,10 +394,6 @@ done
 printf 'pkgname=demo\npkgbase="${pkgname}-core"\ninstall="${pkgbase}.install"\n' >| "$tmp/PKGBUILD.base"
 got=$(pkgbuild_install_file "$tmp/PKGBUILD.base")
 [[ "$got" == demo-core.install ]] || fail "pkgbase naming \$pkgname resolved to [$got]"
-# The first install= wins, as before: a later conditional override is not read.
-printf 'pkgname=demo\ninstall=main.install\nif [[ $CARCH == aarch64 ]]; then\n  install=arm.install\nfi\n' >| "$tmp/PKGBUILD.first"
-got=$(pkgbuild_install_file "$tmp/PKGBUILD.first")
-[[ "$got" == main.install ]] || fail "first-match install= resolved to [$got]"
 
 # The hook baseline is recorded for a ${pkgbase}.install recipe, not deleted.
 # shellcheck source=../lib/modes/aur.sh

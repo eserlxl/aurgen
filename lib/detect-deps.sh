@@ -302,8 +302,9 @@ detect_makedepends() {
     
     # Use the Qt majors requested by CMake, falling back to Qt6 for qmake projects.
     # Bare Qt5/Qt6 lookups count wherever they appear. A component lookup such as
-    # Qt6Core counts only when it is REQUIRED, not QUIET, and outside any block:
-    # that lookup fails configure without the package, so it is never optional.
+    # Qt6Core counts only when it is REQUIRED and outside any block: that lookup
+    # fails configure without the package (QUIET only silences messages), so it is
+    # never optional.
     local -a qt_majors=()
     if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
         mapfile -t qt_majors < <(perl -0777 -ne '
@@ -320,7 +321,7 @@ detect_makedepends() {
                 } elsif (!$depth && $cmd eq "find_package"
                          && $args =~ /^\(\s*Qt([56])[A-Z][A-Za-z0-9]*(?=[\s)])/) {
                     my $major = $1;
-                    print "$major\n" if $args =~ /\bREQUIRED\b/ && $args !~ /\bQUIET\b/
+                    print "$major\n" if $args =~ /\bREQUIRED\b/
                         && !$seen{$major}++;
                 }
             }

@@ -1380,7 +1380,8 @@ check_qt_case() {
 check_qt_case qt6core-required qt6-base 'find_package(Qt6Core REQUIRED)'
 check_qt_case qt5core-required qt5-base 'find_package(Qt5Core REQUIRED)'
 check_qt_case component-quiet '' 'find_package(Qt6Widgets QUIET)'
-check_qt_case component-required-quiet '' 'find_package(Qt6Widgets REQUIRED QUIET)'
+# QUIET only silences messages: REQUIRED still fails configure without Qt.
+check_qt_case component-required-quiet qt6-base 'find_package(Qt6Widgets REQUIRED QUIET)'
 check_qt_case component-commented '' '# find_package(Qt6Widgets REQUIRED)'
 check_qt_case component-in-if '' $'option(BUILD_GUI "GUI" OFF)\nif(BUILD_GUI)\n  find_package(Qt6Widgets REQUIRED)\nendif()'
 check_qt_case component-in-function '' $'function(use_gui)\n  find_package(Qt6Widgets REQUIRED)\nendfunction()'
