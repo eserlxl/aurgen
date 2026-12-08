@@ -454,6 +454,18 @@ fi
 grep -Eq '\[INFO\][[:space:]]+AUR clone:.*1 unpushed commit\(s\)' "$tmp/ahead-main.out" || fail "doctor did not count commits over origin/master for a branch tracking origin/main" "$tmp/ahead-main.out"
 git -C "$ready_clone" branch -q --set-upstream-to=origin/master
 
+# A first commit to an empty AUR repository has no origin/master and no upstream; aur-push still publishes HEAD.
+git -C "$ready_clone" update-ref -d refs/remotes/origin/master
+if git -C "$ready_clone" rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+    fail "test setup: the upstream should be missing"
+fi
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ahead-first.out" 2>|"$tmp/ahead-first.err"; then
+    fail "doctor should succeed on a first commit to an empty AUR repository" "$tmp/ahead-first.out"
+fi
+grep -Eq '\[INFO\][[:space:]]+AUR clone:.*1 unpushed commit\(s\)' "$tmp/ahead-first.out" || fail "doctor did not count a first commit without origin/master as pending" "$tmp/ahead-first.out"
+git -C "$ready_clone" fetch -q origin
+git -C "$ready_clone" branch -q --set-upstream-to=origin/master
+
 # A push URL that is not the package's AUR repository makes the clone not ready, as aur-push refuses it.
 git -C "$ready_clone" config remote.origin.pushurl "https://${origin_credential}@example.com/ready-demo.git"
 dest_rc=0
