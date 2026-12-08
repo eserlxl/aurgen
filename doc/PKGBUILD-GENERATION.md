@@ -413,7 +413,7 @@ On startup, when `aur/.gitignore` does not exist, AURGen creates it. Everything 
 - `PKGBUILD.0` is the canonical template for your package's build instructions
 - All automated PKGBUILD generation and updates are based on this file
 - You should edit `PKGBUILD.0` directly for any customizations
-- If the file is missing or invalid, AURGen will regenerate it and back up the previous version as `PKGBUILD.0.bak`
+- If the file is missing or invalid, AURGen will regenerate it. An invalid generated (stamped) template is backed up as `PKGBUILD.0.bak`; an invalid hand-written one (no `.PKGBUILD.0.stamp`) is kept as `PKGBUILD.0.handwritten` (or `PKGBUILD.0.handwritten.1`, `.2`, ... when that name is taken), which AURGen never overwrites. See [AUR.md](AUR.md) for details
 - A generated (stamped) `PKGBUILD.0` is also backed up and regenerated when one of its stamp inputs changes: `aurgen.install.yaml`, `PKGBUILD.HEADER`, `VERSION`, the `Makefile`, `README.md`, the presence of the configured `package.install` file, scanned source files, the latest tag, the `origin` remote URL, or the aurgen version. A hand-written `PKGBUILD.0` with no `.PKGBUILD.0.stamp` is kept
 
 ### Hand-file equivalence

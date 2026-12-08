@@ -46,6 +46,11 @@ _doctor_source_helpers() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/gen-pkgbuild0.sh"
     fi
+    if ! declare -F _import_recipe_unimported >/dev/null 2>&1; then
+        # shellcheck source=../config-import.sh
+        # shellcheck disable=SC1091
+        . "$LIB_INSTALL_DIR/config-import.sh"
+    fi
     set +e +u
     set +o pipefail
 }
@@ -178,10 +183,16 @@ _doctor_check_config() {
         load_aurgen_config "$config_file" >/dev/null 2>&1 || true
         _doctor_emit FAIL "Configuration" "file not found: $config_file"
         _doctor_hint "Create the config file or pass an existing file to -c/--config"
-    elif [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" ]]; then
+    elif [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" ]] && _import_recipe_unimported "$config_file" "$AUR_DIR"; then
         load_aurgen_config "$config_file" >/dev/null 2>&1 || true
         _doctor_emit WARN "Configuration" "unimported aur/PKGBUILD found without aur/aurgen.install.yaml"
         _doctor_hint "Run 'aurgen config import' before 'aurgen config generate' or build modes"
+    elif [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" ]]; then
+        # PKGBUILD.0 or its stamp marks aur/PKGBUILD as aurgen's own output
+        # (for example generated with another -c config): nothing to import.
+        load_aurgen_config "$config_file" >/dev/null 2>&1 || true
+        _doctor_emit INFO "Configuration" "generated default (no $config_file; aur/PKGBUILD is aurgen's output, built-in defaults apply)"
+        _doctor_hint "Pass the config it was generated with via -c/--config to check that one instead"
     elif [[ ! -f "$config_file" ]]; then
         load_aurgen_config "$config_file" >/dev/null 2>&1 || true
         _doctor_emit WARN "Configuration" "missing ($config_file); built-in defaults apply"

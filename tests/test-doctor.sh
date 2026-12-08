@@ -226,6 +226,19 @@ for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
     grep -Fxq "Next: aurgen -d local" "$tmp/fresh-generated.out" || fail "a generated aur/PKGBUILD ($marker) should name aurgen -d local as next" "$tmp/fresh-generated.out"
     rm -rf "$fresh_repo/aur"
 done
+# Generated with another -c config: no default config file, but PKGBUILD.0 or its
+# stamp marks aur/PKGBUILD as aurgen's output, so the Configuration check must not
+# call it unimported or suggest config import.
+for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
+    mkdir -p "$fresh_repo/aur" && printf 'pkgname=fresh-demo-git\n' > "$fresh_repo/aur/PKGBUILD"
+    : > "$fresh_repo/aur/$marker"
+    (cd "$fresh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/fresh-altcfg.out" 2>|"$tmp/fresh-altcfg.err" || true
+    grep -Fq "unimported aur/PKGBUILD" "$tmp/fresh-altcfg.out" && fail "a generated aur/PKGBUILD ($marker) without a config should not be reported as unimported" "$tmp/fresh-altcfg.out"
+    grep -Fq "config import" "$tmp/fresh-altcfg.out" && fail "a generated aur/PKGBUILD ($marker) without a config should not get a config import hint" "$tmp/fresh-altcfg.out"
+    grep -Eq '\[INFO\] Configuration: +generated default' "$tmp/fresh-altcfg.out" || fail "a generated aur/PKGBUILD ($marker) without a config should be reported as the generated default" "$tmp/fresh-altcfg.out"
+    grep -Fxq "Next: aurgen -d local" "$tmp/fresh-altcfg.out" || fail "a generated aur/PKGBUILD ($marker) without a config should name aurgen -d local as next" "$tmp/fresh-altcfg.out"
+    rm -rf "$fresh_repo/aur"
+done
 grep -Fq "[WARN] Version:" "$tmp/fresh.out" || fail "missing version WARN" "$tmp/fresh.out"
 grep -Fq "[WARN] License:" "$tmp/fresh.out" || fail "missing license WARN" "$tmp/fresh.out"
 grep -Fq "[WARN] GPG signing:" "$tmp/fresh.out" || fail "missing GPG signing WARN" "$tmp/fresh.out"
