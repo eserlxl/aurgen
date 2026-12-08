@@ -1265,6 +1265,66 @@ for mode in local aur git; do
     [[ ! -e "$test_json_probe" ]] || fail "aurgen $mode with the offline marker ran gh or curl" "$test_json_probe"
 done
 
+# With no AUR clone, an aur/PKGBUILD left by a real local run (same pkgver, pkgrel 1, local
+# tarball source) must not make test's aur child bump pkgrel while golden's child does not.
+published_repo="$tmp/published-repo"
+published_stub="$tmp/published-bin"
+cp -a -- "$lint_json_repo" "$published_repo" || exit 1
+mkdir -p -- "$published_stub" "$tmp/published-data" || exit 1
+# The real local run builds, lists and installs one package; only the package file is real.
+cat >| "$published_stub/makepkg" <<'EOF'
+#!/bin/bash
+case " $* " in
+    *" --printsrcinfo "*)
+        # shellcheck source=/dev/null
+        source ./PKGBUILD || exit 1
+        printf 'pkgbase = %s\n\tpkgver = %s\n\tpkgrel = %s\n\npkgname = %s\n' "$pkgname" "$pkgver" "$pkgrel" "$pkgname"
+        ;;
+    *" --packagelist "*) printf '%s\n' "$PUBLISHED_PKG" ;;
+    *" -sf "*) : >| "$PUBLISHED_PKG" ;;
+esac
+exit 0
+EOF
+chmod +x "$published_stub/makepkg" || exit 1
+# published_aurgen NAME ARGS...: run aurgen in the fixture with an empty AUR clone directory.
+published_aurgen() {
+    local name="$1"
+    shift
+    (
+        cd "$published_repo" || exit 1
+        XDG_DATA_HOME="$tmp/published-data" PUBLISHED_PKG="$tmp/published-demo.pkg.tar.zst" \
+            PATH="$published_stub:$test_json_stub:$PATH" "$ROOT/bin/aurgen" "$@"
+    ) >|"$tmp/published-$name.out" 2>|"$tmp/published-$name.err" </dev/null
+}
+published_aurgen local local || fail "local failed with stubbed tools" "$tmp/published-local.err"
+rm -f -- "$test_json_probe"
+[[ -z "$(ls -A -- "$tmp/published-data")" ]] || fail "the published-PKGBUILD fixture has AUR clone data"
+grep -Fxq 'pkgrel=1' "$published_repo/aur/PKGBUILD" || fail "local did not publish pkgrel=1" "$published_repo/aur/PKGBUILD"
+grep -Eq '^source=.*demo-[^/]*\.tar\.gz' "$published_repo/aur/PKGBUILD" || fail "local did not publish a local tarball source" "$published_repo/aur/PKGBUILD"
+[[ -s "$published_repo/aur/.SRCINFO" ]] || fail "local did not publish .SRCINFO" "$tmp/published-local.err"
+published_sums=$(cd "$published_repo/aur" && sha256sum PKGBUILD .SRCINFO) || exit 1
+published_aurgen golden golden || fail "golden failed beside a published aur/PKGBUILD" "$tmp/published-golden.err"
+rm -f -- "$test_json_probe"
+grep -Fxq 'pkgrel=1' "$published_repo/aur/golden/PKGBUILD.aur.golden" || fail "the aur golden does not hold pkgrel=1" "$published_repo/aur/golden/PKGBUILD.aur.golden"
+published_aurgen test --json test || fail "test after golden failed beside a published aur/PKGBUILD" "$tmp/published-test.err"
+[[ ! -e "$test_json_probe" ]] || fail "test beside a published aur/PKGBUILD ran gh or curl" "$test_json_probe"
+python3 - "$tmp/published-test.out" <<'PY' || fail "test beside a published aur/PKGBUILD: not every golden matched" "$tmp/published-test.out"
+import json, sys
+data = json.loads(open(sys.argv[1]).read())
+assert data["ok"] is True, data
+assert [(m["mode"], m["golden_status"]) for m in data["modes"]] == [
+    ("local", "matched"), ("aur", "matched"), ("git", "matched")], data
+PY
+[[ "$(cd "$published_repo/aur" && sha256sum PKGBUILD .SRCINFO)" == "$published_sums" ]] || fail "golden or test changed the published aur/PKGBUILD or .SRCINFO"
+# A real template difference still fails the gate.
+sed -i 's/^pkgdesc=.*/pkgdesc="edited description"/' "$published_repo/aur/golden/PKGBUILD.aur.golden" || exit 1
+grep -Fxq 'pkgdesc="edited description"' "$published_repo/aur/golden/PKGBUILD.aur.golden" || fail "could not edit the aur golden pkgdesc"
+if published_aurgen edited --json test; then
+    fail "test passed after the aur golden pkgdesc was edited" "$tmp/published-edited.out"
+fi
+grep -Fq "aur PKGBUILD does not match golden file" "$tmp/published-edited.err" || fail "test did not report the edited aur golden" "$tmp/published-edited.err"
+[[ "$(cd "$published_repo/aur" && sha256sum PKGBUILD .SRCINFO)" == "$published_sums" ]] || fail "a failing test changed the published aur/PKGBUILD or .SRCINFO"
+
 (
     # shellcheck source=../lib/helpers.sh
     source "$ROOT/lib/helpers.sh"

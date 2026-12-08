@@ -67,7 +67,8 @@ mode_test() {
     # Keep the existing .prev snapshots throughout the test.
     export AURGEN_KEEP_PREV=1
     # The children skip GitHub probes, so the gate does not depend on network or gh login.
-    # golden sets the same marker, so both see the same pkgdesc and release tag.
+    # golden sets the same marker, so both see the same pkgdesc and release tag, and neither
+    # takes the published aur/PKGBUILD as the previous version when it resolves pkgrel.
     export _AURGEN_OFFLINE_DRY_RUN=1
     local -a TEST_JSON_MODES=() TEST_GOLDEN_SUMMARY=()
     for test_mode in local aur git; do

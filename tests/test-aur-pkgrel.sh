@@ -780,9 +780,15 @@ check_hook_pkgrel() {
     [[ "$rel" == "$expected" ]] || fail "$reason should give pkgrel $expected, got $rel"
 }
 printf '\n' >> "$art_hook"
-_AURGEN_OFFLINE_DRY_RUN=1 run_artifact_aur hook-preview --dry-run || { cat "$tmp/hook-preview.err"; fail "scriptlet preview failed"; }
+# A plain preview takes the published aur/PKGBUILD as the previous version.
+run_artifact_aur hook-preview --dry-run || { cat "$tmp/hook-preview.err"; fail "scriptlet preview failed"; }
 got=$(pkgrel_of "$art_repo/aur/dry-run/PKGBUILD")
 [[ "$got" == 2 ]] || fail "previewing a hook edit should bump pkgrel 1 to 2, got $got"
+# The offline children of test and golden never do, so both resolve the same pkgrel.
+_AURGEN_OFFLINE_DRY_RUN=1 run_artifact_aur hook-offline --dry-run || { cat "$tmp/hook-offline.err"; fail "offline scriptlet preview failed"; }
+got=$(pkgrel_of "$art_repo/aur/dry-run/PKGBUILD")
+[[ "$got" == 1 ]] || fail "an offline preview should not bump pkgrel from the published aur/PKGBUILD, got $got"
+grep -Fq "pkgrel source: local fallback $art_repo/aur/dry-run/PKGBUILD" "$tmp/hook-offline.out" "$tmp/hook-offline.err" || fail "an offline preview took another pkgrel source" "$tmp/hook-offline.out"
 if STUB_RELEASE_CREATE_RC=1 run_artifact_aur hook-fail; then
     fail "aur run with a failed release creation should fail"
 fi

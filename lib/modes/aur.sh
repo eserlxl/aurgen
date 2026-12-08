@@ -2849,8 +2849,12 @@ _aur_resolve_published_version() {
     fi
     if [[ "$pkgrel_source" == "local fallback" ]]; then
         # Cleanup moves the last local PKGBUILD to .prev; dry runs leave it in AUR_DIR.
+        # The offline children of test and golden skip it: a local or git run leaves the same
+        # pkgver with another source there, and both must resolve the same pkgrel.
         published="$PKGBUILD"
-        if [[ -s "$AUR_DIR/PKGBUILD" && "$AUR_DIR/PKGBUILD" != "$PKGBUILD" ]]; then
+        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
+            :
+        elif [[ -s "$AUR_DIR/PKGBUILD" && "$AUR_DIR/PKGBUILD" != "$PKGBUILD" ]]; then
             published="$AUR_DIR/PKGBUILD"
         elif [[ ! -s "$published" && "$out" == "${AUR_DIR:-}" ]]; then
             # Only a real run's cleanup moved a published PKGBUILD to .prev; a dry run's

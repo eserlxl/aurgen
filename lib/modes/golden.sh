@@ -21,22 +21,12 @@ if ! declare -F aurgen_validate_report_dirs >/dev/null; then
     source "${BASH_SOURCE[0]%/*}/clean.sh" || return 1
 fi
 
-# Put the published aur/PKGBUILD and .SRCINFO back after mode_golden's children ran.
-_golden_restore_published() {
-    local dir="${_GOLDEN_PUBLISHED:-}" published_file restore_failed=0
-    [[ -n "$dir" && -d "$dir" ]] || return 0
-    for published_file in PKGBUILD .SRCINFO; do
-        if [[ -f "$dir/$published_file" ]]; then
-            mv -fT -- "$dir/$published_file" "$AUR_DIR/$published_file" || restore_failed=1
-        fi
-    done
-    if (( restore_failed )); then
-        err "[golden] Restore incomplete. Published files retained in $dir."
-        exit 1
+# Remove the directory mode_golden stages each new golden in.
+_golden_remove_staging() {
+    if [[ -n "${_GOLDEN_STAGING:-}" ]]; then
+        rm -rf -- "$_GOLDEN_STAGING"
     fi
-    rm -f -- "$dir/PKGBUILD.golden"
-    rmdir -- "$dir" 2>/dev/null || true
-    _GOLDEN_PUBLISHED=""
+    _GOLDEN_STAGING=""
 }
 
 mode_golden() {
@@ -54,17 +44,12 @@ mode_golden() {
     # No clean here: each golden comes from a --dry-run child that writes only aur/dry-run/,
     # and a real clean would delete the published aur/PKGBUILD, .SRCINFO and their .prev copies.
     # A mode that fails below keeps its previous golden because nothing removes it.
-    # A dry-run aur child would read the published aur/PKGBUILD as the previous version and
-    # bump pkgrel, so the published files sit in a temp dir while the children run.
-    _GOLDEN_PUBLISHED="$(mktemp -d -- "$GOLDEN_DIR/.aurgen-golden.XXXXXXXX")" || exit 1
-    trap _golden_restore_published EXIT
-    local published_file staged="$_GOLDEN_PUBLISHED/PKGBUILD.golden"
-    for published_file in PKGBUILD .SRCINFO; do
-        if [[ -f "$AUR_DIR/$published_file" ]]; then
-            mv -- "$AUR_DIR/$published_file" "$_GOLDEN_PUBLISHED/$published_file" || exit 1
-        fi
-    done
-    # The same offline marker aurgen test sets, so goldens and test agree on pkgdesc and release tag.
+    # The published aur/PKGBUILD and .SRCINFO stay in place: offline dry-run children never
+    # take them as the previous version, so golden and test resolve the same pkgrel.
+    _GOLDEN_STAGING="$(mktemp -d -- "$GOLDEN_DIR/.aurgen-golden.XXXXXXXX")" || exit 1
+    trap _golden_remove_staging EXIT
+    local staged="$_GOLDEN_STAGING/PKGBUILD.golden"
+    # The same offline marker aurgen test sets, so goldens and test agree on pkgdesc, release tag and pkgrel.
     export _AURGEN_OFFLINE_DRY_RUN=1
     for mode in "${GOLDEN_MODES[@]}"; do
         log "${YELLOW}[golden] Generating PKGBUILD for $mode...${RESET}"

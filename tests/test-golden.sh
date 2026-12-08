@@ -40,8 +40,8 @@ case "$mode" in
         ;;
     local|aur)
         # A real --dry-run child writes under aur/dry-run/ and leaves $PKGBUILD alone.
-        # A published aur/PKGBUILD visible here would feed the aur child's pkgrel.
-        [[ -e "$AUR_DIR/PKGBUILD" ]] && : >| "$AUR_DIR/../saw-published-$mode"
+        # The published files stay in place, the same as under aurgen test.
+        [[ -e "$AUR_DIR/PKGBUILD" && -e "$AUR_DIR/.SRCINFO" ]] || : >| "$AUR_DIR/../missed-published-$mode"
         mkdir -p "$AUR_DIR/dry-run"
         printf '%s\n' "pkgname=demo-$mode" "pkgver=${GOLDEN_TEST_VER:-1.0.0}" >| "$AUR_DIR/dry-run/PKGBUILD"
         exit 0
@@ -94,8 +94,9 @@ for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
     [[ "$(cat "$AUR_DIR/$f" 2>/dev/null)" == "published $f" ]] || { echo "aurgen golden removed or changed aur/$f"; exit 1; }
 done
 for mode in local aur; do
-    [[ ! -e "$AUR_DIR/../saw-published-$mode" ]] || { echo "the $mode golden child saw the published aur/PKGBUILD"; exit 1; }
+    [[ ! -e "$AUR_DIR/../missed-published-$mode" ]] || { echo "golden moved the published files away from its $mode child"; exit 1; }
 done
+[[ -z "$(find "$GOLDEN_DIR" -name '.aurgen-golden.*')" ]] || { echo "golden left its staging directory behind"; exit 1; }
 [[ "$status" -eq 1 ]] || exit 1
 golden_header='# This is a golden file for test comparison only. Do not use for actual builds or releases.'
 for mode in local aur; do
@@ -121,20 +122,23 @@ grep -Fxq "Changed $GOLDEN_DIR/PKGBUILD.aur.golden:" "$tmp/golden3.out" || { ech
 grep -Fxq "+pkgver=2.0.0" "$tmp/golden3.out" || { echo "a changed golden did not show its diff"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "pkgver=2.0.0" "$GOLDEN_DIR/PKGBUILD.aur.golden" || { echo "the changed golden was not written"; exit 1; }
 
-# If moving .SRCINFO fails, restore the PKGBUILD and never start the children.
-marker_before=$(cat "$tmp/marker.log")
+# If staging a golden fails, the published files and the previous golden stay as they were.
+cp -- "$GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/local-golden.before" || exit 1
 if (
-    mv() {
-        [[ "$1" == -- && "$2" == "$AUR_DIR/.SRCINFO" ]] && return 1
-        command mv "$@"
+    cat() {
+        [[ "$1" == "$AUR_DIR/dry-run/PKGBUILD" ]] && return 1
+        command cat "$@"
     }
-    mode_golden
-); then
+    GOLDEN_TEST_VER=3.0.0 mode_golden
+) >| "$tmp/golden-stage-fail.out" 2>&1; then
+    echo "golden succeeded although staging a golden failed"
     exit 1
 fi
-[[ "$(cat "$AUR_DIR/PKGBUILD")" == 'published PKGBUILD' ]] || exit 1
-[[ "$(cat "$AUR_DIR/.SRCINFO")" == 'published .SRCINFO' ]] || exit 1
-[[ "$(cat "$tmp/marker.log")" == "$marker_before" ]] || { echo "golden started children after a move failed"; exit 1; }
+cmp -s "$tmp/local-golden.before" "$GOLDEN_DIR/PKGBUILD.local.golden" || { echo "a failed staging changed the local golden"; exit 1; }
+for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
+    [[ "$(cat "$AUR_DIR/$f" 2>/dev/null)" == "published $f" ]] || { echo "a failed golden removed or changed aur/$f"; exit 1; }
+done
+[[ -z "$(find "$GOLDEN_DIR" -name '.aurgen-golden.*')" ]] || { echo "a failed golden left its staging directory behind"; exit 1; }
 
 # Real CLI golden generation must write refreshed templates and hooks into scratch output,
 # preserving the published recipe and published hook when unit hints change.
@@ -525,8 +529,8 @@ run_wf "$wf2" wf2-test2 -- test
 assert_wf_test_matched wf2-test2
 
 # Real local generates aur/PKGBUILD.0 online without validpgpkeys=; subsequent test must still match all goldens.
-# Provide an unpublished AUR clone dir so --dry-run aur does not treat local's aur/PKGBUILD as a prior AUR release.
-mkdir -p "$tmp/wf2-home/.local/share/aurgen/aur/demo"
+# No AUR clone exists, and test's aur child must not take local's aur/PKGBUILD as a prior release.
+mkdir -p "$tmp/wf2-home"
 run_wf "$wf2" wf2-local "HOME=$tmp/wf2-home" -- local
 grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/PKGBUILD.0" || {
     echo "wf2: real local did not write GitHub pkgdesc to aur/PKGBUILD.0"
