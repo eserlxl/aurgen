@@ -829,6 +829,35 @@ git -C "$clean_cfg_repo" commit -q -m init
             exit 1
         fi
     done
+
+    # config help/h must route trailing global help, version and usage flags to arity validation.
+    for action in help h; do
+        for extra in --help -h --version -v --usage; do
+            if diagnostic=$("$ROOT/bin/aurgen" config "$action" "$extra" 2>&1 >/dev/null); then
+                echo "config $action $extra accepted a surplus operand"
+                exit 1
+            fi
+            if [[ "$diagnostic" != *"Unknown argument for '$action': $extra"* ]]; then
+                echo "config $action $extra did not identify the surplus operand"
+                echo "$diagnostic"
+                exit 1
+            fi
+            if [[ -e aur || -e "$XDG_STATE_HOME" ]]; then
+                echo "config $action $extra created files or state logs"
+                exit 1
+            fi
+            if diagnostic=$(AURGEN_LOG="$tmp/help-arity-out.log" AURGEN_ERROR_LOG="$tmp/help-arity-err.log" \
+                "$ROOT/bin/aurgen" config "$action" "$extra" 2>&1 >/dev/null); then
+                echo "config $action $extra with explicit logs accepted a surplus operand"
+                exit 1
+            fi
+            if [[ "$diagnostic" != *"Unknown argument for '$action': $extra"* || -e "$tmp/help-arity-out.log" || -e "$tmp/help-arity-err.log" ]]; then
+                echo "config $action $extra created explicit log files"
+                echo "$diagnostic"
+                exit 1
+            fi
+        done
+    done
 ) || exit 1
 
 assert_config_help_output() {

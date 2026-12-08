@@ -350,6 +350,10 @@ while (( $# > 0 )); do
         -?*)
             printf '%bUnknown option: %b%s%b\n' "${RED:-}" "${CYAN:-}" "$1" "${RESET:-}" >&2; help; exit 1 ;;
         *)
+            # config help/h keeps later help, version and usage flags as operands for arity checks.
+            if (( ${#positional[@]} == 1 )) && [[ "${positional[0]}" == "config" && ( "$1" == "help" || "$1" == "h" ) ]]; then
+                config_help_action=1
+            fi
             positional+=("$1"); shift ;;
     esac
     # No need to call init_colors here
