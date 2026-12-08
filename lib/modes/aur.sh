@@ -2238,8 +2238,8 @@ _aur_pkgbuild_source_entries() {
                 next
             }
             u = unquoted($0)
-            if (u ~ /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\([[:space:]]*\)/ ||
-                u ~ /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_]*([[:space:]]|$|\{)/) {
+            if (u ~ /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_@.+-]*[[:space:]]*\([[:space:]]*\)/ ||
+                u ~ /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_@.+-]*([[:space:]]|$|\{)/) {
                 fn_pending = 1
                 scan_func_line($0)
                 next

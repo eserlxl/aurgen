@@ -905,6 +905,37 @@ package_testpkg() { :; }
 EOF
 run_mode_aur_only "$repo" archive || fail "archive rejected split package using pkgbase"
 
+# Split-package functions whose names carry Arch package-name punctuation (-, ., +, @)
+# are skipped as function bodies: their url= override and source= assignment must not
+# leak into the top-level recipe, while a top-level tag mismatch is still refused.
+write_split_recipe() {
+    local header="$1" sub="$2" tag="$3"
+    {
+        printf '%s\n' 'pkgbase=testpkg' "pkgname=('testpkg' 'testpkg${sub}docs')" 'pkgver=1.0.0' 'pkgrel=1' \
+            "pkgdesc='demo package'" "arch=('any')" 'url="https://github.com/testuser/$pkgbase"' \
+            "license=('GPL-3.0-or-later')" \
+            "source=(\"\$pkgbase-\$pkgver.tar.gz::\$url/archive/refs/tags/$tag.tar.gz\")" \
+            "b2sums=('SKIP')" '' 'package_testpkg() { :; }' ''
+        printf '%s {\n' "$header"
+        printf '%s\n' "    url='https://docs.example.org/testpkg'" \
+            "    source=('https://docs.example.org/testpkg-docs-\$pkgver.tar.gz')" '    :' '}'
+    } >| "$repo/aur/PKGBUILD.0"
+}
+for split_case in '-|package_testpkg-docs()' '.|package_testpkg.docs()' '+|package_testpkg+docs()' \
+    '@|package_testpkg@docs()' '-|function package_testpkg-docs' '-|function package_testpkg-docs()'; do
+    split_sub="${split_case%%|*}"
+    split_header="${split_case#*|}"
+    write_split_recipe "$split_header" "$split_sub" 'v$pkgver'
+    run_mode_aur_only "$repo" archive \
+        || fail "archive rejected split package with punctuated function: $split_header" "$tmp/run.err"
+    write_split_recipe "$split_header" "$split_sub" '$pkgver'
+    if run_mode_aur_only "$repo" archive; then
+        fail "archive accepted top-level tag mismatch beside punctuated function: $split_header" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+        || fail "missing mismatch error beside punctuated function: $split_header" "$tmp/run.err"
+done
+
 # Unresolved variable in the repo path is allowed when the tag segment is resolved;
 # an unresolved variable in the tag segment itself is still refused.
 cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
