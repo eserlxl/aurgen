@@ -422,14 +422,19 @@ export AURGEN_TEST_REAL_GIT AURGEN_TEST_PACK_LOG="$tmp/pack.log"
         printf 'pkgname=link\npkgdesc="inode $(stat -c %%i ../top)"\n' > "$link_repo/aur/PKGBUILD" &&
         meta_git -C "$link_repo" add -A && meta_git -C "$link_repo" commit -q -m A
 } || { echo "could not set up the hard-link checkout"; exit 1; }
-link_rows=("same||$XDG_CACHE_HOME")
+# A cache directory that is a symlink to another filesystem counts as that
+# filesystem: the snapshot goes to the Git directory, not through the link.
+link_gitdir="$(realpath "$link_repo")/.git/aurgen-import-snapshot."
+link_rows=("same||$XDG_CACHE_HOME|")
 if [[ -n "$hide_xdev" ]]; then
-    link_rows+=("cache|$hide_xdev/tmp|$XDG_CACHE_HOME" "gitdir|$hide_xdev/tmp|$hide_xdev/cache")
+    mkdir -p "$hide_xdev/cache-target" && ln -s "$hide_xdev/cache-target" "$tmp/cache-link" || exit 1
+    link_rows+=("cache|$hide_xdev/tmp|$XDG_CACHE_HOME|$XDG_CACHE_HOME/aurgen/import-snapshot."
+        "gitdir|$hide_xdev/tmp|$hide_xdev/cache|$link_gitdir" "symlinked cache|$hide_xdev/tmp|$tmp/cache-link|$link_gitdir")
 else
     echo "skipping the cross-filesystem snapshot rows: no writable directory on another filesystem"
 fi
 for row in "${link_rows[@]}"; do
-    IFS='|' read -r name tmpdir cache <<< "$row"
+    IFS='|' read -r name tmpdir cache where <<< "$row"
     mkdir -p "$cache" ${tmpdir:+"$tmpdir"} && rm -f "$link_repo/aur/aurgen.install.yaml" "$AURGEN_TEST_PACK_LOG" || exit 1
     if ! (
         export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" XDG_CACHE_HOME="$cache" PATH="$git_stub:$PATH"
@@ -442,12 +447,43 @@ for row in "${link_rows[@]}"; do
         { echo "the $name import built no Git view pack"; cat "$tmp/link.err"; exit 1; }
     [[ "$pack_dev" == "$(stat -c %d "$link_repo")" ]] ||
         { echo "the $name import wrote the Git view pack off the checkout's filesystem: $pack_dir"; exit 1; }
+    [[ -z "$where" || "$pack_dir" == "$where"* ]] ||
+        { echo "the $name import put its snapshot in $pack_dir, not under $where"; exit 1; }
     [[ ! -e "$pack_dir" ]] || { echo "the $name import left its Git view behind: $pack_dir"; exit 1; }
     grep -Fxq "  description: 'inode $(stat -c %i "$link_repo/top")'" "$link_repo/aur/aurgen.install.yaml" ||
         { echo "the $name snapshot copied a file it could hard-link"; cat "$link_repo/aur/aurgen.install.yaml"; exit 1; }
-    left="$(find "$cache" ${tmpdir:+"$tmpdir"} -mindepth 1 ! -path "$cache/aurgen"; find "$link_repo/.git" -maxdepth 1 -name 'aurgen-*')"
+    left="$(find -H "$cache" ${tmpdir:+"$tmpdir"} -mindepth 1 ! -path "$cache/aurgen"; find "$link_repo/.git" -maxdepth 1 -name 'aurgen-*')"
     [[ -z "$left" ]] || { echo "the $name import left its snapshot behind:"; printf '%s\n' "$left"; exit 1; }
 done
+# A snapshot an import killed before its trap ran (SIGKILL, OOM, power loss)
+# left in either place is swept by the next import once it is a day old, even
+# when that import needs no snapshot directory; a fresh one may belong to a
+# running import and stays, and a symlink is never followed.
+sweep_cache="$XDG_CACHE_HOME/aurgen" sweep_git="$link_repo/.git"
+{
+    mkdir -p "$sweep_cache/import-snapshot.stale/tree" "$sweep_cache/import-snapshot.fresh" \
+        "$sweep_git/aurgen-import-snapshot.stale/tree" "$sweep_git/aurgen-import-snapshot.fresh" "$tmp/sweep-target" &&
+        printf 'stale\n' > "$sweep_cache/import-snapshot.stale/tree/top" &&
+        printf 'stale\n' > "$sweep_git/aurgen-import-snapshot.stale/tree/top" &&
+        printf 'keep\n' > "$tmp/sweep-target/top" &&
+        ln -s "$tmp/sweep-target" "$sweep_cache/import-snapshot.link" &&
+        touch -h -d '2 days ago' "$sweep_cache/import-snapshot.stale" "$sweep_git/aurgen-import-snapshot.stale" \
+            "$sweep_cache/import-snapshot.link" "$tmp/sweep-target"
+} || { echo "could not set up the stale snapshots"; exit 1; }
+rm -f "$link_repo/aur/aurgen.install.yaml" || exit 1
+if ! (
+    export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur"
+    cd "$AUR_DIR" && mode_config import
+) >"$tmp/link.out" 2>"$tmp/link.err"; then
+    echo "could not import beside the stale snapshots"; cat "$tmp/link.err"; exit 1
+fi
+[[ ! -e "$sweep_cache/import-snapshot.stale" && ! -e "$sweep_git/aurgen-import-snapshot.stale" ]] ||
+    { echo "the import kept a snapshot older than a day"; exit 1; }
+[[ -d "$sweep_cache/import-snapshot.fresh" && -d "$sweep_git/aurgen-import-snapshot.fresh" ]] ||
+    { echo "the import removed a fresh snapshot"; exit 1; }
+[[ -L "$sweep_cache/import-snapshot.link" && "$(< "$tmp/sweep-target/top")" == keep ]] ||
+    { echo "the snapshot sweep followed or removed a symlink"; exit 1; }
+rm -rf "$sweep_cache/import-snapshot.fresh" "$sweep_git/aurgen-import-snapshot.fresh" "$sweep_cache/import-snapshot.link" || exit 1
 rm -f "$link_repo/aur/aurgen.install.yaml" "$AURGEN_TEST_PACK_LOG" || exit 1
 if ! (
     export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" PATH="$git_stub:$PATH" AURGEN_TEST_PACK_FAIL=1

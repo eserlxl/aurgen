@@ -110,30 +110,49 @@ _import_tracked_snapshot() {
         return 2
 }
 
+# Remove the directories matching the name pattern $2 in the directory $1
+# that the user owns and that have not changed for a day: an import killed
+# before its trap ran (SIGKILL, OOM, power loss) leaves its snapshot there.
+# Symlinks are never followed, neither as entries nor inside them.
+_import_sweep_snapshots() {
+    [[ -d "$1" ]] || return 0
+    find "$1" -mindepth 1 -maxdepth 1 -type d -name "$2" -uid "$EUID" -mmin +1440 \
+        -exec rm -rf -- {} + 2>/dev/null || :
+}
+
 # Print a new private directory on the filesystem of the checkout $1 to hold
 # its snapshot, so the tracked files can be hard-linked rather than copied:
 # under the XDG cache when that shares the checkout's device, else in the
 # checkout's own Git directory, whose unknown entries Git never lists. Prints
 # nothing when the scratch directory $2 already shares the device or no such
-# place is writable; the snapshot then goes to $2 as before.
+# place is writable; the snapshot then goes to $2 as before. Stale snapshots
+# in both places are swept first. Devices are compared through symlinks, as
+# a symlinked cache directory puts the new directory on its target's device.
 _import_snapshot_dir() {
-    local root="$1" scratch="$2" dev cache probe gitdir
-    dev="$(stat -c %d -- "$root")" || return 0
-    [[ "$(stat -c %d -- "$scratch")" != "$dev" ]] || return 0
+    local root="$1" scratch="$2" dev cache probe gitdir dir
     cache="${XDG_CACHE_HOME:-}"
     [[ "$cache" == /* ]] || cache="${HOME:+$HOME/.cache}"
+    gitdir="$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null)" || gitdir=""
+    [[ "$cache" != /* ]] || _import_sweep_snapshots "$cache/aurgen" 'import-snapshot.*'
+    [[ -z "$gitdir" ]] || _import_sweep_snapshots "$gitdir" 'aurgen-import-snapshot.*'
+    dev="$(stat -L -c %d -- "$root")" || return 0
+    [[ "$(stat -L -c %d -- "$scratch")" != "$dev" ]] || return 0
     if [[ "$cache" == /* ]]; then
         # Compare the nearest existing ancestor; a new directory lands on it.
         probe="$cache"
         until [[ -e "$probe" ]]; do probe="$(dirname -- "$probe")"; done
-        if [[ "$(stat -c %d -- "$probe")" == "$dev" ]] &&
+        if [[ "$(stat -L -c %d -- "$probe")" == "$dev" ]] &&
             mkdir -p -- "$cache/aurgen" 2>/dev/null &&
-            mktemp -d "$cache/aurgen/import-snapshot.XXXXXX" 2>/dev/null; then
-            return 0
+            dir="$(mktemp -d "$cache/aurgen/import-snapshot.XXXXXX" 2>/dev/null)"; then
+            # A symlink below the probe can still lead to another device.
+            if [[ "$(stat -c %d -- "$dir")" == "$dev" ]]; then
+                printf '%s\n' "$dir"
+                return 0
+            fi
+            rmdir -- "$dir" 2>/dev/null
         fi
     fi
-    gitdir="$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
-    [[ -d "$gitdir" && "$(stat -c %d -- "$gitdir")" == "$dev" ]] || return 0
+    [[ -n "$gitdir" && -d "$gitdir" && "$(stat -L -c %d -- "$gitdir")" == "$dev" ]] || return 0
     mktemp -d "$gitdir/aurgen-import-snapshot.XXXXXX" 2>/dev/null || :
 }
 
