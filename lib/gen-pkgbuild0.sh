@@ -289,7 +289,7 @@ generate_install_scriptlet() {
     if (( ! ${#pre[@]} && ${#disable[@]} )); then
         pre=("==> $name: disable the units you enabled before removing:" "${disable[@]}")
     fi
-    local dir='.' base="$output" staged mask mode
+    local dir='.' base="$output" staged mask mode mode_source
     [[ -n "$output" ]] || return 1
     if [[ "$output" == */* ]]; then
         dir="${output%/*}"
@@ -308,8 +308,13 @@ generate_install_scriptlet() {
         return 1
     fi
     # mktemp creates 0600: keep a regular file's mode, else give a new file the umask default.
-    if [[ -f "$output" && ! -L "$output" ]]; then
-        chmod --reference="$output" -- "$staged" || { rm -f -- "$staged"; return 1; }
+    # A real run first moves the old hook into the recovery dir; its regular copy keeps the mode.
+    mode_source="$output"
+    if [[ ! -e "$output" && ! -L "$output" && -n "${_AURGEN_RECOVERY_DIR:-}" ]]; then
+        mode_source="$_AURGEN_RECOVERY_DIR/assets/$base"
+    fi
+    if [[ -f "$mode_source" && ! -L "$mode_source" ]]; then
+        chmod --reference="$mode_source" -- "$staged" || { rm -f -- "$staged"; return 1; }
     else
         mask=$(umask) || { rm -f -- "$staged"; return 1; }
         printf -v mode '%04o' $(( 0666 & ~8#$mask ))

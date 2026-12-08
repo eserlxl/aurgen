@@ -261,6 +261,31 @@ cmp -s "$ext_mode_hook" <(printf 'external mode hook\n') || fail 'hard link targ
 if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
     fail 'scriptlet mode handling left temporary sibling behind'
 fi
+# A real run moves the old hook into the recovery dir before regenerating it.
+generate_with_recovery() {
+    local recovery
+    recovery="$(mktemp -d "$tmp/recovery-mode.XXXXXX")"
+    mkdir -p -- "$recovery/assets"
+    (umask 022; _AURGEN_RECOVERY_DIR="$recovery" _AURGEN_RUN_ARTIFACTS=(); generate)
+    printf '%s\n' "$recovery"
+}
+rm -f -- "$scriptlet"
+generate
+chmod 0640 "$scriptlet"
+recovery_dir="$(generate_with_recovery)"
+[[ -f "$recovery_dir/assets/demo.install" ]] || fail 'real regeneration did not move the old hook into the recovery dir'
+[[ "$(stat -c %a "$scriptlet")" == 640 ]] || fail "real regeneration lost the custom scriptlet mode: $(stat -c %a "$scriptlet")"
+rm -f -- "$scriptlet"
+chmod 0600 "$ext_mode_hook"
+ln -s -- "$ext_mode_hook" "$scriptlet"
+recovery_dir="$(generate_with_recovery)"
+[[ -L "$recovery_dir/assets/demo.install" ]] || fail 'real regeneration did not move the symlinked hook into the recovery dir'
+[[ "$(stat -c %a "$scriptlet")" == 644 ]] || fail "real regeneration took the mode through a symlinked hook: $(stat -c %a "$scriptlet")"
+[[ "$(stat -c %a "$ext_mode_hook")" == 600 ]] || fail 'real regeneration changed the symlink target mode'
+rm -f -- "$scriptlet"
+recovery_dir="$(generate_with_recovery)"
+[[ ! -e "$recovery_dir/assets/demo.install" ]] || fail 'first generation left a hook in the recovery dir'
+[[ "$(stat -c %a "$scriptlet")" == 644 ]] || fail "first real generation has mode $(stat -c %a "$scriptlet")"
 
 # Early write failures inside generate_install_scriptlet and write_install_messages must fail
 # instead of being masked by later commands, and must keep the previous complete hook intact.
