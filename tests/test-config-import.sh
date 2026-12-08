@@ -306,6 +306,23 @@ snapshot_view || { echo "could not rebuild the tracked snapshot"; exit 1; }
 [[ "$(snap_git describe --tags --dirty)" == *-dirty ]] || { echo "the snapshot hid a changed file"; exit 1; }
 [[ "$(snap_git diff --cached --name-only)" == staged && "$(snap_git diff --name-only)" == plain ]] ||
     { echo "the snapshot index lost the checkout's changes"; snap_git status --short; exit 1; }
+# The dirty check ignores the user's diff.* settings and never writes the real
+# index: a moved submodule stays dirty under diff.ignoreSubmodules=all, an
+# unreadable diff.orderFile keeps the view, and a stat-only change the check
+# refreshes away leaves the checkout's index as it was.
+{
+    printf 'moved\n' > "$snap_repo/mod/s" && meta_git -C "$snap_repo/mod" commit -q -am moved &&
+        meta_git -C "$snap_repo" config diff.ignoreSubmodules all &&
+        meta_git -C "$snap_repo" config diff.orderFile "$tmp/missing-order-file" &&
+        touch -d '2002-03-04 05:06:07' "$snap_repo/crlf" &&
+        index_before="$(stat -c '%s %Y %Z' "$snap_repo/.git/index") $(sha256sum < "$snap_repo/.git/index")"
+} || { echo "could not set up the diff settings checkout"; exit 1; }
+snapshot_view || { echo "a bad diff.orderFile dropped the Git view"; exit 1; }
+[[ "$(snap_git diff-files --name-only | sort | tr '\n' ' ')" == "mod plain " ]] ||
+    { echo "diff.ignoreSubmodules hid a moved submodule from the snapshot"; snap_git diff-files --name-only; exit 1; }
+[[ "$(stat -c '%s %Y %Z' "$snap_repo/.git/index") $(sha256sum < "$snap_repo/.git/index")" == "$index_before" ]] ||
+    { echo "the dirty check wrote the checkout's index"; exit 1; }
+[[ -z "$(find "$snap_scratch" -maxdepth 1 -name 'index-*')" ]] || { echo "the dirty check left its index copy"; exit 1; }
 
 # The sandbox reads only objects that HEAD, the tags and the index reach: one
 # that exists only on another branch, in a stash or nowhere stays unreadable.

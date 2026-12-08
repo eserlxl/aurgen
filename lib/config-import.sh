@@ -258,10 +258,16 @@ _import_git_view() {
         "${snapgit[@]}" update-index -q --refresh >/dev/null 2>&1 || :
         # A file that only looks changed in the checkout (a ctime the
         # snapshot's hard link moved, a racily smudged entry) is not dirty:
-        # compare contents through an in-memory refresh that writes nothing.
+        # compare contents through a refresh of a scratch copy of the index, so
+        # the real index is never written. Plumbing keeps the user's diff.*
+        # settings (diff.ignoreSubmodules, diff.orderFile) out of the check.
         out="$scratch/dirty-$slot"
-        "${git[@]}" --no-optional-locks -c core.safecrlf=false diff --name-only -z \
-            --no-color --no-ext-diff --no-textconv > "$out" || return 1
+        value="$scratch/index-$slot"
+        cp -- "$index" "$value" || return 1
+        GIT_INDEX_FILE="$value" "${git[@]}" -c core.safecrlf=false -c core.splitIndex=false \
+            update-index -q --refresh >/dev/null 2>&1 || :
+        GIT_INDEX_FILE="$value" "${git[@]}" diff-files --name-only -z > "$out" || { rm -f -- "$value"; return 1; }
+        rm -f -- "$value"
         while IFS= read -r -d '' path; do
             dirty["$path"]=1
         done < "$out"
