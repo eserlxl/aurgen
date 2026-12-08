@@ -105,6 +105,18 @@ fi
 ( mode_aur_push ) >"$tmp/ahead.out" 2>"$tmp/ahead.err" || fail "aur-push refused a clone that is only ahead" "$tmp/ahead.err"
 [[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "the ahead clone was not pushed"
 
+# A tracking branch already at HEAD must not hide a commit that origin's master lacks.
+printf '# tracked elsewhere\n' >> "$clone/PKGBUILD"
+git -C "$clone" add PKGBUILD && commit_in "$clone" "tracked elsewhere"
+git -C "$clone" branch -q side HEAD
+git -C "$clone" branch -q --set-upstream-to=side
+( dry_run=1 mode_aur_push ) >"$tmp/side-preview.out" 2>"$tmp/side-preview.err" || fail "preview refused a clone tracking another branch" "$tmp/side-preview.err"
+grep -Fq 'Would push 1 commit(s)' "$tmp/side-preview.out" || fail "preview counted against the tracking branch, not origin's master" "$tmp/side-preview.out"
+( mode_aur_push ) >"$tmp/side.out" 2>"$tmp/side.err" || fail "aur-push failed for a clone tracking another branch" "$tmp/side.err"
+[[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "the tracking branch suppressed a needed push" "$tmp/side.out"
+git -C "$clone" branch -q --set-upstream-to=origin/master
+git -C "$clone" branch -q -D side
+
 # A co-maintainer pushes; the clone then gets its own commit: diverged.
 git clone -q "$upstream" "$other" 2>/dev/null
 printf 'note\n' > "$other/NOTES"

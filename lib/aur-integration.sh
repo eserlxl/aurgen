@@ -1227,6 +1227,15 @@ aur_behind_count() {
     _aur_rev_range_count "$1" behind
 }
 
+# Pushes always go to origin's master (push origin HEAD:master), whatever the branch tracks.
+AUR_PUBLISH_REF=refs/remotes/origin/master
+
+# Count local commits a push would publish; fails when origin's master is not fetched.
+# Usage: aur_publish_ahead_count <repo>
+aur_publish_ahead_count() {
+    _aur_clone_git "$1" rev-list --count "${AUR_PUBLISH_REF}..HEAD" 2>/dev/null
+}
+
 # Return 1, naming the file, when an interrupted git command left index.lock in the clone.
 # Usage: aur_clone_unlocked <aur_repo_path>
 # Print the clone's index.lock path when that file exists; 1 when there is none.
@@ -1258,16 +1267,25 @@ aur_https_push_url() {
     printf '%s\n' "$push_url"
 }
 
-# Compare with the fetched upstream, or the cached ref when offline.
+# Compare with origin's fetched master, or the cached ref when offline.
 _aur_upstream_status() {
-    local repo="$1" push_enabled="$2" tracking upstream branch remotes refs
+    local repo="$1" push_enabled="$2" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
     local -a git_cmd=(_aur_clone_git "$repo")
     aur_apply_ssh_key git_cmd
     if ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
     fi
+    # The tracking branch does not decide publication, but one Git cannot read means a damaged clone.
     tracking=$(_aur_branch_tracking "$repo" '%(upstream)') || return 2
-    upstream="${tracking:-refs/remotes/origin/master}"
+    if [[ -n "$tracking" ]]; then
+        local tracking_status=0
+        _aur_clone_git "$repo" show-ref --exists "$tracking" 2>/dev/null || tracking_status=$?
+        if (( tracking_status == 0 )); then
+            _aur_clone_git "$repo" rev-parse --verify --quiet "${tracking}^{commit}" >/dev/null 2>&1 || return 2
+        elif (( tracking_status != 2 )); then
+            return 2
+        fi
+    fi
     # Only show-ref --exists status 2 proves that a ref is absent.
     if _aur_clone_git "$repo" show-ref --exists "$upstream" 2>/dev/null; then
         _aur_clone_git "$repo" merge-base --is-ancestor "$upstream" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
@@ -1285,10 +1303,12 @@ _aur_upstream_status() {
     fi
 
     # A commit-only deployment can also target a local repository with no remotes.
-    if [[ "$push_enabled" == false && -z "$tracking" ]] && remotes=$(_aur_clone_git "$repo" remote) && [[ -z "$remotes" ]]; then
+    if [[ "$push_enabled" == false ]] && remotes=$(_aur_clone_git "$repo" remote) && [[ -z "$remotes" ]]; then
         return 0
     fi
-    refs=$("${git_cmd[@]}" ls-remote --refs -- origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
+    # Pushing HEAD:master drops nothing when origin has no master branch yet.
+    refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
+    refs=$(awk -F '\t' '$2 == "refs/heads/master"' <<< "$refs") || return 2
     [[ -z "$refs" ]] || return 2
 }
 
@@ -1459,7 +1479,7 @@ _aur_deploy_to_repo() {
             [[ "$pkgname" == *-git ]] && rerun_mode=git
             # With commits of its own the clone has diverged: a pull --ff-only would abort.
             local own_commits=0
-            own_commits="$(aur_ahead_count "$aur_repo_path" 2>/dev/null)" || own_commits=0
+            own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
             if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
                 err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
             else
@@ -1603,7 +1623,7 @@ _aur_deploy_to_repo() {
             # A previous deploy may have committed and then failed to push.
             if [[ "$AUR_AUTO_PUSH" == "true" ]]; then
                 local ahead="0"
-                if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
+                if ! ahead=$(aur_publish_ahead_count "$aur_repo_path"); then
                     ahead=0
                     if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
                         ahead=1
@@ -1683,14 +1703,10 @@ _aur_report_push_divergence() {
     err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and re-run aurgen aur --deploy"
 }
 
-# Count commits ahead of the advertised upstream using only local history.
+# Count commits ahead of origin's advertised master using only local history.
 _aur_preview_push_count() {
-    local repo="$1" tracking remote ref refs tip counts behind
+    local repo="$1" remote=origin ref=refs/heads/master refs tip counts behind
     local -n _ahead="$2"
-    tracking=$(_aur_branch_tracking "$repo" '%(upstream:remotename)%09%(upstream:remoteref)') || return 1
-    IFS=$'\t' read -r remote ref <<< "$tracking"
-    remote=${remote:-origin}
-    ref=${ref:-refs/heads/master}
 
     local -a git_cmd=(_aur_clone_git "$repo")
     aur_apply_ssh_key git_cmd
@@ -1743,7 +1759,7 @@ _aur_push_to_repo() {
             err "[aur-push] AUR clone does not exist: $aur_repo_path"
             return 1
         fi
-        if ! ahead=$(aur_ahead_count "$aur_repo_path"); then
+        if ! ahead=$(aur_publish_ahead_count "$aur_repo_path"); then
             # A fresh clone has no origin/master. A local HEAD still needs HEAD:master.
             ahead=0
             if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
@@ -2478,8 +2494,56 @@ _aur_rollback_repo() (
     fi
     upstream_short=$(_aur_clone_git "$aur_repo_path" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || upstream_short="$upstream"
 
+    # Pushes go to origin's master: reset only to its current tip, which the tracking branch must match.
+    local tip="" upstream_commit="" remotes="" refs="" range=""
+    if ! remotes=$(_aur_clone_git "$aur_repo_path" remote 2>/dev/null); then
+        err "[aur-integration] Cannot list the remotes of $aur_repo_path; refusing history rollback to protect pushed commits"
+        return 1
+    fi
+    if [[ -z "$remotes" ]]; then
+        # Nothing can have been pushed from a clone without remotes: its tracking branch is the reference.
+        tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" 2>/dev/null) || tip=""
+        upstream_commit="$tip"
+    else
+        local -a git_cmd=(_aur_clone_git "$aur_repo_path")
+        aur_apply_ssh_key git_cmd
+        if (( ${dry_run:-0} )); then
+            # A preview writes no refs; the real rollback refreshes the destination ref first.
+            if refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+                tip=$(awk -F '\t' '$2 == "refs/heads/master" { print $1 }' <<< "$refs")
+            fi
+            if [[ "$upstream" == "$AUR_PUBLISH_REF" ]]; then
+                if [[ -n "$tip" ]] && ! _aur_clone_git "$aur_repo_path" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+                    # The preview cannot fetch the new tip: count against the cached ref as before.
+                    warn "[aur-integration] origin has commits not yet fetched into $aur_repo_path; previewing against the cached $upstream_short"
+                    tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" 2>/dev/null) || tip=""
+                fi
+                upstream_commit="$tip"
+            fi
+        elif "${git_cmd[@]}" fetch -q origin "+refs/heads/master:$AUR_PUBLISH_REF" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${AUR_PUBLISH_REF}^{commit}" 2>/dev/null) || tip=""
+        fi
+        if [[ -n "$tip" && -z "$upstream_commit" ]]; then
+            upstream_commit=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" 2>/dev/null) || upstream_commit=""
+        fi
+    fi
+
     local ahead_count="" git_status=""
-    if ! ahead_count=$(aur_ahead_count "$aur_repo_path") || [[ ! "$ahead_count" =~ ^[0-9]+$ ]]; then
+    if [[ -z "$tip" ]]; then
+        # Without the destination, only a cleanup that keeps every commit is safe.
+        if [[ "$(_aur_clone_git "$aur_repo_path" rev-list --count "${upstream}..HEAD" -- 2>/dev/null)" != 0 ]]; then
+            err "[aur-integration] Cannot read master from origin in $aur_repo_path; refusing history rollback to protect pushed commits"
+            return 1
+        fi
+        warn "[aur-integration] Cannot read master from origin in $aur_repo_path; only uncommitted changes can be rolled back"
+        range="HEAD..HEAD"
+    elif [[ "$upstream_commit" != "$tip" ]]; then
+        err "[aur-integration] Upstream tracking branch $upstream_short in $aur_repo_path does not match origin's master; refusing history rollback to protect pushed commits"
+        return 1
+    else
+        range="${tip}..HEAD"
+    fi
+    if ! ahead_count=$(_aur_clone_git "$aur_repo_path" rev-list --count "$range" -- 2>/dev/null) || [[ ! "$ahead_count" =~ ^[0-9]+$ ]]; then
         err "[aur-integration] Failed to determine unpushed commit count against $upstream_short in $aur_repo_path"
         return 1
     fi
@@ -2507,7 +2571,7 @@ _aur_rollback_repo() (
 
     if (( ahead_count > 0 )); then
         log "[aur-integration] Resetting $ahead_count unpushed commit(s) to $upstream_short in $aur_repo_path"
-        if ! _aur_clone_git "$aur_repo_path" reset --hard "$upstream" >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" reset --hard "$tip" >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to reset $aur_repo_path to $upstream_short"
             return 1
         fi

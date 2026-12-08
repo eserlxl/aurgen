@@ -238,7 +238,8 @@ if grep -F -q " push" "$GIT_ARGV_LOG"; then
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
-if ! grep -F -q "rev-list --count origin/master..HEAD" "$GIT_ARGV_LOG"; then
+# The old short name could resolve to a local branch called origin/master; the push target is the full ref.
+if ! grep -F -q "rev-list --count refs/remotes/origin/master..HEAD" "$GIT_ARGV_LOG"; then
     echo "empty index did not count commits ahead of origin/master"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -1542,7 +1543,8 @@ EOF
 ) || exit 1
 
 # aurgen aur-deploy --rollback safely previews and reverts unpushed commits and dirty files
-# back to @{u}, leaves pushed history intact, and refuses history rewrites without @{u}.
+# back to origin's master, leaves pushed history intact, and refuses history rewrites without
+# an @{u} that matches origin's master.
 (
     real_git=""
     for d in /usr/local/bin /usr/bin /bin; do
@@ -1656,6 +1658,75 @@ EOF
     fi
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$pushed_sha" ]] || { echo "dirty-only rollback changed HEAD"; exit 1; }
     [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "dirty-only rollback left working tree dirty"; exit 1; }
+
+    # 4a. Another checkout publishes the clone's commit without refreshing origin/master here.
+    printf 'pkgver=1.1.1\n' > "$rbt_clone/PKGBUILD"
+    "$real_git" -C "$rbt_clone" add PKGBUILD || exit 1
+    "$real_git" -C "$rbt_clone" commit -q -m "Published elsewhere" || exit 1
+    published_sha="$("$real_git" -C "$rbt_clone" rev-parse HEAD)"
+    # A push from the clone to origin's URL would refresh its origin/master; publish from the seed.
+    "$real_git" -C "$rbt_seed" fetch -q "$rbt_clone" HEAD || exit 1
+    "$real_git" -C "$rbt_seed" push -q origin FETCH_HEAD:master || exit 1
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$pushed_sha" ]] || { echo "the clone's origin/master was refreshed before rollback"; exit 1; }
+    if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback) >"$rbt_dir/pub-dry.out" 2>"$rbt_dir/pub-dry.err"; then
+        echo "rollback preview refused a clone whose commit is already published"
+        cat "$rbt_dir/pub-dry.err"
+        exit 1
+    fi
+    grep -Fq "nothing to roll back" "$rbt_dir/pub-dry.out" || { echo "rollback preview counted a published commit as unpushed"; cat "$rbt_dir/pub-dry.out"; exit 1; }
+    if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/pub.out" 2>"$rbt_dir/pub.err"; then
+        echo "rollback refused a clone whose commit is already published"
+        cat "$rbt_dir/pub.err"
+        exit 1
+    fi
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$published_sha" ]] || { echo "rollback dropped a commit another checkout had published"; exit 1; }
+
+    # 4b. A tracking branch that is not origin's master is refused, not used as the reset target.
+    printf 'pkgver=1.1.2\n' > "$rbt_clone/PKGBUILD"
+    "$real_git" -C "$rbt_clone" add PKGBUILD || exit 1
+    "$real_git" -C "$rbt_clone" commit -q -m "Unpushed on a side upstream" || exit 1
+    side_head="$("$real_git" -C "$rbt_clone" rev-parse HEAD)"
+    "$real_git" -C "$rbt_clone" branch -q side "$pushed_sha" || exit 1
+    "$real_git" -C "$rbt_clone" branch -q --set-upstream-to=side || exit 1
+    if (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/side.out" 2>"$rbt_dir/side.err"; then
+        echo "rollback accepted a tracking branch that is not origin's master"
+        exit 1
+    fi
+    grep -Fq "does not match origin's master" "$rbt_dir/side.err" || { echo "mismatched-upstream refusal message missing"; cat "$rbt_dir/side.err"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$side_head" ]] || { echo "rollback reset to a mismatched upstream"; exit 1; }
+    "$real_git" -C "$rbt_clone" branch -q --set-upstream-to=origin/master || exit 1
+
+    # 4c. An origin that cannot be read leaves the commits in place.
+    if (cd "$rbt_proj" && GIT_ALLOW_PROTOCOL=none PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/offline.out" 2>"$rbt_dir/offline.err"; then
+        echo "rollback accepted an origin it could not read"
+        exit 1
+    fi
+    grep -Fq "Cannot read master from origin" "$rbt_dir/offline.err" || { echo "unverifiable-upstream refusal message missing"; cat "$rbt_dir/offline.err"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$side_head" ]] || { echo "rollback reset without reading origin"; exit 1; }
+
+    # 4d. A co-maintainer push the clone has not fetched: the preview counts against the cached ref.
+    co_sha="$("$real_git" -C "$rbt_seed" commit-tree "${published_sha}^{tree}" -p "$published_sha" -m "Co-maintainer push")" || exit 1
+    "$real_git" -C "$rbt_seed" push -q origin "$co_sha:refs/heads/master" || exit 1
+    "$real_git" -C "$rbt_clone" cat-file -e "${co_sha}^{commit}" 2>/dev/null && { echo "the clone already holds the co-maintainer commit"; exit 1; }
+    printf 'dirty\n' >> "$rbt_clone/PKGBUILD"
+    if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback) >"$rbt_dir/unfetched-dry.out" 2>"$rbt_dir/unfetched-dry.err"; then
+        echo "rollback preview failed when origin had unfetched commits"
+        cat "$rbt_dir/unfetched-dry.err"
+        exit 1
+    fi
+    grep -Fq "Would reset 1 unpushed commit(s)" "$rbt_dir/unfetched-dry.out" || { echo "unfetched preview missing unpushed count"; cat "$rbt_dir/unfetched-dry.out"; exit 1; }
+    grep -Fq "Would discard uncommitted changes" "$rbt_dir/unfetched-dry.out" || { echo "unfetched preview missing dirty summary"; cat "$rbt_dir/unfetched-dry.out"; exit 1; }
+    grep -Fq "not yet fetched" "$rbt_dir/unfetched-dry.out" "$rbt_dir/unfetched-dry.err" || { echo "unfetched preview did not warn about unfetched commits"; cat "$rbt_dir/unfetched-dry.err"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$side_head" ]] || { echo "unfetched preview moved HEAD"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$published_sha" ]] || { echo "unfetched preview wrote origin/master"; exit 1; }
+    # The real rollback refreshes origin's master and resets to it, keeping the co-maintainer commit.
+    if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/unfetched.out" 2>"$rbt_dir/unfetched.err"; then
+        echo "rollback failed when origin had unfetched commits"
+        cat "$rbt_dir/unfetched.err"
+        exit 1
+    fi
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "rollback did not reset to origin's refreshed master"; exit 1; }
+    [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "unfetched rollback left working tree dirty"; exit 1; }
 
     # 5. Missing upstream tracking branch (@{u}) refuses history rollback clearly and keeps commits/files untouched.
     "$real_git" -C "$rbt_clone" branch --unset-upstream || exit 1

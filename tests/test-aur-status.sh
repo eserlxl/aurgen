@@ -412,8 +412,10 @@ git -C "$cli_clone" push -q origin HEAD:master
 git -C "$cli_clone" commit -q --allow-empty -m published
 git -C "$cli_clone" push -q origin main
 
+# Status counts against the tracking branch; a push goes to origin's master and counts against it.
+# The old single count let origin/main hide the published commit that origin/master still lacks.
 assert_ahead_paths() (
-    local count="$1"
+    local count="$1" publish="$2"
     if [[ "$(aur_ahead_count "$cli_clone")" != "$count" ]]; then
         echo "ahead count did not use origin/main"
         exit 1
@@ -434,17 +436,17 @@ assert_ahead_paths() (
     log() { printf '%s\n' "$*"; }
 
     dry_run=1 mode_aur_push >|"$tmp/push-count.out"
-    if (( count == 0 )); then
+    if (( publish == 0 )); then
         grep -F -q 'Nothing to push' "$tmp/push-count.out" || exit 1
     else
-        grep -F -q "Would push $count commit(s)" "$tmp/push-count.out" || exit 1
+        grep -F -q "Would push $publish commit(s)" "$tmp/push-count.out" || exit 1
     fi
 
     push_to_aur() { echo 'push requested'; }
     dry_run=0 deploy_to_aur demopkg >|"$tmp/deploy-count.out"
-    if (( count == 0 )); then
+    if (( publish == 0 )); then
         if grep -F -q 'push requested' "$tmp/deploy-count.out"; then
-            echo "deploy retried a push despite being up to date with origin/main"
+            echo "deploy retried a push despite being up to date with origin/master"
             exit 1
         fi
     else
@@ -453,13 +455,13 @@ assert_ahead_paths() (
 )
 
 assert_aur_status cli-tracking-main 0 'Remote Status: ## main...origin/main'
-assert_ahead_paths 0 || exit 1
+assert_ahead_paths 0 1 || exit 1
 printf 'ahead\n' >> "$cli_clone/PKGBUILD"
 git -C "$cli_clone" add PKGBUILD
 git -C "$cli_clone" commit -q -m ahead
 git -C "$cli_clone" commit -q --allow-empty -m ahead-again
 assert_aur_status cli-ahead 3 'Remote Status: ## main...origin/main [ahead 2]'
-assert_ahead_paths 2 || exit 1
+assert_ahead_paths 2 3 || exit 1
 
 git -C "$cli_clone" branch --unset-upstream
 if [[ "$(aur_ahead_count "$cli_clone")" != 3 ]]; then
