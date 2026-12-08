@@ -2289,6 +2289,7 @@ _aur_inspect_status() {
     AUR_ST_GIT_STATUS=""
     AUR_ST_REMOTE_STATUS=""
     AUR_ST_AHEAD_COUNT=""
+    AUR_ST_UPSTREAM_AHEAD_COUNT=""
     AUR_ST_BEHIND_COUNT=""
     AUR_ST_AUR_VER=""
     AUR_ST_GEN_VER=""
@@ -2353,10 +2354,12 @@ _aur_inspect_status() {
         fi
     fi
 
-    # Commits that are not on the upstream still need a push. Same rule as aur-push:
-    # @{u}, else origin/master; a first commit to an empty AUR repo has neither.
+    # Commits that are not on origin's master still need a push. Same rule as aur-push, which
+    # publishes origin/master..HEAD whatever the branch tracks. Without a fetched origin/master,
+    # count against @{u}; a first commit to an empty AUR repo has neither.
     local ahead_count=""
-    if ahead_count=$(aur_ahead_count "$aur_repo_path"); then
+    if ahead_count=$(aur_publish_ahead_count "$aur_repo_path") \
+        || ahead_count=$(aur_ahead_count "$aur_repo_path"); then
         AUR_ST_AHEAD_COUNT="$ahead_count"
         if [[ "$ahead_count" =~ ^[0-9]+$ ]] && (( ahead_count > 0 )); then
             AUR_ST_RC=3
@@ -2370,6 +2373,8 @@ _aur_inspect_status() {
     if behind_count=$(aur_behind_count "$aur_repo_path"); then
         AUR_ST_BEHIND_COUNT="$behind_count"
     fi
+    # Divergence compares both directions against the same ref the behind count used.
+    AUR_ST_UPSTREAM_AHEAD_COUNT="$(aur_ahead_count "$aur_repo_path")" || AUR_ST_UPSTREAM_AHEAD_COUNT=""
 
     _aur_st_fetch_web "$pkgname"
     _aur_st_fetch_github "$pkgname"
@@ -2504,8 +2509,8 @@ get_aur_status() {
         echo "Remote Status: $AUR_ST_REMOTE_STATUS"
     fi
     if [[ "$AUR_ST_BEHIND_COUNT" =~ ^[0-9]+$ ]] && (( AUR_ST_BEHIND_COUNT > 0 )); then
-        if [[ "$AUR_ST_AHEAD_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream and ${AUR_ST_AHEAD_COUNT} unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
+        if [[ "$AUR_ST_UPSTREAM_AHEAD_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream and ${AUR_ST_UPSTREAM_AHEAD_COUNT} unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
         else
             echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream; run git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
         fi

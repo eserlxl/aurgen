@@ -473,7 +473,16 @@ assert_ahead_paths() (
     fi
 )
 
-assert_aur_status cli-tracking-main 0 'Remote Status: ## main...origin/main'
+# The old expectation (exit 0) pinned a status/push mismatch: aur-push publishes this commit.
+assert_aur_status cli-tracking-main 3 'Remote Status: ## main...origin/main'
+json_rc=0
+(cd "$proj" && env XDG_STATE_HOME="$tmp/cli-state" XDG_DATA_HOME="$tmp/cli-data" PATH="$stub:$PATH" \
+    "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/tracking.json" 2>|"$tmp/tracking.err" || json_rc=$?
+if (( json_rc != 3 )) || ! jq -e '.pending == true and .ahead_count == 1' "$tmp/tracking.json" >/dev/null; then
+    echo "status did not report the commit aur-push would publish (exit $json_rc)"
+    cat "$tmp/tracking.json" "$tmp/tracking.err"
+    exit 1
+fi
 assert_ahead_paths 0 1 || exit 1
 printf 'ahead\n' >> "$cli_clone/PKGBUILD"
 git -C "$cli_clone" add PKGBUILD
