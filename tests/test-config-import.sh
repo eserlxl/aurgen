@@ -385,6 +385,38 @@ EOF
     grep -Fxq "  description: '$expected'" "$checkout/aur/aurgen.install.yaml" ||
         { echo "the $name checkout's Git metadata differs in the sandbox"; cat "$checkout/aur/aurgen.install.yaml"; exit 1; }
 done
+
+# With the scratch on another filesystem, the snapshot still lies on the
+# checkout's, under the XDG cache when that shares it, else in the Git
+# directory: the sandbox sees the checkout's own inodes, and the import leaves
+# no snapshot behind. A scratch beside the checkout keeps the links as before.
+link_repo="$tmp/link-repo"
+{
+    meta_git init -q -b main "$link_repo" && mkdir -p "$link_repo/aur" && printf 'top\n' > "$link_repo/top" &&
+        printf 'pkgname=link\npkgdesc="inode $(stat -c %%i ../top)"\n' > "$link_repo/aur/PKGBUILD" &&
+        meta_git -C "$link_repo" add -A && meta_git -C "$link_repo" commit -q -m A
+} || { echo "could not set up the hard-link checkout"; exit 1; }
+link_rows=("same||$XDG_CACHE_HOME")
+if [[ -n "$hide_xdev" ]]; then
+    link_rows+=("cache|$hide_xdev/tmp|$XDG_CACHE_HOME" "gitdir|$hide_xdev/tmp|$hide_xdev/cache")
+else
+    echo "skipping the cross-filesystem snapshot rows: no writable directory on another filesystem"
+fi
+for row in "${link_rows[@]}"; do
+    IFS='|' read -r name tmpdir cache <<< "$row"
+    mkdir -p "$cache" ${tmpdir:+"$tmpdir"} && rm -f "$link_repo/aur/aurgen.install.yaml" || exit 1
+    if ! (
+        export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" XDG_CACHE_HOME="$cache"
+        [[ -z "$tmpdir" ]] || export TMPDIR="$tmpdir"
+        cd "$AUR_DIR" && mode_config import
+    ) >"$tmp/link.out" 2>"$tmp/link.err"; then
+        echo "could not import with the $name snapshot"; cat "$tmp/link.err"; exit 1
+    fi
+    grep -Fxq "  description: 'inode $(stat -c %i "$link_repo/top")'" "$link_repo/aur/aurgen.install.yaml" ||
+        { echo "the $name snapshot copied a file it could hard-link"; cat "$link_repo/aur/aurgen.install.yaml"; exit 1; }
+    left="$(find "$cache" ${tmpdir:+"$tmpdir"} -mindepth 1 ! -path "$cache/aurgen"; find "$link_repo/.git" -maxdepth 1 -name 'aurgen-*')"
+    [[ -z "$left" ]] || { echo "the $name import left its snapshot behind:"; printf '%s\n' "$left"; exit 1; }
+done
 [[ -z "$hide_xdev" ]] || rm -rf "$hide_xdev"
 
 # A tracked directory replaced by a symlink to an outside tree adds none of

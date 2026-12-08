@@ -79,9 +79,9 @@ _import_physical_paths() {
 # submodules, into the new directory $2. Untracked and ignored files, every
 # .git and anything reached through a redirected directory stay out, so
 # private files never reach the sandbox. Files are hard-linked where the
-# filesystem allows it, so a big checkout does not fill a small tmpfs; the
-# sandbox binds the snapshot read-only, and later writes replace a file
-# instead of writing through it. Returns 1 when the tracked files cannot be
+# filesystem allows it (_import_snapshot_dir puts $2 on the checkout's), so a
+# big checkout is not copied; the sandbox binds the snapshot read-only, and
+# later writes replace a file instead of writing through it. Returns 1 when the tracked files cannot be
 # listed (no Git, not a checkout) and 2 when the snapshot itself fails.
 _import_tracked_snapshot() {
     local LC_ALL=C
@@ -108,6 +108,33 @@ _import_tracked_snapshot() {
     printf '%s\0' "${files[@]}" |
         (cd -- "$root" && xargs -0 cp -P --remove-destination --preserve=mode,timestamps --parents -t "$snap" --) ||
         return 2
+}
+
+# Print a new private directory on the filesystem of the checkout $1 to hold
+# its snapshot, so the tracked files can be hard-linked rather than copied:
+# under the XDG cache when that shares the checkout's device, else in the
+# checkout's own Git directory, whose unknown entries Git never lists. Prints
+# nothing when the scratch directory $2 already shares the device or no such
+# place is writable; the snapshot then goes to $2 as before.
+_import_snapshot_dir() {
+    local root="$1" scratch="$2" dev cache probe gitdir
+    dev="$(stat -c %d -- "$root")" || return 0
+    [[ "$(stat -c %d -- "$scratch")" != "$dev" ]] || return 0
+    cache="${XDG_CACHE_HOME:-}"
+    [[ "$cache" == /* ]] || cache="${HOME:+$HOME/.cache}"
+    if [[ "$cache" == /* ]]; then
+        # Compare the nearest existing ancestor; a new directory lands on it.
+        probe="$cache"
+        until [[ -e "$probe" ]]; do probe="$(dirname -- "$probe")"; done
+        if [[ "$(stat -c %d -- "$probe")" == "$dev" ]] &&
+            mkdir -p -- "$cache/aurgen" 2>/dev/null &&
+            mktemp -d "$cache/aurgen/import-snapshot.XXXXXX" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    gitdir="$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null)" || return 0
+    [[ -d "$gitdir" && "$(stat -c %d -- "$gitdir")" == "$dev" ]] || return 0
+    mktemp -d "$gitdir/aurgen-import-snapshot.XXXXXX" 2>/dev/null || :
 }
 
 # Give the sandbox read-only Git metadata for the checkout whose root is $1
@@ -265,8 +292,14 @@ _import_git_view() {
 }
 
 # Evaluate top-level metadata with only the system tools and read-only inputs.
-_import_source_pkgbuild() {
-    local pkgbuild recipe_dir project_root workdir script scratch snapshot="" i status=0 snap_status=0
+# It runs in a subshell whose traps remove the scratch and snapshot
+# directories however the import ends.
+_import_source_pkgbuild() (
+    local pkgbuild recipe_dir project_root workdir script scratch="" snapdir="" snapshot="" i status=0 snap_status=0
+    trap '[[ -z "$scratch$snapdir" ]] || rm -rf -- ${scratch:+"$scratch"} ${snapdir:+"$snapdir"}' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     recipe_dir="$(realpath -e -- "$(dirname -- "$1")")" || return 1
     project_root="$(realpath -e -- "${PROJECT_ROOT:-$recipe_dir}")" || return 1
     local -a inputs=(--ro-bind "$project_root" "$project_root")
@@ -277,17 +310,17 @@ _import_source_pkgbuild() {
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-import-git.XXXXXX")" || return 1
     # In a Git checkout the recipe reads a read-only snapshot of the tracked
     # files. A tree outside Git has no such list and stays readable as is.
-    _import_tracked_snapshot "$project_root" "$scratch/tree" || snap_status=$?
+    # The snapshot lies on the checkout's filesystem when the scratch does not.
+    snapdir="$(_import_snapshot_dir "$project_root" "$scratch")"
+    _import_tracked_snapshot "$project_root" "${snapdir:-$scratch}/tree" || snap_status=$?
     if (( snap_status == 0 )); then
-        snapshot="$scratch/tree"
+        snapshot="${snapdir:-$scratch}/tree"
         inputs=(--ro-bind "$snapshot" "$project_root")
     elif (( snap_status == 2 )); then
         printf '[config] Cannot snapshot the tracked files of %s\n' "$project_root" >&2
-        rm -rf -- "$scratch"
         return 1
     elif [[ -e "$project_root/.git" || -L "$project_root/.git" ]]; then
         printf '[config] Cannot list the files Git tracks in %s\n' "$project_root" >&2
-        rm -rf -- "$scratch"
         return 1
     fi
     # In-project recipes are read from the tree, also before they are tracked.
@@ -298,13 +331,12 @@ _import_source_pkgbuild() {
             mkdir -p -- "$snapshot${recipe_dir#"$project_root"}" "$snapshot${workdir#"$project_root"}" &&
                 cp --remove-destination -- "$pkgbuild" "$snapshot${pkgbuild#"$project_root"}"
         }; then
-            rm -rf -- "$scratch"
             return 1
         fi
     else
         inputs+=(--ro-bind "$1" "$pkgbuild")
         if [[ -n "$snapshot" ]]; then
-            mkdir -p -- "$snapshot${workdir#"$project_root"}" || { rm -rf -- "$scratch"; return 1; }
+            mkdir -p -- "$snapshot${workdir#"$project_root"}" || return 1
         fi
     fi
 
@@ -393,9 +425,8 @@ EOF
         --dev /dev --proc /proc --tmpfs /tmp "${inputs[@]}" "${git_mounts[@]}" --chdir "$workdir" \
         --setenv PATH /usr/bin:/bin --setenv CARCH "$(uname -m)" "${git_env[@]}" \
         -- /bin/bash --noprofile --norc -c "$script" _ "$pkgbuild" </dev/null || status=$?
-    rm -rf -- "$scratch"
     return "$status"
-}
+)
 
 # Non-comment body lines of a sourced function. declare -f appends ";" to every
 # command but the last in a list, and the function's own "}" is the last "}" line.
