@@ -623,46 +623,100 @@ aur_package_name() {
     printf '%s\n' "$name"
 }
 
-# Store the path of a local .SRCINFO source, stripping any download name.
+# Store the file name makepkg looks up for a local .SRCINFO source in the build directory:
+# the download name before "::", else the last path component (makepkg's get_filename).
 _aur_srcinfo_local_source() {
     local -n _source="$2"
     [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
     [[ "${BASH_REMATCH[2]}" != *://* ]] || return 1
-    _source="${BASH_REMATCH[2]#*::}"
+    if [[ "${BASH_REMATCH[2]}" == *::* ]]; then
+        _source="${BASH_REMATCH[2]%%::*}"
+    else
+        _source="${BASH_REMATCH[2]##*/}"
+    fi
 }
 
-# Read .SRCINFO on stdin. Deploy overlays its planned changes on the index (:0).
-# Push checks the committed paths in HEAD.
+# Follow a repo-relative path through <tree> (a commit, or :0 for the index) as makepkg's
+# -f test follows it in a checkout: the entry must be a regular file, or a symlink whose
+# chain of in-tree targets ends at one. Entries in the caller's _aur_planned map (path ->
+# missing|blob) override the tree. Stores the blob id, empty for a planned file.
+# Returns 1 when the path is not a file there, 2 when the clone cannot be read.
+# Usage: _aur_tree_file <repo> <tree> <path> <blob-var>
+_aur_tree_file() {
+    local LC_ALL=C repo="$1" tree="$2" path="$3" hops=0 line mode type oid target dir
+    local -n _blob="$4"
+    _blob=""
+    while (( hops++ < 40 )); do
+        case "${_aur_planned[$path]-}" in
+            blob) return 0 ;;
+            missing) return 1 ;;
+        esac
+        aur_is_clone_root "$repo" || return 2
+        line=$(_aur_clone_git "$repo" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$tree:$path") || return 2
+        read -r mode type oid <<< "$line"
+        [[ "$type" == blob ]] || return 1
+        case "$mode" in
+            100644|100755)
+                _blob="$oid"
+                return 0
+                ;;
+            120000) ;;
+            *) return 1 ;;
+        esac
+        target=$(_aur_clone_git "$repo" cat-file blob "$oid") || return 2
+        [[ -n "$target" && "$target" != /* ]] || return 1
+        dir=.
+        [[ "$path" != */* ]] || dir="${path%/*}"
+        # Lexical: the target is looked up in the tree, never in the maintainer's checkout.
+        path=$(realpath -ms --relative-to="$repo" -- "$repo/$dir/$target") || return 2
+        [[ "$path" != . && "$path" != .. && "$path" != ../* ]] || return 1
+    done
+    return 1
+}
+
+# Read .SRCINFO on stdin. Every local source, install= hook and changelog= file must be a
+# file of the tree the AUR receives. Deploy overlays its planned changes on the index (:0);
+# push checks the commit it will publish.
 # Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file ...]
 aur_validate_local_sources() {
     local LC_ALL=C
-    local repo="$1" tree="$2" removed_count="$3" name line value path type
+    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1
     shift 3
-    local -A planned=()
+    local -A _aur_planned=()
     for name in "${@:1:removed_count}"; do
-        planned["$name"]=missing
+        _aur_planned["$name"]=missing
     done
     shift "$removed_count"
     for name in "$@"; do
-        planned["$name"]=blob
+        _aur_planned["$name"]=blob
     done
 
     while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && break
-        _aur_srcinfo_local_source "$line" value || continue
-        # Compare repo-relative names without resolving links in the maintainer's checkout.
-        path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
-        if [[ "$value" != /* && "$value" != */ && "$path" != .. && "$path" != ../* ]]; then
-            type="${planned[$path]-}"
-            if [[ -z "$type" ]]; then
-                if ! aur_is_clone_root "$repo" || ! type=$(_aur_clone_git "$repo" cat-file --batch-check='%(objecttype)' <<< "$tree:$path"); then
-                    err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
-                    return 1
-                fi
+        [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && in_base=0
+        if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            # Split packages declare their own hooks; makepkg tests each path from the build directory.
+            value="${BASH_REMATCH[2]}"
+            [[ -n "$value" ]] || continue
+            path=..
+            if [[ "$value" != /* ]]; then
+                path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
             fi
-            [[ "$type" == blob ]] && continue
+        elif (( in_base )) && _aur_srcinfo_local_source "$line" value; then
+            # makepkg looks the name up as $startdir/<name>, even when it starts with a slash.
+            path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
+        else
+            continue
         fi
-        err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with aurgen aur or aurgen git."
+        status=1
+        if [[ -n "$value" && "$path" != . && "$path" != .. && "$path" != ../* ]]; then
+            _aur_tree_file "$repo" "$tree" "$path" blob && continue
+            status=$?
+        fi
+        if (( status == 2 )); then
+            err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
+        else
+            err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with aurgen aur or aurgen git."
+        fi
         return 1
     done
     return 0
@@ -720,7 +774,8 @@ aur_srcinfo_checksums_pinned() {
     return 0
 }
 
-# Tracked root *.install files unused by the incoming PKGBUILD and .SRCINFO.
+# Tracked root *.install files unused by the incoming PKGBUILD and .SRCINFO. Hooks,
+# changelogs and local sources in any section keep the file.
 # Usage: aur_stale_install_files <repo> <install-file> [srcinfo [-z]]
 aur_stale_install_files() {
     local LC_ALL=C
@@ -738,8 +793,8 @@ aur_stale_install_files() {
     fi
     if [[ -n "$srcinfo" ]]; then
         while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "$line" =~ ^[[:space:]]*install[[:space:]]*=[[:space:]]*(.*)$ ]]; then
-                value="${BASH_REMATCH[1]}"
+            if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+                value="${BASH_REMATCH[2]}"
             elif ! _aur_srcinfo_local_source "$line" value; then
                 continue
             fi
@@ -1232,7 +1287,7 @@ aur_behind_count() {
     _aur_rev_range_count "$1" behind
 }
 
-# Pushes always go to origin's master (push origin HEAD:master), whatever the branch tracks.
+# Pushes always go to origin's master (the pushed commit becomes refs/heads/master), whatever the branch tracks.
 AUR_PUBLISH_REF=refs/remotes/origin/master
 
 # Count local commits a push would publish; fails when origin's master is not fetched.
@@ -1395,7 +1450,7 @@ _aur_upstream_status() {
     if [[ "$push_enabled" == false ]] && remotes=$(_aur_clone_git "$repo" remote) && [[ -z "$remotes" ]]; then
         return 0
     fi
-    # Pushing HEAD:master drops nothing when origin has no master branch yet.
+    # Pushing to master drops nothing when origin has no master branch yet.
     refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
     refs=$(awk -F '\t' '$2 == "refs/heads/master"' <<< "$refs") || return 2
     [[ -z "$refs" ]] || return 2
@@ -1765,11 +1820,15 @@ _aur_deploy_to_repo() {
     return 0
 }
 
-# Read-only checks a push must pass; aur-push --dry-run runs them too.
-# Usage: aur_push_preconditions <pkgname>
+# Read-only checks a push must pass; aur-push --dry-run runs them too. They read the commit
+# HEAD names now, stored in <commit-var> so the push publishes that object and no later one.
+# Usage: aur_push_preconditions <pkgname> [commit-var]
 aur_push_preconditions() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
+    [[ -n "${2:-}" ]] || local _aur_pinned_commit
+    local -n _commit="${2:-_aur_pinned_commit}"
+    _commit=""
 
     _aur_validate_clone_target "$pkgname" || return 1
     aur_clone_unlocked "$aur_repo_path" || return 1
@@ -1782,18 +1841,38 @@ aur_push_preconditions() {
 
     aur_check_push_destination "$aur_repo_path" "$pkgname" || return 1
 
-    local srcinfo entry
-    if ! srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob HEAD:.SRCINFO 2>/dev/null); then
+    local commit srcinfo="" entry mode type oid
+    commit=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || commit=""
+    if [[ ! "$commit" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+        err "[aur-integration] Cannot resolve HEAD to a commit in $aur_repo_path"
+        return 1
+    fi
+    if ! entry=$(_aur_clone_git "$aur_repo_path" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$commit:.SRCINFO"); then
+        err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
+        return 1
+    fi
+    if [[ "$entry" == "$commit:.SRCINFO missing" ]]; then
         # Optional package validation allows absent metadata. A checkout-only copy cannot supply it.
-        if [[ "$AUR_VALIDATE_BEFORE_PUSH" != true && ! -e "$aur_repo_path/.SRCINFO" && ! -L "$aur_repo_path/.SRCINFO" ]] \
-            && entry=$(_aur_clone_git "$aur_repo_path" ls-tree --name-only HEAD -- .SRCINFO) && [[ -z "$entry" ]]; then
+        if [[ "$AUR_VALIDATE_BEFORE_PUSH" != true && ! -e "$aur_repo_path/.SRCINFO" && ! -L "$aur_repo_path/.SRCINFO" ]]; then
+            _commit="$commit"
             return 0
         fi
         err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
         return 1
     fi
+    read -r mode type oid <<< "$entry"
+    # The AUR reads the .SRCINFO blob itself: a link would publish its target path as metadata.
+    if [[ "$type" != blob || ( "$mode" != 100644 && "$mode" != 100755 ) ]]; then
+        err "[aur-integration] .SRCINFO in HEAD of $aur_repo_path is not a regular file"
+        return 1
+    fi
+    if ! srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob "$oid" 2>/dev/null); then
+        err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
+        return 1
+    fi
     _aur_check_srcinfo_base <(printf '%s\n' "$srcinfo") "$pkgname" ".SRCINFO in HEAD of $aur_repo_path" allow-missing || return 1
-    aur_validate_local_sources "$aur_repo_path" HEAD 0 <<< "$srcinfo"
+    aur_validate_local_sources "$aur_repo_path" "$commit" 0 <<< "$srcinfo" || return 1
+    _commit="$commit"
 }
 
 _aur_report_push_divergence() {
@@ -1858,7 +1937,7 @@ _aur_push_to_repo() {
             return 1
         fi
         if ! ahead=$(aur_publish_ahead_count "$aur_repo_path"); then
-            # A fresh clone has no origin/master. A local HEAD still needs HEAD:master.
+            # A fresh clone has no origin/master. A local HEAD still needs a push to master.
             ahead=0
             if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
                 ahead=1
@@ -1870,7 +1949,8 @@ _aur_push_to_repo() {
         fi
     fi
 
-    aur_push_preconditions "$pkgname" || return 1
+    local pinned_commit=""
+    aur_push_preconditions "$pkgname" pinned_commit || return 1
     if [[ -n "${2:-}" ]]; then
         if (( ${dry_run:-0} )); then
             _aur_preview_push_count "$aur_repo_path" ahead || return 1
@@ -1894,16 +1974,17 @@ _aur_push_to_repo() {
     
     # Validate before push if configured
     if [[ "$AUR_VALIDATE_BEFORE_PUSH" == "true" ]]; then
-        if ! validate_aur_repo "$pkgname"; then
+        if ! validate_aur_repo "$pkgname" "$pinned_commit"; then
             err "[aur-integration] AUR repository validation failed"
             return 1
         fi
     fi
-    
+
     local -a git_cmd=(_aur_clone_git "$aur_repo_path")
     aur_apply_ssh_key git_cmd
     # A fresh clone of an empty AUR repo is on init.defaultBranch; the AUR only takes master.
-    git_cmd+=(push origin HEAD:master)
+    # Push the validated commit: git would re-read HEAD for HEAD:master at push time.
+    git_cmd+=(push origin "$pinned_commit:refs/heads/master")
 
     # Push to AUR
     if ! "${git_cmd[@]}"; then
@@ -1915,11 +1996,11 @@ _aur_push_to_repo() {
     return 0
 }
 
-# Validate AUR repository
-# Usage: validate_aur_repo <pkgname>
+# Validate AUR repository. With a commit, install= hooks are read from that commit.
+# Usage: validate_aur_repo <pkgname> [commit]
 # Returns: 0 if valid, 1 if invalid
 validate_aur_repo() {
-    local pkgname="$1"
+    local pkgname="$1" commit="${2:-}"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     _aur_validate_clone_target "$pkgname" || return 1
 
@@ -1963,15 +2044,23 @@ validate_aur_repo() {
         return 1
     fi
 
-    local install_file
+    local install_file blob script
     local -a install_files=()
+    local -A _aur_planned=()
     _aur_srcinfo_install_files "$aur_repo_path/.SRCINFO" install_files || return 1
     for install_file in "${install_files[@]}"; do
-        if [[ ! -f "$aur_repo_path/$install_file" ]]; then
+        if [[ -n "$commit" ]]; then
+            # A push publishes the commit: an untracked hook in the checkout does not reach the AUR.
+            if ! _aur_tree_file "$aur_repo_path" "$commit" "$install_file" blob \
+                || ! script=$(_aur_clone_git "$aur_repo_path" cat-file blob "$blob"); then
+                err "[aur-integration] install= file not found in AUR repository: $install_file"
+                return 1
+            fi
+        elif [[ ! -f "$aur_repo_path/$install_file" ]] || ! script=$(<"$aur_repo_path/$install_file"); then
             err "[aur-integration] install= file not found in AUR repository: $install_file"
             return 1
         fi
-        if ! bash -n -- "$aur_repo_path/$install_file"; then
+        if ! bash -n <<< "$script"; then
             err "[aur-integration] install= script syntax validation failed: $install_file"
             return 1
         fi

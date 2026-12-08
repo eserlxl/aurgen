@@ -26,9 +26,16 @@ printf '%s\n' "$@" >> "$GIT_ARGV_LOG"
 if [[ "$*" == *" remote get-url --push --all origin" ]]; then
     printf '%s\n' "ssh://aur@aur.archlinux.org/demopkg.git"
 fi
+# A push pins HEAD to one commit and reads .SRCINFO from it; this clone has none.
+if [[ "$*" == *" rev-parse --verify --quiet HEAD^{commit}" ]]; then
+    printf '%s\n' "$FAKE_HEAD"
+elif [[ "$*" == *" cat-file --batch-check="* ]]; then
+    while IFS= read -r spec; do printf '%s missing\n' "$spec"; done
+fi
 exit 0
 EOF
 chmod +x "$stub/git"
+export FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
 
 export PATH="$stub:$PATH"
 export GIT_ARGV_LOG="$tmp/argv"
@@ -93,8 +100,9 @@ if ! push_to_aur "demopkg"; then
     exit 1
 fi
 expect_key_as_data "push_to_aur" "$AUR_SSH_KEY"
-if ! grep -F -x -q -- "HEAD:master" "$GIT_ARGV_LOG"; then
-    echo "push_to_aur should push HEAD:master"
+# The old HEAD:master refspec re-read HEAD after validation; the pinned commit is pushed.
+if ! grep -F -x -q -- "$FAKE_HEAD:refs/heads/master" "$GIT_ARGV_LOG"; then
+    echo "push_to_aur should push the validated commit to refs/heads/master"
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
@@ -126,7 +134,8 @@ if ! grep -F -q "[aur-integration] ssh_key $AUR_SSH_KEY does not exist; using th
     cat "$tmp/missing.out"
     exit 1
 fi
-if ! grep -F -x -q push "$GIT_ARGV_LOG" || ! grep -F -x -q -- HEAD:master "$GIT_ARGV_LOG"; then
+# Pushed by commit id: HEAD:master re-read HEAD after validation.
+if ! grep -F -x -q push "$GIT_ARGV_LOG" || ! grep -F -x -q -- "$FAKE_HEAD:refs/heads/master" "$GIT_ARGV_LOG"; then
     echo "missing spaced ssh_key skipped the push"
     cat "$GIT_ARGV_LOG"
     exit 1

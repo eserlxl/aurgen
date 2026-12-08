@@ -413,6 +413,18 @@ for hook in "${hooks[@]}"; do
     ln -sfn -- "$saved_hook" "$hook"
 done
 
+# makepkg looks a local source up by its download alias. The old fixture expected
+# payload::./arch.install to be satisfied by arch.install, but makepkg needs a file named payload.
+for preview in 1 0; do
+    if dry_run="$preview" deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/deploy.out" 2>&1 \
+        || ! grep -Fq '.SRCINFO names payload, a local file' "$tmp/deploy.out"; then
+        echo "deploy accepted a source alias missing from the clone (dry_run=$preview)"
+        cat "$tmp/deploy.out"
+        exit 1
+    fi
+done
+sed -i 's|payload::\./arch\.install|arch.install::./arch.install|' "$PKGBUILD" "$split_srcinfo" || exit 1
+
 deploy_from_output() {
     OUT_DIR="$1" PKGBUILD="$1/PKGBUILD" deploy_to_aur drypkg "$split_srcinfo" >|"$tmp/deploy.out" 2>&1
 }

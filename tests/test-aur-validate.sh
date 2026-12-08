@@ -334,4 +334,102 @@ EOF
         fi
     done
     [[ "$(git -C "$origin" rev-parse master)" == "$published" ]] || exit 1
+
+    # Usage: expect_refused <label> <error text>
+    expect_refused() {
+        local before
+        before=$(git -C "$origin" rev-parse master) || exit 1
+        for dry_run in 1 0; do
+            if push_to_aur pushpkg reason >|"$tmp/push.out" 2>|"$tmp/push.err" \
+                || ! grep -Fq -- "$2" "$tmp/push.err"; then
+                echo "push did not refuse $1 (dry_run=$dry_run)"
+                cat "$tmp/push.err"
+                exit 1
+            fi
+        done
+        [[ "$(git -C "$origin" rev-parse master)" == "$before" ]] || { echo "refusing $1 changed origin"; exit 1; }
+    }
+    commit_files() {
+        local message="$1"
+        shift
+        git -C "$clone" add -- "$@" || exit 1
+        git -C "$clone" commit -qm "$message" || exit 1
+    }
+    git -C "$clone" update-index --no-assume-unchanged -- .SRCINFO || exit 1
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
+
+    # A committed link is a blob too, but makepkg needs its target: a dangling or
+    # out-of-tree link leaves the AUR build without the file.
+    rm -f -- "$clone/fix.patch"
+    ln -s gone.patch "$clone/fix.patch" || exit 1
+    commit_files 'Dangling patch link' fix.patch
+    expect_refused 'a dangling source link' '.SRCINFO names fix.patch,'
+    printf 'outside\n' > "$AUR_REPO_DIR/outside.patch"
+    ln -sfn ../outside.patch "$clone/fix.patch" || exit 1
+    commit_files 'Out-of-tree patch link' fix.patch
+    expect_refused 'a source link out of the clone' '.SRCINFO names fix.patch,'
+    # A link to a tracked regular file in the clone is what makepkg reads.
+    printf 'patch\n' > "$clone/real.patch"
+    ln -sfn real.patch "$clone/fix.patch" || exit 1
+    commit_files 'In-tree patch link' fix.patch real.patch
+    if ! dry_run=0 push_to_aur pushpkg reason >|"$tmp/push.out" 2>|"$tmp/push.err" \
+        || [[ "$(git -C "$origin" rev-parse master)" != "$(git -C "$clone" rev-parse HEAD)" ]]; then
+        echo "push refused a source linked to a tracked file"
+        cat "$tmp/push.err"
+        exit 1
+    fi
+
+    # makepkg looks a local source up by its download alias, never by the path after "::".
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = alias.patch::real.patch\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
+    commit_files 'Aliased patch' .SRCINFO
+    expect_refused 'a missing source alias' '.SRCINFO names alias.patch,'
+
+    # The AUR reads the .SRCINFO blob: a link would hide the declarations of its target.
+    printf 'pkgbase = pushpkg\npkgname = pushpkg\n' > "$clone/meta.txt"
+    rm -f -- "$clone/.SRCINFO"
+    ln -s meta.txt "$clone/.SRCINFO" || exit 1
+    commit_files 'Linked metadata' .SRCINFO meta.txt
+    expect_refused 'a linked .SRCINFO' '.SRCINFO in HEAD of'
+    rm -f -- "$clone/.SRCINFO"
+
+    # A split package's hook must be in the commit, not only in the checkout.
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = real.patch\npkgname = pushpkg\n\npkgname = pushpkg-tools\n\tinstall = tools.install\n' > "$clone/.SRCINFO"
+    printf 'post_install() { :; }\n' > "$clone/tools.install"
+    commit_files 'Split hook' .SRCINFO
+    expect_refused 'an untracked split hook' '.SRCINFO names tools.install,'
+    # Optional validation reads the hook from the commit too.
+    mkdir -p "$tmp/push-stub" || exit 1
+    printf '#!/bin/sh\ncat .SRCINFO\n' > "$tmp/push-stub/makepkg"
+    chmod +x "$tmp/push-stub/makepkg" || exit 1
+    if PATH="$tmp/push-stub:$PATH" validate_aur_repo pushpkg "$(git -C "$clone" rev-parse HEAD)" >|"$tmp/push.out" 2>|"$tmp/push.err" \
+        || ! grep -Fq 'install= file not found in AUR repository: tools.install' "$tmp/push.err"; then
+        echo "validation accepted a split hook missing from the pushed commit"
+        cat "$tmp/push.err"
+        exit 1
+    fi
+    commit_files 'Track split hook' tools.install
+    if ! PATH="$tmp/push-stub:$PATH" validate_aur_repo pushpkg "$(git -C "$clone" rev-parse HEAD)" >|"$tmp/push.out" 2>|"$tmp/push.err"; then
+        echo "validation refused a split hook tracked in the pushed commit"
+        cat "$tmp/push.err"
+        exit 1
+    fi
+
+    # A commit made after validation must not be what the push publishes.
+    validated=$(git -C "$clone" rev-parse HEAD) || exit 1
+    if ! (
+        AUR_VALIDATE_BEFORE_PUSH=true
+        validate_aur_repo() {
+            printf '# later\n' >> "$clone/PKGBUILD"
+            git -C "$clone" commit -qam 'Later commit' >/dev/null
+        }
+        dry_run=0 push_to_aur pushpkg reason
+    ) >|"$tmp/push.out" 2>|"$tmp/push.err"; then
+        echo "push failed when HEAD moved during validation"
+        cat "$tmp/push.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$origin" rev-parse master)" != "$validated" || "$(git -C "$clone" rev-parse HEAD)" == "$validated" ]]; then
+        echo "push published a commit made after validation"
+        exit 1
+    fi
 ) || exit 1

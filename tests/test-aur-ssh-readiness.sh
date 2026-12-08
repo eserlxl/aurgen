@@ -72,9 +72,16 @@ printf '%s\n' "$@" >> "$GIT_ARGV_LOG"
 if [[ "$*" == *" remote get-url --push --all origin" ]]; then
     printf '%s\n' "ssh://aur@aur.archlinux.org/demopkg.git"
 fi
+# A push pins HEAD to one commit and reads .SRCINFO from it; this clone has none.
+if [[ "$*" == *" rev-parse --verify --quiet HEAD^{commit}" ]]; then
+    printf '%s\n' "$FAKE_HEAD"
+elif [[ "$*" == *" cat-file --batch-check="* ]]; then
+    while IFS= read -r spec; do printf '%s missing\n' "$spec"; done
+fi
 exit 0
 EOF
 chmod +x "$stub/ssh" "$stub/git"
+export FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
 export PATH="$stub:$PATH"
 
 # shellcheck source=../lib/helpers.sh
@@ -188,7 +195,8 @@ if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -q -- '-i' "$GIT_ARGV
     exit 1
 fi
 expect_line "$GIT_ARGV_LOG" "push"
-expect_line "$GIT_ARGV_LOG" "HEAD:master"
+# The old HEAD:master refspec re-read HEAD after validation; the pinned commit is pushed.
+expect_line "$GIT_ARGV_LOG" "$FAKE_HEAD:refs/heads/master"
 
 # A failed probe warns and aur-init still succeeds. git and ssh are stubs.
 export dry_run=0

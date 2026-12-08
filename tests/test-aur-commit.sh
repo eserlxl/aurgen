@@ -74,6 +74,26 @@ case "${args[0]}" in
         printf '%s\n' "${GIT_REV_LIST_COUNT:-0}"
         exit 0
         ;;
+    rev-parse)
+        # A push pins HEAD to one commit before it validates and publishes it.
+        if [[ "${args[*]:1}" == "--verify --quiet HEAD^{commit}" ]]; then
+            printf '%s\n' "$FAKE_HEAD"
+        fi
+        exit 0
+        ;;
+    cat-file)
+        # A clean clone commits what its checkout holds. Blob reads stay empty, as before.
+        if [[ "${args[1]:-}" == --batch-check=* ]]; then
+            while IFS= read -r spec; do
+                if [[ -f "$2/${spec#*:}" && ! -L "$2/${spec#*:}" ]]; then
+                    printf '100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n'
+                else
+                    printf '%s missing\n' "$spec"
+                fi
+            done
+        fi
+        exit 0
+        ;;
     worktree)
         printf 'worktree %s\0\0' "$2"
         exit 0
@@ -135,6 +155,7 @@ export GIT_SSH="$tmp/ssh-bin/aur-ssh" GIT_SSH_VARIANT=simple
 unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 export PATH="$stub:$PATH"
 export GIT_ARGV_LOG="$tmp/argv"
+export FAKE_HEAD=0123456789abcdef0123456789abcdef01234567
 export GIT_DIFF_STATUS=1
 export color_enabled=0
 export SILVER=""
@@ -602,7 +623,8 @@ if ! grep -F -q "[aur-integration] ssh_key $tmp/no-such-key does not exist; usin
     cat "$tmp/ssh-missing-push.out"
     exit 1
 fi
-if ! grep -E -q '(^| )push .*HEAD:master' "$GIT_ARGV_LOG"; then
+# The pinned commit is pushed: HEAD:master re-read HEAD after validation.
+if ! grep -E -q "(^| )push .*$FAKE_HEAD:refs/heads/master" "$GIT_ARGV_LOG"; then
     echo "missing ssh_key skipped the push"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -649,7 +671,8 @@ if ! grep -F -q -- "$expected_ssh" "$GIT_ARGV_LOG"; then
     exit 1
 fi
 
-# aur-push: one commit ahead uses push origin HEAD:master; nothing ahead does not push.
+# aur-push: one commit ahead pushes the validated commit to master; nothing ahead does not push.
+# The old HEAD:master refspec re-read HEAD after validation, so a later commit could be published.
 export GIT_REV_LIST_COUNT=1
 : >| "$GIT_ARGV_LOG"
 if ! mode_aur_push >|"$tmp/push.out" 2>|"$tmp/push.err"; then
@@ -657,8 +680,8 @@ if ! mode_aur_push >|"$tmp/push.out" 2>|"$tmp/push.err"; then
     cat "$tmp/push.err"
     exit 1
 fi
-if ! grep -F -q "push origin HEAD:master" "$GIT_ARGV_LOG"; then
-    echo "aur-push did not push HEAD:master"
+if ! grep -F -q "push origin $FAKE_HEAD:refs/heads/master" "$GIT_ARGV_LOG"; then
+    echo "aur-push did not push the validated commit to master"
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
@@ -716,7 +739,8 @@ for push_entry in push_to_aur mode_aur_push; do
             cat "$tmp/push.err"
             exit 1
         fi
-        if ! grep -F -q "push origin HEAD:master" "$GIT_ARGV_LOG"; then
+        # Pushed by commit id: HEAD:master re-read HEAD after validation.
+        if ! grep -F -q "push origin $FAKE_HEAD:refs/heads/master" "$GIT_ARGV_LOG"; then
             echo "$push_entry did not push with $GIT_STATUS_STATE status"
             cat "$GIT_ARGV_LOG"
             exit 1
@@ -1877,6 +1901,22 @@ EOF
     stale_out="$(aur_stale_install_files "$nonascii_clone" "çevir.install")" || { echo "aur_stale_install_files failed on a non-ASCII name"; exit 1; }
     if [[ "$stale_out" != "old.install" ]]; then
         echo "non-ASCII active install file reported as stale: [$stale_out]"
+        exit 1
+    fi
+
+    # A changelog, in any section, keeps its .install file; a source keeps the name makepkg
+    # looks up (its download alias), not the path after "::".
+    for name in notes.install split-notes.install alias.install target.install; do
+        printf 'notes\n' > "$nonascii_clone/$name"
+    done
+    git -C "$nonascii_clone" add -A || exit 1
+    git -C "$nonascii_clone" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m notes || exit 1
+    printf '%s\n' 'pkgbase = demopkg' $'\tchangelog = notes.install' $'\tsource = alias.install::target.install' \
+        '' 'pkgname = demopkg' '' 'pkgname = demopkg-docs' $'\tchangelog = split-notes.install' > "$tmp/changelog.SRCINFO"
+    stale_out="$(aur_stale_install_files "$nonascii_clone" "çevir.install" "$tmp/changelog.SRCINFO" | LC_ALL=C sort | tr '\n' ' ')" \
+        || { echo "aur_stale_install_files failed with changelog entries"; exit 1; }
+    if [[ "$stale_out" != "old.install target.install " ]]; then
+        echo "a referenced changelog or aliased source was reported as stale, or the alias target kept: [$stale_out]"
         exit 1
     fi
 ) || exit 1
