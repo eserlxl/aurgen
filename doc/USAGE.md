@@ -229,7 +229,7 @@ aurgen clean
 - Removes the same generated files under `aur/dry-run/`, then the directory when nothing else is left in it
 - Removes `aur/<pkgname>-*` build directories
 - Leaves `PKGBUILD.0`, `PKGBUILD.HEADER`, `aurgen.install.yaml`, and `*.install` in place in `aur/`; under `aur/dry-run/` it removes them too, with `PKGBUILD.0.bak`, `.PKGBUILD.0.stamp` and `aurgen.install.yaml.example`
-- Before any import (no `-c` config, no `aur/aurgen.install.yaml`, no `aur/PKGBUILD.0`, and an `aur/PKGBUILD` present), treats `aur/PKGBUILD` as a hand-written recipe: it keeps `aur/PKGBUILD`, `aur/.SRCINFO` and their `.prev` copies, names `aurgen config import`, and still removes the other generated files
+- Treats `aur/PKGBUILD` as a hand-written recipe aurgen has not imported when the configuration (`aur/aurgen.install.yaml`, or the `-c` file) has no `package:` section and neither `aur/PKGBUILD.0` nor `aur/.PKGBUILD.0.stamp` exists. With no configuration file it always keeps such a recipe. Beside a configuration it keeps it only when Git cannot restore it: `aur/PKGBUILD`, or `aur/.SRCINFO` when present, is untracked, differs from the committed version, or lies outside a Git work tree. A kept recipe leaves `aur/PKGBUILD`, `aur/.SRCINFO` and their `.prev` copies in place; clean names `aurgen config import` and still removes the other generated files. A recipe Git can restore unchanged (a fresh clone of a project that commits its generated recipe) is removed
 - Has no dry run: `aurgen --dry-run clean` (or `DRY_RUN=1`) stops with an error and deletes nothing
 
 If a packaging run or dry run holds its output lock, `clean` exits before deleting generated files. Retry after that run finishes.

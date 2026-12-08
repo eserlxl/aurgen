@@ -190,6 +190,10 @@ for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
         fail "a build run imported aur/PKGBUILD beside aur/$marker"
     fi
     [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "a build run beside aur/$marker wrote aur/aurgen.install.yaml"
+    # The negatives above also hold for a run that dies before the import
+    # gate: the default recipe in the preview proves the run got past it.
+    grep -qx 'pkgname=tmpcleaner' "$repo/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
+        fail "a build run beside aur/$marker did not generate the default recipe" "$repo/aur/dry-run/PKGBUILD.0"
     rm -f -- "$repo/aur/$marker" || exit 1
 done
 cp "$tmp/PKGBUILD.before-marker" "$repo/aur/PKGBUILD" || exit 1

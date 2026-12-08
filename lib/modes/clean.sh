@@ -213,12 +213,17 @@ _clean_build_dirs() (
     done
 )
 
-# True when Git can restore <dir>/PKGBUILD: it is tracked and matches the
-# committed version. Read-only queries; outside a work tree it is unrecoverable.
+# True when Git can restore <dir>/PKGBUILD and, when present, <dir>/.SRCINFO:
+# each is tracked and matches the committed version. git diff succeeds for an
+# untracked file, so ls-files must vouch for it first. Read-only queries;
+# outside a work tree the recipe is unrecoverable.
 _clean_recipe_in_git() {
-    local dir="$1"
-    GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- PKGBUILD >/dev/null 2>&1 || return 1
-    GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- PKGBUILD >/dev/null 2>&1
+    local dir="$1" file
+    for file in PKGBUILD .SRCINFO; do
+        [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
+        GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || return 1
+        GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
+    done
 }
 
 mode_clean() {
@@ -243,8 +248,9 @@ mode_clean() {
     # A hand-written recipe aurgen has not imported is user data, not output.
     # PKGBUILD.0 and its stamp are git-ignored, so a fresh clone of a project
     # that tracks its generated recipe and config lacks them: beside a config,
-    # a recipe Git can restore unchanged is deleted as documented. With no
-    # config at all the recipe is the pre-migration source the next run imports.
+    # a recipe (PKGBUILD and any .SRCINFO) Git can restore unchanged is deleted
+    # as documented. With no config at all the recipe is the pre-migration
+    # source the next run imports.
     local keep_recipe=""
     if [[ "$out" == "$AUR_DIR" ]]; then
         local recipe_config="${AURGEN_CONFIG_FILE:-$AUR_DIR/aurgen.install.yaml}"
@@ -253,7 +259,7 @@ mode_clean() {
             shell_opts=$(set +o)
             # shellcheck source=../config-import.sh
             # shellcheck disable=SC1091
-            . "$LIB_INSTALL_DIR/config-import.sh" || exit 1
+            . "${LIB_INSTALL_DIR:-$(dirname -- "${BASH_SOURCE[0]}")/..}/config-import.sh" || exit 1
             eval "$shell_opts"
         fi
         if _import_recipe_unimported "$recipe_config" "$AUR_DIR" &&

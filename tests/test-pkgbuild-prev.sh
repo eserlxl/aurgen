@@ -473,6 +473,50 @@ if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf 'pkgname=track-demo-edited\n') 
     cat "$tmp/clean-edited.out"
     exit 1
 fi
+# A tracked, unchanged PKGBUILD does not vouch for a locally edited .SRCINFO.
+printf 'pkgname=track-demo\n' >| "$track_clone/aur/PKGBUILD"
+printf 'pkgbase = track-demo-edited\n' >| "$track_clone/aur/.SRCINFO"
+(cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-edited-srcinfo.out" 2>&1 ||
+    { echo "aurgen clean failed on an edited tracked .SRCINFO"; cat "$tmp/clean-edited-srcinfo.out"; exit 1; }
+if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf 'pkgname=track-demo\n') ||
+    ! cmp -s "$track_clone/aur/.SRCINFO" <(printf 'pkgbase = track-demo-edited\n'); then
+    echo "aurgen clean deleted a recipe whose edited .SRCINFO Git cannot restore"
+    cat "$tmp/clean-edited-srcinfo.out"
+    exit 1
+fi
+
+# In a Git work tree, git diff HEAD succeeds for an untracked file: only the
+# ls-files check stops clean from treating an untracked recipe, or an untracked
+# .SRCINFO beside a tracked unchanged PKGBUILD, as restorable.
+for tracked_kind in config recipe; do
+    part_origin="$tmp/part-origin-$tracked_kind"
+    mkdir -p "$part_origin/aur" || exit 1
+    printf '# aurgen configuration\n' >| "$part_origin/aur/aurgen.install.yaml"
+    if [[ "$tracked_kind" == recipe ]]; then
+        printf 'pkgname=part-demo\n' >| "$part_origin/aur/PKGBUILD"
+    fi
+    git -C "$part_origin" init -q -b main || exit 1
+    git -C "$part_origin" add -A || exit 1
+    git -C "$part_origin" -c user.name=Tester -c user.email=test@example.com -c commit.gpgsign=false commit -q -m init || exit 1
+    part_clone="$tmp/part-clone-$tracked_kind"
+    git clone -q --local "$part_origin" "$part_clone" || exit 1
+    git -C "$part_clone" remote set-url origin "https://github.com/example/part-demo.git" || exit 1
+    printf 'pkgname=part-demo\n' >| "$part_clone/aur/PKGBUILD"
+    printf 'pkgbase = part-demo\n' >| "$part_clone/aur/.SRCINFO"
+    printf 'pkgname=part-demo-prev\n' >| "$part_clone/aur/PKGBUILD.prev"
+    printf 'pkgbase = part-demo-prev\n' >| "$part_clone/aur/.SRCINFO.prev"
+    (cd "$part_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-part-$tracked_kind.out" 2>&1 ||
+        { echo "aurgen clean failed with an untracked recipe file ($tracked_kind tracked)"; cat "$tmp/clean-part-$tracked_kind.out"; exit 1; }
+    if ! cmp -s "$part_clone/aur/PKGBUILD" <(printf 'pkgname=part-demo\n') ||
+        ! cmp -s "$part_clone/aur/.SRCINFO" <(printf 'pkgbase = part-demo\n') ||
+        ! cmp -s "$part_clone/aur/PKGBUILD.prev" <(printf 'pkgname=part-demo-prev\n') ||
+        ! cmp -s "$part_clone/aur/.SRCINFO.prev" <(printf 'pkgbase = part-demo-prev\n') ||
+        ! grep -Fq "'aurgen config import'" "$tmp/clean-part-$tracked_kind.out"; then
+        echo "aurgen clean deleted a recipe Git cannot restore ($tracked_kind tracked, rest untracked)"
+        cat "$tmp/clean-part-$tracked_kind.out"
+        exit 1
+    fi
+done
 
 # A pre-migration project commits its hand-written recipe and has no config:
 # the next run imports it, so clean keeps it even when Git could restore it,
