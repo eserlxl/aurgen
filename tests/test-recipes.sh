@@ -131,16 +131,52 @@ check_pkgbuild node "depends=('nodejs')"
     export npm_config_cache="$XDG_CACHE_HOME/npm" npm_config_prefix="$tmp/npm-global"
     export npm_config_offline=true npm_config_audit=false npm_config_update_notifier=false
 
+    # An optional third argument names the tarball npm pack produces; a staged
+    # file of that name (or, with a fourth argument "symlink", a staged symlink
+    # to a target outside $pkgdir) must come out of package() byte-identical.
     check_node_install() {
-        local name="$1" entry="$srcdir/$2"
+        local name="$1" entry="$srcdir/$2" planted="${3:-}" kind="${4:-file}"
         local module="usr/lib/node_modules/$name" pkgdir="$tmp/node stage ${name##*/}"
-        local cli="$pkgdir/usr/bin/${name##*/}"
+        local cli="$pkgdir/usr/bin/${name##*/}" outside="$tmp/outside ${name##*/}.tgz"
         mkdir -p "$pkgdir" || exit 1
         printf '#!/usr/bin/env node\nconsole.log(require("./package.json").name)\n' > "$entry" || exit 1
         chmod +x "$entry" || exit 1
+        if [[ -n "$planted" && "$kind" == symlink ]]; then
+            printf 'outside payload\n' > "$outside" || exit 1
+            ln -s "$outside" "$pkgdir/$planted" || exit 1
+        elif [[ -n "$planted" ]]; then
+            printf 'staged payload\n' > "$pkgdir/$planted" || exit 1
+        fi
+        # An interrupted earlier run left its pack directory in the source
+        # tree; the next npm pack must not put it into the package.
+        mkdir -p "$srcdir/.aurgen-npm-pack.stale" || exit 1
+        printf 'stale tarball\n' > "$srcdir/.aurgen-npm-pack.stale/${name##*/}-0.0.0.tgz" || exit 1
         (cd "$srcdir" && build) || exit 1
         (cd "$srcdir" && package) || exit 1
+        if compgen -G "$srcdir/.aurgen-npm-pack.*" >/dev/null; then
+            echo "package() for $name left its npm pack directory in the source directory"
+            exit 1
+        fi
         rm -rf "$srcdir" || exit 1
+
+        if [[ -n "$planted" && "$kind" == symlink ]] &&
+            ! { [[ -L "$pkgdir/$planted" && "$(readlink -- "$pkgdir/$planted")" == "$outside" ]] &&
+                printf 'outside payload\n' | cmp -s - "$outside"; }; then
+            echo "package() for $name overwrote or removed the staged symlink $planted or its target"
+            exit 1
+        elif [[ -n "$planted" && "$kind" != symlink ]] &&
+            ! { [[ -f "$pkgdir/$planted" && ! -L "$pkgdir/$planted" ]] &&
+                printf 'staged payload\n' | cmp -s - "$pkgdir/$planted"; }; then
+            echo "package() for $name overwrote or removed the staged file $planted"
+            exit 1
+        fi
+        local -a keep=()
+        [[ -z "$planted" ]] || keep=(! -path "$pkgdir/$planted")
+        if [[ -n "$(find "$pkgdir" \( -name '*.tgz' -o -name '.aurgen-npm-pack.*' \) \
+                "${keep[@]}" -print -quit)" ]]; then
+            echo "package() for $name left a tarball or pack directory in the package"
+            exit 1
+        fi
 
         if [[ ! -r "$pkgdir/$module/package.json" ||
               "$(realpath -e --relative-to="$pkgdir" "$cli")" != "$module/cli.js" ||
@@ -162,7 +198,7 @@ check_pkgbuild node "depends=('nodejs')"
     mkdir -p "$srcdir/tools/builder" || exit 1
     printf '{"name":"builder","version":"1.0.0"}\n' > "$srcdir/tools/builder/package.json" || exit 1
     printf 'module.exports = 1;\n' > "$srcdir/tools/builder/index.js" || exit 1
-    check_node_install @example/hello main.js
+    check_node_install @example/hello main.js example-hello-1.2.3.tgz
 
     mkdir -p "$srcdir/packages/cli" "$srcdir/packages/other" || exit 1
     printf '{"private":true,"workspaces":["packages/*"]}\n' > "$srcdir/package.json"
@@ -180,7 +216,32 @@ EOF
 
     mkdir -p "$srcdir" || exit 1
     printf '{"name":"standalone","version":"1.0.0","bin":"cli.js"}\n' > "$srcdir/package.json"
-    check_node_install standalone cli.js
+    check_node_install standalone cli.js standalone-1.0.0.tgz symlink
+
+    # A failed npm install -g or an unexpected npm pack result must remove the
+    # pack directory, so a rebuild without makepkg -C does not repack it.
+    check_node_failure() {
+        local mode="$1" pkgdir="$tmp/node stage failing $1"
+        mkdir -p "$srcdir" "$pkgdir" || exit 1
+        printf '{"name":"failing","version":"1.0.0","bin":"cli.js"}\n' > "$srcdir/package.json"
+        printf '#!/usr/bin/env node\n' > "$srcdir/cli.js" || exit 1
+        if ( npm() {
+                 if [[ "$1" == install && "$mode" == install ]]; then return 1; fi
+                 if [[ "$1" == pack && "$mode" == pack ]]; then echo 'not-a-tarball'; return 0; fi
+                 command npm "$@"
+             }
+             cd "$srcdir" && package ) >/dev/null 2>&1; then
+            echo "package() succeeded although npm $mode was made to fail"
+            exit 1
+        fi
+        if compgen -G "$srcdir/.aurgen-npm-pack.*" >/dev/null; then
+            echo "A failing npm $mode left the npm pack directory in the source directory"
+            exit 1
+        fi
+        rm -rf "$srcdir" || exit 1
+    }
+    check_node_failure install
+    check_node_failure pack
 ) || exit 1
 check_pkgbuild node 'npm pack'
 generate Cargo.toml

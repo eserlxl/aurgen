@@ -1302,19 +1302,28 @@ EOB
 EOB
             ;;
         node)
-            printf '    local workspace_count tarball\n    local -a pack_target=()\n' >> "$PKGBUILD0"
+            printf '    local workspace_count tarball pack_dir\n    local -a pack_target=()\n' >> "$PKGBUILD0"
             write_node_workspace_count >> "$PKGBUILD0"
+            # The tarball is packed outside $pkgdir: a staged file or symlink of
+            # the same name must not be overwritten, written through or removed.
+            # A pack directory left by an interrupted run is removed first, and
+            # every failure removes this run's, so no stale tarball sits in
+            # $srcdir where the next npm pack would put it into the package.
             cat >> "$PKGBUILD0" <<'EOB'
     if (( workspace_count > 1 )); then
         pack_target=("$PWD")
     fi
-    tarball=$(npm pack "${pack_target[@]}" --pack-destination "$pkgdir" --no-json --foreground-scripts=false) || return 1
-    if [[ "$tarball" != *.tgz || "$tarball" == */* || "$tarball" == *$'\n'* || ! -f "$pkgdir/$tarball" ]]; then
-        echo 'Expected npm pack to produce a single tarball in the package directory' >&2
+    rm -rf -- "$srcdir"/.aurgen-npm-pack.*
+    pack_dir=$(mktemp -d -- "$srcdir/.aurgen-npm-pack.XXXXXX") || return 1
+    tarball=$(npm pack "${pack_target[@]}" --pack-destination "$pack_dir" --no-json --foreground-scripts=false) ||
+        { rm -rf -- "$pack_dir"; return 1; }
+    if [[ "$tarball" != *.tgz || "$tarball" == */* || "$tarball" == *$'\n'* || ! -f "$pack_dir/$tarball" ]]; then
+        echo "Expected npm pack to produce a single tarball in $pack_dir" >&2
+        rm -rf -- "$pack_dir"
         return 1
     fi
-    npm install -g --prefix "$pkgdir/usr" "$pkgdir/$tarball" || return 1
-    rm -- "$pkgdir/$tarball"
+    npm install -g --prefix "$pkgdir/usr" "$pack_dir/$tarball" || { rm -rf -- "$pack_dir"; return 1; }
+    rm -rf -- "$pack_dir"
 EOB
             ;;
         rust)
