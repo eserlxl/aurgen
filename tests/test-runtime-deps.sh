@@ -2018,6 +2018,35 @@ got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed 
 grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "a tool skipped by exit 0 lost its suggestion" "$tmp/guard24.err"
 grep -Fq 'optdepends suggestion: gnupg gpg' "$tmp/guard24.err" || fail "a tool skipped by : and return lost its suggestion" "$tmp/guard24.err"
 
+# A true or : on the right of && leaves the status of the left side, so a bare exit
+# after it may fail; a true on its own still makes the bare exit succeed.
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+if ! command -v jq >/dev/null; then false && true; exit; fi; jq .
+if ! command -v gpg >/dev/null; then echo "no gpg" >&2 && :; exit; fi
+gpg --version
+if ! command -v curl >/dev/null; then true; exit; fi; curl --version
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on && true before a bare exit" "$tmp/guard24.err"
+[[ "${got24% }" == "bash gnupg jq" ]] || fail "wrong dependencies for && true before a bare exit (got: $got24)"
+grep -Fq 'optdepends suggestion: curl curl' "$tmp/guard24.err" || fail "a tool skipped by true and a bare exit lost its suggestion" "$tmp/guard24.err"
+
+# A true or : on the right of || always leaves zero, so the bare exit still succeeds.
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+if ! command -v jq >/dev/null; then echo "no jq" >&2 || true; exit; fi; jq .
+show() {
+    if ! command -v gpg >/dev/null; then echo "no gpg" >&2 || :; return; fi
+    gpg --version
+}
+if ! command -v curl >/dev/null; then false && echo x || true; exit; fi; curl --version
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on || true before a bare exit" "$tmp/guard24.err"
+[[ "${got24% }" == "bash" ]] || fail "wrong dependencies for || true before a bare exit (got: $got24)"
+grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "a tool skipped by || true and a bare exit lost its suggestion" "$tmp/guard24.err"
+grep -Fq 'optdepends suggestion: gnupg gpg' "$tmp/guard24.err" || fail "a tool skipped by || : and a bare return lost its suggestion" "$tmp/guard24.err"
+grep -Fq 'optdepends suggestion: curl curl' "$tmp/guard24.err" || fail "a tool skipped by && x || true and a bare exit lost its suggestion" "$tmp/guard24.err"
+
 cat >| "$repo24/bin/run.sh" <<'EOF'
 #!/bin/bash
 jq() { :; }

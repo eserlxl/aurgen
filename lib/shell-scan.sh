@@ -907,7 +907,8 @@ _shell_command_usage() {
             return 0
         }
         # A bare exit or return inherits the last status. It is known to be
-        # zero only after && or after a plain : or true on its own.
+        # zero only after && or after a plain : or true that is not on the
+        # right of && (x || true always leaves zero).
         function exit_fails() {
             if (NF > 1) return $2 !~ /^0+$/
             if ($0 != $1 || piped[depth] || op[depth] == "||") return 1
@@ -1106,7 +1107,8 @@ _shell_command_usage() {
             } else set_status("", "")
             if (NF == 1 && name ~ /^(nohup|nice|timeout|sudo|env|stdbuf|xargs)$/) wrapped = 1
             # A plain : or true always succeeds; a redirection, wrapper or pipeline may not.
-            known[depth] = NF == 1 && ($1 == ":" || name == "true") && !was_wrapped && !piped[depth] && !negated[depth]
+            # On the right of && it may not run, so a failing left side keeps its status.
+            known[depth] = NF == 1 && ($1 == ":" || name == "true") && op[depth] != "&&" && !was_wrapped && !piped[depth] && !negated[depth]
         }
         END {
             for (id = 1; id <= last; id++) {
