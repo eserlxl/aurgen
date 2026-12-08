@@ -392,6 +392,13 @@ EOF
     expect_refused 'a linked .SRCINFO' '.SRCINFO in HEAD of'
     rm -f -- "$clone/.SRCINFO"
 
+    # Without pkgbase, the pkgname line names the package base the HEAD metadata publishes.
+    printf 'pkgname = other\n' > "$clone/.SRCINFO"
+    commit_files 'Metadata for another package' .SRCINFO
+    expect_refused 'a HEAD .SRCINFO naming only another pkgname' \
+        "[aur-integration] .SRCINFO in HEAD of $clone publishes package base other, not the AUR package pushpkg"
+    rm -f -- "$clone/.SRCINFO"
+
     # A split package's hook must be in the commit, not only in the checkout.
     printf 'pkgbase = pushpkg\n\tsource_x86_64 = real.patch\npkgname = pushpkg\n\npkgname = pushpkg-tools\n\tinstall = tools.install\n' > "$clone/.SRCINFO"
     printf 'post_install() { :; }\n' > "$clone/tools.install"

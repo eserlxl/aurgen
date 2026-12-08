@@ -1402,9 +1402,11 @@ aur_verify_push_destination() {
 # With allow-missing, a metadata fragment that names no package passes.
 # Usage: _aur_check_srcinfo_base <srcinfo> <pkgname> <label> [allow-missing]
 _aur_check_srcinfo_base() {
-    local base=""
-    if ! base=$(aur_srcinfo_field pkgbase "$1" 2>/dev/null) \
-        && ! base=$(aur_srcinfo_field pkgname "$1" 2>/dev/null); then
+    local base="" content=""
+    # Read the input once: a process substitution is empty on a second read.
+    content=$(cat -- "$1" 2>/dev/null) || content=""
+    if ! base=$(aur_srcinfo_field pkgbase /dev/stdin 2>/dev/null <<< "$content") \
+        && ! base=$(aur_srcinfo_field pkgname /dev/stdin 2>/dev/null <<< "$content"); then
         [[ "${4:-}" == allow-missing ]] && return 0
         err "[aur-integration] $3 is missing pkgbase/pkgname"
         return 1
