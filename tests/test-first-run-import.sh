@@ -217,3 +217,89 @@ DEBUG_LEVEL=1 run_preview || fail "first-run import failed with a credential in 
 if grep -rFq first-run-token-456 "$repo/aur/dry-run" "$tmp/git.out" "$tmp/git.err"; then
     fail "first-run import wrote the origin credential"
 fi
+
+# A config without package: (config generate, or a -c file) skips the first-run
+# import. A real build must then refuse instead of moving an untracked
+# hand-written recipe to the single .prev slot, which the next run overwrites.
+make_guard_repo() {
+    local dir="$1"
+    mkdir -p "$dir" || exit 1
+    cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$dir/" || exit 1
+    rm -rf -- "$dir/aur" "$dir/hand" || exit 1
+    git -C "$dir" init -q -b master || exit 1
+    git -C "$dir" config user.email "t@example.com" || exit 1
+    git -C "$dir" config user.name "t" || exit 1
+    git -C "$dir" config commit.gpgsign false || exit 1
+    git -C "$dir" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+    git -C "$dir" add -A || exit 1
+    git -C "$dir" commit -q -m init || exit 1
+    (cd "$dir" && "$ROOT/bin/aurgen" -n config generate) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen config generate failed"
+    [[ -f "$dir/aur/aurgen.install.yaml" ]] || fail "config generate wrote no config"
+    if grep -Eq '^package:' "$dir/aur/aurgen.install.yaml"; then
+        fail "config generate wrote a package: section" "$dir/aur/aurgen.install.yaml"
+    fi
+    cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$dir/aur/PKGBUILD" || exit 1
+    printf 'hand srcinfo\n' >| "$dir/aur/.SRCINFO" || exit 1
+}
+
+# A real local run builds, lists, checks and installs one stub package.
+cat >| "$stub/makepkg" <<'EOF' || exit 1
+#!/bin/bash
+case " $* " in
+    *" --packagelist "*) printf '%s\n' "$PWD/stub-1.0.0-1-any.pkg.tar.zst" ;;
+    *" -sf "*) : >| "$PWD/stub-1.0.0-1-any.pkg.tar.zst" ;;
+esac
+exit 0
+EOF
+printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums" || exit 1
+printf '#!/bin/bash\nexit 0\n' > "$stub/namcap" || exit 1
+chmod +x "$stub/makepkg" "$stub/updpkgsums" "$stub/namcap" || exit 1
+guard="$tmp/guard"
+make_guard_repo "$guard"
+# The hand-written recipe names its scriptlet with install=, kept beside it.
+cp "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$guard/aur/" || exit 1
+mkdir -p "$guard/alt" || exit 1
+cp "$guard/aur/aurgen.install.yaml" "$guard/alt/alt.yaml" || exit 1
+cp "$guard/aur/PKGBUILD" "$tmp/guard.PKGBUILD" || exit 1
+cp "$guard/aur/.SRCINFO" "$tmp/guard.SRCINFO" || exit 1
+
+expect_guard_refusal() {
+    local label="$1" f
+    shift
+    if (cd "$guard" && "$ROOT/bin/aurgen" -n "$@" local) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+        fail "aurgen local ($label) overwrote an unimported hand-written PKGBUILD"
+    fi
+    grep -Fq "config import' to adopt the recipe" "$tmp/git.err" ||
+        fail "aurgen local ($label) did not name aurgen config import"
+    cmp -s "$tmp/guard.PKGBUILD" "$guard/aur/PKGBUILD" || fail "aurgen local ($label) changed the hand-written PKGBUILD"
+    cmp -s "$tmp/guard.SRCINFO" "$guard/aur/.SRCINFO" || fail "aurgen local ($label) changed the hand-written .SRCINFO"
+    cmp -s "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$guard/aur/tmpcleaner.install" ||
+        fail "aurgen local ($label) moved the hand-written install file"
+    for f in PKGBUILD.0 .PKGBUILD.0.stamp PKGBUILD.prev .SRCINFO.prev; do
+        [[ ! -e "$guard/aur/$f" ]] || fail "aurgen local ($label) wrote aur/$f"
+    done
+}
+expect_guard_refusal "generated config"
+grep -Fq "Run 'aurgen config import'" "$tmp/git.err" || fail "the refusal named the wrong import command"
+expect_guard_refusal "-c config" -c alt/alt.yaml
+grep -Fq "Run 'aurgen -c $guard/alt/alt.yaml config import'" "$tmp/git.err" || fail "the refusal dropped the -c config"
+
+# After config import the hand-written recipe builds.
+(cd "$guard" && "$ROOT/bin/aurgen" -n config import) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen config import failed"
+(cd "$guard" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen local failed after config import"
+grep -qx 'pkgname=linux-tmpcleaner' "$guard/aur/PKGBUILD" ||
+    fail "aurgen local after config import did not use the imported recipe" "$guard/aur/PKGBUILD"
+
+# A fresh clone that tracks its unchanged generated recipe builds as before.
+tracked="$tmp/tracked"
+make_guard_repo "$tracked"
+git -C "$tracked" add -f aur/PKGBUILD aur/.SRCINFO aur/aurgen.install.yaml || exit 1
+git -C "$tracked" commit -q -m recipe || exit 1
+(cd "$tracked" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen local refused a recipe Git can restore"
+[[ -f "$tracked/aur/PKGBUILD.0" ]] || fail "aurgen local did not generate beside a tracked recipe"
+grep -qx 'pkgname=tmpcleaner' "$tracked/aur/PKGBUILD" ||
+    fail "aurgen local beside a tracked recipe did not use the config" "$tracked/aur/PKGBUILD"

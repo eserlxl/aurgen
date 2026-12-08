@@ -213,19 +213,6 @@ _clean_build_dirs() (
     done
 )
 
-# True when Git can restore <dir>/PKGBUILD and, when present, <dir>/.SRCINFO:
-# each is tracked and matches the committed version. git diff succeeds for an
-# untracked file, so ls-files must vouch for it first. Read-only queries;
-# outside a work tree the recipe is unrecoverable.
-_clean_recipe_in_git() {
-    local dir="$1" file
-    for file in PKGBUILD .SRCINFO; do
-        [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
-        GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || return 1
-        GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
-    done
-}
-
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
     local dry="$AUR_DIR/dry-run" dry_lock_fd
@@ -263,7 +250,7 @@ mode_clean() {
             eval "$shell_opts"
         fi
         if _import_recipe_unimported "$recipe_config" "$AUR_DIR" &&
-            { [[ ! -f "$recipe_config" ]] || ! _clean_recipe_in_git "$AUR_DIR"; }; then
+            { [[ ! -f "$recipe_config" ]] || ! _import_recipe_in_git "$AUR_DIR"; }; then
             keep_recipe=keep-recipe
         fi
     fi

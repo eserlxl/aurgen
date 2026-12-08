@@ -33,6 +33,19 @@ _import_recipe_unimported() {
     ! _import_has_package_section "$config_file"
 }
 
+# True when Git can restore <dir>/PKGBUILD and, when present, <dir>/.SRCINFO:
+# each is tracked and matches the committed version. git diff succeeds for an
+# untracked file, so ls-files must vouch for it first. Read-only queries;
+# outside a work tree the recipe is unrecoverable.
+_import_recipe_in_git() {
+    local dir="$1" file
+    for file in PKGBUILD .SRCINFO; do
+        [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
+        GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || return 1
+        GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
+    done
+}
+
 # Drop the userinfo, which can hold a password or token, from a scheme URL.
 _import_public_url() {
     local LC_ALL=C url="$1"

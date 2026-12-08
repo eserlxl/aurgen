@@ -388,6 +388,21 @@ aurgen_init() {
     if (( template_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$template_out/aurgen.install.yaml" ]]; then
         config_file="$template_out/aurgen.install.yaml"
     fi
+    # A config without package: (from config generate/edit, or a -c file) skips
+    # the import above, and a real build would then move a hand-written recipe
+    # to the single .prev slot and its scriptlet to the recovery directory.
+    # Refuse before anything is generated, unless Git can restore the recipe
+    # unchanged (a fresh clone that tracks its generated PKGBUILD).
+    if (( ${dry_run:-0} == 0 )); then
+        case "${AURGEN_MODE:-}" in
+            local|aur|git)
+                if _import_recipe_unimported "$config_file" "$AUR_DIR" && ! _import_recipe_in_git "$AUR_DIR"; then
+                    err "[aurgen] $AUR_DIR/PKGBUILD is a hand-written recipe that $(basename -- "$config_file") does not import (it has no package: section); this run would overwrite it. Run '$(aurgen_next_cmd) config import' to adopt the recipe, or commit it to let aurgen replace it."
+                    exit 1
+                fi
+                ;;
+        esac
+    fi
     # config edit/reset/validate are how an invalid file gets repaired, so that
     # mode must not die on the load that every other mode still requires.
     local config_loaded=0
