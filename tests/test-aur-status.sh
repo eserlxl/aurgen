@@ -246,6 +246,13 @@ assert_recipe_refs function-scope '' $'pkgname=x\nprepare() {\n  source venv/bin
 assert_recipe_refs install-command '' $'pkgname=x\npackage() {\n  install -Dm644 old.install "$pkgdir/x"\n}' old.install
 assert_recipe_refs comment '' $'pkgname=x\n# install=old.install\npkgdesc="source install"' old.install
 assert_recipe_refs heredoc '' $'pkgname=x\nbuild() {\n  cat <<EOF\n{\nEOF\n}\ninstall=new.install' old.install
+# An arithmetic shift is not a heredoc, so the scan still reads the install= after it.
+assert_recipe_refs arith-shift '1 ' $'pkgname=x\n_n=$(( 1 << 2 ))\ninstall=old.install' old.install
+assert_recipe_refs arith-shift-var '1 ' $'pkgname=x\n_n=$(( _a << _b ))\ninstall=old.install' old.install
+assert_recipe_refs arith-shift-assign '1 ' $'pkgname=x\n(( _n <<= _b ))\ninstall=old.install' old.install
+assert_recipe_refs arith-shift-nested '' $'pkgname=x\n_n=$(( (_a) << _b ))\ninstall=new.install' old.install
+# A heredoc that never closes hides the rest of the recipe: keep every candidate.
+assert_recipe_refs heredoc-unclosed '1 ' $'pkgname=x\ncat <<EOF\ninstall=new.install' old.install
 
 
 assert_web_line() {

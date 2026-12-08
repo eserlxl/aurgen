@@ -811,11 +811,15 @@ _aur_recipe_hook_references() {
             if (c == "#" && prev ~ /[[:space:];&|()]/) break
             if (c == sq) insq = 1
             else if (c == "\"") indq = 1
-            else if (c == "(") par++
-            else if (c == ")") { if (par > 0) par-- }
+            else if (c == "(") {
+                par++
+                # (( and $(( open arithmetic, where << is a shift until the pair closes.
+                if (prev == "(" && !arith) arith = par
+            }
+            else if (c == ")") { if (par > 0) par--; if (arith && par < arith) arith = 0 }
             else if (c == "{") br++
             else if (c == "}") br--
-            else if (c == "<" && prev != "<" && substr(s, i + 1, 1) == "<" && substr(s, i + 2, 1) != "<") {
+            else if (c == "<" && !arith && prev != "<" && substr(s, i + 1, 1) == "<" && substr(s, i + 2, 1) != "<") {
                 j = i + 2; strip = 0; d = ""
                 if (substr(s, j, 1) == "-") { strip = 1; j++ }
                 while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
@@ -1186,7 +1190,8 @@ _aur_recipe_hook_references() {
         handle(stmt, nb)
     }
     END {
-        if (buf !~ /^[[:space:]]*$/ || fn != "" || pending != "") unsafe = 1
+        # An unclosed heredoc swallowed the rest of the recipe, which may name any candidate.
+        if (buf !~ /^[[:space:]]*$/ || fn != "" || pending != "" || hd != "") unsafe = 1
         for (i = 1; i <= ncand; i++) {
             if (unsafe) { print i; continue }
             for (r = 1; r <= nref; r++) if (hook_match(cand[i], refs[r])) { print i; break }
