@@ -397,18 +397,113 @@ if ! cmp -s "$AUR_DIR/PKGBUILD.0" <(printf 'template pkgbuild0\n'); then
     exit 1
 fi
 
-# Once a config exists, the same files are generated output and go.
+# A config without a package: section (aurgen config generate) or an alternate
+# -c config has not imported an untracked hand-written recipe: clean keeps it.
+mv -- "$AUR_DIR/PKGBUILD.0" "$tmp/template.pkgbuild0" || exit 1
+mv -- "$tmp/template.yaml" "$AUR_DIR/aurgen.install.yaml" || exit 1
+printf 'aur_integration:\n  auto_push: false\n' >| "$tmp/alt-config.yaml"
+for config_kind in default alternate; do
+    printf 'hand pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
+    printf 'hand srcinfo\n' >| "$AUR_DIR/.SRCINFO"
+    printf 'hand pkgbuild prev\n' >| "$AUR_DIR/PKGBUILD.prev"
+    printf 'hand srcinfo prev\n' >| "$AUR_DIR/.SRCINFO.prev"
+    if [[ "$config_kind" == alternate ]]; then
+        export AURGEN_CONFIG_FILE="$tmp/alt-config.yaml"
+    fi
+    ( set -e; mode_clean ) >| "$tmp/clean-unimported-$config_kind.out" 2>&1 ||
+        { echo "mode_clean failed with a $config_kind config without package:"; cat "$tmp/clean-unimported-$config_kind.out"; exit 1; }
+    unset AURGEN_CONFIG_FILE
+    if ! cmp -s "$AUR_DIR/PKGBUILD" <(printf 'hand pkgbuild\n') || ! cmp -s "$AUR_DIR/.SRCINFO" <(printf 'hand srcinfo\n') ||
+        ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'hand pkgbuild prev\n') ||
+        ! cmp -s "$AUR_DIR/.SRCINFO.prev" <(printf 'hand srcinfo prev\n'); then
+        echo "mode_clean changed an untracked hand-written recipe beside a $config_kind config without package:"
+        exit 1
+    fi
+    if ! grep -Fq "'aurgen config import'" "$tmp/clean-unimported-$config_kind.out"; then
+        echo "mode_clean did not name aurgen config import beside a $config_kind config without package:"
+        cat "$tmp/clean-unimported-$config_kind.out"
+        exit 1
+    fi
+done
+
+# Once the config has a package: section, the same files are generated output
+# and go, also without PKGBUILD.0.
 printf 'gen pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
 printf 'gen srcinfo\n' >| "$AUR_DIR/.SRCINFO"
 printf 'gen pkgbuild prev\n' >| "$AUR_DIR/PKGBUILD.prev"
 printf 'gen srcinfo prev\n' >| "$AUR_DIR/.SRCINFO.prev"
-mv -- "$tmp/template.yaml" "$AUR_DIR/aurgen.install.yaml" || exit 1
+printf 'package:\n  name: example\n' >| "$AUR_DIR/aurgen.install.yaml"
 ( set -e; mode_clean ) >| "$tmp/clean-imported.out" 2>&1 || { echo "mode_clean failed with a config"; cat "$tmp/clean-imported.out"; exit 1; }
 for f in PKGBUILD .SRCINFO PKGBUILD.prev .SRCINFO.prev; do
     [[ ! -e "$AUR_DIR/$f" ]] || { echo "mode_clean left $f behind with a config"; exit 1; }
 done
 if grep -Fq 'config import' "$tmp/clean-imported.out"; then
     echo "mode_clean named config import although a config exists"
+    exit 1
+fi
+mv -- "$tmp/template.pkgbuild0" "$AUR_DIR/PKGBUILD.0" || exit 1
+
+# PKGBUILD.0 and its stamp are git-ignored: a fresh clone of a project that
+# tracks its generated recipe lacks them. Git can restore an unchanged tracked
+# PKGBUILD, so clean deletes it as documented; a local edit makes it user data.
+track_origin="$tmp/track-origin"
+mkdir -p "$track_origin/aur" || exit 1
+printf '# aurgen configuration\n' >| "$track_origin/aur/aurgen.install.yaml"
+printf 'pkgname=track-demo\n' >| "$track_origin/aur/PKGBUILD"
+printf 'pkgbase = track-demo\n' >| "$track_origin/aur/.SRCINFO"
+git -C "$track_origin" init -q -b main || exit 1
+git -C "$track_origin" add -A || exit 1
+git -C "$track_origin" -c user.name=Tester -c user.email=test@example.com -c commit.gpgsign=false commit -q -m init || exit 1
+track_clone="$tmp/track-clone"
+git clone -q --local "$track_origin" "$track_clone" || exit 1
+git -C "$track_clone" remote set-url origin "https://github.com/example/track-demo.git" || exit 1
+(cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-tracked.out" 2>&1 ||
+    { echo "aurgen clean failed in a fresh clone"; cat "$tmp/clean-tracked.out"; exit 1; }
+if [[ -e "$track_clone/aur/PKGBUILD" || -e "$track_clone/aur/.SRCINFO" ]] || grep -Fq 'config import' "$tmp/clean-tracked.out"; then
+    echo "aurgen clean kept a tracked, unchanged generated recipe in a fresh clone"
+    cat "$tmp/clean-tracked.out"
+    exit 1
+fi
+printf 'pkgname=track-demo-edited\n' >| "$track_clone/aur/PKGBUILD"
+(cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-edited.out" 2>&1 ||
+    { echo "aurgen clean failed on an edited tracked recipe"; cat "$tmp/clean-edited.out"; exit 1; }
+if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf 'pkgname=track-demo-edited\n') ||
+    ! grep -Fq "'aurgen config import'" "$tmp/clean-edited.out"; then
+    echo "aurgen clean deleted a tracked recipe whose edit Git cannot restore"
+    cat "$tmp/clean-edited.out"
+    exit 1
+fi
+
+# A pre-migration project commits its hand-written recipe and has no config:
+# the next run imports it, so clean keeps it even when Git could restore it,
+# along with an untracked .SRCINFO and the .prev copies Git cannot restore.
+legacy_origin="$tmp/legacy-origin"
+mkdir -p "$legacy_origin/aur" || exit 1
+printf 'pkgname=legacy-demo\n' >| "$legacy_origin/aur/PKGBUILD"
+git -C "$legacy_origin" init -q -b main || exit 1
+git -C "$legacy_origin" add -A || exit 1
+git -C "$legacy_origin" -c user.name=Tester -c user.email=test@example.com -c commit.gpgsign=false commit -q -m init || exit 1
+legacy_clone="$tmp/legacy-clone"
+git clone -q --local "$legacy_origin" "$legacy_clone" || exit 1
+git -C "$legacy_clone" remote set-url origin "https://github.com/example/legacy-demo.git" || exit 1
+printf 'pkgbase = legacy-demo\n' >| "$legacy_clone/aur/.SRCINFO"
+printf 'pkgname=legacy-demo-prev\n' >| "$legacy_clone/aur/PKGBUILD.prev"
+printf 'pkgbase = legacy-demo-prev\n' >| "$legacy_clone/aur/.SRCINFO.prev"
+mkdir -p "$legacy_clone/aur/dry-run" || exit 1
+printf 'preview\n' >| "$legacy_clone/aur/dry-run/PKGBUILD"
+(cd "$legacy_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-legacy.out" 2>&1 ||
+    { echo "aurgen clean failed in a pre-migration clone"; cat "$tmp/clean-legacy.out"; exit 1; }
+if ! cmp -s "$legacy_clone/aur/PKGBUILD" <(printf 'pkgname=legacy-demo\n') ||
+    ! cmp -s "$legacy_clone/aur/.SRCINFO" <(printf 'pkgbase = legacy-demo\n') ||
+    ! cmp -s "$legacy_clone/aur/PKGBUILD.prev" <(printf 'pkgname=legacy-demo-prev\n') ||
+    ! cmp -s "$legacy_clone/aur/.SRCINFO.prev" <(printf 'pkgbase = legacy-demo-prev\n'); then
+    echo "aurgen clean changed a committed, unchanged hand-written recipe with no config"
+    cat "$tmp/clean-legacy.out"
+    exit 1
+fi
+if [[ -e "$legacy_clone/aur/dry-run" ]] || ! grep -Fq "'aurgen config import'" "$tmp/clean-legacy.out"; then
+    echo "aurgen clean did not clear the preview or name config import in a pre-migration clone"
+    cat "$tmp/clean-legacy.out"
     exit 1
 fi
 

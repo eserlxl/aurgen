@@ -358,15 +358,19 @@ aurgen_init() {
     # Import before load_aurgen_config fixes PKGNAME. After that the name is
     # readonly, so a hand-written pkgname would be replaced by the repo name.
     # config mode skips it: its generate and import actions decide what is written.
+    # A PKGBUILD beside PKGBUILD.0 or its stamp is aurgen's own output, never imported.
     local config_file
     config_file="$(aurgen_config_file)"
-    if (( dry_isolated || ${dry_run:-0} == 0 )) &&
-        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
-           "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
-           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]]; then
+    if ! declare -F _import_recipe_unimported >/dev/null 2>&1; then
         # shellcheck source=../lib/config-import.sh
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/config-import.sh"
+    fi
+    if (( dry_isolated || ${dry_run:-0} == 0 )) &&
+        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
+           "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
+           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]] &&
+        _import_recipe_unimported "$config_file" "$AUR_DIR"; then
         local import_status=0
         if (( template_isolated )); then
             mkdir -p -- "$template_out" || exit 1

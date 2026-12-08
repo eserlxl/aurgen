@@ -213,6 +213,14 @@ _clean_build_dirs() (
     done
 )
 
+# True when Git can restore <dir>/PKGBUILD: it is tracked and matches the
+# committed version. Read-only queries; outside a work tree it is unrecoverable.
+_clean_recipe_in_git() {
+    local dir="$1"
+    GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- PKGBUILD >/dev/null 2>&1 || return 1
+    GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- PKGBUILD >/dev/null 2>&1
+}
+
 mode_clean() {
     local out="${OUT_DIR:-$AUR_DIR}" lock_fd
     local dry="$AUR_DIR/dry-run" dry_lock_fd
@@ -232,15 +240,26 @@ mode_clean() {
         err "[clean] A dry run holds $dry/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi
-    # Same condition as the first-run import in aurgen_init, which clean skips:
-    # a hand-written recipe aurgen has not imported is user data, not output.
-    # Every real generation leaves aur/PKGBUILD.0 (also with an alternate -c
-    # config), so its presence marks aur/PKGBUILD as aurgen's own output.
+    # A hand-written recipe aurgen has not imported is user data, not output.
+    # PKGBUILD.0 and its stamp are git-ignored, so a fresh clone of a project
+    # that tracks its generated recipe and config lacks them: beside a config,
+    # a recipe Git can restore unchanged is deleted as documented. With no
+    # config at all the recipe is the pre-migration source the next run imports.
     local keep_recipe=""
-    if [[ "$out" == "$AUR_DIR" && -z "${AURGEN_CONFIG_FILE:-}" &&
-          ! -f "$AUR_DIR/aurgen.install.yaml" && ! -f "$AUR_DIR/PKGBUILD.0" &&
-          -f "$AUR_DIR/PKGBUILD" ]]; then
-        keep_recipe=keep-recipe
+    if [[ "$out" == "$AUR_DIR" ]]; then
+        local recipe_config="${AURGEN_CONFIG_FILE:-$AUR_DIR/aurgen.install.yaml}"
+        if ! declare -F _import_recipe_unimported >/dev/null 2>&1; then
+            local shell_opts
+            shell_opts=$(set +o)
+            # shellcheck source=../config-import.sh
+            # shellcheck disable=SC1091
+            . "$LIB_INSTALL_DIR/config-import.sh" || exit 1
+            eval "$shell_opts"
+        fi
+        if _import_recipe_unimported "$recipe_config" "$AUR_DIR" &&
+            { [[ ! -f "$recipe_config" ]] || ! _clean_recipe_in_git "$AUR_DIR"; }; then
+            keep_recipe=keep-recipe
+        fi
     fi
     warn "[clean] Removing generated files and directories..."
     _clean_build_dirs || exit 1

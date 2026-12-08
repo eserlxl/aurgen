@@ -177,6 +177,23 @@ grep -Fq "'aurgen config import'" "$tmp/git.out" || fail "aurgen clean did not n
 [[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "aurgen clean kept the dry-run output"
 rm -f -- "$repo/aur/.SRCINFO" || exit 1
 
+# PKGBUILD.0 or its stamp marks aur/PKGBUILD as aurgen's own output: a build
+# run with no config must use the defaults, never import that output.
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.before-marker" || exit 1
+printf '%s\n' 'echo "PKGBUILD was sourced" >&2' >> "$repo/aur/PKGBUILD" || exit 1
+for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
+    rm -rf -- "$repo/aur/dry-run" || exit 1
+    printf 'generated marker\n' >| "$repo/aur/$marker" || exit 1
+    run_preview || true
+    if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err" ||
+        grep -Eq "(Imported|Could not import) $repo/aur/PKGBUILD" "$tmp/git.out" "$tmp/git.err"; then
+        fail "a build run imported aur/PKGBUILD beside aur/$marker"
+    fi
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "a build run beside aur/$marker wrote aur/aurgen.install.yaml"
+    rm -f -- "$repo/aur/$marker" || exit 1
+done
+cp "$tmp/PKGBUILD.before-marker" "$repo/aur/PKGBUILD" || exit 1
+
 # A first-run import gives the recipe the public origin and only the tracked
 # files, so a credential reaches neither the imported YAML nor the output.
 git -C "$repo" remote set-url origin "https://user:first-run-token-456@github.com/eserlxl/tmpCleaner.git" || exit 1
