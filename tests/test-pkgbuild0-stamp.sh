@@ -571,3 +571,64 @@ fi
 checkout_gitlink_stamp_moves gitlink-bare-kept $'  exclude: [vendor/]\n  keep: [vendor/sub]\n' \
     || fail "moving a submodule kept by its bare path left the archive-mode stamp unchanged" "$tmp/gitlink-bare-kept/aur/.PKGBUILD.0.stamp"
 
+# In archive mode the copy-rule scan reads every shipped file under a copy root, even one
+# in a tree the tracked scan skips (dist/), and makedepends detection sees the names of
+# test and doc files. Those inputs change the stamp; CI and docs content edits do not.
+copy_repo="$tmp/copy-root-dist"
+prepare_repo "$copy_repo"
+cat > "$copy_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  description: copy root desc
+  source: archive
+assets:
+  source: dist
+  destination: usr/share/demo
+  permissions: read-only
+  exclude: [cache]
+YAML
+mkdir -p "$copy_repo/dist/cache" "$copy_repo/tests" "$copy_repo/docs" "$copy_repo/.github/workflows"
+printf '#!/bin/bash\necho run\n' > "$copy_repo/dist/run.sh"
+printf 'cached\n' > "$copy_repo/dist/cache/blob.txt"
+printf '#!/bin/bash\necho test\n' > "$copy_repo/tests/check.sh"
+printf 'notes\n' > "$copy_repo/docs/README.txt"
+printf 'on: push\n' > "$copy_repo/.github/workflows/ci.yml"
+"$real_git" -C "$copy_repo" add -- dist tests docs .github
+"$real_git" -C "$copy_repo" commit -q -m 'add copy root, tests, docs and CI'
+run_init "$copy_repo" copy-root-first || fail "aurgen_init for the dist/ copy root failed" "$tmp/copy-root-first.err"
+if [[ -f "$copy_repo/.gitattributes" ]]; then
+    "$real_git" -C "$copy_repo" add -- .gitattributes
+fi
+"$real_git" -C "$copy_repo" commit -q --allow-empty -m 'track managed rules'
+run_init "$copy_repo" copy-root-settle || fail "settling aurgen_init for the dist/ copy root failed" "$tmp/copy-root-settle.err"
+# Commit the pending edit, re-run aurgen_init and return 0 when the PKGBUILD.0 stamp moved.
+copy_stamp_moves() {
+    local label="$1" before
+    before=$(cat "$copy_repo/aur/.PKGBUILD.0.stamp")
+    "$real_git" -C "$copy_repo" add -A -- dist tests docs .github
+    "$real_git" -C "$copy_repo" commit -q -m "$label"
+    run_init "$copy_repo" "copy-root-$label" || fail "aurgen_init after $label failed" "$tmp/copy-root-$label.err"
+    [[ "$(cat "$copy_repo/aur/.PKGBUILD.0.stamp")" != "$before" ]]
+}
+printf 'more notes\n' >> "$copy_repo/docs/README.txt"
+if copy_stamp_moves docs-edit; then
+    fail "editing a docs README changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
+fi
+printf 'on: [push, pull_request]\n' >| "$copy_repo/.github/workflows/ci.yml"
+if copy_stamp_moves ci-edit; then
+    fail "editing a CI file changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
+fi
+printf 'echo test2\n' >> "$copy_repo/tests/check.sh"
+if copy_stamp_moves test-edit; then
+    fail "editing a test script changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
+fi
+printf 'stale\n' >> "$copy_repo/dist/cache/blob.txt"
+if copy_stamp_moves excluded-edit; then
+    fail "editing a file under an excluded copy-root path changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
+fi
+printf 'curl -fsS https://example.com\n' >> "$copy_repo/dist/run.sh"
+copy_stamp_moves dist-edit \
+    || fail "editing a file under the dist/ copy root left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
+printf 'int main(void) { return 0; }\n' > "$copy_repo/tests/probe.c"
+copy_stamp_moves tests-c \
+    || fail "adding a first .c file under tests/ left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
+

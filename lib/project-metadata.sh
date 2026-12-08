@@ -265,16 +265,54 @@ pkg_checkout_path_is_unscanned() {
 
 # The files a PKGBUILD.0 stamp covers: the release filter's output, or in a checkout mode
 # the shipped files the dependency scan reads, so edits to tests, docs, CI or dotfiles
-# (aurgen rewrites .gitattributes itself) leave PKGBUILD.0 current.
+# (aurgen rewrites .gitattributes itself) leave PKGBUILD.0 current. The copy-rule scan
+# reads every shipped file under a copy root, so those stay even in an unscanned tree
+# such as dist/; the root resolution and exclusions follow _runtime_fill_copy_rules
+# (lib/detect-deps.sh).
 # Usage: pkgbuild0_stamp_files [gitlinks-file]
 pkgbuild0_stamp_files() {
-    local file
+    local file rule src excludes exclude real root_real i
+    local -a rules=() prefixes=() prefix_excludes=() patterns=()
     if [[ "$(pkg_source_mode)" == release ]]; then
         pkg_shipped_source_files "${1:-}"
         return
     fi
+    if declare -F get_copy_directories >/dev/null 2>&1 \
+        && root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null); then
+        mapfile -t rules < <(get_copy_directories 2>/dev/null)
+        for rule in ${rules[@]+"${rules[@]}"}; do
+            IFS=':' read -r src _ _ excludes <<< "$rule"
+            [[ -n "$src" ]] || continue
+            # A root linking to another project directory lists its files under the target.
+            real=$(realpath -e -- "$PROJECT_ROOT/$src" 2>/dev/null) || continue
+            [[ -d "$real" ]] || continue
+            if [[ "$real" == "$root_real" ]]; then
+                prefixes+=("")
+            elif [[ "$real" == "$root_real"/* ]]; then
+                prefixes+=("${real#"$root_real"/}/")
+            else
+                continue
+            fi
+            prefix_excludes+=("$excludes")
+        done
+    fi
     pkg_shipped_source_files "${1:-}" | while IFS= read -r file; do
-        pkg_checkout_path_is_unscanned "$file" || printf '%s\n' "$file"
+        if ! pkg_checkout_path_is_unscanned "$file"; then
+            printf '%s\n' "$file"
+            continue
+        fi
+        for i in "${!prefixes[@]}"; do
+            [[ "$file" == "${prefixes[i]}"* ]] || continue
+            IFS=',' read -ra patterns <<< "${prefix_excludes[i]}"
+            for exclude in ${patterns[@]+"${patterns[@]}"}; do
+                exclude="${exclude#"${exclude%%[![:space:]]*}"}"
+                exclude="${exclude%"${exclude##*[![:space:]]}"}"
+                # Copy-rule exclusions are glob patterns, so $exclude stays unquoted.
+                [[ -n "$exclude" && "$file" == "${prefixes[i]}"$exclude/* ]] && continue 2
+            done
+            printf '%s\n' "$file"
+            continue 2
+        done
     done
 }
 
@@ -582,6 +620,12 @@ pkgbuild0_input_stamp() {
     fi
     scanned=$(pkgbuild0_stamp_files "$gitlinks_file" 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" ls-files -s -- 2>/dev/null) || scanned=""
+    # makedepends detection looks at the names the release filter selects (a first .c,
+    # .vala, .po or .adoc file, in tests/ or docs/ too). A checkout stamp leaves those trees
+    # out, so their names count here while edits to their contents still do not.
+    if [[ "$(pkg_source_mode)" != release ]]; then
+        scanned+=$'\n'$({ aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources; } 2>/dev/null || true)
+    fi
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"
     # The index records miss an edit that is not staged yet, which local mode still packages;
