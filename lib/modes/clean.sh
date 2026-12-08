@@ -67,7 +67,8 @@ cleanup() {
     # Snapshot the files the next run is about to replace.
     # aurgen test sets AURGEN_KEEP_PREV so later cleanups keep that first snapshot.
     # OUT_DIR is aur/dry-run during a dry run, so published files stay put.
-    local out="${OUT_DIR:-$AUR_DIR}" test_dir="${1:-${TEST_DIR:-}}"
+    # 'keep-recipe' leaves PKGBUILD, .SRCINFO and their .prev copies untouched.
+    local out="${OUT_DIR:-$AUR_DIR}" test_dir="${1:-${TEST_DIR:-}}" keep_recipe="${2:-}"
     aurgen_validate_output_dirs "$out" || return 1
     # Older standalone callers use a dedicated directory for timestamped logs.
     # Only completed run manifests identify reports in the shared test root.
@@ -81,15 +82,19 @@ cleanup() {
             done
         fi
     fi
-    if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
-        if [[ -f "$out/PKGBUILD" ]]; then
-            _aurgen_replace_file_from "$out/PKGBUILD" "$out/PKGBUILD.prev" || return 1
+    if [[ "$keep_recipe" == keep-recipe ]]; then
+        rm -f -- "$out/PKGBUILD.git"
+    else
+        if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
+            if [[ -f "$out/PKGBUILD" ]]; then
+                _aurgen_replace_file_from "$out/PKGBUILD" "$out/PKGBUILD.prev" || return 1
+            fi
+            if [[ -f "$out/.SRCINFO" ]]; then
+                _aurgen_replace_file_from "$out/.SRCINFO" "$out/.SRCINFO.prev" || return 1
+            fi
         fi
-        if [[ -f "$out/.SRCINFO" ]]; then
-            _aurgen_replace_file_from "$out/.SRCINFO" "$out/.SRCINFO.prev" || return 1
-        fi
+        rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO"
     fi
-    rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO"
     # Remove any generated tarballs and signatures
     rm -f "$out/${PKGNAME}-"*.tar.gz
     rm -f "$out/${PKGNAME}-"*.tar.gz.sig
@@ -227,11 +232,25 @@ mode_clean() {
         err "[clean] A dry run holds $dry/.aurgen.lock; wait for it to finish, then run aurgen clean again."
         exit 1
     fi
+    # Same condition as the first-run import in aurgen_init, which clean skips:
+    # a hand-written recipe aurgen has not imported is user data, not output.
+    # Every real generation leaves aur/PKGBUILD.0 (also with an alternate -c
+    # config), so its presence marks aur/PKGBUILD as aurgen's own output.
+    local keep_recipe=""
+    if [[ "$out" == "$AUR_DIR" && -z "${AURGEN_CONFIG_FILE:-}" &&
+          ! -f "$AUR_DIR/aurgen.install.yaml" && ! -f "$AUR_DIR/PKGBUILD.0" &&
+          -f "$AUR_DIR/PKGBUILD" ]]; then
+        keep_recipe=keep-recipe
+    fi
     warn "[clean] Removing generated files and directories..."
     _clean_build_dirs || exit 1
     _clean_test_reports "$test_dir" || exit 1
-    cleanup "$test_dir" || exit 1
-    rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
+    cleanup "$test_dir" "$keep_recipe" || exit 1
+    if [[ -n "$keep_recipe" ]]; then
+        warn "[clean] Kept $AUR_DIR/PKGBUILD and .SRCINFO: aurgen has not imported them yet; run 'aurgen config import' to adopt the recipe."
+    else
+        rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
+    fi
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
     # the directory is removed when nothing else is left in it.
     rm -f "$dry/PKGBUILD" "$dry/PKGBUILD.git" "$dry/PKGBUILD.prev" \

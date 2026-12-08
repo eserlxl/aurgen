@@ -352,6 +352,66 @@ if [[ ! -d "$preview/example-0.7" || ! -d "$preview/example-2026.notes" || ! -d 
     exit 1
 fi
 
+# Before any import, aur/PKGBUILD is a hand-written recipe: clean keeps it and its snapshots.
+mv -- "$AUR_DIR/aurgen.install.yaml" "$tmp/template.yaml" || exit 1
+mv -- "$AUR_DIR/PKGBUILD.0" "$tmp/template.pkgbuild0" || exit 1
+printf 'hand pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
+printf 'hand srcinfo\n' >| "$AUR_DIR/.SRCINFO"
+printf 'hand pkgbuild prev\n' >| "$AUR_DIR/PKGBUILD.prev"
+printf 'hand srcinfo prev\n' >| "$AUR_DIR/.SRCINFO.prev"
+: >| "$AUR_DIR/example-1.0.0.tar.gz"
+: >| "$AUR_DIR/PKGBUILD.git"
+mkdir -p "$AUR_DIR/dry-run" || exit 1
+printf 'dry pkgbuild\n' >| "$AUR_DIR/dry-run/PKGBUILD"
+( set -e; mode_clean ) >| "$tmp/clean-unimported.out" 2>&1 || { echo "mode_clean failed before any import"; cat "$tmp/clean-unimported.out"; exit 1; }
+if ! cmp -s "$AUR_DIR/PKGBUILD" <(printf 'hand pkgbuild\n') || ! cmp -s "$AUR_DIR/.SRCINFO" <(printf 'hand srcinfo\n') ||
+    ! cmp -s "$AUR_DIR/PKGBUILD.prev" <(printf 'hand pkgbuild prev\n') ||
+    ! cmp -s "$AUR_DIR/.SRCINFO.prev" <(printf 'hand srcinfo prev\n'); then
+    echo "mode_clean changed an unimported hand-written recipe or its snapshots"
+    exit 1
+fi
+if ! grep -Fq "'aurgen config import'" "$tmp/clean-unimported.out"; then
+    echo "mode_clean did not name aurgen config import for an unimported recipe"
+    cat "$tmp/clean-unimported.out"
+    exit 1
+fi
+if [[ -e "$AUR_DIR/example-1.0.0.tar.gz" || -e "$AUR_DIR/PKGBUILD.git" || -e "$AUR_DIR/dry-run/PKGBUILD" ]]; then
+    echo "mode_clean kept generated output beside an unimported recipe"
+    exit 1
+fi
+
+# Generation with an alternate config (aurgen -c ci/aurgen.install.yaml aur)
+# leaves aur/PKGBUILD.0 but no aur/aurgen.install.yaml: a bare clean still
+# removes PKGBUILD, .SRCINFO and their snapshots as generated output.
+mv -- "$tmp/template.pkgbuild0" "$AUR_DIR/PKGBUILD.0" || exit 1
+( set -e; mode_clean ) >| "$tmp/clean-alt-config.out" 2>&1 || { echo "mode_clean failed after an alternate-config run"; cat "$tmp/clean-alt-config.out"; exit 1; }
+for f in PKGBUILD .SRCINFO PKGBUILD.prev .SRCINFO.prev; do
+    [[ ! -e "$AUR_DIR/$f" ]] || { echo "mode_clean left $f behind after an alternate-config run"; exit 1; }
+done
+if grep -Fq 'config import' "$tmp/clean-alt-config.out"; then
+    echo "mode_clean named config import for aurgen's own alternate-config output"
+    exit 1
+fi
+if ! cmp -s "$AUR_DIR/PKGBUILD.0" <(printf 'template pkgbuild0\n'); then
+    echo "mode_clean changed PKGBUILD.0 after an alternate-config run"
+    exit 1
+fi
+
+# Once a config exists, the same files are generated output and go.
+printf 'gen pkgbuild\n' >| "$AUR_DIR/PKGBUILD"
+printf 'gen srcinfo\n' >| "$AUR_DIR/.SRCINFO"
+printf 'gen pkgbuild prev\n' >| "$AUR_DIR/PKGBUILD.prev"
+printf 'gen srcinfo prev\n' >| "$AUR_DIR/.SRCINFO.prev"
+mv -- "$tmp/template.yaml" "$AUR_DIR/aurgen.install.yaml" || exit 1
+( set -e; mode_clean ) >| "$tmp/clean-imported.out" 2>&1 || { echo "mode_clean failed with a config"; cat "$tmp/clean-imported.out"; exit 1; }
+for f in PKGBUILD .SRCINFO PKGBUILD.prev .SRCINFO.prev; do
+    [[ ! -e "$AUR_DIR/$f" ]] || { echo "mode_clean left $f behind with a config"; exit 1; }
+done
+if grep -Fq 'config import' "$tmp/clean-imported.out"; then
+    echo "mode_clean named config import although a config exists"
+    exit 1
+fi
+
 # Mid-generation failure in bin/aurgen restores prior PKGBUILD/.SRCINFO, cleans partial files
 # when none existed, and keeps new artifacts once generate_srcinfo succeeds.
 rec_repo="$tmp/rec-repo"

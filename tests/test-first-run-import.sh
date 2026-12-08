@@ -164,6 +164,19 @@ fi
 grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "preview did not report the invalid edit"
 [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "re-import wrote aur/aurgen.install.yaml"
 
+# clean skips the first-run import, so it must keep the recipe that import would capture.
+printf 'hand srcinfo\n' >| "$repo/aur/.SRCINFO" || exit 1
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.hand" || exit 1
+cp "$repo/aur/.SRCINFO" "$tmp/SRCINFO.hand" || exit 1
+[[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "the preview left no dry-run output for clean to remove"
+(cd "$repo" && "$ROOT/bin/aurgen" clean) >|"$tmp/git.out" 2>|"$tmp/git.err" || fail "aurgen clean failed before any import"
+cmp -s "$tmp/PKGBUILD.hand" "$repo/aur/PKGBUILD" || fail "aurgen clean changed the unimported PKGBUILD"
+cmp -s "$tmp/SRCINFO.hand" "$repo/aur/.SRCINFO" || fail "aurgen clean changed the unimported .SRCINFO"
+grep -Fq "'aurgen config import'" "$tmp/git.out" || fail "aurgen clean did not name aurgen config import"
+[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "aurgen clean imported the hand-written PKGBUILD"
+[[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "aurgen clean kept the dry-run output"
+rm -f -- "$repo/aur/.SRCINFO" || exit 1
+
 # A first-run import gives the recipe the public origin and only the tracked
 # files, so a credential reaches neither the imported YAML nor the output.
 git -C "$repo" remote set-url origin "https://user:first-run-token-456@github.com/eserlxl/tmpCleaner.git" || exit 1
