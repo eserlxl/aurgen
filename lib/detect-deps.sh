@@ -301,10 +301,29 @@ detect_makedepends() {
     fi
     
     # Use the Qt majors requested by CMake, falling back to Qt6 for qmake projects.
+    # Bare Qt5/Qt6 lookups count wherever they appear. A component lookup such as
+    # Qt6Core counts only when it is REQUIRED, not QUIET, and outside any block:
+    # that lookup fails configure without the package, so it is never optional.
     local -a qt_majors=()
     if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
         mapfile -t qt_majors < <(perl -0777 -ne '
             print "$1\n" while /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
+            my %seen = map { $_ => 1 } /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
+            (my $src = $_) =~ s/#.*//g;
+            my $depth = 0;
+            while ($src =~ /\b([A-Za-z_]\w*)\s*(\((?:[^()]++|(?2))*\))/g) {
+                my ($cmd, $args) = (lc $1, $2);
+                if ($cmd =~ /^(?:if|foreach|while|function|macro)$/) {
+                    $depth++;
+                } elsif ($cmd =~ /^end(?:if|foreach|while|function|macro)$/) {
+                    $depth-- if $depth;
+                } elsif (!$depth && $cmd eq "find_package"
+                         && $args =~ /^\(\s*Qt([56])[A-Z][A-Za-z0-9]*(?=[\s)])/) {
+                    my $major = $1;
+                    print "$major\n" if $args =~ /\bREQUIRED\b/ && $args !~ /\bQUIET\b/
+                        && !$seen{$major}++;
+                }
+            }
         ' "$PROJECT_ROOT/CMakeLists.txt")
     fi
     if (( ${#qt_majors[@]} == 0 )) && aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pro$' | grep . >/dev/null; then

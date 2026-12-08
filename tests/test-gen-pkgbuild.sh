@@ -1348,6 +1348,55 @@ for qt_major in 5 6; do
     fi
 done
 
+# A top-level REQUIRED Qt component lookup adds its Qt base package. Optional,
+# conditional and version-selecting lookups keep the Qt makedepends they had.
+# Arguments: case name, expected Qt makedepends (space separated), CMake body,
+# optional aurgen.install.yaml content.
+check_qt_case() {
+    local name=$1 expected=$2 body=$3 config=${4:-}
+    local repo="$tmp/cmake-qtcase-$name"
+    mkdir -p "$repo/aur"
+    printf 'cmake_minimum_required(VERSION 3.16)\nproject(qtpkg)\n%s\n' "$body" > "$repo/CMakeLists.txt"
+    [[ -z "$config" ]] || printf '%s\n' "$config" > "$repo/aur/aurgen.install.yaml"
+    git -C "$repo" init -q
+    git -C "$repo" add CMakeLists.txt
+    if ! (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"
+        export PKGNAME=qtpkg AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export AURGEN_ERROR_LOG="$tmp/err-qtcase-$name.log" AURGEN_TEST_DESC="Qt project" color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0 || exit 1
+        qt_deps=$(grep '^makedepends=' "$AUR_DIR/PKGBUILD.0" | grep -oE "qt[56]-base" | tr '\n' ' ' || true)
+        echo "Qt makedepends: [${qt_deps% }]"
+        [[ "${qt_deps% }" == "$expected" ]]
+    ) >"$tmp/qtcase-$name.out" 2>&1; then
+        echo "Qt case $name: expected Qt makedepends [$expected]"
+        cat "$tmp/qtcase-$name.out"
+        exit 1
+    fi
+}
+check_qt_case qt6core-required qt6-base 'find_package(Qt6Core REQUIRED)'
+check_qt_case qt5core-required qt5-base 'find_package(Qt5Core REQUIRED)'
+check_qt_case component-quiet '' 'find_package(Qt6Widgets QUIET)'
+check_qt_case component-required-quiet '' 'find_package(Qt6Widgets REQUIRED QUIET)'
+check_qt_case component-commented '' '# find_package(Qt6Widgets REQUIRED)'
+check_qt_case component-in-if '' $'option(BUILD_GUI "GUI" OFF)\nif(BUILD_GUI)\n  find_package(Qt6Widgets REQUIRED)\nendif()'
+check_qt_case component-in-function '' $'function(use_gui)\n  find_package(Qt6Widgets REQUIRED)\nendfunction()'
+check_qt_case component-after-if qt6-base $'IF(WIN32)\n  set(X 1)\nENDIF()\nfind_package(Qt6Widgets REQUIRED)'
+check_qt_case bare-quiet qt5-base 'find_package(Qt5 QUIET COMPONENTS Widgets)'
+check_qt_case qt-names-declarative '' $'find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Core)\nfind_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Core Quick)' \
+    $'package:\n  depends: [qt5-declarative]'
+check_qt_case component-probe '' $'find_package(Qt5Widgets)\nif(Qt5Widgets_FOUND)\n  set(HAVE_GUI ON)\nendif()'
+check_qt_case names-probe '' 'find_package(QtWidgets NAMES Qt6Widgets Qt5Widgets)'
+check_qt_case two-stage-optional '' $'find_package(QT NAMES Qt6 Qt5 COMPONENTS Core)\nif(QT_FOUND)\n  find_package(Qt${QT_VERSION_MAJOR} COMPONENTS Core)\nendif()'
+check_qt_case dual-fallback qt5-base $'find_package(Qt6Core)\nif(NOT Qt6Core_FOUND)\n  find_package(Qt5 REQUIRED COMPONENTS Core)\nendif()'
+check_qt_case bare-in-function qt6-base $'function(use_qt)\n  find_package(Qt6 REQUIRED COMPONENTS Core)\nendfunction()'
+check_qt_case bare-in-include qt5-base $'include(CMakeFindDependencyMacro)\nfind_package(Qt5 COMPONENTS Core)'
+check_qt_case bare-in-list qt6-base $'list(APPEND QT_LIBS Qt6::Core)\nfind_package(Qt6 COMPONENTS Core)'
+check_qt_case both-passes qt6-base $'find_package(Qt6 REQUIRED COMPONENTS Core)\nfind_package(Qt6Widgets REQUIRED)'
+
 # CMake build() appends single-quoted package.cmake_args tokens and refuses unsafe tokens.
 cmake_repo="$tmp/cmake-repo"
 mkdir -p "$cmake_repo/aur"
