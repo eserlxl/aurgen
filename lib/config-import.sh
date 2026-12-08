@@ -115,16 +115,17 @@ _import_tracked_snapshot() {
 # A private gitdir built in the host directory $2 holds HEAD (attached or
 # detached), that branch, the tags, the staged index, a credential-free
 # remote.origin.url, core.abbrev, core.filemode and the active submodules.
-# Objects and shallow are read-only mounts of the repository's own, so nothing
-# is fetched or copied. Host config, hooks, logs, FETCH_HEAD, other branches
-# and worktrees stay out.
+# Its object store is a pack of only what HEAD, the tags and the index reach,
+# so objects of other branches, stashes and unreachable ones stay out; shallow
+# is a read-only mount of the repository's own. Host config, hooks, logs,
+# FETCH_HEAD, other branches and worktrees stay out.
 # Appends bwrap mounts to the caller's git_mounts and the checkout to safe_dirs.
 # $4 marks a submodule of an approved checkout: its reads carry that approval.
 _import_git_view() {
     local LC_ALL=C
     local top="$1" scratch="$2" snap="$3" nested="${4:-}"
-    local out view slot dest objects index shallow format ref head value item path name
-    local -a git=(git -C "$top") lines=() mounts=() specs=() snapgit=()
+    local out view slot dest index shallow format ref head value item path name
+    local -a git=(git -C "$top") lines=() mounts=() specs=() viewgit=() snapgit=()
     local -A names=() matched=() dirty=()
     [[ -n "$nested" ]] && git=(git -c "safe.directory=$top" -C "$top")
     [[ -e "$top/.git" && ! -L "$top/.git" ]] || return 1
@@ -132,7 +133,7 @@ _import_git_view() {
         --git-path objects --git-path index --git-path shallow --show-object-format 2>/dev/null)" || return 1
     mapfile -t lines <<< "$out"
     (( ${#lines[@]} == 6 )) && [[ "${lines[0]}" == "$top" && -d "${lines[2]}" ]] || return 1
-    objects="${lines[2]}" index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
+    index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
 
     slot="${#safe_dirs[@]}"
     view="$scratch/git-$slot"
@@ -164,19 +165,42 @@ _import_git_view() {
     fi
     value="$("${git[@]}" config --type=bool --get core.filemode)" || value=true
     git config -f "$view/config" core.filemode "$value" || return 1
+    viewgit=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$view/index"
+        git --git-dir="$view")
+
+    # Pack what HEAD, the tags and the staged blobs reach into the view's own
+    # object store. pack-objects reads through alternates and stops at a
+    # shallow boundary; it streams the pack and index-pack writes it inside
+    # the view, so nothing is written beside the checkout's objects, which can
+    # lie on another filesystem.
+    out="$scratch/tips-$slot"
+    {
+        [[ -z "$head" ]] || printf '%s\n' "$head"
+        "${git[@]}" for-each-ref --format='%(objectname)' refs/tags/
+        if [[ -f "$index" ]]; then
+            "${git[@]}" ls-files --stage | awk '$1 != "160000" { print $2 }'
+        fi
+    } | sort -u | "${git[@]}" cat-file --batch-check | awk '$2 != "missing" { print $1 }' > "$out" || return 1
+    if [[ -s "$out" ]]; then
+        "${git[@]}" pack-objects --revs --stdout -q --missing=allow-any < "$out" |
+            "${viewgit[@]}" index-pack --stdin >/dev/null || return 1
+    fi
 
     # The sandbox sees the snapshot, not the checkout. Index the tracked
     # entries, staged ones included, against the snapshot's files with only the
     # configuration the sandbox has. A path that is clean in the checkout but
     # differs in the snapshot (a Git LFS or core.autocrlf filter, the host's
     # core.filemode) stays clean for git describe --dirty and git status.
-    snapgit=(env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_INDEX_FILE="$view/index"
-        GIT_OBJECT_DIRECTORY="$objects" git --git-dir="$view" --work-tree="$snap")
+    snapgit=("${viewgit[@]}" --work-tree="$snap")
     if [[ -f "$index" ]]; then
         "${git[@]}" ls-files --stage -z | "${snapgit[@]}" update-index -z --index-info || return 1
         "${snapgit[@]}" update-index -q --refresh >/dev/null 2>&1 || :
+        # A file that only looks changed in the checkout (a ctime the
+        # snapshot's hard link moved, a racily smudged entry) is not dirty:
+        # compare contents through an in-memory refresh that writes nothing.
         out="$scratch/dirty-$slot"
-        "${git[@]}" diff-files --name-only -z > "$out" || return 1
+        "${git[@]}" --no-optional-locks -c core.safecrlf=false diff --name-only -z \
+            --no-color --no-ext-diff --no-textconv > "$out" || return 1
         while IFS= read -r -d '' path; do
             dirty["$path"]=1
         done < "$out"
@@ -195,7 +219,7 @@ _import_git_view() {
         printf 'gitdir: %s\n' "$dest" > "$scratch/gitfile-$slot" || return 1
         : > "$snap/.git" || return 1
     fi
-    mounts=(--ro-bind "$view" "$dest" --ro-bind "$objects" "$dest/objects")
+    mounts=(--ro-bind "$view" "$dest")
     if [[ -f "$shallow" ]]; then
         : > "$view/shallow" || return 1
         mounts+=(--ro-bind "$shallow" "$dest/shallow")

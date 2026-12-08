@@ -271,7 +271,7 @@ snap_scratch="$tmp/snap-scratch"
         chmod -x "$snap_repo/exe" && printf 'token\n' > "$snap_repo/private" && printf 'token\n' > "$snap_repo/ignored"
 } || { echo "could not set up the snapshot checkout"; exit 1; }
 # Build the snapshot and its Git views in $snap_scratch. bwrap would bind the
-# submodule's gitfile and objects over these mount points; link them here.
+# submodule's gitfile over this mount point; write it here.
 snapshot_view() {
     rm -rf "$snap_scratch" && mkdir -p "$snap_scratch" || return 1
     # shellcheck disable=SC2034 # _import_git_view appends to both
@@ -279,12 +279,10 @@ snapshot_view() {
     _import_tracked_snapshot "$snap_repo" "$snap_scratch/tree" &&
         _import_git_view "$snap_repo" "$snap_scratch" "$snap_scratch/tree" &&
         [[ -f "$snap_scratch/gitfile-1" && ! -s "$snap_scratch/tree/mod/.git" ]] &&
-        printf 'gitdir: %s\n' "$snap_scratch/git-1" >| "$snap_scratch/tree/mod/.git" &&
-        rmdir "$snap_scratch/git-1/objects" &&
-        ln -s "$snap_repo/.git/modules/mod/objects" "$snap_scratch/git-1/objects"
+        printf 'gitdir: %s\n' "$snap_scratch/git-1" >| "$snap_scratch/tree/mod/.git"
 }
 snap_git() {
-    GIT_OBJECT_DIRECTORY="$snap_repo/.git/objects" git --git-dir="$snap_scratch/git-0" --work-tree="$snap_scratch/tree" "$@"
+    git --git-dir="$snap_scratch/git-0" --work-tree="$snap_scratch/tree" "$@"
 }
 snapshot_view || { echo "could not build the tracked snapshot"; exit 1; }
 for item in crlf exe plain .gitignore mod/s; do
@@ -297,11 +295,97 @@ done
     { echo "a clean checkout looks dirty in the snapshot"; snap_git status --short; exit 1; }
 [[ -z "$(snap_git diff-index --name-only HEAD)" && -z "$(snap_git status --porcelain --ignore-submodules)" ]] ||
     { echo "the snapshot index reports clean files as changed"; snap_git status --short; exit 1; }
+# A checkout file whose stat changed but whose content did not (a moved mtime
+# or ctime, as the snapshot's own hard link makes) is still clean.
+touch -d '2001-02-03 04:05:06' "$snap_repo/crlf" || exit 1
+snapshot_view || { echo "could not rebuild the touched snapshot"; exit 1; }
+[[ "$(snap_git describe --tags --dirty)" != *-dirty && -z "$(snap_git status --porcelain --ignore-submodules)" ]] ||
+    { echo "a file the checkout only touched looks dirty in the snapshot"; snap_git status --short; exit 1; }
 printf 'edit\n' >> "$snap_repo/plain" && printf 'staged\n' > "$snap_repo/staged" && meta_git -C "$snap_repo" add staged || exit 1
 snapshot_view || { echo "could not rebuild the tracked snapshot"; exit 1; }
 [[ "$(snap_git describe --tags --dirty)" == *-dirty ]] || { echo "the snapshot hid a changed file"; exit 1; }
 [[ "$(snap_git diff --cached --name-only)" == staged && "$(snap_git diff --name-only)" == plain ]] ||
     { echo "the snapshot index lost the checkout's changes"; snap_git status --short; exit 1; }
+
+# The sandbox reads only objects that HEAD, the tags and the index reach: one
+# that exists only on another branch, in a stash or nowhere stays unreadable.
+# The private store is built without writing into the checkout's objects, also
+# for a shallow clone, for a clone that borrows objects through alternates and
+# with the scratch on another filesystem. Each row imports into a fresh project.
+hide_repo="$tmp/hide-repo"
+{
+    meta_git init -q -b main "$hide_repo" &&
+        printf 'a\n' > "$hide_repo/a" && meta_git -C "$hide_repo" add a && meta_git -C "$hide_repo" commit -q -m A &&
+        meta_git -C "$hide_repo" tag -a -m one v1 &&
+        printf 'b\n' > "$hide_repo/b" && meta_git -C "$hide_repo" add b && meta_git -C "$hide_repo" commit -q -m B &&
+        meta_git -C "$hide_repo" switch -q -c other &&
+        printf 'other secret\n' > "$hide_repo/o" && meta_git -C "$hide_repo" add o && meta_git -C "$hide_repo" commit -q -m O &&
+        meta_git -C "$hide_repo" switch -q main &&
+        printf 'stash secret\n' > "$hide_repo/a" && meta_git -C "$hide_repo" stash -q &&
+        printf 'staged\n' > "$hide_repo/s" && meta_git -C "$hide_repo" add s &&
+        hidden=("$(git -C "$hide_repo" rev-parse other)" "$(git -C "$hide_repo" rev-parse other:o)"
+            "$(git -C "$hide_repo" rev-parse 'stash@{0}')" "$(git -C "$hide_repo" rev-parse 'stash@{0}:a')"
+            "$(printf 'loose secret\n' | git -C "$hide_repo" hash-object -w --stdin)") &&
+        meta_git clone -q --depth 1 "file://$hide_repo" "$tmp/hide-shallow" &&
+        meta_git clone -q --shared "$hide_repo" "$tmp/hide-shared" &&
+        [[ "$(git -C "$tmp/hide-shallow" rev-parse --is-shallow-repository)" == true &&
+            -s "$tmp/hide-shared/.git/objects/info/alternates" ]]
+} || { echo "could not set up the hidden-object checkouts"; exit 1; }
+# A directory on another filesystem than the checkouts, where one is writable.
+hide_xdev=""
+for base in /dev/shm "${XDG_RUNTIME_DIR:-}" /var/tmp; do
+    [[ -n "$base" && -d "$base" && -w "$base" && "$(stat -c %d "$base")" != "$(stat -c %d "$tmp")" ]] || continue
+    hide_xdev="$(mktemp -d "$base/aurgen-config-import.XXXXXX")" && break
+    hide_xdev=""
+done
+trap 'rm -rf "$tmp" ${hide_xdev:+"$hide_xdev"}' EXIT
+# Usage: import_frozen <checkout> <TMPDIR or ""> <objects directory>...
+# Imports with the objects directories read-only and fails when one changed.
+import_frozen() {
+    local checkout="$1" tmpdir="$2" before after status=0
+    shift 2
+    before="$(find "$@" -printf '%p %s\n' | LC_ALL=C sort)" || return 1
+    find "$@" -type d -exec chmod a-w {} + || return 1
+    (
+        export PROJECT_ROOT="$checkout" AUR_DIR="$checkout/aur"
+        [[ -z "$tmpdir" ]] || export TMPDIR="$tmpdir"
+        cd "$AUR_DIR" || exit 1
+        mode_config import
+    ) >"$tmp/hide.out" 2>"$tmp/hide.err" || status=$?
+    find "$@" -type d -exec chmod u+w {} + || return 1
+    after="$(find "$@" -printf '%p %s\n' | LC_ALL=C sort)" || return 1
+    [[ "$before" == "$after" ]] || { echo "the import wrote into the checkout's objects" >> "$tmp/hide.err"; return 1; }
+    return "$status"
+}
+for row in "hide-repo||$hide_repo" "hide-shallow||" "hide-shared|$hide_xdev|$hide_repo"; do
+    IFS='|' read -r name tmpdir extra <<< "$row"
+    checkout="$tmp/$name"
+    mkdir -p "$checkout/aur" || exit 1
+    {
+        printf 'hidden=%q\n' "${hidden[*]}"
+        cat <<'EOF'
+pkgname=hide
+pkgdesc="$(git rev-parse HEAD) $(git describe --tags --always) $(git log --format=%s | tr '\n' ,) $(git -C .. ls-files | tr '\n' ,)"
+git cat-file --batch-all-objects --batch-check='%(objectname)' > "$HOME/objects" || { echo "cannot list the objects" >&2; exit 1; }
+for sha in $hidden; do
+    ! git cat-file -e "$sha" 2>/dev/null || { echo "hidden object $sha is readable" >&2; exit 1; }
+    ! grep -Fqx "$sha" "$HOME/objects" || { echo "hidden object $sha is listed" >&2; exit 1; }
+done
+EOF
+    } >| "$checkout/aur/PKGBUILD" || exit 1
+    git -C "$checkout" cat-file -e "${hidden[1]}" 2>/dev/null || [[ "$name" == hide-shallow ]] ||
+        { echo "the $name checkout cannot read the object it must hide"; exit 1; }
+    if ! import_frozen "$checkout" "$tmpdir" "$checkout/.git/objects" ${extra:+"$extra/.git/objects"}; then
+        echo "could not import from the $name checkout without its hidden objects"
+        cat "$tmp/hide.err"
+        exit 1
+    fi
+    expected="$(git -C "$checkout" rev-parse HEAD) $(git -C "$checkout" describe --tags --always)"
+    expected+=" $(git -C "$checkout" log --format=%s | tr '\n' ,) $(git -C "$checkout" ls-files | tr '\n' ,)"
+    grep -Fxq "  description: '$expected'" "$checkout/aur/aurgen.install.yaml" ||
+        { echo "the $name checkout's Git metadata differs in the sandbox"; cat "$checkout/aur/aurgen.install.yaml"; exit 1; }
+done
+[[ -z "$hide_xdev" ]] || rm -rf "$hide_xdev"
 
 # A tracked directory replaced by a symlink to an outside tree adds none of
 # that tree to the snapshot. Files are hard-linked where the filesystem allows
