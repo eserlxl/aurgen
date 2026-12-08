@@ -289,7 +289,7 @@ generate_install_scriptlet() {
     if (( ! ${#pre[@]} && ${#disable[@]} )); then
         pre=("==> $name: disable the units you enabled before removing:" "${disable[@]}")
     fi
-    local dir='.' base="$output" staged
+    local dir='.' base="$output" staged mask mode
     [[ -n "$output" ]] || return 1
     if [[ "$output" == */* ]]; then
         dir="${output%/*}"
@@ -306,6 +306,14 @@ generate_install_scriptlet() {
     } >| "$staged"; then
         rm -f -- "$staged"
         return 1
+    fi
+    # mktemp creates 0600: keep a regular file's mode, else give a new file the umask default.
+    if [[ -f "$output" && ! -L "$output" ]]; then
+        chmod --reference="$output" -- "$staged" || { rm -f -- "$staged"; return 1; }
+    else
+        mask=$(umask) || { rm -f -- "$staged"; return 1; }
+        printf -v mode '%04o' $(( 0666 & ~8#$mask ))
+        chmod "$mode" -- "$staged" || { rm -f -- "$staged"; return 1; }
     fi
     if ! mv -fT -- "$staged" "$output"; then
         rm -f -- "$staged"

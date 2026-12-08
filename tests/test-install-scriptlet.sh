@@ -226,6 +226,42 @@ generate
 [[ ! -e "$tmp/ext-direct-hook-dangling" ]] || fail 'generate_install_scriptlet created target through dangling symlink'
 [[ -f "$scriptlet" && ! -L "$scriptlet" ]] || fail 'generate_install_scriptlet left dangling hook symlink'
 
+# New and link-replacing scriptlets get 0666 & ~umask, not mktemp's 0600; a regular file keeps its mode.
+mode_preview="$tmp/mode-preview"
+mkdir -p "$mode_preview"
+printf "pkgname=demo\ninstall='demo.install'\n" >| "$mode_preview/PKGBUILD"
+for umask_case in 022:644 027:640; do
+    rm -f -- "$scriptlet"
+    (umask "${umask_case%%:*}"; generate)
+    [[ "$(stat -c %a "$scriptlet")" == "${umask_case#*:}" ]] || fail "new scriptlet under umask ${umask_case%%:*} has mode $(stat -c %a "$scriptlet")"
+    rm -f -- "$mode_preview/demo.install"
+    # shellcheck disable=SC2034 # PKGBUILD0 and PKG_INSTALL are read by copy_install_for_makepkg
+    (OUT_DIR="$mode_preview" PKGBUILD0="" PKG_INSTALL=""; copy_install_for_makepkg "$mode_preview/PKGBUILD") || fail 'preview copy of the scriptlet failed'
+    [[ "$(stat -c %a "$mode_preview/demo.install")" == "${umask_case#*:}" ]] || fail "preview scriptlet under umask ${umask_case%%:*} has mode $(stat -c %a "$mode_preview/demo.install")"
+done
+ext_mode_hook="$tmp/ext-mode-hook"
+printf 'external mode hook\n' >| "$ext_mode_hook"
+chmod 0600 "$ext_mode_hook"
+rm -f -- "$scriptlet"
+ln -s -- "$ext_mode_hook" "$scriptlet"
+(umask 022; generate)
+[[ "$(stat -c %a "$scriptlet")" == 644 ]] || fail "scriptlet replacing a symlink has mode $(stat -c %a "$scriptlet")"
+[[ "$(stat -c %a "$ext_mode_hook")" == 600 ]] || fail 'symlink target mode changed'
+cmp -s "$ext_mode_hook" <(printf 'external mode hook\n') || fail 'symlink target content changed'
+chmod 0754 "$scriptlet"
+(umask 022; generate)
+[[ "$(stat -c %a "$scriptlet")" == 754 ]] || fail "regenerated scriptlet lost its custom mode: $(stat -c %a "$scriptlet")"
+rm -f -- "$scriptlet"
+chmod 0604 "$ext_mode_hook"
+ln -- "$ext_mode_hook" "$scriptlet"
+(umask 077; generate)
+[[ "$(stat -c %a "$scriptlet")" == 604 && "$(stat -c %h "$scriptlet")" == 1 ]] || fail 'scriptlet replacing a hard link lost its mode or stayed linked'
+[[ "$(stat -c %a "$ext_mode_hook")" == 604 ]] || fail 'hard link target mode changed'
+cmp -s "$ext_mode_hook" <(printf 'external mode hook\n') || fail 'hard link target content changed'
+if compgen -G "$AUR_DIR/.demo.install.*" >/dev/null; then
+    fail 'scriptlet mode handling left temporary sibling behind'
+fi
+
 # Early write failures inside generate_install_scriptlet and write_install_messages must fail
 # instead of being masked by later commands, and must keep the previous complete hook intact.
 printf 'previous complete hook\n' >| "$scriptlet"
