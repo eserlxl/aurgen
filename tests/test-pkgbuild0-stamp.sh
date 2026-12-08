@@ -506,3 +506,68 @@ if grep -Fxq 'sub/VERSION.txt' <<< "$archive_entries" || grep -Fxq 'VERSION.txt'
     fail "archive included excluded VERSION.txt files: $archive_entries" "$nested_rule/.gitattributes"
 fi
 
+# A submodule (mode 160000) excluded by a slash-terminated rule gets a managed export-ignore
+# rule, and moving its recorded commit leaves the PKGBUILD.0 stamp current.
+sub_repo="$tmp/gitlink-excluded"
+prepare_repo "$sub_repo"
+write_config "$sub_repo" "gitlink desc"
+printf '  exclude: [vendor/sub/]\n' >> "$sub_repo/aur/aurgen.install.yaml"
+printf '*.png binary\n' >| "$sub_repo/.gitattributes"
+sub_oid1=$("$real_git" -C "$sub_repo" rev-parse HEAD)
+"$real_git" -C "$sub_repo" add -- .gitattributes
+"$real_git" -C "$sub_repo" update-index --add --cacheinfo "160000,${sub_oid1},vendor/sub"
+"$real_git" -C "$sub_repo" commit -q -m 'add excluded submodule'
+sub_oid2=$("$real_git" -C "$sub_repo" rev-parse HEAD)
+run_init "$sub_repo" gitlink-first || fail "aurgen_init with an excluded submodule failed" "$tmp/gitlink-first.err"
+grep -Fxq '/vendor/sub export-ignore' "$sub_repo/.gitattributes" \
+    || fail "missing managed export-ignore rule for excluded submodule vendor/sub" "$sub_repo/.gitattributes"
+grep -Fxq '*.png binary' "$sub_repo/.gitattributes" \
+    || fail "excluded submodule run removed the user rule" "$sub_repo/.gitattributes"
+"$real_git" -C "$sub_repo" add -- .gitattributes
+"$real_git" -C "$sub_repo" commit -q -m 'track managed rules'
+run_init "$sub_repo" gitlink-settle || fail "aurgen_init after tracking managed rules failed" "$tmp/gitlink-settle.err"
+rm -f "$sub_repo/aur/PKGBUILD.0.bak"
+sub_stamp_before=$(cat "$sub_repo/aur/.PKGBUILD.0.stamp")
+"$real_git" -C "$sub_repo" update-index --cacheinfo "160000,${sub_oid2},vendor/sub"
+"$real_git" -C "$sub_repo" commit -q -m 'move excluded submodule'
+run_init "$sub_repo" gitlink-moved || fail "aurgen_init after moving the excluded submodule failed" "$tmp/gitlink-moved.err"
+[[ "$(cat "$sub_repo/aur/.PKGBUILD.0.stamp")" == "$sub_stamp_before" ]] \
+    || fail "moving an excluded submodule changed the PKGBUILD.0 stamp" "$sub_repo/aur/.PKGBUILD.0.stamp"
+[[ ! -e "$sub_repo/aur/PKGBUILD.0.bak" ]] || fail "moving an excluded submodule regenerated PKGBUILD.0"
+
+# In a checkout source mode a submodule rule may name the bare path too: an excluded
+# submodule stays out of the stamp, and a kept one inside an excluded tree stays in it.
+# Returns 0 when moving vendor/sub's recorded commit changed the PKGBUILD.0 stamp.
+checkout_gitlink_stamp_moves() {
+    local name="$1" rules="$2" repo="$tmp/$1" oid1 oid2 stamp_before
+    prepare_repo "$repo"
+    write_config "$repo" "$name desc"
+    printf '  source: archive\n%s' "$rules" >> "$repo/aur/aurgen.install.yaml"
+    oid1=$("$real_git" -C "$repo" rev-parse HEAD)
+    "$real_git" -C "$repo" update-index --add --cacheinfo "160000,$oid1,vendor/sub"
+    "$real_git" -C "$repo" commit -q -m 'add submodule'
+    oid2=$("$real_git" -C "$repo" rev-parse HEAD)
+    run_init "$repo" "$name-first" || fail "aurgen_init for $name failed" "$tmp/$name-first.err"
+    if [[ -f "$repo/.gitattributes" ]]; then
+        "$real_git" -C "$repo" add -- .gitattributes
+    fi
+    "$real_git" -C "$repo" commit -q --allow-empty -m 'track managed rules'
+    run_init "$repo" "$name-settle" || fail "settling aurgen_init for $name failed" "$tmp/$name-settle.err"
+    rm -f "$repo/aur/PKGBUILD.0.bak"
+    stamp_before=$(cat "$repo/aur/.PKGBUILD.0.stamp")
+    "$real_git" -C "$repo" update-index --cacheinfo "160000,$oid2,vendor/sub"
+    "$real_git" -C "$repo" commit -q -m 'move submodule'
+    run_init "$repo" "$name-moved" || fail "aurgen_init after moving the $name submodule failed" "$tmp/$name-moved.err"
+    [[ "$(cat "$repo/aur/.PKGBUILD.0.stamp")" != "$stamp_before" ]]
+}
+if checkout_gitlink_stamp_moves gitlink-bare-excluded $'  exclude: [vendor/sub]\n'; then
+    fail "moving a submodule excluded by its bare path changed the archive-mode stamp" "$tmp/gitlink-bare-excluded/aur/.PKGBUILD.0.stamp"
+fi
+[[ ! -e "$tmp/gitlink-bare-excluded/aur/PKGBUILD.0.bak" ]] \
+    || fail "moving a submodule excluded by its bare path regenerated PKGBUILD.0"
+if checkout_gitlink_stamp_moves gitlink-slash-excluded $'  exclude: [vendor/sub/]\n'; then
+    fail "moving a submodule excluded by a slash-terminated rule changed the archive-mode stamp" "$tmp/gitlink-slash-excluded/aur/.PKGBUILD.0.stamp"
+fi
+checkout_gitlink_stamp_moves gitlink-bare-kept $'  exclude: [vendor/]\n  keep: [vendor/sub]\n' \
+    || fail "moving a submodule kept by its bare path left the archive-mode stamp unchanged" "$tmp/gitlink-bare-kept/aur/.PKGBUILD.0.stamp"
+

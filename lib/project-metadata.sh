@@ -200,6 +200,14 @@ filter_pkgbuild_sources() {
     done
 }
 
+# Write the index's gitlink (mode 160000) paths to <file>, one per line, for
+# filter_pkgbuild_sources. Outside a git work tree, or when git fails, <file> is empty.
+# Usage: pkg_write_gitlinks <file>
+pkg_write_gitlinks() {
+    { git -C "${PROJECT_ROOT:-.}" ls-files --stage -z 2>/dev/null \
+        | perl -0ne 'chomp; print "$1\n" if /\A160000 [0-9a-f]+ [0-3]\t([^\n]+)\z/' || true; } >| "$1"
+}
+
 # The source a generated PKGBUILD builds from: release (the default), archive or signed-tag.
 pkg_source_mode() {
     case "${PKG_SOURCE:-}" in
@@ -212,14 +220,29 @@ pkg_source_mode() {
 # filtered local files. archive and signed-tag build from a full checkout of the tag; its
 # aur/ holds generated output, left out unless kept so regenerating it changes nothing.
 # package.exclude paths stay out of dependency detection in every mode.
+# [gitlinks-file] lists submodule paths, matched as directories (see filter_pkgbuild_sources).
+# Usage: pkg_shipped_source_files [gitlinks-file]
 pkg_shipped_source_files() {
-    local file
+    local file gitlinks_file="${1:-}" dir_path name
     if [[ "$(pkg_source_mode)" == release ]]; then
-        aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources
+        aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources "$gitlinks_file"
         return
     fi
+    local -A gitlinks=()
+    if [[ -s "$gitlinks_file" ]]; then
+        while IFS= read -r name || [[ -n "$name" ]]; do
+            [[ -n "$name" ]] && gitlinks["$name"]=1
+        done < "$gitlinks_file"
+    fi
     aurgen_ls_files "$PROJECT_ROOT" | while IFS= read -r file; do
-        if ! pkg_path_is_kept "$file" && { [[ "$file" == aur/* ]] || pkg_path_is_excluded "$file"; }; then
+        dir_path="$file"
+        if [[ -n "$file" && -n "${gitlinks[$file]+x}" ]]; then
+            dir_path="$file/"
+        fi
+        # A gitlink matches a rule by its bare path or as a directory (trailing slash).
+        if ! { pkg_path_is_kept "$file" || { [[ "$dir_path" != "$file" ]] && pkg_path_is_kept "$dir_path"; }; } \
+            && { [[ "$file" == aur/* ]] || pkg_path_is_excluded "$file" \
+                || { [[ "$dir_path" != "$file" ]] && pkg_path_is_excluded "$dir_path"; }; }; then
             continue
         fi
         printf '%s\n' "$file"
@@ -243,13 +266,14 @@ pkg_checkout_path_is_unscanned() {
 # The files a PKGBUILD.0 stamp covers: the release filter's output, or in a checkout mode
 # the shipped files the dependency scan reads, so edits to tests, docs, CI or dotfiles
 # (aurgen rewrites .gitattributes itself) leave PKGBUILD.0 current.
+# Usage: pkgbuild0_stamp_files [gitlinks-file]
 pkgbuild0_stamp_files() {
     local file
     if [[ "$(pkg_source_mode)" == release ]]; then
-        pkg_shipped_source_files
+        pkg_shipped_source_files "${1:-}"
         return
     fi
-    pkg_shipped_source_files | while IFS= read -r file; do
+    pkg_shipped_source_files "${1:-}" | while IFS= read -r file; do
         pkg_checkout_path_is_unscanned "$file" || printf '%s\n' "$file"
     done
 }
@@ -333,9 +357,16 @@ generate_gitattributes_from_filter() {
         has_block=1
     fi
 
-    local all_files filtered_files
+    local all_files filtered_files gitlinks_file
     all_files=$(aurgen_ls_files "$PROJECT_ROOT") || return 1
-    filtered_files=$(filter_pkgbuild_sources <<< "$all_files") || return 1
+    # Submodules excluded by a slash-terminated rule get export-ignore too.
+    gitlinks_file=$(mktemp "${TMPDIR:-/tmp}/aurgen-gitlinks.XXXXXX") || return 1
+    pkg_write_gitlinks "$gitlinks_file"
+    if ! filtered_files=$(filter_pkgbuild_sources "$gitlinks_file" <<< "$all_files"); then
+        rm -f -- "$gitlinks_file"
+        return 1
+    fi
+    rm -f -- "$gitlinks_file"
     # Compute files to ignore
     declare -A kept_files=()
     local f
@@ -532,7 +563,7 @@ pkgbuild0_input_stamp() {
             header_file="$OUT_DIR/PKGBUILD.HEADER"
         fi
     fi
-    local file sum scanned=""
+    local file sum scanned="" gitlinks_file=""
     for file in "$config_file" "$header_file" "$PROJECT_ROOT/VERSION" "$PROJECT_ROOT/Makefile" "$PROJECT_ROOT/README.md"; do
         if [[ -f "$file" ]]; then
             sum=$(sha256sum -- "$file")
@@ -543,14 +574,21 @@ pkgbuild0_input_stamp() {
     done
     # Outside a git work tree there are no index records; the stamp then hashes an empty list.
     # core.quotePath=off: a quoted non-ASCII name would match nothing in the second call.
-    scanned=$(pkgbuild0_stamp_files 2>/dev/null \
+    # The gitlink list lets a slash-terminated exclusion drop a submodule's recorded commit.
+    if gitlinks_file=$(mktemp "${TMPDIR:-/tmp}/aurgen-gitlinks.XXXXXX" 2>/dev/null); then
+        pkg_write_gitlinks "$gitlinks_file"
+    else
+        gitlinks_file=""
+    fi
+    scanned=$(pkgbuild0_stamp_files "$gitlinks_file" 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" ls-files -s -- 2>/dev/null) || scanned=""
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"
     # The index records miss an edit that is not staged yet, which local mode still packages;
     # the worktree diff of the same files covers it and is empty, so cheap, on a clean tree.
-    scanned=$(pkgbuild0_stamp_files 2>/dev/null \
+    scanned=$(pkgbuild0_stamp_files "$gitlinks_file" 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" diff --no-ext-diff --no-color --binary -- 2>/dev/null) || scanned=""
+    [[ -z "$gitlinks_file" ]] || rm -f -- "$gitlinks_file"
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"
     printf '%s\n' "$(git -C "${PROJECT_ROOT:-.}" describe --tags --abbrev=0 "${AURGEN_VERSION_TAG_MATCH[@]}" 2>/dev/null || true)"
