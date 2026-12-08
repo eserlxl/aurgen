@@ -382,6 +382,34 @@ done
 printf 'pkgname=demo\n' >| "$tmp/PKGBUILD.var"
 [[ -z "$(pkgbuild_install_file "$tmp/PKGBUILD.var")" ]] || fail 'no install= should print nothing'
 
+# install= may also name the file through $pkgbase; makepkg defaults pkgbase to pkgname.
+for value in '"${pkgbase}.install"' '$pkgbase.install'; do
+    printf 'pkgbase=demo\npkgname=demo-bin\ninstall=%s\n' "$value" >| "$tmp/PKGBUILD.base"
+    got=$(pkgbuild_install_file "$tmp/PKGBUILD.base")
+    [[ "$got" == demo.install ]] || fail "install=$value with pkgbase resolved to [$got]"
+    printf 'pkgname=demo\ninstall=%s\n' "$value" >| "$tmp/PKGBUILD.base"
+    got=$(pkgbuild_install_file "$tmp/PKGBUILD.base")
+    [[ "$got" == demo.install ]] || fail "install=$value without pkgbase resolved to [$got]"
+done
+printf 'pkgname=demo\npkgbase="${pkgname}-core"\ninstall="${pkgbase}.install"\n' >| "$tmp/PKGBUILD.base"
+got=$(pkgbuild_install_file "$tmp/PKGBUILD.base")
+[[ "$got" == demo-core.install ]] || fail "pkgbase naming \$pkgname resolved to [$got]"
+# The first install= wins, as before: a later conditional override is not read.
+printf 'pkgname=demo\ninstall=main.install\nif [[ $CARCH == aarch64 ]]; then\n  install=arm.install\nfi\n' >| "$tmp/PKGBUILD.first"
+got=$(pkgbuild_install_file "$tmp/PKGBUILD.first")
+[[ "$got" == main.install ]] || fail "first-match install= resolved to [$got]"
+
+# The hook baseline is recorded for a ${pkgbase}.install recipe, not deleted.
+# shellcheck source=../lib/modes/aur.sh
+(source "$ROOT/lib/modes/aur.sh"
+ base_dir="$tmp/baseline"
+ mkdir -p "$base_dir"
+ printf 'pkgbase=demo\npkgname=demo\npkgver=1.0\npkgrel=1\ninstall="${pkgbase}.install"\n' >| "$base_dir/PKGBUILD"
+ printf 'post_install() { :; }\n' >| "$base_dir/demo.install"
+ aur_save_install_baseline "$base_dir" || fail 'aur_save_install_baseline failed for ${pkgbase}.install'
+ [[ -s "$base_dir/.aurgen-install.sha256" ]] || fail 'aur_save_install_baseline did not record the ${pkgbase}.install hook'
+) || fail 'hook baseline check for ${pkgbase}.install failed'
+
 printf 'pkgname=demo # (pkg)\ninstall=demo.install # (scriptlet)\n' >| "$tmp/PKGBUILD.comment"
 got=$(pkgbuild_install_file "$tmp/PKGBUILD.comment")
 [[ "$got" == demo.install ]] || fail "commented install= resolved to [$got]"

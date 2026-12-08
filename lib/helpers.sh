@@ -511,7 +511,7 @@ _pkgbuild_unquote_pair() {
 }
 
 pkgbuild_install_file() {
-    local pkg="$1" install_file="" name="" line
+    local pkg="$1" install_file="" name="" base="" line
     [[ -f "$pkg" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*install=(.*)$ ]] || continue
@@ -526,8 +526,20 @@ pkgbuild_install_file() {
         name=$(_pkgbuild_unquote_pair "$name")
         break
     done < "$pkg"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*pkgbase=(.*)$ ]] || continue
+        base=$(_pkgbuild_strip_comment "${BASH_REMATCH[1]}")
+        base=$(_pkgbuild_unquote_pair "$base")
+        break
+    done < "$pkg"
+    # makepkg defaults an unset or empty pkgbase to pkgname; a set one may name $pkgname.
+    base="${base//\$\{pkgname\}/$name}"
+    base="${base//\$pkgname/$name}"
+    [[ -n "$base" ]] || base="$name"
     install_file="${install_file//\$\{pkgname\}/$name}"
     install_file="${install_file//\$pkgname/$name}"
+    install_file="${install_file//\$\{pkgbase\}/$base}"
+    install_file="${install_file//\$pkgbase/$base}"
     printf '%s\n' "$install_file"
 }
 

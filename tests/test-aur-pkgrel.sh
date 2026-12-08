@@ -402,6 +402,13 @@ sed 's/^pkgrel=.*/pkgrel=4/' "$PKGBUILD0" >| "$clone_root/release-demo/PKGBUILD"
 check_published_pkgrel 4 "AUR clone $clone_root/release-demo/.SRCINFO"
 printf 'post_upgrade() { :; }\n' >> "$AUR_DIR/demo.install"
 check_published_pkgrel 5 "AUR clone $clone_root/release-demo/.SRCINFO"
+# install= may name the hook through ${pkgbase}, which defaults to pkgname when unset.
+sed -i 's/^install=.*/install="${pkgbase}.install"/' "$PKGBUILD0"
+printf 'post_install() { :; }\n' >| "$AUR_DIR/demo.install"
+sed 's/^pkgrel=.*/pkgrel=4/' "$PKGBUILD0" >| "$clone_root/release-demo/PKGBUILD"
+check_published_pkgrel 4 "AUR clone $clone_root/release-demo/.SRCINFO"
+printf 'post_upgrade() { :; }\n' >> "$AUR_DIR/demo.install"
+check_published_pkgrel 5 "AUR clone $clone_root/release-demo/.SRCINFO"
 rm -f "$clone_root/release-demo/PKGBUILD" "$clone_root/release-demo/demo.install" "$AUR_DIR/demo.install"
 write_pkgbuild "$PKGBUILD0" 2.0.0 1
 check_published_pkgrel 1 "AUR clone $clone_root/release-demo/.SRCINFO"
