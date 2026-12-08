@@ -203,6 +203,41 @@ if grep -Fx -- '-i' "$trace" >/dev/null; then
 fi
 rm -f "$XDG_CONFIG_HOME/pacman/makepkg.conf"
 
+# A custom MAKEPKG_CONF or --config file reads "<conf>.d/*.conf" drop-ins like
+# makepkg does, while user makepkg.conf overrides stay limited to /etc/makepkg.conf.
+custom_conf="$tmp/custom makepkg.conf"
+decoy_dest="$tmp/decoy dest"
+mkdir -p "$custom_conf.d" "$decoy_dest"
+printf 'PKGDEST=%q\n' "$tmp/base dest" > "$custom_conf"
+printf 'PKGDEST=%q\n' "$pkgdest" > "$custom_conf.d/50-pkgdest.conf"
+printf 'PKGDEST=%q\n' "$decoy_dest" > "$XDG_CONFIG_HOME/pacman/makepkg.conf"
+[[ "$(unset PKGDEST; MAKEPKG_CONF="$custom_conf" _makepkg_output_dir)" == "$pkgdest" ]] ||
+    fail "custom MAKEPKG_CONF drop-in PKGDEST was not resolved"
+[[ "$(unset PKGDEST; MAKEPKG_CONF=/nonexistent _makepkg_output_dir --config "$custom_conf")" == "$pkgdest" ]] ||
+    fail "--config drop-in PKGDEST was not resolved"
+printf 'PKGDEST=rel-dest\n' > "$custom_conf.d/60-relative.conf"
+[[ "$(unset PKGDEST; _makepkg_output_dir --config "$custom_conf" -D "$tmp")" == "$tmp/rel-dest" ]] ||
+    fail "relative drop-in PKGDEST was not resolved against the start directory"
+rm -f "$custom_conf.d/60-relative.conf"
+[[ "$(PKGDEST="$decoy_dest" MAKEPKG_CONF="$custom_conf" _makepkg_output_dir)" == "$decoy_dest" ]] ||
+    fail "environment PKGDEST should override custom config drop-ins"
+: >| "$trace"
+: >| "$tmp/namcap-args"
+if (
+    unset PKGDEST
+    export MAKEPKG_CONF="$custom_conf"
+    PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-docs" \
+        install_pkg local
+) >|"$tmp/stale-dropin.out" 2>|"$tmp/stale-dropin.err"; then
+    fail "host install accepted a stale split from a custom config drop-in PKGDEST"
+fi
+grep -Fq -- "$split" "$tmp/stale-dropin.err" || fail "stale drop-in split package was not named"
+[[ ! -s "$tmp/namcap-args" ]] || fail "stale drop-in split should stop before namcap"
+if grep -Fx -- '-i' "$trace" >/dev/null; then
+    fail "stale drop-in split should stop before makepkg -i"
+fi
+rm -rf "$custom_conf" "$custom_conf.d" "$decoy_dest" "$XDG_CONFIG_HOME/pacman/makepkg.conf"
+
 # Effective output directory defaulting to PWD when PKGDEST is empty.
 cwd_built="$tmp/${PKGNAME}-1.0-1-any.pkg.tar.zst"
 cwd_split="$tmp/demo-docs-1.0-1-any.pkg.tar.zst"

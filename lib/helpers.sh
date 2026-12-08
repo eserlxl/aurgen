@@ -981,14 +981,15 @@ _makepkg_output_dir() {
             if [[ -r "$_aurgen_conf" ]]; then
                 # shellcheck disable=SC1090
                 source "$_aurgen_conf" >/dev/null 2>&1
-            fi
-            if [[ "$_aurgen_conf" == "/etc/makepkg.conf" ]]; then
-                for _aurgen_dropin in /etc/makepkg.conf.d/*.conf; do
+                # makepkg reads "<config>.d/*.conf" drop-ins for any readable config path.
+                for _aurgen_dropin in "${_aurgen_conf}.d"/*.conf; do
                     if [[ -r "$_aurgen_dropin" ]]; then
                         # shellcheck disable=SC1090
                         source "$_aurgen_dropin" >/dev/null 2>&1
                     fi
                 done
+            fi
+            if [[ "$_aurgen_conf" == "/etc/makepkg.conf" ]]; then
                 if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
                     _aurgen_user_conf="$XDG_CONFIG_HOME/pacman/makepkg.conf"
                 elif [[ -n "${HOME:-}" ]]; then
