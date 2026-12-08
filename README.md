@@ -35,7 +35,7 @@ A project that already has `aur/PKGBUILD` and no `aur/aurgen.install.yaml` is im
 
 ## Install
 
-On Arch Linux, install the [`aurgen`](https://aur.archlinux.org/packages/aurgen) AUR package (`yay -S aurgen` or `paru -S aurgen`). It pulls in the required tools; `github-cli`, `shellcheck`, `namcap`, and `bubblewrap` are optional dependencies.
+On Arch Linux, install the [`aurgen`](https://aur.archlinux.org/packages/aurgen) AUR package (`yay -S aurgen` or `paru -S aurgen`). It pulls in the required tools; `github-cli`, `shellcheck`, `namcap`, and `bubblewrap` are optional dependencies; importing an existing PKGBUILD needs `bubblewrap`.
 
 From a source checkout:
 

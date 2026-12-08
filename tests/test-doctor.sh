@@ -246,6 +246,15 @@ fi
 grep -Fq "[FAIL] updpkgsums:" "$tmp/noupd.out" || fail "missing updpkgsums FAIL" "$tmp/noupd.out"
 grep -Fq "sudo pacman -S pacman-contrib" "$tmp/noupd.out" || fail "missing pacman-contrib hint" "$tmp/noupd.out"
 
+# 5b. Missing bubblewrap stays optional but names PKGBUILD import among its uses
+no_bwrap_bin="$tmp/no-bwrap-bin"
+cp -a "$base_bin" "$no_bwrap_bin"
+rm -f "$no_bwrap_bin/bwrap"
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$no_bwrap_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/nobwrap.out" 2>|"$tmp/nobwrap.err" ||
+    fail "doctor failed when only the optional bwrap is missing" "$tmp/nobwrap.out"
+grep -E '\[INFO\][[:space:]]+bwrap:.*PKGBUILD import.*sudo pacman -S bubblewrap' "$tmp/nobwrap.out" >/dev/null ||
+    fail "doctor did not name PKGBUILD import as a bwrap use" "$tmp/nobwrap.out"
+
 # 6. Non-git directory, missing origin, and non-GitHub origin all exit 1 without mutating
 non_git="$tmp/non-git"
 mkdir -p "$non_git"

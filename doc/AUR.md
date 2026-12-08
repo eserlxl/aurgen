@@ -727,7 +727,7 @@ The detection automatically removes duplicates, maps tool names to packages, and
 - `gh` (GitHub CLI, for automatic asset upload)
 - `shellcheck` (for lint mode)
 - `namcap` (local install check, and PKGBUILD checks in test mode)
-- `bwrap` (bubblewrap; used when runtime dependencies are taken from a sandboxed `make install`)
+- `bwrap` (bubblewrap; needed to import an existing PKGBUILD, explicitly or on the first run, and used when runtime dependencies are taken from a sandboxed `make install`)
 
 ### Files
 - `PKGBUILD.0` template file in `aur/` directory

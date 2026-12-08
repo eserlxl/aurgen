@@ -150,6 +150,37 @@ prepare_repo() {
     cmp "$tmp/original.yaml" "$config" || exit 1
 ) || exit 1
 
+# A PATH that offers every host tool except bwrap.
+no_bwrap_bin="$tmp/no-bwrap-bin"
+mkdir -p "$no_bwrap_bin" || exit 1
+IFS=: read -ra path_dirs <<< "$PATH"
+for dir in "${path_dirs[@]}"; do
+    for tool in "$dir"/*; do
+        name="${tool##*/}"
+        [[ "$name" != bwrap && -f "$tool" && -x "$tool" && ! -e "$no_bwrap_bin/$name" ]] || continue
+        ln -s "$tool" "$no_bwrap_bin/$name" || exit 1
+    done
+done
+[[ ! -e "$no_bwrap_bin/bwrap" ]] || exit 1
+
+# Without bwrap, import names the package before any snapshot, sandbox or write.
+(
+    unset PROJECT_ROOT
+    export AUR_DIR="$tmp/no-bwrap"
+    mkdir -p "$AUR_DIR" "$tmp/no-bwrap-tmp" || exit 1
+    printf '%s\n' 'pkgname=no-bwrap' > "$AUR_DIR/PKGBUILD" || exit 1
+    _import_source_pkgbuild() { : > "$tmp/no-bwrap-sourced"; }
+    if PATH="$no_bwrap_bin" TMPDIR="$tmp/no-bwrap-tmp" mode_config import 2>|"$tmp/no-bwrap.err"; then
+        echo "import succeeded without bwrap"
+        exit 1
+    fi
+    grep -Fq '[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblewrap)' "$tmp/no-bwrap.err" ||
+        { echo "missing bubblewrap requirement message"; cat "$tmp/no-bwrap.err"; exit 1; }
+    [[ ! -e "$tmp/no-bwrap-sourced" ]] || { echo "import read the recipe without bwrap"; exit 1; }
+    [[ ! -e "$AUR_DIR/aurgen.install.yaml" ]] || { echo "import without bwrap wrote a config"; exit 1; }
+    [[ -z "$(ls -A "$tmp/no-bwrap-tmp")" ]] || { echo "import without bwrap left scratch files"; exit 1; }
+) || exit 1
+
 # A recipe can read project inputs and compute metadata in its private home.
 isolated_repo="$tmp/isolated project"
 mkdir -p "$isolated_repo/aur/src" || exit 1

@@ -81,6 +81,27 @@ if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err"; then
 fi
 [[ ! -e "$repo/aur/aurgen.install.yaml" && ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "sandbox startup failure created a config"
 
+# Without bwrap on PATH the preview names the package to install instead.
+mkdir -p "$tmp/no-bwrap-bin" || exit 1
+IFS=: read -ra path_dirs <<< "$PATH"
+for dir in "${path_dirs[@]}"; do
+    for tool in "$dir"/*; do
+        name="${tool##*/}"
+        [[ "$name" != bwrap && -f "$tool" && -x "$tool" && ! -e "$tmp/no-bwrap-bin/$name" ]] || continue
+        ln -s "$tool" "$tmp/no-bwrap-bin/$name" || exit 1
+    done
+done
+if PATH="$tmp/no-bwrap-bin" run_preview; then
+    fail "automatic import succeeded without bwrap"
+fi
+grep -Fq '[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblewrap)' "$tmp/git.err" ||
+    fail "missing bubblewrap requirement message"
+grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error without bwrap"
+if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err"; then
+    fail "automatic import sourced the PKGBUILD without bwrap"
+fi
+[[ ! -e "$repo/aur/aurgen.install.yaml" && ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "import without bwrap created a config"
+
 expect_import_failure() {
     cat >| "$repo/aur/PKGBUILD" || exit 1
     cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.unimportable" || exit 1

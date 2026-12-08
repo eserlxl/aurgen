@@ -78,7 +78,7 @@ package:
     - "github-cli: create GitHub releases and upload assets in aur mode"
     - "shellcheck: lint mode"
     - "namcap: PKGBUILD checks in test mode"
-    - "bubblewrap: sandboxed make install for runtime dependency detection"
+    - "bubblewrap: PKGBUILD import and sandboxed make install for runtime dependency detection"
   makedepends: []
   post_package:
     - echo "$pkgver" > "$pkgdir/usr/lib/aurgen/VERSION"

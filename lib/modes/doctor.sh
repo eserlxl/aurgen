@@ -97,7 +97,7 @@ _doctor_check_environment() {
             gh) opt_desc="optional (release uploads & GitHub description lookup)" ;;
             shellcheck) opt_desc="optional (static analysis in 'aurgen lint')" ;;
             namcap) opt_desc="optional (PKGBUILD/package lint in 'aurgen test'/'local')" ;;
-            bwrap) opt_desc="optional (sandboxed 'make install' dependency scan)" ;;
+            bwrap) opt_desc="optional (PKGBUILD import and sandboxed 'make install' dependency scan)" ;;
         esac
         if command -v "$tool" >/dev/null 2>&1; then
             [[ "$tool" == "gh" ]] && have_gh=1

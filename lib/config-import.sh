@@ -1093,6 +1093,12 @@ config_import() {
         echo -e "${YELLOW}[config] Refusing to overwrite it.${RESET}" >&2
         return 1
     fi
+    # The recipe is only ever evaluated inside bwrap; name the package up front
+    # instead of failing later with a bare "command not found".
+    if ! command -v bwrap >/dev/null 2>&1; then
+        echo -e "${RED}[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblewrap)${RESET}" >&2
+        return 1
+    fi
 
     output="$(_import_source_pkgbuild "$pkgbuild")" || {
         echo -e "${RED}[config] Failed to read $pkgbuild in the bubblewrap sandbox${RESET}" >&2
