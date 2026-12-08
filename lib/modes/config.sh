@@ -412,8 +412,10 @@ _config_collect_detected() {
 
     local aur_pkgbuild_state="absent"
     if [[ -f "$AUR_DIR/PKGBUILD" ]]; then
-        if ! _import_has_package_section "$config_file"; then
+        if _import_recipe_unimported "$config_file" "$AUR_DIR"; then
             aur_pkgbuild_state="present (unimported)"
+        elif ! _import_has_package_section "$config_file"; then
+            aur_pkgbuild_state="present (generated)"
         else
             aur_pkgbuild_state="present (configured)"
         fi

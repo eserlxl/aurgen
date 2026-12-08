@@ -191,6 +191,27 @@ pkg_after="$(cksum "$script_repo/aur/PKGBUILD")"
 grep -Fxq "  aur_pkgbuild: present (unimported)" "$tmp/import-hint.out" || fail_with "missing unimported PKGBUILD status" "$tmp/import-hint.out"
 grep -Fq "aurgen config import" "$tmp/import-hint.out" || fail_with "missing config import guidance" "$tmp/import-hint.out"
 
+# 5b. aurgen's own output: a build run writes the default config (package: commented
+# out) and leaves PKGBUILD.0 and its stamp beside aur/PKGBUILD; that is not a recipe
+# to import.
+run_aurgen "$script_repo" "$tmp/gen-config.out" "$tmp/gen-config.err" -n config generate || \
+    fail_with "config generate failed" "$tmp/gen-config.out" "$tmp/gen-config.err"
+if grep -Eq '^package:' "$script_repo/aur/aurgen.install.yaml"; then
+    fail_with "the default config should keep package: commented out" "$script_repo/aur/aurgen.install.yaml"
+fi
+for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
+    : >| "$script_repo/aur/$marker"
+    run_aurgen "$script_repo" "$tmp/generated.out" "$tmp/generated.err" config detect || \
+        fail_with "config detect failed with a generated aur/PKGBUILD" "$tmp/generated.out" "$tmp/generated.err"
+    grep -Fxq "  aur_pkgbuild: present (generated)" "$tmp/generated.out" || \
+        fail_with "a generated aur/PKGBUILD ($marker) should be reported as generated" "$tmp/generated.out"
+    if grep -Fq "aurgen config import" "$tmp/generated.out"; then
+        fail_with "a generated aur/PKGBUILD ($marker) should not get the import hint" "$tmp/generated.out"
+    fi
+    rm -f -- "$script_repo/aur/$marker"
+done
+rm -f -- "$script_repo/aur/aurgen.install.yaml" "$script_repo/aur/aurgen.install.yaml.example" "$script_repo/aur/.gitignore"
+
 # 6. -c missing.yaml fails; -c custom.yaml reflects configured overrides; extra arg fails
 if run_aurgen "$script_repo" "$tmp/miss.out" "$tmp/miss.err" -c custom/missing.yaml config detect; then
     fail_with "config detect succeeded on missing -c file" "$tmp/miss.out" "$tmp/miss.err"

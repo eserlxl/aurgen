@@ -22,6 +22,17 @@ _import_has_package_section() {
     grep -q -E '^package:[[:space:]]*(#.*)?$' "$config_file"
 }
 
+# True when <aur_dir>/PKGBUILD is a hand-written recipe nobody has imported:
+# the config has no package: section and aurgen has not generated from this
+# directory yet. Every real generation leaves PKGBUILD.0 and its stamp beside
+# the PKGBUILD, so either one marks the PKGBUILD as aurgen's own output.
+_import_recipe_unimported() {
+    local config_file="$1" aur_dir="$2"
+    [[ -f "$aur_dir/PKGBUILD" ]] || return 1
+    [[ ! -f "$aur_dir/PKGBUILD.0" && ! -f "$aur_dir/.PKGBUILD.0.stamp" ]] || return 1
+    ! _import_has_package_section "$config_file"
+}
+
 # Drop the userinfo, which can hold a password or token, from a scheme URL.
 _import_public_url() {
     local LC_ALL=C url="$1"

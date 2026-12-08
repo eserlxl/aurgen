@@ -214,6 +214,18 @@ printf 'aur_integration:\n  auto_push: false\n' > "$fresh_repo/aur/aurgen.instal
 (cd "$fresh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/fresh-unimported.out" 2>|"$tmp/fresh-unimported.err" || true
 grep -Fxq "Next: aurgen config import" "$tmp/fresh-unimported.out" || fail "an unimported aur/PKGBUILD should name aurgen config import as next" "$tmp/fresh-unimported.out"
 rm -rf "$fresh_repo/aur"
+# aurgen's own output: a build run writes the default config (package: commented out)
+# and leaves PKGBUILD.0 and its stamp beside the generated aur/PKGBUILD. That recipe
+# needs no import; importing it would pin a -git name into package:.
+for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
+    (cd "$fresh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n config generate) >|"$tmp/fresh-gen.out" 2>&1 || fail "config generate failed" "$tmp/fresh-gen.out"
+    grep -Eq '^package:' "$fresh_repo/aur/aurgen.install.yaml" && fail "the default config should keep package: commented out" "$fresh_repo/aur/aurgen.install.yaml"
+    printf 'pkgname=fresh-demo-git\n' > "$fresh_repo/aur/PKGBUILD"
+    : > "$fresh_repo/aur/$marker"
+    (cd "$fresh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/fresh-generated.out" 2>|"$tmp/fresh-generated.err" || true
+    grep -Fxq "Next: aurgen -d local" "$tmp/fresh-generated.out" || fail "a generated aur/PKGBUILD ($marker) should name aurgen -d local as next" "$tmp/fresh-generated.out"
+    rm -rf "$fresh_repo/aur"
+done
 grep -Fq "[WARN] Version:" "$tmp/fresh.out" || fail "missing version WARN" "$tmp/fresh.out"
 grep -Fq "[WARN] License:" "$tmp/fresh.out" || fail "missing license WARN" "$tmp/fresh.out"
 grep -Fq "[WARN] GPG signing:" "$tmp/fresh.out" || fail "missing GPG signing WARN" "$tmp/fresh.out"
