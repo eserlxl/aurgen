@@ -544,7 +544,8 @@ case "$1 $2" in
 esac
 exit 1
 EOF
-printf '#!/bin/bash\nexit 22\n' > "$release_stub/curl"
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$release_stub/curl"
 printf '#!/bin/bash\nexit 0\n' > "$release_stub/makepkg"
 printf '#!/bin/bash\nexit 0\n' > "$release_stub/updpkgsums"
 chmod +x "$release_stub/git" "$release_stub/gpg" "$release_stub/gh" "$release_stub/curl" "$release_stub/makepkg" "$release_stub/updpkgsums"

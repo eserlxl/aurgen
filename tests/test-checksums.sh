@@ -48,6 +48,8 @@ if [[ "$*" == *"aur.archlinux.org"* ]]; then
     printf '{"resultcount":0,"results":[]}\n'
     exit 0
 fi
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+[[ " $* " != *" -w "* ]] || printf '\n404'
 exit 22
 EOF
 chmod +x "$stub/curl"

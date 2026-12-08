@@ -220,7 +220,8 @@ unset OUT_DIR AURGEN_RELEASE_NOTES_FILE AURGEN_OVERWRITE_ASSETS AURGEN_JSON asci
 stub="$tmp/bin"
 mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$AUR_DIR" "$GH_STATE" || exit 1
 install_release_gh "$stub/gh" || exit 1
-printf '#!/bin/bash\nexit 22\n' > "$stub/curl" || exit 1
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$stub/curl" || exit 1
 chmod +x "$stub/curl" || exit 1
 sig="$TARBALL.sig"
 printf 'new archive\n' > "$AUR_DIR/$TARBALL" || exit 1
@@ -504,6 +505,18 @@ grep -Fq "Manual recovery required for \"$TARBALL\"" "$tmp/upload.err" || fail "
 source "$ROOT/lib/helpers.sh"
 # shellcheck source=../lib/modes/aur.sh
 source "$ROOT/lib/modes/aur.sh"
+
+# Real curl always writes the final code, so exit 22 with empty output is no proof of a 404.
+silent_stub="$tmp/silent-curl"
+mkdir -p "$silent_stub" || exit 1
+printf '#!/bin/bash\nexit 22\n' > "$silent_stub/curl" || exit 1
+chmod +x "$silent_stub/curl" || exit 1
+head_status=0
+PATH="$silent_stub:$PATH" asset_head_status "https://example.com/$TARBALL" || head_status=$?
+(( head_status == 2 )) || fail "exit 22 without an HTTP code counted as $head_status, expected unknown (2)"
+head_status=0
+PATH="$stub:$PATH" asset_head_status "https://example.com/$TARBALL" || head_status=$?
+(( head_status == 1 )) || fail "exit 22 with HTTP 404 counted as $head_status, expected missing (1)"
 
 export PKGBUILD="$tmp/PKGBUILD"
 printf 'pkgname=demo\ninstall=demo.install\n' >| "$PKGBUILD"

@@ -360,7 +360,8 @@ case "${1:-}" in
 esac
 exit 0
 EOF
-printf '#!/bin/bash\nexit 22\n' > "$wf_stub/curl"
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$wf_stub/curl"
 for tool in updpkgsums jq namcap; do
     printf '#!/bin/bash\nexit 0\n' > "$wf_stub/$tool"
 done

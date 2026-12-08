@@ -369,9 +369,9 @@ asset_head_status() {
     [[ "$output" != *$'\n'* ]] || code="${output##*$'\n'}"
     [[ -z "$output" ]] || printf '%s\n' "$output" >> "$AURGEN_LOG"
     if (( status == 0 )); then return 0; fi
-    # Real curl always writes the code (000 without a response). A curl that
-    # ignores -w and prints nothing keeps the old meaning of exit 22.
-    if (( status == 22 )) && [[ "$code" == 404 || -z "$output" ]]; then return 1; fi
+    # Real curl always writes the code (000 without a response), so only a
+    # final 404 counts as missing; exit 22 without a code proves nothing.
+    if (( status == 22 )) && [[ "$code" == 404 ]]; then return 1; fi
     return 2
 }
 
