@@ -390,7 +390,33 @@ done
 # checkout's, under the XDG cache when that shares it, else in the Git
 # directory: the sandbox sees the checkout's own inodes, and the import leaves
 # no snapshot behind. A scratch beside the checkout keeps the links as before.
+# The Git view's pack follows the snapshot onto the checkout's filesystem, and
+# a failed pack step names itself instead of dropping the view silently.
 link_repo="$tmp/link-repo"
+git_stub="$tmp/git-stub"
+mkdir -p "$git_stub" || exit 1
+cat > "$git_stub/git" <<'EOF'
+#!/bin/bash
+dir=""
+for arg; do
+    case "$arg" in
+        --git-dir=*) dir="${arg#--git-dir=}" ;;
+        index-pack)
+            [[ -n "$dir" ]] || continue
+            printf '%s %s\n' "$(stat -c %d -- "$dir/objects")" "$dir" >> "$AURGEN_TEST_PACK_LOG"
+            if [[ -n "${AURGEN_TEST_PACK_FAIL:-}" ]]; then
+                cat > /dev/null
+                echo "fatal: simulated: No space left on device" >&2
+                exit 128
+            fi
+            ;;
+    esac
+done
+exec "$AURGEN_TEST_REAL_GIT" "$@"
+EOF
+chmod +x "$git_stub/git" || exit 1
+AURGEN_TEST_REAL_GIT="$(command -v git)" || exit 1
+export AURGEN_TEST_REAL_GIT AURGEN_TEST_PACK_LOG="$tmp/pack.log"
 {
     meta_git init -q -b main "$link_repo" && mkdir -p "$link_repo/aur" && printf 'top\n' > "$link_repo/top" &&
         printf 'pkgname=link\npkgdesc="inode $(stat -c %%i ../top)"\n' > "$link_repo/aur/PKGBUILD" &&
@@ -404,19 +430,60 @@ else
 fi
 for row in "${link_rows[@]}"; do
     IFS='|' read -r name tmpdir cache <<< "$row"
-    mkdir -p "$cache" ${tmpdir:+"$tmpdir"} && rm -f "$link_repo/aur/aurgen.install.yaml" || exit 1
+    mkdir -p "$cache" ${tmpdir:+"$tmpdir"} && rm -f "$link_repo/aur/aurgen.install.yaml" "$AURGEN_TEST_PACK_LOG" || exit 1
     if ! (
-        export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" XDG_CACHE_HOME="$cache"
+        export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" XDG_CACHE_HOME="$cache" PATH="$git_stub:$PATH"
         [[ -z "$tmpdir" ]] || export TMPDIR="$tmpdir"
         cd "$AUR_DIR" && mode_config import
     ) >"$tmp/link.out" 2>"$tmp/link.err"; then
         echo "could not import with the $name snapshot"; cat "$tmp/link.err"; exit 1
     fi
+    read -r pack_dev pack_dir < "$AURGEN_TEST_PACK_LOG" ||
+        { echo "the $name import built no Git view pack"; cat "$tmp/link.err"; exit 1; }
+    [[ "$pack_dev" == "$(stat -c %d "$link_repo")" ]] ||
+        { echo "the $name import wrote the Git view pack off the checkout's filesystem: $pack_dir"; exit 1; }
+    [[ ! -e "$pack_dir" ]] || { echo "the $name import left its Git view behind: $pack_dir"; exit 1; }
     grep -Fxq "  description: 'inode $(stat -c %i "$link_repo/top")'" "$link_repo/aur/aurgen.install.yaml" ||
         { echo "the $name snapshot copied a file it could hard-link"; cat "$link_repo/aur/aurgen.install.yaml"; exit 1; }
     left="$(find "$cache" ${tmpdir:+"$tmpdir"} -mindepth 1 ! -path "$cache/aurgen"; find "$link_repo/.git" -maxdepth 1 -name 'aurgen-*')"
     [[ -z "$left" ]] || { echo "the $name import left its snapshot behind:"; printf '%s\n' "$left"; exit 1; }
 done
+rm -f "$link_repo/aur/aurgen.install.yaml" "$AURGEN_TEST_PACK_LOG" || exit 1
+if ! (
+    export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" PATH="$git_stub:$PATH" AURGEN_TEST_PACK_FAIL=1
+    cd "$AUR_DIR" && mode_config import
+) >"$tmp/link.out" 2>"$tmp/link.err"; then
+    echo "a failed Git view pack stopped an import that needs no Git"; cat "$tmp/link.err"; exit 1
+fi
+[[ -s "$AURGEN_TEST_PACK_LOG" ]] || { echo "the forced pack failure never ran"; exit 1; }
+if ! grep -Fq "[config] The pack step of the Git view for $(realpath "$link_repo") failed (index-pack)" "$tmp/link.err" ||
+    ! grep -Fq 'simulated: No space left on device' "$tmp/link.err"; then
+    echo "a failed Git view pack was dropped silently"; cat "$tmp/link.err"; exit 1
+fi
+
+# A partial clone's import fetches nothing from its promisor remote: a staged
+# blob the clone lacks stays missing instead of being fetched into its objects.
+lazy_src="$tmp/lazy-src"
+lazy_repo="$tmp/lazy-repo"
+{
+    meta_git init -q -b main "$lazy_src" && meta_git -C "$lazy_src" config uploadpack.allowFilter true &&
+        printf 'old\n' > "$lazy_src/f" && meta_git -C "$lazy_src" add f && meta_git -C "$lazy_src" commit -q -m A &&
+        lazy_blob="$(git -C "$lazy_src" rev-parse HEAD:f)" &&
+        printf 'new\n' > "$lazy_src/f" && mkdir -p "$lazy_src/aur" && printf 'pkgname=lazy\n' > "$lazy_src/aur/PKGBUILD" &&
+        meta_git -C "$lazy_src" add -A && meta_git -C "$lazy_src" commit -q -m B &&
+        meta_git clone -q --filter=blob:none "file://$lazy_src" "$lazy_repo" &&
+        ! GIT_NO_LAZY_FETCH=1 git -C "$lazy_repo" cat-file -e "$lazy_blob" 2>/dev/null &&
+        git -C "$lazy_repo" update-index --add --cacheinfo "100644,$lazy_blob,staged-old"
+} || { echo "could not set up the partial clone"; exit 1; }
+if ! (
+    export PROJECT_ROOT="$lazy_repo" AUR_DIR="$lazy_repo/aur"
+    cd "$AUR_DIR" && mode_config import
+) >"$tmp/lazy.out" 2>"$tmp/lazy.err"; then
+    echo "could not import from a partial clone"; cat "$tmp/lazy.err"; exit 1
+fi
+if GIT_NO_LAZY_FETCH=1 git -C "$lazy_repo" cat-file -e "$lazy_blob" 2>/dev/null; then
+    echo "the import fetched a missing object into the partial clone"; exit 1
+fi
 [[ -z "$hide_xdev" ]] || rm -rf "$hide_xdev"
 
 # A tracked directory replaced by a symlink to an outside tree adds none of

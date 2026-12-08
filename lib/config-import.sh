@@ -139,8 +139,10 @@ _import_snapshot_dir() {
 
 # Give the sandbox read-only Git metadata for the checkout whose root is $1
 # and whose tracked files the sandbox sees in the snapshot directory $3.
-# A private gitdir built in the host directory $2 holds HEAD (attached or
-# detached), that branch, the tags, the staged index, a credential-free
+# A private gitdir built in the host directory $2 (the snapshot's directory on
+# the checkout's filesystem when the scratch lies elsewhere, so the pack does
+# not fill a small tmpfs) holds HEAD (attached or detached), that branch, the
+# tags, the staged index, a credential-free
 # remote.origin.url, core.abbrev, core.filemode and the active submodules.
 # Its object store is a pack of only what HEAD, the tags and the index reach,
 # so objects of other branches, stashes and unreachable ones stay out; shallow
@@ -152,9 +154,11 @@ _import_git_view() {
     local LC_ALL=C
     local top="$1" scratch="$2" snap="$3" nested="${4:-}"
     local out view slot dest index shallow format ref head value item path name
-    local -a git=(git -C "$top") lines=() mounts=() specs=() viewgit=() snapgit=()
+    local -a git=(env GIT_NO_LAZY_FETCH=1 git -C "$top") lines=() mounts=() specs=() viewgit=() snapgit=() piped=()
     local -A names=() matched=() dirty=()
-    [[ -n "$nested" ]] && git=(git -c "safe.directory=$top" -C "$top")
+    # A partial clone must not fetch missing objects from its promisor remote
+    # into the checkout's objects: a missing one stays out of the view.
+    [[ -n "$nested" ]] && git=(env GIT_NO_LAZY_FETCH=1 git -c "safe.directory=$top" -C "$top")
     [[ -e "$top/.git" && ! -L "$top/.git" ]] || return 1
     out="$("${git[@]}" rev-parse --path-format=absolute --show-toplevel --git-dir \
         --git-path objects --git-path index --git-path shallow --show-object-format 2>/dev/null)" || return 1
@@ -199,7 +203,9 @@ _import_git_view() {
     # object store. pack-objects reads through alternates and stops at a
     # shallow boundary; it streams the pack and index-pack writes it inside
     # the view, so nothing is written beside the checkout's objects, which can
-    # lie on another filesystem.
+    # lie on another filesystem. Objects a partial clone lacks are skipped,
+    # never fetched. A failed pack step names itself before the caller drops
+    # the view.
     out="$scratch/tips-$slot"
     {
         [[ -z "$head" ]] || printf '%s\n' "$head"
@@ -209,8 +215,17 @@ _import_git_view() {
         fi
     } | sort -u | "${git[@]}" cat-file --batch-check | awk '$2 != "missing" { print $1 }' > "$out" || return 1
     if [[ -s "$out" ]]; then
+        piped=(0 0)
         "${git[@]}" pack-objects --revs --stdout -q --missing=allow-any < "$out" |
-            "${viewgit[@]}" index-pack --stdin >/dev/null || return 1
+            "${viewgit[@]}" index-pack --stdin >/dev/null || piped=("${PIPESTATUS[@]}")
+        if (( piped[0] || piped[1] )); then
+            # An index-pack that stops early leaves pack-objects a broken pipe.
+            value="index-pack"
+            (( piped[1] )) || value="pack-objects"
+            printf '[config] The pack step of the Git view for %s failed (%s); the recipe runs without Git metadata\n' \
+                "$top" "$value" >&2
+            return 1
+        fi
     fi
 
     # The sandbox sees the snapshot, not the checkout. Index the tracked
@@ -409,7 +424,8 @@ EOF
 )
     # Recipes may describe the checkout with Git. A linked worktree's gitdir
     # lies outside the project, so give every checkout a private view instead.
-    if [[ -n "$snapshot" ]] && ! _import_git_view "$project_root" "$scratch" "$snapshot"; then
+    # Its pack can be as big as the history, so it goes beside the snapshot.
+    if [[ -n "$snapshot" ]] && ! _import_git_view "$project_root" "${snapdir:-$scratch}" "$snapshot"; then
         git_mounts=()
         safe_dirs=()
     fi
