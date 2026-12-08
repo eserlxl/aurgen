@@ -1140,3 +1140,57 @@ grep -Fqx '    grep -q "^${pkgname}$" names' "$PKGBUILD" || fail "string ending 
 grep -Fqx '    [[ $x == *"$" ]] && echo '"'dollar'" "$PKGBUILD" || fail "pattern ending in a dollar sign was altered"
 grep -Fqx "    printf '%s\\n' \"a \$'b'\"" "$PKGBUILD" || fail "string holding a dollar quote was altered"
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase after a string ending in a dollar sign kept its archive cd"
+
+# A helper defined inside a phase body, as name() { or function name {, pushes its own brace,
+# so its indented } closes only the helper and a later root cd in the phase still enters the clone.
+cat >| "$PKGBUILD0" <<'PKG'
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('x86_64')
+url='https://github.com/example/demo'
+license=('GPL-3.0-or-later')
+depends=()
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+b2sums=('SKIP')
+
+build() {
+    cd "$srcdir/demo-$pkgver"
+    helper() {
+        echo build-helper
+    }
+    helper
+    cd "$srcdir/demo-$pkgver/build-sub"
+}
+
+check() {
+    cd "$srcdir/demo-$pkgver"
+    function helper {
+        echo check-helper
+    }
+    helper
+    cd "$srcdir/demo-$pkgver/check-sub"
+}
+
+package() {
+    cd "$srcdir/demo-$pkgver"
+    function helper() {
+        other () {
+            echo package-other
+        }
+        echo package-helper
+    }
+    helper
+    cd "$srcdir/demo-$pkgver/package-sub"
+}
+PKG
+run_git || fail "mode_git failed on nested helper functions"
+bash -n "$PKGBUILD" || fail "nested-helper PKGBUILD failed bash -n"
+assert_repo_cd build
+assert_repo_cd check
+assert_repo_cd package
+for sub in build-sub check-sub package-sub; do
+    grep -Fqx "    cd \"\$srcdir/demo/$sub\"" "$PKGBUILD" || fail "a root cd after a nested helper was not rewritten ($sub)"
+done
+[[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"

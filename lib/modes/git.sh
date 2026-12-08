@@ -68,7 +68,7 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
     # The context stack holds { group, ( subshell or substitution, r array, a arithmetic,
     # c case, p parameter expansion, and the quote kinds sq, ", A (ANSI-C) and B (backquote).
     function scope_reset() {
-        sc_stk = ""; sc_fn = 0; sc_kw = 0; sc_cont = 0; sc_hd_n = 0; sc_hd_i = 0
+        sc_stk = ""; sc_fn = 0; sc_kw = 0; sc_cont = 0; sc_hd_n = 0; sc_hd_i = 0; sc_fnkw = 0
     }
     function sc_top() { return substr(sc_stk, length(sc_stk)) }
     function sc_push(c) { sc_stk = sc_stk c }
@@ -130,9 +130,12 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
     }
     function sc_word(w) {
         if (sc_top() == "c" && sc_casein && w == "in") { sc_casein = 0; sc_cmd = 1; return }
+        # The name after "function" is followed by a body, so a command starts after it.
+        if (sc_fnkw) { sc_fnkw = 0; sc_cmd = 1; return }
         if (!sc_cmd) return
         sc_cmd = 0
-        if (w == "{") { sc_open("{"); sc_cmd = 1 }
+        if (w == "function") sc_fnkw = 1
+        else if (w == "{") { sc_open("{"); sc_cmd = 1 }
         else if (w == "}") { if (sc_top() == "{") sc_pop() }
         else if (w ~ /^(if|while|until)$/) { sc_kw++; sc_cmd = 1 }
         else if (w ~ /^(for|select)$/) sc_kw++
@@ -185,6 +188,8 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
                 continue
             }
             if (c == ")") {
+                # An empty () pair after a word is a function header; its body starts a command.
+                if (top == "(" && sc_emptypair(s, i)) { sc_pop(); sc_cmd = 1; continue }
                 if (top == "(" || top == "r") sc_pop()
                 else if (top == "a" && substr(s, i + 1, 1) == ")") { sc_pop(); i++ }
                 else if (top == "c") { sc_cmd = 1; continue }
@@ -216,6 +221,14 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
             i = j - 1
         }
         sc_cont = (lastop && !sc_quoted())
+    }
+    # True when the ) at i closes an empty ( pair opened by a plain word, not by $( <( or >(.
+    function sc_emptypair(s, i,    j) {
+        for (j = i - 1; j >= 1 && substr(s, j, 1) ~ /[[:space:]]/; j--) { }
+        if (j < 2 || substr(s, j, 1) != "(") return 0
+        if (substr(s, j - 1, 1) ~ /[$<>]/) return 0
+        for (j--; j >= 1 && substr(s, j, 1) ~ /[[:space:]]/; j--) { }
+        return (j >= 1 && substr(s, j, 1) !~ /[;&|()]/)
     }
     # True when the scanner sits inside a quoted string or a parameter expansion.
     function sc_quoted(    t) {
