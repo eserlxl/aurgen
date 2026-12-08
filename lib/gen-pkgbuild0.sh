@@ -209,6 +209,15 @@ pkgbuild_squote() {
     printf "'%s'" "$value"
 }
 
+# Emit the Node workspace detection shared by build() and package(); the caller
+# declares workspace_count. With more than one selected workspace npm skips the root.
+write_node_workspace_count() {
+    cat <<'EOB'
+    # npm returns the root name as a string and selected workspaces as a map.
+    workspace_count=$(set -o pipefail && npm pkg get name --json | node -p 'const n = JSON.parse(require("fs").readFileSync(0, "utf8")); typeof n === "string" ? 0 : Object.keys(n).length') || return 1
+EOB
+}
+
 # Write name=( 'a' 'b' ). An empty list is omitted so unset metadata stays out of the PKGBUILD.
 pkgbuild_write_array() {
     local name="$1"
@@ -756,17 +765,23 @@ EOB
 EOB
                 ;;
             node)
+                local npm_install='npm install'
                 if [[ -f "$PROJECT_ROOT/package-lock.json" || -f "$PROJECT_ROOT/npm-shrinkwrap.json" ]]; then
-                    cat >> "$PKGBUILD0" <<'EOB'
-    npm ci
-    npm run build --if-present
-EOB
-                else
-                    cat >> "$PKGBUILD0" <<'EOB'
-    npm install
-    npm run build --if-present
-EOB
+                    npm_install='npm ci'
                 fi
+                # shellcheck disable=SC2016 # $workspace_root is for makepkg
+                {
+                    printf '    local workspace_count\n    local -a workspace_root=()\n'
+                    write_node_workspace_count
+                    # package() packs the root then, so install and build it too.
+                    cat <<'EOB'
+    if (( workspace_count > 1 )); then
+        workspace_root=(--include-workspace-root)
+    fi
+EOB
+                    printf '    %s "${workspace_root[@]}" || return 1\n' "$npm_install"
+                    printf '    npm run build --if-present "${workspace_root[@]}"\n'
+                } >> "$PKGBUILD0"
                 ;;
             rust)
                 local cargo_build='cargo build --release'
@@ -1274,16 +1289,9 @@ EOB
 EOB
             ;;
         node)
+            printf '    local workspace_count tarball\n    local -a pack_target=()\n' >> "$PKGBUILD0"
+            write_node_workspace_count >> "$PKGBUILD0"
             cat >> "$PKGBUILD0" <<'EOB'
-    local workspace_count tarball
-    local -a pack_target=()
-    # npm returns the root name as a string and selected workspaces as a map.
-    workspace_count=$(
-        set -o pipefail
-        npm pkg get name --json | node -p '
-            const names = JSON.parse(require("fs").readFileSync(0, "utf8"));
-            typeof names === "string" ? 0 : Object.keys(names).length'
-    ) || return 1
     if (( workspace_count > 1 )); then
         pack_target=("$PWD")
     fi

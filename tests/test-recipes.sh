@@ -50,7 +50,11 @@ generate() {
   "version": "1.2.3",
   "bin": { "hello": "cli.js" },
   "workspaces": ["packages/*"],
-  "scripts": { "prepack": "echo preparing package" }
+  "devDependencies": { "builder": "file:tools/builder" },
+  "scripts": {
+    "build": "node -e \"require('builder')\" && cp main.js cli.js",
+    "prepack": "echo preparing package"
+  }
 }
 EOF
     elif [[ -n "$marker" ]]; then
@@ -153,7 +157,12 @@ check_pkgbuild node "depends=('nodejs')"
         printf '{"name":"%s","version":"1.0.0"}\n' "$workspace" > "$srcdir/packages/$workspace/package.json" || exit 1
         printf 'workspace[]=%s\n' "$workspace" >> "$srcdir/.npmrc" || exit 1
     done
-    check_node_install @example/hello cli.js
+    # Two selected workspaces make npm skip the root unless build() includes it:
+    # its build script needs the root devDependency and creates the packed cli.js.
+    mkdir -p "$srcdir/tools/builder" || exit 1
+    printf '{"name":"builder","version":"1.0.0"}\n' > "$srcdir/tools/builder/package.json" || exit 1
+    printf 'module.exports = 1;\n' > "$srcdir/tools/builder/index.js" || exit 1
+    check_node_install @example/hello main.js
 
     mkdir -p "$srcdir/packages/cli" "$srcdir/packages/other" || exit 1
     printf '{"private":true,"workspaces":["packages/*"]}\n' > "$srcdir/package.json"

@@ -190,8 +190,8 @@ json.dump({
 PY
 run_gen "$node_repo"
 node_pkg="$node_repo/aur/PKGBUILD.0"
-grep -Fxq '    npm install' "$node_pkg" || { echo "node without lockfile missing npm install"; cat "$node_pkg"; exit 1; }
-if grep -Fxq '    npm ci' "$node_pkg"; then
+grep -Fxq '    npm install "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node without lockfile missing npm install"; cat "$node_pkg"; exit 1; }
+if grep -Fq '    npm ci' "$node_pkg"; then
     echo "node without lockfile unexpectedly used npm ci"
     cat "$node_pkg"
     exit 1
@@ -211,13 +211,96 @@ fi
 
 printf '{"lockfileVersion":3}\n' > "$node_repo/package-lock.json"
 run_gen "$node_repo"
-grep -Fxq '    npm ci' "$node_pkg" || { echo "node with package-lock.json missing npm ci"; cat "$node_pkg"; exit 1; }
-grep -Fxq '    npm run build --if-present' "$node_pkg" || { echo "node build() missing npm run build --if-present"; cat "$node_pkg"; exit 1; }
+grep -Fxq '    npm ci "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with package-lock.json missing npm ci"; cat "$node_pkg"; exit 1; }
+grep -Fxq '    npm run build --if-present "${workspace_root[@]}"' "$node_pkg" || { echo "node build() missing npm run build --if-present"; cat "$node_pkg"; exit 1; }
 
 rm -f "$node_repo/package-lock.json"
 printf '{"lockfileVersion":3}\n' > "$node_repo/npm-shrinkwrap.json"
 run_gen "$node_repo"
-grep -Fxq '    npm ci' "$node_pkg" || { echo "node with npm-shrinkwrap.json missing npm ci"; cat "$node_pkg"; exit 1; }
+grep -Fxq '    npm ci "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with npm-shrinkwrap.json missing npm ci"; cat "$node_pkg"; exit 1; }
+
+# config import accepts the generated Node build(), workspace-root handling
+# included, and still enforces the lockfile choice of npm ci vs npm install.
+import_repo="$(new_repo node-import)"
+printf '{"name":"node-import","version":"1.0.0"}\n' > "$import_repo/package.json"
+mkdir -p "$tmp/node-hand"
+# Write a hand PKGBUILD whose build() is read from stdin.
+write_node_hand() {
+    {
+        cat <<'EOF'
+pkgname=node-import
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='node import'
+arch=('any')
+url='https://github.com/example/node-import'
+license=('MIT')
+depends=('nodejs')
+makedepends=('npm')
+source=("$url/archive/refs/tags/v$pkgver.tar.gz")
+
+EOF
+        cat
+        # Import reproduces only a make install package(); build() is under test.
+        printf '\npackage() {\n    cd "$srcdir/node-import-$pkgver"\n    make install DESTDIR="$pkgdir"\n}\n'
+    } > "$tmp/node-hand/PKGBUILD"
+}
+import_node() {
+    rm -f "$import_repo/aur/aurgen.install.yaml"
+    (
+        cd "$import_repo" || exit 1
+        export PATH="$stub:$PATH"
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$import_repo"
+        export AUR_DIR="$import_repo/aur"
+        export PKGNAME=node-import
+        export AURGEN_LOG="$tmp/import.log"
+        export AURGEN_ERROR_LOG="$tmp/err.log"
+        export AURGEN_MODE=test DEBUG_LEVEL=0 color_enabled=0
+        # shellcheck source=../lib/colors.sh
+        source "$ROOT/lib/colors.sh"
+        init_colors
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/config.sh
+        source "$ROOT/lib/config.sh"
+        # shellcheck source=../lib/modes/config.sh
+        source "$ROOT/lib/modes/config.sh"
+        mode_config import "$tmp/node-hand/PKGBUILD"
+    ) >|"$tmp/import.out" 2>|"$tmp/import.err"
+}
+expect_node_import() {
+    local want="$1" what="$2" got=0
+    import_node || got=1
+    # A refusal must come from the build() comparison, not from another check.
+    if (( got != want )) || { (( want )) && ! grep -Fq 'build() differs from the generated steps' "$tmp/import.err"; }; then
+        echo "config import of $what: status $got, want $want"
+        cat "$tmp/node-hand/PKGBUILD" "$tmp/import.out" "$tmp/import.err"
+        exit 1
+    fi
+}
+for lockfile in npm-shrinkwrap.json package-lock.json ''; do
+    npm_cmd='npm install' other_cmd='npm ci'
+    if [[ -n "$lockfile" ]]; then
+        printf '{"lockfileVersion":3}\n' > "$import_repo/$lockfile"
+        npm_cmd='npm ci' other_cmd='npm install'
+    fi
+    run_gen "$import_repo"
+    # The generated recipe builds the local tree; the hand one an archive.
+    sed -n '/^build() {$/,/^}$/p' "$import_repo/aur/PKGBUILD.0" | while IFS= read -r line; do
+        printf '%s\n' "$line"
+        [[ "$line" != 'build() {' ]] || printf '    cd "$srcdir/node-import-$pkgver"\n'
+    done > "$tmp/node-build"
+    grep -Fq 'workspace_root=(--include-workspace-root)' "$tmp/node-build" || { echo "generated node build() lost the workspace root"; cat "$tmp/node-build"; exit 1; }
+    grep -Eq "^    $npm_cmd \"" "$tmp/node-build" || { echo "generated node build() missing $npm_cmd"; cat "$tmp/node-build"; exit 1; }
+    write_node_hand < "$tmp/node-build"
+    expect_node_import 0 "generated build() with ${lockfile:-no lockfile}"
+    # The same build() with the other install command must be refused.
+    sed "s/^    $npm_cmd \"/    $other_cmd \"/" "$tmp/node-build" | write_node_hand
+    expect_node_import 1 "$other_cmd build() with ${lockfile:-no lockfile}"
+    [[ -z "$lockfile" ]] || rm -f "$import_repo/$lockfile"
+    rm -f "$import_repo/aur/aurgen.install.yaml"
+done
 
 # 4. Higher-priority build systems prevent spurious nodejs runtime depend; optdepends/depends overrides work
 cat > "$node_repo/aur/aurgen.install.yaml" <<'EOF'
