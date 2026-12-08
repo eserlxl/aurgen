@@ -819,7 +819,8 @@ PY
 git -C "$gh_proj" tag -d v2.0.0 >/dev/null
 git -C "$gh_proj" tag 2.0.0
 install_gh_stub 'exit 1'
-install_curl_stub 'for arg in "$@"; do [[ "$arg" == "-I" ]] && exit 22; done; exit 1'
+# The stub prints the final HTTP code like curl -w: exit 22 alone no longer proves a 404.
+install_curl_stub 'for arg in "$@"; do [[ "$arg" == "-I" ]] && { printf "\n404"; exit 22; }; done; exit 1'
 (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-missing.out" 2>/dev/null
 grep -Fq 'GitHub release: 2.0.0 (tarball: missing, signature: missing)' "$tmp/gh-missing.out" || { echo "gh-missing prose mismatch"; cat "$tmp/gh-missing.out"; exit 1; }
 (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/gh-missing.json" 2>/dev/null
@@ -828,6 +829,13 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["github_release"] == {"tag": "2.0.0", "tarball": "missing", "signature": "missing"}, d["github_release"]
 PY
+
+# 4b. curl -f also exits 22 on a 403 or 503: those leave the asset unknown, not missing.
+for denied_code in 403 503; do
+    install_curl_stub "for arg in \"\$@\"; do [[ \"\$arg\" == -I ]] && { printf '\\n$denied_code'; exit 22; }; done; exit 1"
+    (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-denied.out" 2>/dev/null
+    grep -Fq 'GitHub release: 2.0.0 (tarball: unknown, signature: unknown)' "$tmp/gh-denied.out" || { echo "gh-denied $denied_code: expected unknown"; cat "$tmp/gh-denied.out"; exit 1; }
+done
 
 # 5. package.source archive omits GitHub release: line and sets github_release to null
 cat >| "$gh_proj/aur/aurgen.install.yaml" <<EOF
@@ -888,7 +896,8 @@ cp "$tmp/gh-release.srcinfo" "$gh_proj/aur/.SRCINFO"
 
 # 7. A gh that hangs is cut off, and the HEAD probe gets a time limit too.
 install_gh_stub 'sleep 30; printf "%s\n" "ghpkg-2.0.0.tar.gz"'
-install_curl_stub "printf '%s\n' \"\$*\" >> \"$tmp/curl-args.log\"; exit 22"
+# The stub reports a final 404 like curl -w; exit 22 alone is no longer read as missing.
+install_curl_stub "printf '%s\n' \"\$*\" >> \"$tmp/curl-args.log\"; printf '\\n404'; exit 22"
 : >| "$tmp/curl-args.log"
 start_s=$SECONDS
 (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-hang.out" 2>/dev/null || true

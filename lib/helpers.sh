@@ -358,18 +358,21 @@ aurgen_ls_files() {
     git -C "$root" ls-files -z "$@" | perl -0ne 'chomp; print "$_\n" unless /\n/'
 }
 
-# HEAD probe of one release URL. curl -f exits 22 on an HTTP error such as 404.
-# 0 present, 1 missing, 2 GitHub could not be reached.
+# HEAD probe of one release URL. 0 present, 1 missing, 2 unknown.
+# curl -f exits 22 on every HTTP error, so only a final 404 after redirects
+# means missing. A 403, a 5xx or a transport failure leaves the state unknown.
 asset_head_status() {
     local url="$1"
-    local status=0
+    local status=0 output="" code=""
     # --max-time: a network that drops packets must not stall the caller for minutes.
-    curl -I -L -f --silent --max-time 15 "$url" 1>>"$AURGEN_LOG" 2>>"$AURGEN_ERROR_LOG" || status=$?
-    case "$status" in
-        0) return 0 ;;
-        22) return 1 ;;
-        *) return 2 ;;
-    esac
+    output=$(curl -I -L -f --silent --max-time 15 -w '\n%{http_code}' "$url" 2>>"$AURGEN_ERROR_LOG") || status=$?
+    [[ "$output" != *$'\n'* ]] || code="${output##*$'\n'}"
+    [[ -z "$output" ]] || printf '%s\n' "$output" >> "$AURGEN_LOG"
+    if (( status == 0 )); then return 0; fi
+    # Real curl always writes the code (000 without a response). A curl that
+    # ignores -w and prints nothing keeps the old meaning of exit 22.
+    if (( status == 22 )) && [[ "$code" == 404 || -z "$output" ]]; then return 1; fi
+    return 2
 }
 
 asset_exists() {
@@ -383,8 +386,8 @@ asset_exists() {
 
     # gh exits 0 when the release exists but omits this asset, so match the name.
     # A failed gh is not a missing asset: the HEAD request distinguishes 404 from
-    # a probe that never reached GitHub. The same 0/22/other map covers a URL
-    # this parser does not recognize and a host without gh.
+    # a probe that never reached GitHub or got another HTTP error. The same
+    # HEAD probe covers a URL this parser does not recognize and a host without gh.
     if [[ "$url" =~ https://github\.com/([^/]+/[^/]+)/releases/download ]]; then
         repo_info="${BASH_REMATCH[1]}"
         if command -v gh > /dev/null 2>>"$AURGEN_ERROR_LOG"; then

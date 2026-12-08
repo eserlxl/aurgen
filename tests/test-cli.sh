@@ -184,7 +184,8 @@ stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
 printf '#!/bin/bash\nexit 0\n' > "$stub/updpkgsums"
-printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$stub/curl"
 signing_key=0123456789ABCDEF0123456789ABCDEF01234567
 cat > "$stub/gpg" <<'EOF'
 #!/bin/bash

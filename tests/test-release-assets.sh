@@ -96,15 +96,18 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
-# HEAD probes answer CURL_STATUS. Downloads use the public release's stored bytes.
+# HEAD probes answer CURL_STATUS and, like curl -w, print the final HTTP code
+# (CURL_HTTP_CODE, else 404 for exit 22). Downloads use the public release's stored bytes.
 cat > "$stub/curl" << 'EOF'
 #!/bin/bash
 [[ -n "${CURL_LOG:-}" ]] && printf '%s\n' "$*" >> "$CURL_LOG"
 out=""
 url=""
+write_out=""
 while (( $# > 0 )); do
     case "$1" in
         -o|--output) out="${2:-}"; shift 2 ;;
+        -w|--write-out) write_out="${2:-}"; shift 2 ;;
         --max-time) shift 2 ;;
         -*) shift ;;
         *) url="$1"; shift ;;
@@ -122,7 +125,16 @@ if [[ -n "$out" ]]; then
     [[ -f "$src" ]] || exit 22
     exec cp -f -- "$src" "$out"
 fi
-exit "${CURL_STATUS:-22}"
+status="${CURL_STATUS:-22}"
+if [[ -n "$write_out" ]]; then
+    case "$status" in
+        0) code="${CURL_HTTP_CODE:-200}" ;;
+        22) code="${CURL_HTTP_CODE:-404}" ;;
+        *) code=000 ;;
+    esac
+    printf '\n%s' "$code"
+fi
+exit "$status"
 EOF
 chmod +x "$stub/makepkg" "$stub/updpkgsums" "$stub/gpg" "$stub/curl"
 
@@ -154,12 +166,14 @@ check_asset() {
     local expect="$3"
     local label="$4"
     local curl_status="${5:-22}"
+    local http_code="${6:-}"
     local status
     (
         set +u
         export GH_ASSET_NAMES="$names"
         export GH_FAIL="$fail_gh"
         export CURL_STATUS="$curl_status"
+        export CURL_HTTP_CODE="$http_code"
         export PATH="$stub:$PATH"
         export AURGEN_ERROR_LOG="$tmp/err.log"
         export AURGEN_LOG="$tmp/out.log"
@@ -179,10 +193,12 @@ check_url() {
     local curl_status="$2"
     local expect="$3"
     local label="$4"
+    local http_code="${5:-}"
     local status
     (
         set +u
         export CURL_STATUS="$curl_status"
+        export CURL_HTTP_CODE="$http_code"
         export PATH="$stub:$PATH"
         export AURGEN_ERROR_LOG="$tmp/err.log"
         export AURGEN_LOG="$tmp/out.log"
@@ -203,8 +219,15 @@ check_asset "" 0 1 "an empty asset list should count as missing"
 check_asset "demo-1.0.0.tar.gz" 1 1 "a failed release view with HTTP 404 should count as missing" 22
 check_asset "demo-1.0.0.tar.gz" 1 0 "a failed release view with a present HEAD response should count as present" 0
 check_asset "demo-1.0.0.tar.gz" 1 2 "a failed release view and a non-HTTP HEAD failure should be unknown" 6
+# curl -f exits 22 on every HTTP error, not only 404: a 403 or 503 cannot prove absence.
+check_asset "demo-1.0.0.tar.gz" 1 2 "a failed release view with HTTP 403 should be unknown" 22 403
+check_asset "demo-1.0.0.tar.gz" 1 2 "a failed release view with HTTP 503 should be unknown" 22 503
 check_url "https://example.com/demo-1.0.0.tar.gz" 0 0 "a HEAD request that succeeds should count as present"
-check_url "https://example.com/demo-1.0.0.tar.gz" 22 1 "a HEAD request that returns 22 should count as missing"
+check_url "https://example.com/demo-1.0.0.tar.gz" 22 1 "a HEAD request that ends in HTTP 404 should count as missing"
+check_url "https://example.com/demo-1.0.0.tar.gz" 22 2 "a HEAD request that ends in HTTP 403 should be unknown" 403
+check_url "https://example.com/demo-1.0.0.tar.gz" 22 2 "a HEAD request that ends in HTTP 503 should be unknown" 503
+# A curl exit 22 without a readable final status is not a definitive 404.
+check_url "https://example.com/demo-1.0.0.tar.gz" 22 2 "a HEAD request with exit 22 and no HTTP code should be unknown" 000
 check_url "https://example.com/demo-1.0.0.tar.gz" 6 2 "a HEAD request that fails outside HTTP should be unknown"
 
 repo="$tmp/repo"
@@ -562,6 +585,20 @@ for dry_curl in 6 22; do
     fi
     if ! grep -F -q '(dry run) No upload was performed.' "$tmp/aur.out"; then
         fail "a dry run (HEAD status $dry_curl) should say no upload was performed" "$tmp/aur.out"
+    fi
+done
+
+# A failed gh lookup plus a HEAD 403 or 503 used to read as missing and created
+# the release. Only a definitive 404 or an asset-list omission authorizes creation.
+for denied_code in 403 503; do
+    rm -rf "$GH_STATE"
+    mkdir -p "$GH_STATE"
+    if GH_JSON_FAIL_FROM=1 CURL_STATUS=22 CURL_HTTP_CODE="$denied_code" run_aur; then
+        fail "a HEAD $denied_code after a failed gh lookup should stop aur" "$tmp/aur.err"
+    fi
+    grep -F -q 'GitHub could not be reached' "$tmp/aur.err" || fail "a HEAD $denied_code should be reported as an unknown asset state" "$tmp/aur.err"
+    if release_write_attempted; then
+        fail "a HEAD $denied_code after a failed gh lookup should not create or upload" "$GH_LOG"
     fi
 done
 

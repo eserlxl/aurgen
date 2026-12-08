@@ -141,6 +141,12 @@ while (( $# > 0 )); do
     esac
 done
 if (( head_only )); then
+    # Print the final HTTP code like curl -w: exit 22 alone no longer proves a 404.
+    case "${CURL_HEAD_STATUS:-0}" in
+        0) printf '\n200' ;;
+        22) printf '\n404' ;;
+        *) printf '\n000' ;;
+    esac
     exit "${CURL_HEAD_STATUS:-0}"
 fi
 case "${CURL_FAIL_ON:-}" in

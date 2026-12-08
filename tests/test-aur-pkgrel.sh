@@ -681,7 +681,8 @@ printf 'previous srcinfo\n' >| "$art_repo/aur/.SRCINFO"
 printf 'keep\n' >| "$art_kept"
 printf 'keep-sig\n' >| "$art_kept_sig"
 printf '#!/bin/bash\nexit 0\n' >| "$art_stub/updpkgsums"
-printf '#!/bin/bash\nexit 22\n' >| "$art_stub/curl"
+# Report a final 404 like curl -w: a bare exit 22 also covers a 403 or 503, which is not absence.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' >| "$art_stub/curl"
 cat >| "$art_stub/gpg" <<'EOF'
 #!/bin/bash
 [[ "$1" == --detach-sign ]] || exit 1

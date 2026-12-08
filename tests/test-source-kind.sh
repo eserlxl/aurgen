@@ -27,8 +27,9 @@ unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL
 stub="$tmp/bin"
 mkdir -p "$stub"
 printf '#!/bin/bash\nexit 0\n' > "$stub/makepkg"
-# curl -f exits 22 on a 404; any other failure means GitHub was not reached.
-printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+# curl -f exits 22 on any HTTP error, so only the final code it writes out (-w) marks a 404.
+# A bare exit 22 used to stand for 404, but a 403 or 503 exits 22 too.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$stub/curl"
 chmod +x "$stub/makepkg" "$stub/curl"
 
 cat > "$stub/gh" << 'EOF'
