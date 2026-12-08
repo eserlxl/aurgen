@@ -76,6 +76,15 @@ cat > "$stub/updpkgsums" << 'EOF'
 #!/bin/bash
 printf 'called\n' >> "$UPD_LOG"
 [[ -f PKGBUILD ]] || exit 1
+if [[ -n "${UPD_ARCHIVE_BYTES:-}" ]]; then
+    # Like makepkg: reuse a source already in SRCDEST, else download it there.
+    source ./PKGBUILD || exit 1
+    file="${SRCDEST:-$PWD}/${source[0]%%::*}"
+    [[ -f "$file" ]] || printf '%s\n' "$UPD_ARCHIVE_BYTES" > "$file" || exit 1
+    sum=$(b2sum < "$file") || exit 1
+    sed -i "s/^b2sums=.*/b2sums=('${sum%% *}')/" PKGBUILD
+    exit 0
+fi
 sed -i "s/^b2sums=.*/b2sums=('deadbeef')/" PKGBUILD
 exit 0
 EOF
@@ -356,6 +365,21 @@ cp "$repo/aur/PKGBUILD.0" "$tmp/archive-prefixed"
 git -C "$repo" tag 1.0.0
 run_aur "$repo" || fail "archive with both tags failed"
 cmp -s "$tmp/archive-prefixed" "$repo/aur/PKGBUILD.0" || fail "bare tag changed v-prefixed archive template"
+# A caller's shared SRCDEST can hold a stale archive of the same name (a moved tag, an
+# earlier release build); the published checksum must come from the downloaded tag archive.
+cache="$tmp/shared-source-cache"
+mkdir -p "$cache"
+printf 'stale cached archive\n' > "$cache/testpkg-1.0.0.tar.gz"
+cp "$cache/testpkg-1.0.0.tar.gz" "$tmp/cached-archive"
+SRCDEST="$cache" UPD_ARCHIVE_BYTES='current tag archive' run_aur "$repo" || fail "archive with a shared SRCDEST failed"
+want=$(printf 'current tag archive\n' | b2sum)
+if ! grep -F -x -q "b2sums=('${want%% *}')" "$repo/aur/PKGBUILD"; then
+    fail "archive hashed the cached SRCDEST file instead of the tag archive" "$repo/aur/PKGBUILD"
+fi
+cmp -s "$tmp/cached-archive" "$cache/testpkg-1.0.0.tar.gz" || fail "archive modified the caller's SRCDEST file"
+[[ "$(ls -A "$cache")" == testpkg-1.0.0.tar.gz ]] || fail "archive wrote into the caller's SRCDEST"
+[[ -f "$repo/aur/testpkg-1.0.0.tar.gz" ]] || fail "archive left no downloaded source in the output directory"
+rm -f "$repo/aur/testpkg-1.0.0.tar.gz"
 printf "validpgpkeys=('%s')\n" "$KEY" >> "$repo/aur/PKGBUILD.0"
 (
     export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"

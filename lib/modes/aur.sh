@@ -3069,6 +3069,8 @@ _aur_prepare_recipe() {
             aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid" || return 1
         fi
         if [[ "$source_kind" == "archive" ]]; then
+            # A shared source cache can hold an older archive under the same name; hash the tag's.
+            local -x SRCDEST="$out"
             update_checksums || return 1
         fi
     fi
