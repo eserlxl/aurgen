@@ -2277,27 +2277,35 @@ _aur_pkgbuild_source_entries() {
                 }
                 next
             }
-            if ($0 ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=/) {
+            if ($0 ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\+?=/) {
                 line = $0
                 sub(/^[[:space:]]*/, "", line)
                 eq = index(line, "=")
                 lhs = substr(line, 1, eq - 1)
                 rest = substr(line, eq + 1)
+                append = (substr(lhs, length(lhs), 1) == "+")
+                if (append) lhs = substr(lhs, 1, length(lhs) - 1)
+                protected_var = (lhs == "pkgname" || (pinned_pkgver && lhs == "pkgver"))
                 if (substr(rest, 1, 1) == "(") {
-                    if (lhs != "pkgname" && !(pinned_pkgver && lhs == "pkgver")) delete vars[lhs]
+                    if (!protected_var) delete vars[lhs]
                 } else {
                     val = parse_scalar(rest)
                     tail = substr(rest, scalar_end_pos)
                     if (!scalar_bad && tail ~ /^[[:space:]]*(#.*)?$/) {
+                        # Appends extend a tracked value only; an untracked or
+                        # invalidated variable stays unknown.
+                        if (append) {
+                            if (!(lhs in vars)) next
+                            val = vars[lhs] val
+                        }
                         if (!(pinned_pkgver && lhs == "pkgver") && (lhs != "pkgname" || val != "")) {
                             vars[lhs] = val
                         }
                         next
                     }
-                    if (substr(rest, 1, 2) == "$(" || substr(rest, 1, 1) == "`" ||
-                        substr(rest, 1, 3) == "\"$(" || substr(rest, 1, 2) == "\"`") {
-                        if (lhs != "pkgname" && !(pinned_pkgver && lhs == "pkgver")) delete vars[lhs]
-                    }
+                    # Anything not fully parsed (command substitution, compound
+                    # or multiline values) leaves the variable value unknown.
+                    if (!protected_var) delete vars[lhs]
                 }
             }
             if (u ~ /(^|[;&|])[[:space:]]*source(_[A-Za-z0-9_]+)?(\[[^]]*\])?\+?=/) {

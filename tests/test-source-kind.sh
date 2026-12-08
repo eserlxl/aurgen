@@ -859,6 +859,36 @@ fi
 grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
     || fail "missing mismatch error for bare _tag variable" "$tmp/run.err"
 
+# Scalar += appends extend the tracked _tag, and reassignments the parser cannot
+# fully read (command substitution, compound or multiline values) invalidate it.
+write_tag_recipe() {
+    {
+        printf '%s\n' 'pkgname=testpkg' 'pkgver=1.0.0' 'pkgrel=1' "pkgdesc='demo package'" "arch=('any')" \
+            "url='https://github.com/testuser/testpkg'" "license=('GPL-3.0-or-later')"
+        printf '%s\n' "$@"
+        printf '%s\n' 'source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")' \
+            "b2sums=('SKIP')" '' 'package() { :; }'
+    } >| "$repo/aur/PKGBUILD.0"
+}
+write_tag_recipe '_tag="v1.0"' '_tag+=".0"'
+run_mode_aur_only "$repo" archive || fail "archive rejected += appended _tag matching the release tag"
+
+write_tag_recipe '_tag="v1.0.0"' '_tag+="-rc1"'
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted += appended mismatched _tag" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'fetches tag v1.0.0-rc1, which disagrees with release tag v1.0.0' "$tmp/run.err" \
+    || fail "missing mismatch error for += appended _tag" "$tmp/run.err"
+
+for tag_case in '_tag=v1.0.0$(echo -rc1)' '_tag=v1.0.0; _tag=v2.0.0' $'_tag="v1.0.0\n-rc1"'; do
+    write_tag_recipe '_tag="v$pkgver"' "$tag_case"
+    if run_mode_aur_only "$repo" archive; then
+        fail "archive accepted stale _tag after unparsed reassignment: $tag_case" "$repo/aur/PKGBUILD"
+    fi
+    grep -F -q 'unresolved variable' "$tmp/run.err" \
+        || fail "missing unresolved-variable error after unparsed reassignment: $tag_case" "$tmp/run.err"
+done
+
 cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
 pkgbase=testpkg
 pkgname=('testpkg' 'testpkg-docs')
