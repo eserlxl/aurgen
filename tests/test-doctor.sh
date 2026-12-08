@@ -462,7 +462,17 @@ fi
 if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ahead-first.out" 2>|"$tmp/ahead-first.err"; then
     fail "doctor should succeed on a first commit to an empty AUR repository" "$tmp/ahead-first.out"
 fi
-grep -Eq '\[INFO\][[:space:]]+AUR clone:.*1 unpushed commit\(s\)' "$tmp/ahead-first.out" || fail "doctor did not count a first commit without origin/master as pending" "$tmp/ahead-first.out"
+grep -Eq '\[INFO\][[:space:]]+AUR clone:.*\(2 unpushed commit\(s\)\)' "$tmp/ahead-first.out" || fail "doctor did not count both local commits without origin/master as pending" "$tmp/ahead-first.out"
+# A single root commit on a branch without upstream is one pending commit.
+first_root="$(git -C "$ready_clone" commit-tree "HEAD^{tree}" -m "first aur")"
+git -C "$ready_clone" update-ref refs/heads/first-push "$first_root"
+git -C "$ready_clone" symbolic-ref HEAD refs/heads/first-push
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ahead-root.out" 2>|"$tmp/ahead-root.err"; then
+    fail "doctor should succeed on a single first commit to an empty AUR repository" "$tmp/ahead-root.out"
+fi
+grep -Eq '\[INFO\][[:space:]]+AUR clone:.*\(1 unpushed commit\(s\)\)' "$tmp/ahead-root.out" || fail "doctor did not count a single first commit as one pending commit" "$tmp/ahead-root.out"
+git -C "$ready_clone" symbolic-ref HEAD refs/heads/master
+git -C "$ready_clone" update-ref -d refs/heads/first-push
 git -C "$ready_clone" fetch -q origin
 git -C "$ready_clone" branch -q --set-upstream-to=origin/master
 

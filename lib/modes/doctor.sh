@@ -514,10 +514,8 @@ _doctor_check_signing() {
         # the upstream when origin's master is not fetched, as aur-status does. A first commit
         # to an empty AUR repository has neither, yet aur-push still publishes its HEAD.
         if ! aur_ahead="$(aur_publish_ahead_count "$aur_repo_path" || aur_ahead_count "$aur_repo_path" 2>/dev/null)"; then
-            aur_ahead=""
-            if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
-                aur_ahead=1
-            fi
+            # Every commit reachable from HEAD goes out with that first push.
+            aur_ahead="$(_aur_clone_git "$aur_repo_path" rev-list --count HEAD 2>/dev/null)" || aur_ahead=""
         fi
         if [[ -n "$aur_dirty" ]]; then
             local dirty_msg="working tree has uncommitted changes at $aur_repo_path"
