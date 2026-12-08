@@ -738,9 +738,10 @@ The detection automatically removes duplicates, maps tool names to packages, and
 - All automated PKGBUILD generation and updates are based on this file.
 - AURGen checks `aur/.PKGBUILD.0.stamp` before reusing an existing `PKGBUILD.0`.
 - A stamped (generated) `PKGBUILD.0` is regenerated, and the previous file is saved as `PKGBUILD.0.bak`, when `aurgen.install.yaml`, `PKGBUILD.HEADER`, `VERSION`, the project `Makefile` or `README.md` changes, when the configured `package.install` file appears or disappears, when scanned source files have working-tree, staged or committed changes, when the latest git tag (the `pkgver` source) moves, when the `origin` remote URL changes, or when aurgen itself is upgraded.
-- A hand-written `PKGBUILD.0` without a stamp is left alone.
-- If the file is missing or invalid, AURGen regenerates it and backs up the previous version as `PKGBUILD.0.bak`.
-- Always check `PKGBUILD.0.bak` if you need to recover changes after a regeneration.
+- A valid hand-written `PKGBUILD.0` without a stamp is left alone.
+- If the file is missing or invalid, AURGen regenerates it. A stamped (generated) file is backed up as `PKGBUILD.0.bak`.
+- An invalid hand-written `PKGBUILD.0` (no stamp, for example a non-GitHub `url=` while `package.url` is unset) is saved as `PKGBUILD.0.handwritten` before the generated template replaces it, or as `PKGBUILD.0.handwritten.1`, `.2`, ... when that name is taken. AURGen never overwrites these files, and the warning names the saved file and the checks that failed. `aur/.gitignore` keeps them out of git, so move the file somewhere tracked if you want to keep it.
+- Check `PKGBUILD.0.bak` to recover the previous generated template after a regeneration.
 
 #### Automatic PKGBUILD.0 Generation
 

@@ -165,7 +165,7 @@ done
 "$real_git" -C "$scanned" tag -a v1.0.0 -m v1.0.0
 run_init "$scanned" scannedfirst || fail "scanned source setup failed" "$tmp/scannedfirst.err"
 scanned_pkg="$scanned/aur/PKGBUILD.0"
-if grep -E '^depends=' "$scanned_pkg" | grep -qF "'jq'"; then
+if grep -qF "'jq'" < <(grep -E '^depends=' "$scanned_pkg"); then
     fail "initial script should not depend on jq" "$scanned_pkg"
 fi
 printf 'jq --version\n' >> "$scanned/tool script.sh"
@@ -173,7 +173,7 @@ printf 'jq --version\n' >> "$scanned/tool script.sh"
 "$real_git" -C "$scanned" commit -q -m 'use jq'
 run_init "$scanned" scannedchanged || fail "aurgen_init after committed script edit failed" "$tmp/scannedchanged.err"
 [[ -f "$scanned/aur/PKGBUILD.0.bak" ]] || fail "script edit should back up PKGBUILD.0"
-grep -E '^depends=' "$scanned_pkg" | grep -qF "'jq'" || fail "edited script should add jq to depends" "$scanned_pkg"
+grep -qF "'jq'" < <(grep -E '^depends=' "$scanned_pkg") || fail "edited script should add jq to depends" "$scanned_pkg"
 grep -qF 'scanned source files' "$tmp/scannedchanged.out" || fail "warning should name scanned source files" "$tmp/scannedchanged.out"
 rm -f "$scanned/aur/PKGBUILD.0.bak"
 before=$(sha256sum "$scanned_pkg")
@@ -242,6 +242,43 @@ run_init "$plain" nostamp || fail "aurgen_init with no stamp failed" "$tmp/nosta
 [[ ! -e "$plain/aur/.PKGBUILD.0.stamp" ]] || fail "stamp-less PKGBUILD.0 gained a stamp"
 grep -Fxq '/README.md -export-ignore' "$plain/.gitattributes" || fail "missing package.keep override for README.md" "$plain/.gitattributes"
 grep -Fxq '/tool.sh export-ignore' "$plain/.gitattributes" || fail "missing package.exclude rule for tool.sh" "$plain/.gitattributes"
+
+# A hand-written PKGBUILD.0 that fails validation (a non-GitHub url= without package.url)
+# is replaced, but its only copy must survive the next stamp-driven regeneration.
+hand="$tmp/handwritten"
+prepare_repo "$hand"
+write_config "$hand" "hand desc"
+cat > "$hand/aur/PKGBUILD.0" <<'EOF'
+pkgname=tmpcleaner
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='hand-written template'
+arch=('any')
+url="https://example.org/tool"
+license=('MIT')
+source=()
+package() {
+    install -Dm755 tool "$pkgdir/usr/bin/tool"
+}
+EOF
+cp "$hand/aur/PKGBUILD.0" "$tmp/handwritten.want"
+run_init "$hand" hand1 || fail "aurgen_init with an invalid hand-written PKGBUILD.0 failed" "$tmp/hand1.err"
+grep -qF "pkgdesc='hand desc'" "$hand/aur/PKGBUILD.0" || fail "the invalid hand-written PKGBUILD.0 was not regenerated" "$hand/aur/PKGBUILD.0"
+grep -qF 'saved as PKGBUILD.0.handwritten,' "$tmp/hand1.out" || fail "the warning should name PKGBUILD.0.handwritten" "$tmp/hand1.out"
+grep -qF 'failed validation (url)' "$tmp/hand1.out" || fail "the warning should name the failed url field" "$tmp/hand1.out"
+printf 'edited README\n' >| "$hand/README.md"
+run_init "$hand" hand2 || fail "aurgen_init after a README edit failed" "$tmp/hand2.err"
+[[ -f "$hand/aur/PKGBUILD.0.bak" ]] || fail "the README edit should regenerate the stamped template" "$tmp/hand2.out"
+cmp -s "$tmp/handwritten.want" "$hand/aur/PKGBUILD.0.handwritten" \
+    || fail "the hand-written PKGBUILD.0 was lost after a stamp-driven regeneration" "$hand/aur/PKGBUILD.0.handwritten"
+# A second invalid hand-written file never overwrites the first copy.
+rm -f "$hand/aur/.PKGBUILD.0.stamp"
+sed 's/hand-written template/second hand-written template/' "$tmp/handwritten.want" >| "$hand/aur/PKGBUILD.0"
+run_init "$hand" hand3 || fail "aurgen_init with a second invalid hand-written PKGBUILD.0 failed" "$tmp/hand3.err"
+cmp -s "$tmp/handwritten.want" "$hand/aur/PKGBUILD.0.handwritten" || fail "a second hand-written file overwrote PKGBUILD.0.handwritten"
+grep -qF 'second hand-written template' "$hand/aur/PKGBUILD.0.handwritten.1" 2>/dev/null \
+    || fail "the second hand-written file should be saved as PKGBUILD.0.handwritten.1" "$tmp/hand3.out"
+grep -qF 'saved as PKGBUILD.0.handwritten.1,' "$tmp/hand3.out" || fail "the warning should name PKGBUILD.0.handwritten.1" "$tmp/hand3.out"
 
 # A new release tag must reach pkgver: the cached PKGBUILD.0 kept the old one.
 tagged="$tmp/tagged"

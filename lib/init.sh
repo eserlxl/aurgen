@@ -161,6 +161,41 @@ _init_pkgbuild0_current() {
     [[ -z "$install_file" || ( "$install_file" != */* && "$install_file" != .* && -f "$dir/$install_file" && ! -L "$dir/$install_file" ) ]]
 }
 
+# Copy an invalid hand-written PKGBUILD.0 (<src>) into <dir> under a name template
+# regeneration never writes: PKGBUILD.0.handwritten, else the first free numbered one.
+# An existing copy is never overwritten; a byte-identical one is reused. Prints the name.
+_init_keep_handwritten_pkgbuild0() {
+    local src="$1" dir="$2" name="PKGBUILD.0.handwritten" n=0
+    while [[ -e "$dir/$name" || -L "$dir/$name" ]]; do
+        if [[ -f "$dir/$name" && ! -L "$dir/$name" ]] && cmp -s -- "$src" "$dir/$name"; then
+            printf '%s\n' "$name"
+            return 0
+        fi
+        n=$((n + 1))
+        name="PKGBUILD.0.handwritten.$n"
+    done
+    cp -p -- "$src" "$dir/$name" || return 1
+    printf '%s\n' "$name"
+}
+
+# Name the checks <file> failed, from check_pkgbuild0's warnings in <messages>.
+_init_pkgbuild0_failed_checks() {
+    local file="$1" messages="$2" line rest field failed=""
+    while IFS= read -r line; do
+        rest=${line#*"$file"}
+        if [[ "$rest" =~ ^\ (missing\ or\ invalid\ ([a-z]+)\ field|([a-z]+)\ field\ is\ empty) ]]; then
+            field="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+            [[ "$rest" == *"is empty"* ]] && field="empty $field"
+        elif [[ "$rest" == *"has a syntax error"* ]]; then
+            field="bash syntax"
+        else
+            continue
+        fi
+        failed+="${failed:+, }$field"
+    done <<<"$messages"
+    printf '%s\n' "${failed:-see the check-pkgbuild0 warnings above}"
+}
+
 # shellcheck disable=SC1091
 # --- Directory Setup ---
 # aurgen_init [on_output_locked [origin_url]]
@@ -439,10 +474,16 @@ aurgen_init() {
         fi
 
         if (( ! use_aur_pkgbuild0 )); then
-            local bak_label="PKGBUILD.0.bak"
-            [[ "$target_dir" != "$AUR_DIR" ]] && bak_label="$target_dir/PKGBUILD.0.bak"
-            if ! check_pkgbuild0 "$PKGBUILD0"; then
-                if [[ -f "$PKGBUILD0" ]]; then
+            local bak_label="PKGBUILD.0.bak" label_dir="" check_out kept_name
+            [[ "$target_dir" != "$AUR_DIR" ]] && label_dir="$target_dir/" && bak_label="$target_dir/PKGBUILD.0.bak"
+            if ! check_out=$(check_pkgbuild0 "$PKGBUILD0" 2>&1); then
+                [[ -z "$check_out" ]] || printf '%s\n' "$check_out" >&2
+                if [[ -s "$PKGBUILD0" && ! -f "$target_dir/.PKGBUILD.0.stamp" ]]; then
+                    # A hand-written file has no other copy: the next stamp-driven
+                    # regeneration would overwrite PKGBUILD.0.bak with a generated one.
+                    kept_name=$(_init_keep_handwritten_pkgbuild0 "$PKGBUILD0" "$target_dir") || exit 1
+                    warn "[aurgen] The hand-written PKGBUILD.0 (no .PKGBUILD.0.stamp) failed validation ($(_init_pkgbuild0_failed_checks "$PKGBUILD0" "$check_out")) and will be replaced by a generated template. It has been saved as ${label_dir}${kept_name}, which aurgen never overwrites."
+                elif [[ -f "$PKGBUILD0" ]]; then
                     cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
                     warn "[aurgen] PKGBUILD.0 is invalid and will be regenerated. The previous file has been backed up as ${bak_label}."
                 fi
