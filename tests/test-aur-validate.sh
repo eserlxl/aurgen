@@ -48,6 +48,16 @@ if ! validate_aur_repo demopkg; then
     exit 1
 fi
 
+# A clone whose metadata publishes another package base is not the requested AUR package.
+cp -R -- "$repo" "$AUR_REPO_DIR/otherpkg"
+if validate_aur_repo otherpkg >|"$tmp/out" 2>|"$tmp/err" \
+    || ! grep -F -q "[aur-integration] .SRCINFO publishes package base demopkg, not the AUR package otherpkg" "$tmp/err"; then
+    echo "a .SRCINFO for another package base was accepted"
+    cat "$tmp/err"
+    exit 1
+fi
+rm -rf -- "$AUR_REPO_DIR/otherpkg"
+
 # namcap's errors stop the push; its warnings do not. A function is the stub, so the
 # host's namcap never decides these cases.
 namcap() { printf 'PKGBUILD (demopkg) E: Missing makedepends\n'; return 1; }
@@ -283,7 +293,19 @@ EOF
     origin="$tmp/pushpkg.git"
     git init -q --bare -b master "$origin" || exit 1
     git init -q -b master "$clone" || exit 1
-    git -C "$clone" remote add origin "$origin" || exit 1
+    # A push must go to the AUR, so the AUR URL is served from the local bare repository.
+    cat > "$stub/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/pushpkg.git'"|"git-upload-pack '/pushpkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+    chmod +x "$stub/aur-ssh" || exit 1
+    unset GIT_SSH_COMMAND
+    export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$origin"
+    git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/pushpkg.git" || exit 1
     git -C "$clone" config user.name tester || exit 1
     git -C "$clone" config user.email tester@example.com || exit 1
     git -C "$clone" config commit.gpgsign false || exit 1

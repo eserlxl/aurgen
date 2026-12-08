@@ -57,6 +57,20 @@ clone="$tmp/aur/demo"
 other="$tmp/other"
 git init -q --bare -b master "$upstream"
 git clone -q "$upstream" "$clone" 2>/dev/null
+# Pushes go only to the AUR: its SSH URL is served from the local bare repository.
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demo.git'"|"git-upload-pack '/demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$tmp/bin/aur-ssh"
+unset GIT_SSH_COMMAND
+export GIT_SSH="$tmp/bin/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$upstream"
+git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo.git"
 printf 'pkgname=demo\n' > "$clone/PKGBUILD"
 git -C "$clone" add PKGBUILD && commit_in "$clone" init
 state=$(clone_state)

@@ -243,7 +243,19 @@ source_repo="$tmp/source"
 prepare_clone "$source_repo" source.install
 deploy_remote="$tmp/deploy.git"
 git clone -q --bare "$clone" "$deploy_remote"
-git -C "$clone" remote add origin "$deploy_remote"
+# Pushes go only to the AUR: its SSH URL is served from the local bare repository.
+cat > "$stub/aur-ssh" << 'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub/aur-ssh"
+unset GIT_SSH_COMMAND
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$deploy_remote"
+git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/demopkg.git"
 if ! (
     cd "$source_repo" || exit 1
     export GIT_DIR="$source_repo/.git" GIT_WORK_TREE="$source_repo" GIT_INDEX_FILE="$source_repo/.git/index"

@@ -400,7 +400,19 @@ assert_aur_status cli-pkgrel 3 'Version: AUR 1.2.3-1, generated 1.2.3-2 (deploy 
 write_srcinfo "$proj/aur/.SRCINFO" "1.2.3" "1"
 cli_upstream="$tmp/cli-upstream.git"
 git init -q --bare -b main "$cli_upstream"
-git -C "$cli_clone" remote add origin "$cli_upstream"
+# Pushes go only to the AUR: its SSH URL is served from the local bare repository.
+cat > "$stub/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub/aur-ssh"
+unset GIT_SSH_COMMAND
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple AUR_FAKE_REMOTE="$cli_upstream"
+git -C "$cli_clone" remote add origin "ssh://aur@aur.archlinux.org/demopkg.git"
 # A first deploy to an empty AUR repo: a local commit, no origin/master yet.
 assert_aur_status cli-unpushed 3 'Version: AUR 1.2.3-1, generated 1.2.3-1 (up to date)'
 if aur_ahead_count "$cli_clone" >|"$tmp/ahead.out"; then

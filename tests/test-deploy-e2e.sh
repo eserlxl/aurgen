@@ -415,7 +415,19 @@ for dest in "$git_pkg" "$release_pkg"; do
 done
 upstream="$tmp/upstream.git"
 git init -q --bare -b master "$upstream" || exit 1
-git -C "$git_pkg" remote add origin "$upstream" || exit 1
+# A commit is prepared for the AUR only: its SSH URL is served from the local bare repository.
+cat > "$stub/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/linux-tmpcleaner-git.git'"|"git-upload-pack '/linux-tmpcleaner-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub/aur-ssh"
+unset GIT_SSH_COMMAND
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$upstream"
+git -C "$git_pkg" remote add origin "ssh://aur@aur.archlinux.org/linux-tmpcleaner-git.git" || exit 1
 
 export PATH="$stub:$PATH"
 export XDG_STATE_HOME="$tmp/state"
@@ -651,7 +663,8 @@ if grep -F -q "Cannot fetch origin" "$tmp/uptodate.out"; then
 fi
 
 # Offline: the fetch fails, a warning is printed, and the deploy goes on.
-git -C "$git_pkg" remote set-url origin "$tmp/missing.git" || exit 1
+# The origin URL stays the AUR one; a local path there is no longer an accepted destination.
+export AUR_FAKE_REMOTE="$tmp/missing.git"
 printf '# offline change\n' >> "$repo/aur/PKGBUILD"
 if ! (
     cd "$repo" || exit 1

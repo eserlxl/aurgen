@@ -301,10 +301,22 @@ printf 'pkgname=demo\npkgver=1.0.0\npkgrel=1\n' > "$aur_clone/PKGBUILD"
 printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$aur_clone/.SRCINFO"
 git -C "$aur_clone" add PKGBUILD .SRCINFO
 git -C "$aur_clone" commit -q -m "initial demo"
-git -C "$aur_clone" remote add origin "$aur_upstream"
+# Pushes go only to the AUR: its SSH URL is served from the local bare repository.
+cat > "$stub/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demo.git'"|"git-upload-pack '/demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub/aur-ssh"
+git -C "$aur_clone" remote add origin "ssh://aur@aur.archlinux.org/demo.git"
 if ! (
     cd "$push_repo" &&
-    GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 "$ROOT/bin/aurgen" -n aur-push
+    unset GIT_SSH_COMMAND &&
+    GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple AUR_FAKE_REMOTE="$aur_upstream" \
+        GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0 "$ROOT/bin/aurgen" -n aur-push
 ) >"$tmp/push.out" 2>"$tmp/push.err"; then
     fail "real aur-push failed with an ordinary file occupying aur/dry-run" "$tmp/push.err"
 fi

@@ -78,6 +78,13 @@ case "${args[0]}" in
         printf 'worktree %s\0\0' "$2"
         exit 0
         ;;
+    remote)
+        # A deploy that pushes needs a verified AUR destination for the clone's package.
+        if [[ "${args[*]:1}" == "get-url --push --all origin" ]]; then
+            printf 'ssh://aur@aur.archlinux.org/%s.git\n' "${2##*/}"
+        fi
+        exit 0
+        ;;
     config)
         # user.name / user.email reads. A set (a third argument) succeeds.
         # Empty GIT_CONFIG_USER_* is a missing key. Unset inherits an identity
@@ -109,6 +116,21 @@ chmod +x "$stub/git"
 printf '#!/bin/bash\nexit 1\n' > "$stub/curl"
 printf '#!/bin/bash\nexit 1\n' > "$stub/gh"
 chmod +x "$stub/curl" "$stub/gh"
+# Real-git cases reach the AUR SSH URL of the package; this serves it from AUR_FAKE_REMOTE.
+mkdir -p "$tmp/ssh-bin"
+cat > "$tmp/ssh-bin/aur-ssh" << 'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    # ssh:// URLs send /<path>, scp-style URLs send <path>.
+    "git-"*"-pack '/demopkg.git'"|"git-"*"-pack '/demopkg'"|"git-"*"-pack 'demopkg.git/'")
+        exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$tmp/ssh-bin/aur-ssh"
+unset GIT_SSH_COMMAND
+export GIT_SSH="$tmp/ssh-bin/aur-ssh" GIT_SSH_VARIANT=simple
 
 unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 export PATH="$stub:$PATH"
@@ -855,6 +877,9 @@ assert_deploy_copied() {
     git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
         -c commit.gpgsign=false commit -qm baseline || exit 1
     git -C "$clone" push -q -u origin master || exit 1
+    # A commit is prepared for the AUR only, so origin is the AUR URL served from the bare repository.
+    export GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$origin"
+    git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
     head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
     cp "$clone/PKGBUILD" "$tmp/behind.PKGBUILD" || exit 1
 
@@ -882,6 +907,91 @@ assert_deploy_copied() {
         echo "real behind clone created a commit"
         exit 1
     fi
+) || exit 1
+
+# A wrong destination or another package's metadata stops the deploy before its commit,
+# with or without auto-push and with optional validation off.
+(
+    export PATH="${PATH#"$stub:"}"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C GIT_ALLOW_PROTOCOL=file:ssh
+    AUR_REPO_DIR="$tmp/dest-aur"
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME="tester"
+    AUR_GIT_USER_EMAIL="tester@example.com"
+    aur_web_version() { :; }
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    origin="$tmp/dest-origin.git"
+    export AUR_FAKE_REMOTE="$origin"
+    git init -q --bare --initial-branch=master "$origin" || exit 1
+    git init -q -b master "$clone" || exit 1
+    git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+    PKGBUILD="$tmp/dest.PKGBUILD"
+    SRCINFO="$tmp/dest.SRCINFO"
+    printf 'pkgname=%s\npkgver=1\npkgrel=1\n' "$PKGNAME" > "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" > "$SRCINFO"
+    expect_refused() {
+        local label="$1" message="$2"
+        if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/dest.out" 2>|"$tmp/dest.err"; then
+            echo "deploy accepted $label (auto_push=$AUR_AUTO_PUSH)"
+            exit 1
+        fi
+        if ! grep -F -q -- "$message" "$tmp/dest.err"; then
+            echo "deploy did not report $label (auto_push=$AUR_AUTO_PUSH)"
+            cat "$tmp/dest.err"
+            exit 1
+        fi
+        if git -C "$clone" rev-parse -q --verify HEAD >/dev/null || [[ -e "$clone/PKGBUILD" ]] \
+            || git -C "$origin" rev-parse -q --verify master >/dev/null; then
+            echo "deploy for $label changed the clone or origin (auto_push=$AUR_AUTO_PUSH)"
+            exit 1
+        fi
+    }
+    for AUR_AUTO_PUSH in false true; do
+        git -C "$clone" config --add remote.origin.pushurl "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+        git -C "$clone" config --add remote.origin.pushurl "$tmp/elsewhere.git" || exit 1
+        expect_refused "a second push URL outside the AUR" "pushes to $tmp/elsewhere.git, which is not the AUR repository of $PKGNAME"
+        git -C "$clone" config --unset-all remote.origin.pushurl || exit 1
+        git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/other.git" || exit 1
+        expect_refused "another package's AUR URL" "pushes to ssh://aur@aur.archlinux.org/other.git, which is not the AUR repository of $PKGNAME"
+        git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+        printf 'pkgbase = other\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = other\n' >| "$SRCINFO"
+        expect_refused "metadata for another package base" "publishes package base other, not the AUR package $PKGNAME"
+        printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" >| "$SRCINFO"
+    done
+    # A deploy that pushes needs the AUR even when origin names no AUR URL at all.
+    git -C "$clone" remote set-url origin "$tmp/elsewhere.git" || exit 1
+    expect_refused "an origin outside the AUR" "pushes to $tmp/elsewhere.git, which is not the AUR repository of $PKGNAME"
+    git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+    # With a verified destination the same deploy commits and pushes.
+    AUR_AUTO_PUSH=true
+    dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/dest.out" 2>|"$tmp/dest.err" || { cat "$tmp/dest.err"; exit 1; }
+    [[ "$(git -C "$origin" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || { echo "verified deploy did not push"; exit 1; }
+    # A commit-only deploy may stage into a clone whose origin is not the AUR yet; aur-push refuses it later.
+    AUR_AUTO_PUSH=false
+    git -C "$clone" remote set-url origin "$tmp/elsewhere.git" || exit 1
+    printf 'pkgname=%s\npkgver=2\npkgrel=1\n' "$PKGNAME" >| "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 2\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" >| "$SRCINFO"
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+    dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/dest.out" 2>|"$tmp/dest.err" || { echo "commit-only deploy refused an origin outside the AUR"; cat "$tmp/dest.err"; exit 1; }
+    [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]] || { echo "commit-only deploy did not commit"; exit 1; }
+    # The AUR takes the repository path without .git or with a trailing slash, so such clones deploy as before.
+    pkgver=3
+    for url in "https://aur.archlinux.org/$PKGNAME.git/" "ssh://aur@aur.archlinux.org/$PKGNAME" "aur@aur.archlinux.org:$PKGNAME.git/"; do
+        [[ "$url" == https://* ]] && AUR_AUTO_PUSH=false || AUR_AUTO_PUSH=true
+        git -C "$clone" remote set-url origin "$url" || exit 1
+        printf 'pkgname=%s\npkgver=%s\npkgrel=1\n' "$PKGNAME" "$pkgver" >| "$PKGBUILD"
+        printf 'pkgbase = %s\n\tpkgver = %s\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$pkgver" "$PKGNAME" >| "$SRCINFO"
+        head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+        dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/dest.out" 2>|"$tmp/dest.err" \
+            || { echo "deploy refused $url (auto_push=$AUR_AUTO_PUSH)"; cat "$tmp/dest.err"; exit 1; }
+        [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]] || { echo "deploy to $url did not commit"; exit 1; }
+        if [[ "$AUR_AUTO_PUSH" == true && "$(git -C "$origin" rev-parse master)" != "$(git -C "$clone" rev-parse HEAD)" ]]; then
+            echo "deploy to $url did not push"
+            exit 1
+        fi
+        pkgver=$((pkgver + 1))
+    done
 ) || exit 1
 
 seed_clone_markers

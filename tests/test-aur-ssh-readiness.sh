@@ -68,6 +68,10 @@ EOF
 cat > "$stub/git" << 'EOF'
 #!/bin/bash
 printf '%s\n' "$@" >> "$GIT_ARGV_LOG"
+# A push needs a verified AUR destination; an empty answer is no push URL at all.
+if [[ "$*" == *" remote get-url --push --all origin" ]]; then
+    printf '%s\n' "ssh://aur@aur.archlinux.org/demopkg.git"
+fi
 exit 0
 EOF
 chmod +x "$stub/ssh" "$stub/git"

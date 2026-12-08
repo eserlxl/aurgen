@@ -1267,6 +1267,90 @@ aur_https_push_url() {
     printf '%s\n' "$push_url"
 }
 
+# True when <url> names the repository of <pkgname> on aur.archlinux.org, directly or through an
+# ssh_config host alias. With https-ok, the anonymous https URL of the package also counts.
+# An empty <pkgname> matches any repository on the AUR host.
+# Usage: _aur_push_url_reaches_aur <url> <pkgname> [https-ok]
+_aur_push_url_reaches_aur() {
+    local LC_ALL=C url="$1" pkgname="$2" user="" host="" path="" resolved=""
+    if [[ "${3:-}" == https-ok && "${url,,}" =~ ^https?://aur\.archlinux\.org/ ]]; then
+        host=aur.archlinux.org path="${url#*://*/}"
+    elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)/+(.*)$ ]]; then
+        user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
+    elif [[ "$url" != *://* && "$url" =~ ^([^@/:]+@)?([^@/:]+):/*(.*)$ ]]; then
+        user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
+    else
+        return 1
+    fi
+    # The AUR strips trailing slashes and appends a missing .git, so pkg, pkg.git
+    # and pkg.git/ all name the repository of package base pkg.
+    while [[ "$path" == */ ]]; do path="${path%/}"; done
+    path="${path%.git}"
+    [[ -z "$pkgname" || "$path" == "$pkgname" ]] || return 1
+    [[ "${host,,}" == aur.archlinux.org ]] && return 0
+    # An alias reaches the AUR when ssh resolves it there. A leading dash would be an option.
+    [[ "$host" != -* ]] || return 1
+    resolved=$(ssh -G -- "$user$host" 2>/dev/null </dev/null | awk '$1 == "hostname" { print $2; exit }') || return 1
+    [[ "${resolved,,}" == aur.archlinux.org ]]
+}
+
+# Check every effective push URL of origin, after insteadOf and pushInsteadOf rewrites.
+# The commit mode serves commit-only deploys: the anonymous https URL passes, and so does
+# an origin with no URL on the AUR host, which aur-push refuses before anything is sent.
+# Once any URL reaches the AUR host, every URL must be the AUR repository of <pkgname>.
+# Usage: aur_verify_push_destination <aur_repo_path> <pkgname> [commit]
+aur_verify_push_destination() {
+    local repo="$1" pkgname="$2" https="" urls url status=0
+    local fix="point every push URL of origin at ssh://aur@aur.archlinux.org/${pkgname}.git"
+    if ! urls=$(_aur_clone_git "$repo" remote get-url --push --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
+        err "[aur-integration] Cannot read the push URL of origin in AUR clone $repo; $fix"
+        return 1
+    fi
+    if [[ "${3:-}" == commit ]]; then
+        https="https-ok"
+        status=1
+        while IFS= read -r url; do
+            _aur_push_url_reaches_aur "$url" "" "$https" && { status=0; break; }
+        done <<< "$urls"
+        (( status == 0 )) || return 0
+    fi
+    while IFS= read -r url; do
+        _aur_push_url_reaches_aur "$url" "$pkgname" "$https" && continue
+        err "[aur-integration] AUR clone $repo pushes to $url, which is not the AUR repository of $pkgname; $fix"
+        status=1
+    done <<< "$urls"
+    return "$status"
+}
+
+# The package base a .SRCINFO publishes must be the requested AUR package.
+# With allow-missing, a metadata fragment that names no package passes.
+# Usage: _aur_check_srcinfo_base <srcinfo> <pkgname> <label> [allow-missing]
+_aur_check_srcinfo_base() {
+    local base=""
+    if ! base=$(aur_srcinfo_field pkgbase "$1" 2>/dev/null) \
+        && ! base=$(aur_srcinfo_field pkgname "$1" 2>/dev/null); then
+        [[ "${4:-}" == allow-missing ]] && return 0
+        err "[aur-integration] $3 is missing pkgbase/pkgname"
+        return 1
+    fi
+    if [[ "$base" != "$2" ]]; then
+        err "[aur-integration] $3 publishes package base $base, not the AUR package $2"
+        return 1
+    fi
+}
+
+# Read-only destination checks a push must pass.
+# Usage: aur_check_push_destination <aur_repo_path> <pkgname>
+aur_check_push_destination() {
+    local aur_repo_path="$1" pkgname="$2" push_url=""
+    # The anonymous https URL clones but cannot push; the AUR takes pushes over SSH only.
+    if push_url="$(aur_https_push_url "$aur_repo_path")"; then
+        err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $aur_repo_path remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
+        return 1
+    fi
+    aur_verify_push_destination "$aur_repo_path" "$pkgname"
+}
+
 # Compare with origin's fetched master, or the cached ref when offline.
 _aur_upstream_status() {
     local repo="$1" push_enabled="$2" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
@@ -1465,12 +1549,25 @@ _aur_deploy_to_repo() {
     done
 
     if (( ! dry_run )); then
+        # A commit is a publication in waiting: it must name this package and go to its AUR repository.
+        _aur_check_srcinfo_base "$srcinfo_src" "$pkgname" "$srcinfo_src" allow-missing || return 1
         if ! check_aur_repo_exists "$pkgname"; then
             warn "[aur-integration] AUR repository does not exist for $pkgname"
             if ! init_aur_repo "$pkgname"; then
                 err "[aur-integration] Failed to initialize AUR repository"
                 return 1
             fi
+        fi
+        local remotes
+        if [[ "$AUR_AUTO_PUSH" == true ]]; then
+            aur_check_push_destination "$aur_repo_path" "$pkgname" || return 1
+        elif ! remotes=$(_aur_clone_git "$aur_repo_path" remote); then
+            err "[aur-integration] Cannot list the remotes of AUR clone $aur_repo_path"
+            return 1
+        elif [[ $'\n'"$remotes"$'\n' == *$'\n'origin$'\n'* ]]; then
+            # A commit-only deploy may keep the anonymous https URL or an origin outside the AUR;
+            # aur-push refuses those later. AUR URLs must all name this package now.
+            aur_verify_push_destination "$aur_repo_path" "$pkgname" commit || return 1
         fi
         aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" || {
             (( $? == 1 )) || return 1
@@ -1677,13 +1774,8 @@ aur_push_preconditions() {
         err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes in $aur_repo_path, then re-run aurgen aur-push"
         return 1
     fi
-    
-    # The anonymous https URL clones but cannot push; the AUR takes pushes over SSH only.
-    local push_url=""
-    if push_url="$(aur_https_push_url "$aur_repo_path")"; then
-        err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $aur_repo_path remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
-        return 1
-    fi
+
+    aur_check_push_destination "$aur_repo_path" "$pkgname" || return 1
 
     local srcinfo entry
     if ! srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob HEAD:.SRCINFO 2>/dev/null); then
@@ -1695,6 +1787,7 @@ aur_push_preconditions() {
         err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
         return 1
     fi
+    _aur_check_srcinfo_base <(printf '%s\n' "$srcinfo") "$pkgname" ".SRCINFO in HEAD of $aur_repo_path" allow-missing || return 1
     aur_validate_local_sources "$aur_repo_path" HEAD 0 <<< "$srcinfo"
 }
 
@@ -1859,15 +1952,7 @@ validate_aur_repo() {
     fi
     rm -f "$printed"
 
-    local srcinfo_name=""
-    srcinfo_name=$(aur_srcinfo_field pkgbase "$aur_repo_path/.SRCINFO" 2>/dev/null || true)
-    if [[ -z "$srcinfo_name" ]]; then
-        srcinfo_name=$(aur_srcinfo_field pkgname "$aur_repo_path/.SRCINFO" 2>/dev/null || true)
-    fi
-    if [[ -z "$srcinfo_name" ]]; then
-        err "[aur-integration] .SRCINFO is missing pkgbase/pkgname"
-        return 1
-    fi
+    _aur_check_srcinfo_base "$aur_repo_path/.SRCINFO" "$pkgname" .SRCINFO || return 1
 
     if ! aur_srcinfo_checksums_pinned "$aur_repo_path/.SRCINFO"; then
         return 1
