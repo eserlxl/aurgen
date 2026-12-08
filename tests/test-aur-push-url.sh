@@ -105,6 +105,7 @@ check_refused() {
     [[ "$(git -C "$upstream" rev-parse master)" == "$published" ]] || fail "push_to_aur published $1"
 }
 git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org/other.git"
+# An SSH login name is not a secret, so the refusal keeps it.
 check_refused "another package's AUR URL" "pushes to ssh://aur@aur.archlinux.org/other.git, which is not the AUR repository of demo"
 git -C "$clone" remote set-url --push origin "aur@aur.archlinux.org:other.git"
 check_refused "another package's scp-style URL" "pushes to aur@aur.archlinux.org:other.git, which is not"
@@ -114,6 +115,13 @@ check_refused "a second push URL outside the AUR" "pushes to $upstream, which is
 git -C "$clone" config --unset-all remote.origin.pushurl
 git -C "$clone" remote set-url --push origin "other-host:demo.git"
 check_refused "an alias that resolves elsewhere" "pushes to other-host:demo.git, which is not"
+# Credentials in a refused push URL never reach the error output.
+git -C "$clone" remote set-url --push origin "https://user:token@example.com/x.git"
+check_refused "a push URL with embedded credentials" "pushes to https://example.com/x.git, which is not"
+! grep -Fq "token" "$tmp/refused.err" || fail "the refusal printed the push URL's credentials" "$tmp/refused.err"
+git -C "$clone" remote set-url --push origin "ssh://aur:token@example.com/x.git"
+check_refused "an SSH push URL with a password" "pushes to ssh://example.com/x.git, which is not"
+! grep -Fq "token" "$tmp/refused.err" || fail "the refusal printed the SSH push URL's password" "$tmp/refused.err"
 # A rewritten URL is the one git pushes to, so it is the one checked.
 git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org/demo.git"
 git -C "$clone" config "url.$upstream.insteadOf" "ssh://aur@aur.archlinux.org/demo.git"
@@ -151,6 +159,15 @@ for url in "aur@aur.archlinux.org:demo.git" "aur-alias:demo.git" "ssh://aur-alia
     push_to_aur demo >"$tmp/ok.out" 2>"$tmp/ok.err" || fail "push_to_aur refused $url" "$tmp/ok.err"
     [[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "the push to $url did not arrive"
 done
+
+# An explicit SSH port is still the AUR host. The simple GIT_SSH variant cannot pass a port,
+# so this checks the destination directly instead of pushing.
+git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org:22/demo.git"
+aur_verify_push_destination "$clone" demo 2>"$tmp/port.err" || fail "the AUR SSH URL with a port was refused" "$tmp/port.err"
+git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org:22/other.git"
+if aur_verify_push_destination "$clone" demo 2>"$tmp/port.err"; then
+    fail "another package's AUR SSH URL with a port was accepted"
+fi
 
 # aur-push --dry-run refuses the same clone the real push refuses.
 export LIB_INSTALL_DIR="$ROOT/lib" AUR_DIR="$tmp/proj" SRCINFO="$tmp/proj/.SRCINFO" dry_run=1

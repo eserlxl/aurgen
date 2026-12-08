@@ -1335,8 +1335,8 @@ _aur_push_url_reaches_aur() {
     local LC_ALL=C url="$1" pkgname="$2" user="" host="" path="" resolved=""
     if [[ "${3:-}" == https-ok && "${url,,}" =~ ^https?://aur\.archlinux\.org/ ]]; then
         host=aur.archlinux.org path="${url#*://*/}"
-    elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)/+(.*)$ ]]; then
-        user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
+    elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)(:[0-9]+)?/+(.*)$ ]]; then
+        user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[4]}"
     elif [[ "$url" != *://* && "$url" =~ ^([^@/:]+@)?([^@/:]+):/*(.*)$ ]]; then
         user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
     else
@@ -1354,13 +1354,28 @@ _aur_push_url_reaches_aur() {
     [[ "${resolved,,}" == aur.archlinux.org ]]
 }
 
+# Format a push URL for an error message. Credentials are dropped the way doctor drops them,
+# but an SSH login name is not a secret and is kept so the message names the URL git uses.
+# Usage: _aur_display_push_url <url>
+_aur_display_push_url() {
+    local LC_ALL=C url="$1" shown="" scheme="" rest=""
+    shown=$(aurgen_display_remote_url "$url")
+    if [[ -n "$shown" && "$url" =~ ^(ssh://)?[^@/:]+@(.*)$ ]]; then
+        scheme="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+        if [[ ( -n "$scheme" || "$url" != *://* ) && "$shown" == "$scheme$rest" ]]; then
+            shown="$url"
+        fi
+    fi
+    printf '%s\n' "${shown:-<redacted>}"
+}
+
 # Check every effective push URL of origin, after insteadOf and pushInsteadOf rewrites.
 # The commit mode serves commit-only deploys: the anonymous https URL passes, and so does
 # an origin with no URL on the AUR host, which aur-push refuses before anything is sent.
 # Once any URL reaches the AUR host, every URL must be the AUR repository of <pkgname>.
 # Usage: aur_verify_push_destination <aur_repo_path> <pkgname> [commit]
 aur_verify_push_destination() {
-    local repo="$1" pkgname="$2" https="" urls url status=0
+    local repo="$1" pkgname="$2" https="" urls url shown status=0
     local fix="point every push URL of origin at ssh://aur@aur.archlinux.org/${pkgname}.git"
     if ! urls=$(_aur_clone_git "$repo" remote get-url --push --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
         err "[aur-integration] Cannot read the push URL of origin in AUR clone $repo; $fix"
@@ -1376,7 +1391,8 @@ aur_verify_push_destination() {
     fi
     while IFS= read -r url; do
         _aur_push_url_reaches_aur "$url" "$pkgname" "$https" && continue
-        err "[aur-integration] AUR clone $repo pushes to $url, which is not the AUR repository of $pkgname; $fix"
+        shown=$(_aur_display_push_url "$url")
+        err "[aur-integration] AUR clone $repo pushes to $shown, which is not the AUR repository of $pkgname; $fix"
         status=1
     done <<< "$urls"
     return "$status"
@@ -1405,6 +1421,7 @@ aur_check_push_destination() {
     local aur_repo_path="$1" pkgname="$2" push_url=""
     # The anonymous https URL clones but cannot push; the AUR takes pushes over SSH only.
     if push_url="$(aur_https_push_url "$aur_repo_path")"; then
+        push_url=$(_aur_display_push_url "$push_url")
         err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $aur_repo_path remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
         return 1
     fi
