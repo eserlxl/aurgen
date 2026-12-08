@@ -261,12 +261,17 @@ _import_git_view() {
         # compare contents through a refresh of a scratch copy of the index, so
         # the real index is never written. Plumbing keeps the user's diff.*
         # settings (diff.ignoreSubmodules, diff.orderFile) out of the check.
+        # diff-files runs git status in each populated submodule whose HEAD
+        # matches its gitlink; --no-optional-locks keeps that status from
+        # refreshing and rewriting the submodule's own index, whose entries
+        # the snapshot's hard links have just made stale.
         out="$scratch/dirty-$slot"
         value="$scratch/index-$slot"
         cp -- "$index" "$value" || return 1
         GIT_INDEX_FILE="$value" "${git[@]}" -c core.safecrlf=false -c core.splitIndex=false \
             update-index -q --refresh >/dev/null 2>&1 || :
-        GIT_INDEX_FILE="$value" "${git[@]}" diff-files --name-only -z > "$out" || { rm -f -- "$value"; return 1; }
+        GIT_INDEX_FILE="$value" "${git[@]}" --no-optional-locks diff-files --name-only -z > "$out" ||
+            { rm -f -- "$value"; return 1; }
         rm -f -- "$value"
         while IFS= read -r -d '' path; do
             dirty["$path"]=1

@@ -20,6 +20,8 @@ export XDG_CACHE_HOME="$tmp/cache"
 export AURGEN_LOG="$tmp/aurgen.log"
 export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# An inherited GIT_OPTIONAL_LOCKS=0 would hide an import that rewrites an index.
+unset GIT_OPTIONAL_LOCKS
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
 stub="$tmp/bin"
@@ -306,23 +308,51 @@ snapshot_view || { echo "could not rebuild the tracked snapshot"; exit 1; }
 [[ "$(snap_git describe --tags --dirty)" == *-dirty ]] || { echo "the snapshot hid a changed file"; exit 1; }
 [[ "$(snap_git diff --cached --name-only)" == staged && "$(snap_git diff --name-only)" == plain ]] ||
     { echo "the snapshot index lost the checkout's changes"; snap_git status --short; exit 1; }
-# The dirty check ignores the user's diff.* settings and never writes the real
-# index: a moved submodule stays dirty under diff.ignoreSubmodules=all, an
-# unreadable diff.orderFile keeps the view, and a stat-only change the check
-# refreshes away leaves the checkout's index as it was.
+index_state() {
+    printf '%s %s' "$(stat -c '%s %Y %Z' "$1")" "$(sha256sum < "$1")"
+}
+# The dirty check never writes a real index: a stat-only change it refreshes
+# away leaves the checkout's index as it was, and the git status it runs in a
+# populated submodule whose HEAD matches its gitlink leaves that submodule's
+# index as it was, though a file in it is stale (the snapshot's hard links
+# move every ctime; a touched mtime makes that reliable within one second).
+# An unreadable diff.orderFile keeps the view.
 {
-    printf 'moved\n' > "$snap_repo/mod/s" && meta_git -C "$snap_repo/mod" commit -q -am moved &&
-        meta_git -C "$snap_repo" config diff.ignoreSubmodules all &&
-        meta_git -C "$snap_repo" config diff.orderFile "$tmp/missing-order-file" &&
-        touch -d '2002-03-04 05:06:07' "$snap_repo/crlf" &&
-        index_before="$(stat -c '%s %Y %Z' "$snap_repo/.git/index") $(sha256sum < "$snap_repo/.git/index")"
+    meta_git -C "$snap_repo" config diff.orderFile "$tmp/missing-order-file" &&
+        touch -d '2002-03-04 05:06:07' "$snap_repo/crlf" "$snap_repo/mod/s" &&
+        [[ "$(git -C "$snap_repo/mod" rev-parse HEAD)" == "$(git -C "$snap_repo" rev-parse :mod)" ]] &&
+        index_before="$(index_state "$snap_repo/.git/index")" &&
+        sub_index_before="$(index_state "$snap_repo/.git/modules/mod/index")"
 } || { echo "could not set up the diff settings checkout"; exit 1; }
 snapshot_view || { echo "a bad diff.orderFile dropped the Git view"; exit 1; }
-[[ "$(snap_git diff-files --name-only | sort | tr '\n' ' ')" == "mod plain " ]] ||
-    { echo "diff.ignoreSubmodules hid a moved submodule from the snapshot"; snap_git diff-files --name-only; exit 1; }
-[[ "$(stat -c '%s %Y %Z' "$snap_repo/.git/index") $(sha256sum < "$snap_repo/.git/index")" == "$index_before" ]] ||
+[[ "$(snap_git diff-files --name-only | sort | tr '\n' ' ')" == "plain " ]] ||
+    { echo "the snapshot lost the checkout's changes under diff.orderFile"; snap_git diff-files --name-only; exit 1; }
+[[ "$(index_state "$snap_repo/.git/index")" == "$index_before" ]] ||
     { echo "the dirty check wrote the checkout's index"; exit 1; }
+[[ "$(index_state "$snap_repo/.git/modules/mod/index")" == "$sub_index_before" ]] ||
+    { echo "the dirty check wrote the submodule's index"; exit 1; }
 [[ -z "$(find "$snap_scratch" -maxdepth 1 -name 'index-*')" ]] || { echo "the dirty check left its index copy"; exit 1; }
+# diff.ignoreSubmodules cannot hide a dirty path from the check either: a
+# submodule removed from the checkout stays deleted in the snapshot under
+# diff.ignoreSubmodules=all, instead of being marked assume-unchanged there.
+{
+    meta_git -C "$snap_repo" config diff.ignoreSubmodules all &&
+        mv "$snap_repo/mod" "$tmp/snap-mod-away" &&
+        rm -rf "$snap_scratch" && mkdir -p "$snap_scratch"
+} || { echo "could not set up the removed submodule checkout"; exit 1; }
+# shellcheck disable=SC2034 # _import_git_view appends to both
+safe_dirs=() git_mounts=()
+if ! _import_tracked_snapshot "$snap_repo" "$snap_scratch/tree" ||
+    ! _import_git_view "$snap_repo" "$snap_scratch" "$snap_scratch/tree"; then
+    echo "a removed submodule dropped the Git view"
+    exit 1
+fi
+[[ ! -e "$snap_scratch/tree/mod" && "$(snap_git ls-files -v -- mod)" == "H mod" &&
+    "$(snap_git diff-files --name-only | sort | tr '\n' ' ')" == "mod plain " ]] ||
+    { echo "diff.ignoreSubmodules hid a removed submodule from the snapshot"; snap_git ls-files -v; exit 1; }
+{
+    mv "$tmp/snap-mod-away" "$snap_repo/mod" && meta_git -C "$snap_repo" config --unset diff.ignoreSubmodules
+} || { echo "could not restore the removed submodule"; exit 1; }
 
 # The sandbox reads only objects that HEAD, the tags and the index reach: one
 # that exists only on another branch, in a stash or nowhere stays unreadable.
