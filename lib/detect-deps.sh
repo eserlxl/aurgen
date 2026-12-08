@@ -1175,7 +1175,7 @@ _detect_runtime_deps_impl() {
     local -A dropped=()
     local -A suggestions=()
     local -A file_defined=()
-    local -A unmapped=() own_names=()
+    local -A unmapped=() own_names=() unmapped_py=() configured=()
     local path first prog kind pkg cmd usage mod base cfg
 
     trap _runtime_install_cleanup EXIT
@@ -1268,7 +1268,12 @@ _detect_runtime_deps_impl() {
             norm="$(_pyproject_pep508_name "$req")"
             [[ -n "$norm" ]] || continue
             pkg="$(_resolved_package "python-$norm")"
-            [[ -z "$pkg" || -n "${seen[$pkg]:-}" ]] && continue
+            if [[ -z "$pkg" ]]; then
+                # Never guess a package name; name the requirement so the maintainer can add it.
+                unmapped_py["$norm"]=1
+                continue
+            fi
+            [[ -n "${seen[$pkg]:-}" ]] && continue
             seen["$pkg"]=1
             detected+=("$pkg")
         done < <(_toml_extract "$PROJECT_ROOT/pyproject.toml" "project" "dependencies" "list")
@@ -1288,6 +1293,8 @@ _detect_runtime_deps_impl() {
                 [[ -n "$base" ]] && dropped["$base"]=1
                 continue
             fi
+            base="$(pkg_dep_base "$cfg")"
+            [[ -n "$base" ]] && configured["$base"]=1
             merged+=("$cfg")
         done
     fi
@@ -1301,6 +1308,18 @@ _detect_runtime_deps_impl() {
     fi
     if (( ${#unmapped[@]} )); then
         warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${!unmapped[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2
+    fi
+    # A declared requirement the config already covers as python-<name> is not reported.
+    # Only a generation scan (--units, as gen_pkgbuild0 and config detect ask) reports:
+    # config_import calls with an empty PKG_DEPENDS while the hand PKGBUILD's depends
+    # are not in it, so every requirement it already lists would be named.
+    [[ "${1:-}" == --units ]] || unmapped_py=()
+    for mod in "${!unmapped_py[@]}"; do
+        base="python-$mod"
+        [[ -n "${configured[$base]:-}" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && unset 'unmapped_py[$mod]'
+    done
+    if (( ${#unmapped_py[@]} )); then
+        warn "[detect_runtime_deps] no package mapping for pyproject dependencies: $(printf '%s\n' "${!unmapped_py[@]}" | sort | tr '\n' ' ')(add the Arch package for each to package.depends)" >&2
     fi
     _merge_dep_constraints merged
     if (( ${#merged[@]} )); then

@@ -136,6 +136,15 @@ git -C "$repo_pep621" commit -q -m add-pyproject
 
 run_gen "$repo_pep621" "" || fail "gen_pkgbuild0 failed for pep621" "$tmp/gen.err"
 [[ ! -e "$pwned" ]] || fail "pyproject description payload executed"
+# A declared requirement with no mapping is named once on stderr; platform-excluded,
+# optional and mapped requirements are not.
+py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependencies:' "$tmp/gen.err" || true)"
+[[ "$py_unmapped_line" == *' unmapped-pypi-pkg '* ]] || fail "unmapped pyproject dependency was not named" "$tmp/gen.err"
+[[ "$(command grep -c 'no package mapping for pyproject dependencies:' "$tmp/gen.err")" == 1 ]] \
+    || fail "unmapped pyproject dependencies were reported more than once" "$tmp/gen.err"
+for bad in pip wxpython pyqt5 numpy pytest requests pillow certifi watchdog semantic-version; do
+    [[ "$py_unmapped_line" != *" $bad "* ]] || fail "pyproject dependency wrongly named as unmapped: $bad" "$tmp/gen.err"
+done
 pkg="$repo_pep621/aur/PKGBUILD.0"
 check_pkg_vars "$pkg"
 (
@@ -218,6 +227,67 @@ run_gen "$repo_pep621" "From GitHub repo." || fail "gen_pkgbuild0 failed with co
     ! array_contains "python-certifi" "${depends[@]}" || exit 1
     ! array_contains "python-requests" "${depends[@]}" || exit 1
 ) || fail "config overrides did not take precedence over pyproject detection" "$pkg"
+py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependencies:' "$tmp/gen.err" || true)"
+[[ "$py_unmapped_line" == *' unmapped-pypi-pkg '* ]] || fail "unmapped pyproject dependency not named before it is configured" "$tmp/gen.err"
+
+# A requirement the config lists in package.depends as python-<name> is no longer named.
+cat > "$repo_pep621/aur/aurgen.install.yaml" <<'EOF'
+package:
+  depends:
+    - "python-unmapped-pypi-pkg>=1.0"
+EOF
+run_gen "$repo_pep621" "" || fail "gen_pkgbuild0 failed with configured unmapped dependency" "$tmp/gen.err"
+py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependencies:' "$tmp/gen.err" || true)"
+[[ "$py_unmapped_line" != *' unmapped-pypi-pkg '* ]] || fail "configured pyproject dependency was still named as unmapped" "$tmp/gen.err"
+(
+    depends=()
+    # shellcheck disable=SC1090
+    source "$pkg" || exit 1
+    array_contains "python-unmapped-pypi-pkg>=1.0" "${depends[@]}" || exit 1
+) || fail "configured pyproject dependency missing from depends" "$pkg"
+rm -f "$repo_pep621/aur/aurgen.install.yaml"
+
+# Importing a hand PKGBUILD that already lists python-<name> does not name that requirement:
+# the import scan runs with an empty PKG_DEPENDS, so it never reports unmapped requirements.
+if bwrap --ro-bind / / --dev /dev true >/dev/null 2>&1; then
+    cat > "$repo_pep621/aur/PKGBUILD" <<'EOF'
+pkgname=demo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Demo'
+arch=('any')
+url='https://github.com/testuser/pep621'
+license=('MIT')
+depends=('python' 'python-unmapped-pypi-pkg')
+source=()
+sha256sums=()
+package() {
+  make install DESTDIR="$pkgdir" PREFIX=/usr
+}
+EOF
+    (
+        cd "$repo_pep621" || exit 1
+        export PATH="$stub:$PATH"
+        export LC_ALL=C
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$repo_pep621"
+        export AUR_DIR="$repo_pep621/aur"
+        export PKGNAME=demo
+        export AURGEN_ERROR_LOG="$tmp/err.log"
+        export AURGEN_MODE=test
+        export color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        # shellcheck source=../lib/config-import.sh
+        source "$ROOT/lib/config-import.sh"
+        config_import "$AUR_DIR/PKGBUILD" "$AUR_DIR/aurgen.install.yaml"
+    ) >"$tmp/import.out" 2>"$tmp/import.err" || fail "config_import failed for pep621" "$tmp/import.err"
+    ! command grep -F 'unmapped-pypi-pkg' "$tmp/import.err" >/dev/null \
+        || fail "config import named a requirement its PKGBUILD already lists" "$tmp/import.err"
+    command grep -Fq "python-unmapped-pypi-pkg" "$repo_pep621/aur/aurgen.install.yaml" \
+        || fail "config import lost the hand PKGBUILD's python dependency" "$repo_pep621/aur/aurgen.install.yaml"
+    rm -f "$repo_pep621/aur/PKGBUILD" "$repo_pep621/aur/aurgen.install.yaml"
+fi
 
 # 3. [tool.*]-only pyproject.toml stays legacy setup.py when setup.py exists, or no-build alone.
 repo_tool_setup="$(new_repo tool-only-with-setup)"
@@ -281,7 +351,7 @@ check_backend scikit "scikit_build_core.build" '"scikit-build-core"' "CMakeLists
 check_backend mesonpy "mesonpy" '"meson-python"' "meson.build" "x86_64 aarch64" python-build python-installer python-wheel meson-python meson ninja
 
 # 5. Turkish locale safety for ASCII case folding on [BUILD-SYSTEM] and PILLOW.
-tr_loc="$(locale -a 2>/dev/null | grep -im1 '^tr_TR\.utf-\?8$' || true)"
+tr_loc="$(grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
 if [[ -n "$tr_loc" ]]; then
     repo_tr="$(new_repo turkish)"
     cat > "$repo_tr/pyproject.toml" <<'EOF'
