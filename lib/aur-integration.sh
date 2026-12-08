@@ -663,8 +663,11 @@ _aur_tree_file() {
             120000) ;;
             *) return 1 ;;
         esac
-        target=$(_aur_clone_git "$repo" cat-file blob "$oid") || return 2
-        [[ -n "$target" && "$target" != /* ]] || return 1
+        # The sentinel keeps trailing newlines, which command substitution would strip.
+        target=$(_aur_clone_git "$repo" cat-file blob "$oid" && printf x) || return 2
+        target="${target%x}"
+        # A newline would split the next batch-check spec, so only its first line would be checked.
+        [[ -n "$target" && "$target" != /* && "$target" != *$'\n'* ]] || return 1
         dir=.
         [[ "$path" != */* ]] || dir="${path%/*}"
         # Lexical: the target is looked up in the tree, never in the maintainer's checkout.

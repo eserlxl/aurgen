@@ -368,6 +368,12 @@ EOF
     ln -sfn ../outside.patch "$clone/fix.patch" || exit 1
     commit_files 'Out-of-tree patch link' fix.patch
     expect_refused 'a source link out of the clone' '.SRCINFO names fix.patch,'
+    # A newline in the target would split the tree lookup; makepkg cannot follow such a link.
+    for target in $'PKGBUILD\nx' $'PKGBUILD\n'; do
+        ln -sfn "$target" "$clone/fix.patch" || exit 1
+        commit_files 'Patch link with a newline' fix.patch
+        expect_refused 'a source link whose target has a newline' '.SRCINFO names fix.patch,'
+    done
     # A link to a tracked regular file in the clone is what makepkg reads.
     printf 'patch\n' > "$clone/real.patch"
     ln -sfn real.patch "$clone/fix.patch" || exit 1
