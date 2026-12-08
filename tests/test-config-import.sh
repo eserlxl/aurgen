@@ -448,6 +448,13 @@ dir=""
 for arg; do
     case "$arg" in
         --git-dir=*) dir="${arg#--git-dir=}" ;;
+        pack-objects)
+            if [[ -n "${AURGEN_TEST_PACK_OBJECTS_FAIL:-}" ]]; then
+                cat > /dev/null
+                echo "fatal: simulated: pack-objects died" >&2
+                exit 128
+            fi
+            ;;
         index-pack)
             [[ -n "$dir" ]] || continue
             printf '%s %s\n' "$(stat -c %d -- "$dir/objects")" "$dir" >> "$AURGEN_TEST_PACK_LOG"
@@ -471,12 +478,17 @@ export AURGEN_TEST_REAL_GIT AURGEN_TEST_PACK_LOG="$tmp/pack.log"
 } || { echo "could not set up the hard-link checkout"; exit 1; }
 # A cache directory that is a symlink to another filesystem counts as that
 # filesystem: the snapshot goes to the Git directory, not through the link.
+# So does a cache directory on the checkout's filesystem whose aurgen entry
+# links to another: the new snapshot directory is checked once it is made.
 link_gitdir="$(realpath "$link_repo")/.git/aurgen-import-snapshot."
 link_rows=("same||$XDG_CACHE_HOME|")
 if [[ -n "$hide_xdev" ]]; then
-    mkdir -p "$hide_xdev/cache-target" && ln -s "$hide_xdev/cache-target" "$tmp/cache-link" || exit 1
+    mkdir -p "$hide_xdev/cache-target" "$hide_xdev/aurgen-target" "$tmp/cache-inner" &&
+        ln -s "$hide_xdev/cache-target" "$tmp/cache-link" &&
+        ln -s "$hide_xdev/aurgen-target" "$tmp/cache-inner/aurgen" || exit 1
     link_rows+=("cache|$hide_xdev/tmp|$XDG_CACHE_HOME|$XDG_CACHE_HOME/aurgen/import-snapshot."
-        "gitdir|$hide_xdev/tmp|$hide_xdev/cache|$link_gitdir" "symlinked cache|$hide_xdev/tmp|$tmp/cache-link|$link_gitdir")
+        "gitdir|$hide_xdev/tmp|$hide_xdev/cache|$link_gitdir" "symlinked cache|$hide_xdev/tmp|$tmp/cache-link|$link_gitdir"
+        "symlinked cache entry|$hide_xdev/tmp|$tmp/cache-inner|$link_gitdir")
 else
     echo "skipping the cross-filesystem snapshot rows: no writable directory on another filesystem"
 fi
@@ -502,6 +514,10 @@ for row in "${link_rows[@]}"; do
     left="$(find -H "$cache" ${tmpdir:+"$tmpdir"} -mindepth 1 ! -path "$cache/aurgen"; find "$link_repo/.git" -maxdepth 1 -name 'aurgen-*')"
     [[ -z "$left" ]] || { echo "the $name import left its snapshot behind:"; printf '%s\n' "$left"; exit 1; }
 done
+if [[ -n "$hide_xdev" ]]; then
+    left="$(find "$hide_xdev/aurgen-target" -mindepth 1)"
+    [[ -z "$left" ]] || { echo "the import left a snapshot made through a cache link:"; printf '%s\n' "$left"; exit 1; }
+fi
 # A snapshot an import killed before its trap ran (SIGKILL, OOM, power loss)
 # left in either place is swept by the next import once it is a day old, even
 # when that import needs no snapshot directory; a fresh one may belong to a
@@ -542,6 +558,20 @@ fi
 if ! grep -Fq "[config] The pack step of the Git view for $(realpath "$link_repo") failed (index-pack)" "$tmp/link.err" ||
     ! grep -Fq 'simulated: No space left on device' "$tmp/link.err"; then
     echo "a failed Git view pack was dropped silently"; cat "$tmp/link.err"; exit 1
+fi
+# A pack-objects that dies leaves index-pack a truncated stream: the failure
+# names pack-objects, not the index-pack that fails after it.
+rm -f "$link_repo/aur/aurgen.install.yaml" "$AURGEN_TEST_PACK_LOG" || exit 1
+if ! (
+    export PROJECT_ROOT="$link_repo" AUR_DIR="$link_repo/aur" PATH="$git_stub:$PATH" AURGEN_TEST_PACK_OBJECTS_FAIL=1
+    cd "$AUR_DIR" && mode_config import
+) >"$tmp/link.out" 2>"$tmp/link.err"; then
+    echo "a failed pack-objects stopped an import that needs no Git"; cat "$tmp/link.err"; exit 1
+fi
+[[ -s "$AURGEN_TEST_PACK_LOG" ]] || { echo "the forced pack-objects failure never reached index-pack"; exit 1; }
+if ! grep -Fq "[config] The pack step of the Git view for $(realpath "$link_repo") failed (pack-objects)" "$tmp/link.err" ||
+    ! grep -Fq 'simulated: pack-objects died' "$tmp/link.err"; then
+    echo "a failed pack-objects was not named"; cat "$tmp/link.err"; exit 1
 fi
 
 # A partial clone's import fetches nothing from its promisor remote: a staged

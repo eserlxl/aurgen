@@ -238,9 +238,11 @@ _import_git_view() {
         "${git[@]}" pack-objects --revs --stdout -q --missing=allow-any < "$out" |
             "${viewgit[@]}" index-pack --stdin >/dev/null || piped=("${PIPESTATUS[@]}")
         if (( piped[0] || piped[1] )); then
-            # An index-pack that stops early leaves pack-objects a broken pipe.
+            # An index-pack that stops early leaves pack-objects a broken pipe
+            # (SIGPIPE, 141); a pack-objects that dies leaves index-pack a
+            # truncated stream, so index-pack fails too and is not to blame.
             value="index-pack"
-            (( piped[1] )) || value="pack-objects"
+            (( piped[0] == 0 || piped[0] == 141 )) || value="pack-objects"
             printf '[config] The pack step of the Git view for %s failed (%s); the recipe runs without Git metadata\n' \
                 "$top" "$value" >&2
             return 1
