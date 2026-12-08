@@ -46,28 +46,68 @@ _import_origin_url() {
     return "$status"
 }
 
-# Copy the files Git tracks under $1, including those of initialized
-# submodules, into the new directory $2. Untracked and ignored files and every
-# .git stay out, so private files in the checkout never reach the sandbox.
+# Print, NUL-delimited, the paths of the NUL-delimited list file $2 that lie
+# outside .git and whose directory is that same directory on disk under $1.
+# A tracked directory replaced by a symlink would otherwise pull whatever tree
+# the link names into the snapshot.
+_import_physical_paths() {
+    perl -MCwd=abs_path -e '
+        my ($root, $list) = @ARGV;
+        my $real = abs_path($root);
+        defined $real or exit 1;
+        open(my $in, "<", $list) or exit 1;
+        local $/ = "\0";
+        my %same;
+        while (my $rel = <$in>) {
+            chomp $rel;
+            next if $rel eq "" || "/$rel/" =~ m{/\.git/};
+            if ($rel =~ m{\A(.*)/}s) {
+                my $dir = $1;
+                unless (exists $same{$dir}) {
+                    my $path = abs_path("$root/$dir");
+                    $same{$dir} = (defined $path && $path eq "$real/$dir") ? 1 : 0;
+                }
+                next unless $same{$dir};
+            }
+            print "$rel\0";
+        }
+        close($in) or exit 1;
+    ' "$1" "$2"
+}
+
+# Snapshot the files Git tracks under $1, including those of initialized
+# submodules, into the new directory $2. Untracked and ignored files, every
+# .git and anything reached through a redirected directory stay out, so
+# private files never reach the sandbox. Files are hard-linked where the
+# filesystem allows it, so a big checkout does not fill a small tmpfs; the
+# sandbox binds the snapshot read-only, and later writes replace a file
+# instead of writing through it. Returns 1 when the tracked files cannot be
+# listed (no Git, not a checkout) and 2 when the snapshot itself fails.
 _import_tracked_snapshot() {
     local LC_ALL=C
     local root="$1" snap="$2" path
     local -a files=()
     command -v git >/dev/null 2>&1 || return 1
-    mkdir -p -- "$snap" || return 1
-    git -C "$root" ls-files -z --recurse-submodules > "$snap.list" || return 1
+    mkdir -p -- "$snap" || return 2
+    git -C "$root" ls-files -z --recurse-submodules > "$snap.list" 2>/dev/null || return 1
+    _import_physical_paths "$root" "$snap.list" > "$snap.keep" || return 2
     while IFS= read -r -d '' path; do
-        case "/$path/" in */.git/*) continue ;; esac
         if [[ -L "$root/$path" || -f "$root/$path" ]]; then
             files+=("$path")
         elif [[ -d "$root/$path" ]]; then
             # A submodule that is not checked out keeps its empty directory.
-            mkdir -p -- "$snap/$path" || return 1
+            mkdir -p -- "$snap/$path" || return 2
         fi
-    done < "$snap.list"
+    done < "$snap.keep"
     (( ${#files[@]} )) || return 0
     printf '%s\0' "${files[@]}" |
-        (cd -- "$root" && xargs -0 cp -P --preserve=mode,timestamps --parents -t "$snap" --)
+        (cd -- "$root" && xargs -0 cp -P -l --preserve=mode,timestamps --parents -t "$snap" -- 2>/dev/null) &&
+        return 0
+    # Linking fails across filesystems or on files the user does not own.
+    # Copy instead, replacing any link the first pass made.
+    printf '%s\0' "${files[@]}" |
+        (cd -- "$root" && xargs -0 cp -P --remove-destination --preserve=mode,timestamps --parents -t "$snap" --) ||
+        return 2
 }
 
 # Give the sandbox read-only Git metadata for the checkout whose root is $1
@@ -202,7 +242,7 @@ _import_git_view() {
 
 # Evaluate top-level metadata with only the system tools and read-only inputs.
 _import_source_pkgbuild() {
-    local pkgbuild recipe_dir project_root workdir script scratch snapshot="" i status=0
+    local pkgbuild recipe_dir project_root workdir script scratch snapshot="" i status=0 snap_status=0
     recipe_dir="$(realpath -e -- "$(dirname -- "$1")")" || return 1
     project_root="$(realpath -e -- "${PROJECT_ROOT:-$recipe_dir}")" || return 1
     local -a inputs=(--ro-bind "$project_root" "$project_root")
@@ -213,9 +253,14 @@ _import_source_pkgbuild() {
     scratch="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-import-git.XXXXXX")" || return 1
     # In a Git checkout the recipe reads a read-only snapshot of the tracked
     # files. A tree outside Git has no such list and stays readable as is.
-    if _import_tracked_snapshot "$project_root" "$scratch/tree" 2>/dev/null; then
+    _import_tracked_snapshot "$project_root" "$scratch/tree" || snap_status=$?
+    if (( snap_status == 0 )); then
         snapshot="$scratch/tree"
         inputs=(--ro-bind "$snapshot" "$project_root")
+    elif (( snap_status == 2 )); then
+        printf '[config] Cannot snapshot the tracked files of %s\n' "$project_root" >&2
+        rm -rf -- "$scratch"
+        return 1
     elif [[ -e "$project_root/.git" || -L "$project_root/.git" ]]; then
         printf '[config] Cannot list the files Git tracks in %s\n' "$project_root" >&2
         rm -rf -- "$scratch"

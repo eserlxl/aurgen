@@ -303,6 +303,74 @@ snapshot_view || { echo "could not rebuild the tracked snapshot"; exit 1; }
 [[ "$(snap_git diff --cached --name-only)" == staged && "$(snap_git diff --name-only)" == plain ]] ||
     { echo "the snapshot index lost the checkout's changes"; snap_git status --short; exit 1; }
 
+# A tracked directory replaced by a symlink to an outside tree adds none of
+# that tree to the snapshot. Files are hard-linked where the filesystem allows
+# it and copied otherwise; a failed copy names its reason and the snapshot step.
+redir_repo="$tmp/redir-repo"
+redir_out="$tmp/redir-outside"
+{
+    mkdir -p "$redir_out/deep" && printf 'token\n' > "$redir_out/key" && printf 'token\n' > "$redir_out/deep/key" &&
+        meta_git init -q -b main "$redir_repo" && mkdir -p "$redir_repo/inc/deep" "$redir_repo/aur" &&
+        printf 'a\n' > "$redir_repo/inc/key" && printf 'b\n' > "$redir_repo/inc/deep/key" &&
+        printf 'top\n' > "$redir_repo/top" && ln -s top "$redir_repo/link" &&
+        printf 'pkgname=redir\n' > "$redir_repo/aur/PKGBUILD" &&
+        meta_git -C "$redir_repo" add -A && meta_git -C "$redir_repo" commit -q -m A &&
+        rm -rf "$redir_repo/inc" && ln -s "$redir_out" "$redir_repo/inc"
+} || { echo "could not set up the redirected checkout"; exit 1; }
+# Usage: check_redir_snapshot <directory> <how>
+check_redir_snapshot() {
+    [[ ! -e "$1/tree/inc" ]] || { echo "the $2 snapshot followed a redirected directory"; find "$1/tree"; exit 1; }
+    [[ -L "$1/tree/link" && "$(readlink "$1/tree/link")" == top && "$(< "$1/tree/top")" == top &&
+        -f "$1/tree/aur/PKGBUILD" ]] || { echo "the $2 snapshot lost an in-tree file or symlink"; exit 1; }
+    [[ "$(< "$redir_repo/top")" == top ]] || { echo "the $2 snapshot changed the checkout"; exit 1; }
+}
+_import_tracked_snapshot "$redir_repo" "$tmp/redir-linked/tree" || { echo "could not snapshot the redirected checkout"; exit 1; }
+check_redir_snapshot "$tmp/redir-linked" linked
+[[ "$tmp/redir-linked/tree/top" -ef "$redir_repo/top" ]] || { echo "the snapshot copied a file it could hard-link"; exit 1; }
+
+cp_stub="$tmp/cp-stub"
+mkdir -p "$cp_stub/partial" "$cp_stub/fail" || exit 1
+cat > "$cp_stub/partial/cp" <<'EOF'
+#!/bin/bash
+for arg; do
+    if [[ "$arg" == -l ]]; then
+        # Link everything, then fail as if one file could not be linked.
+        "$AURGEN_TEST_REAL_CP" "$@" 2>/dev/null
+        echo "cp: cannot create hard link: Invalid cross-device link" >&2
+        exit 1
+    fi
+done
+exec "$AURGEN_TEST_REAL_CP" "$@"
+EOF
+cat > "$cp_stub/fail/cp" <<'EOF'
+#!/bin/bash
+echo "cp: cannot create regular file: No space left on device" >&2
+exit 1
+EOF
+chmod +x "$cp_stub/partial/cp" "$cp_stub/fail/cp" || exit 1
+AURGEN_TEST_REAL_CP="$(command -v cp)" || exit 1
+export AURGEN_TEST_REAL_CP
+(
+    export PATH="$cp_stub/partial:$PATH"
+    _import_tracked_snapshot "$redir_repo" "$tmp/redir-copied/tree"
+) 2>"$tmp/redir-copied.err" || { echo "the snapshot did not fall back to a copy"; cat "$tmp/redir-copied.err"; exit 1; }
+check_redir_snapshot "$tmp/redir-copied" copied
+[[ ! "$tmp/redir-copied/tree/top" -ef "$redir_repo/top" ]] || { echo "the fallback copy kept a hard link"; exit 1; }
+if (
+    export PATH="$cp_stub/fail:$PATH" PROJECT_ROOT="$redir_repo"
+    cd "$redir_repo/aur" && _import_source_pkgbuild "$redir_repo/aur/PKGBUILD"
+) >/dev/null 2>"$tmp/redir-failed.err"; then
+    echo "a failed snapshot copy did not stop the import"
+    exit 1
+fi
+if ! grep -Fq 'No space left on device' "$tmp/redir-failed.err" ||
+    ! grep -Fq "[config] Cannot snapshot the tracked files of $(realpath "$redir_repo")" "$tmp/redir-failed.err" ||
+    grep -Fq 'Cannot list' "$tmp/redir-failed.err"; then
+    echo "a failed snapshot copy hid its reason"
+    cat "$tmp/redir-failed.err"
+    exit 1
+fi
+
 # A recipe that derives its homepage from Git gets the public URL and cannot
 # read an untracked credential file. A traced import keeps the token out of
 # the YAML and stderr.
