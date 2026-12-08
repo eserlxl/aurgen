@@ -510,7 +510,9 @@ _doctor_check_signing() {
     else
         local aur_dirty="" aur_ahead=""
         aur_dirty="$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || true)"
-        aur_ahead="$(aur_ahead_count "$aur_repo_path" 2>/dev/null || true)"
+        # aur-push publishes origin/master..HEAD whatever the branch tracks; fall back to
+        # the upstream when origin's master is not fetched, as aur-status does.
+        aur_ahead="$(aur_publish_ahead_count "$aur_repo_path" || aur_ahead_count "$aur_repo_path" 2>/dev/null || true)"
         if [[ -n "$aur_dirty" ]]; then
             local dirty_msg="working tree has uncommitted changes at $aur_repo_path"
             if [[ "$aur_ahead" =~ ^[0-9]+$ ]] && (( aur_ahead > 0 )); then
@@ -525,7 +527,9 @@ _doctor_check_signing() {
             _doctor_emit PASS "AUR clone" "present at $aur_repo_path"
         fi
         # aur-deploy and aur-push refuse both, so a ready report must not hide them.
-        local aur_lock="" aur_push_url=""
+        local aur_lock="" aur_push_url="" aur_dest_err="" aur_dest_line=""
+        local aur_set_url_hint
+        aur_set_url_hint="Run: git -C $(printf '%q' "$aur_repo_path") remote set-url --push origin ssh://aur@aur.archlinux.org/$aur_pkg_name.git"
         if aur_lock="$(aur_index_lock "$aur_repo_path")"; then
             _doctor_emit FAIL "AUR clone lock" "$aur_lock is left over from an interrupted git command"
             _doctor_hint "If no git process is running in $aur_repo_path, remove $aur_lock"
@@ -533,7 +537,16 @@ _doctor_check_signing() {
         if aur_push_url="$(aur_https_push_url "$aur_repo_path")"; then
             aur_push_url=$(aurgen_display_remote_url "$aur_push_url")
             _doctor_emit FAIL "AUR push URL" "${aur_push_url:-<redacted>} does not accept pushes"
-            _doctor_hint "Run: git -C $(printf '%q' "$aur_repo_path") remote set-url --push origin ssh://aur@aur.archlinux.org/$(basename "$aur_repo_path").git"
+            _doctor_hint "$aur_set_url_hint"
+        elif ! aur_dest_err="$(RED='' RESET='' aur_verify_push_destination "$aur_repo_path" "$aur_pkg_name" 2>&1 >/dev/null)"; then
+            # The same destination rule aur-push applies; its messages already redact the URL.
+            while IFS= read -r aur_dest_line; do
+                [[ -n "$aur_dest_line" ]] || continue
+                aur_dest_line="${aur_dest_line#"[ERROR] "}"
+                aur_dest_line="${aur_dest_line#"[aur-integration] "}"
+                _doctor_emit FAIL "AUR push URL" "${aur_dest_line%%; point every push URL*}"
+            done <<< "${aur_dest_err:-AUR clone $aur_repo_path has no push URL on the AUR repository of $aur_pkg_name}"
+            _doctor_hint "$aur_set_url_hint"
         fi
     fi
 

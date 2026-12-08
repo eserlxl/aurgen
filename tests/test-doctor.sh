@@ -149,6 +149,7 @@ git -C "$ready_repo" commit -q -m init
 
 mkdir -p "$XDG_DATA_HOME/aurgen/aur/ready-demo"
 git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo" init -q
+git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo" remote add origin "ssh://aur@aur.archlinux.org/ready-demo.git"
 export DOCTOR_TEST_GPG_FPR="0123456789ABCDEF0123456789ABCDEF01234567"
 
 if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ready.out" 2>|"$tmp/ready.err"; then
@@ -419,11 +420,15 @@ git init --bare -q "$aur_upstream"
 git -C "$ready_clone" config user.name "Tester"
 git -C "$ready_clone" config user.email "test@example.com"
 git -C "$ready_clone" branch -M master
-git -C "$ready_clone" remote add origin "$aur_upstream"
+git -C "$ready_clone" remote set-url origin "$aur_upstream"
+# Fetch from the local bare repository, but push where aur-push requires: the AUR repository.
+git -C "$ready_clone" config remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo.git"
 printf 'pkgname=ready-demo\n' > "$ready_clone/PKGBUILD"
 git -C "$ready_clone" add PKGBUILD
 git -C "$ready_clone" commit -q -m "initial aur"
-git -C "$ready_clone" push -q -u origin master
+git -C "$ready_clone" push -q "$aur_upstream" master
+git -C "$ready_clone" fetch -q origin
+git -C "$ready_clone" branch -q --set-upstream-to=origin/master
 
 # Ahead of upstream (clean clone with unpushed commit)
 printf 'pkgname=ready-demo\npkgrel=2\n' > "$ready_clone/PKGBUILD"
@@ -434,6 +439,37 @@ fi
 grep -Eq '\[INFO\][[:space:]]+AUR clone:.*1 unpushed commit\(s\)' "$tmp/ahead.out" || fail "doctor missing unpushed commit count" "$tmp/ahead.out"
 grep -Fq "aurgen aur-push" "$tmp/ahead.out" || fail "doctor missing aur-push hint for unpushed commits" "$tmp/ahead.out"
 grep -Fq "aurgen aur-deploy --rollback" "$tmp/ahead.out" || fail "doctor missing --rollback hint for unpushed commits" "$tmp/ahead.out"
+if grep -Fq "[FAIL] AUR push URL:" "$tmp/ahead.out"; then
+    fail "doctor refused a clone pushing to its AUR repository" "$tmp/ahead.out"
+fi
+
+# aur-push publishes origin/master..HEAD, so a branch tracking another ref still has a pending commit.
+git -C "$ready_clone" push -q "$aur_upstream" HEAD:refs/heads/main
+git -C "$ready_clone" fetch -q origin
+git -C "$ready_clone" branch -q --set-upstream-to=origin/main
+[[ "$(git -C "$ready_clone" rev-list --count '@{u}..HEAD')" == 0 ]] || fail "test setup: the branch should match its upstream"
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ahead-main.out" 2>|"$tmp/ahead-main.err"; then
+    fail "doctor should succeed on a clone tracking origin/main" "$tmp/ahead-main.out"
+fi
+grep -Eq '\[INFO\][[:space:]]+AUR clone:.*1 unpushed commit\(s\)' "$tmp/ahead-main.out" || fail "doctor did not count commits over origin/master for a branch tracking origin/main" "$tmp/ahead-main.out"
+git -C "$ready_clone" branch -q --set-upstream-to=origin/master
+
+# A push URL that is not the package's AUR repository makes the clone not ready, as aur-push refuses it.
+git -C "$ready_clone" config remote.origin.pushurl "https://${origin_credential}@example.com/ready-demo.git"
+dest_rc=0
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/dest.out" 2>|"$tmp/dest.err" || dest_rc=$?
+(( dest_rc != 0 )) || fail "doctor passed a clone pushing to a non-AUR URL" "$tmp/dest.out"
+assert_origin_redacted "$tmp/dest.out" "$tmp/dest.err"
+grep -Eq '\[FAIL\][[:space:]]+AUR push URL:.*pushes to https://example\.com/ready-demo\.git, which is not the AUR repository of ready-demo$' "$tmp/dest.out" || fail "doctor did not report the non-AUR push URL" "$tmp/dest.out"
+grep -Fq "remote set-url --push origin ssh://aur@aur.archlinux.org/ready-demo.git" "$tmp/dest.out" || fail "doctor omitted the set-url hint for a non-AUR push URL" "$tmp/dest.out"
+grep -Fq "Result: not ready" "$tmp/dest.out" || fail "doctor reported a non-AUR push URL as ready" "$tmp/dest.out"
+# One correct URL does not hide another that is not the AUR repository.
+git -C "$ready_clone" config --add remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo.git"
+dest_rc=0
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/dest2.out" 2>|"$tmp/dest2.err" || dest_rc=$?
+(( dest_rc != 0 )) || fail "doctor passed a clone with one non-AUR push URL among several" "$tmp/dest2.out"
+git -C "$ready_clone" config --unset-all remote.origin.pushurl
+git -C "$ready_clone" config remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo.git"
 
 # A leftover index.lock and the anonymous https push URL make the clone not ready.
 : >| "$ready_clone/.git/index.lock"
@@ -445,7 +481,7 @@ assert_origin_redacted "$tmp/lock.out" "$tmp/lock.err"
 grep -Eq '\[FAIL\][[:space:]]+AUR clone lock:.*index\.lock is left over' "$tmp/lock.out" || fail "doctor did not report the index.lock" "$tmp/lock.out"
 grep -Eq '\[FAIL\][[:space:]]+AUR push URL:[[:space:]]+https://aur\.archlinux\.org/ready-demo\.git' "$tmp/lock.out" || fail "doctor did not report the https push URL" "$tmp/lock.out"
 rm -f "$ready_clone/.git/index.lock"
-git -C "$ready_clone" config --unset remote.origin.pushurl
+git -C "$ready_clone" config remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo.git"
 
 # Dirty working tree in AUR clone (+ incomplete aur/PKGBUILD without .SRCINFO)
 printf '# dirty\n' >> "$ready_clone/PKGBUILD"
@@ -487,6 +523,7 @@ rm -rf "$ready_clone"
 git_clone="$XDG_DATA_HOME/aurgen/aur/ready-demo-git"
 git clone -q -b master "$aur_upstream" "$tmp/aur-main"
 git -C "$tmp/aur-main" worktree add -q --track -b ready-demo-git "$git_clone" origin/master
+git -C "$tmp/aur-main" config remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo-git.git"
 git -C "$git_clone" config user.name "Tester"
 git -C "$git_clone" config user.email "test@example.com"
 printf 'pkgname=ready-demo-git\npkgrel=2\n' > "$git_clone/PKGBUILD"
@@ -541,6 +578,7 @@ git -C "$ready_clone" config user.name "Tester"
 git -C "$ready_clone" config user.email "test@example.com"
 git -C "$ready_clone" branch -M master
 git -C "$ready_clone" remote add origin "$aur_upstream"
+git -C "$ready_clone" config remote.origin.pushurl "ssh://aur@aur.archlinux.org/ready-demo.git"
 printf 'pkgname=ready-demo\n' > "$ready_clone/PKGBUILD"
 git -C "$ready_clone" add PKGBUILD
 git -C "$ready_clone" commit -q -m "initial aur"
@@ -587,6 +625,7 @@ unset DOCTOR_TEST_GPG_FPR
 export DOCTOR_TEST_GPG_FPR="0123456789ABCDEF0123456789ABCDEF01234567"
 mkdir -p "$ready_clone"
 git -C "$ready_clone" init -q
+git -C "$ready_clone" remote add origin "ssh://aur@aur.archlinux.org/ready-demo.git"
 export DOCTOR_ARGV_LOG="$tmp/doctor-online-argv.log"
 
 cat > "$base_bin/gh" <<'EOF'
@@ -953,6 +992,8 @@ grep -Fxq "Next: aurgen aur-init" "$tmp/next-git-real-nocln.out" || fail "git wi
 mkdir -p "$XDG_DATA_HOME/aurgen/aur/ready-demo" "$XDG_DATA_HOME/aurgen/aur/ready-demo-git"
 git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo" init -q
 git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo-git" init -q
+git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo" remote add origin "ssh://aur@aur.archlinux.org/ready-demo.git"
+git -C "$XDG_DATA_HOME/aurgen/aur/ready-demo-git" remote add origin "ssh://aur@aur.archlinux.org/ready-demo-git.git"
 
 if ! (cd "$ready_repo" && PATH="$next_bin" "$ROOT/bin/aurgen" -n --dry-run git) >|"$tmp/next-git-dry-cln.out" 2>|"$tmp/next-git-dry-cln.err"; then
     fail "--dry-run git (with clone) failed" "$tmp/next-git-dry-cln.err"
