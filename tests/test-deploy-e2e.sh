@@ -351,6 +351,22 @@ PY
         fi
         grep -Fq "Functional CI is missing updpkgsums" "$tmp/ci-noupdpkgsums.err" \
             || { cat "$tmp/ci-noupdpkgsums.err"; fail "missing-updpkgsums CI check did not name updpkgsums"; }
+
+        # The guides that describe test.yml must state its real environment: the
+        # Arch container, not a bare Ubuntu host. .gitattributes export-ignores both.
+        for guide in doc/PROJECT-STRUCTURE.md doc/DEVELOPER_GUIDE.md; do
+            if [[ ! -f "$ROOT/$guide" ]]; then
+                echo "SKIP: $guide is absent; functional CI environment wording not checked"
+                continue
+            fi
+            ci_lines="$(grep -F '`test.yml`' "$ROOT/$guide" | grep -F 'tests/run.sh')"
+            [[ -n "$ci_lines" ]] || fail "$guide does not describe the test.yml run of tests/run.sh"
+            if grep -Fq 'on Ubuntu' <<<"$ci_lines"; then
+                fail "$guide says test.yml runs tests/run.sh on Ubuntu instead of the archlinux:base-devel container"
+            fi
+            grep -Fq 'archlinux:base-devel' <<<"$ci_lines" \
+                || fail "$guide does not name the archlinux:base-devel container that runs tests/run.sh"
+        done
     ) || exit 1
 
     exported="$tmp/exported"
