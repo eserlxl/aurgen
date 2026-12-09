@@ -26,6 +26,15 @@ fail() {
     exit 1
 }
 
+# .gitattributes export-ignores aur/.gitignore, so an exported source tree runs only the
+# rows that neither compare against nor copy the repository's own template.
+have_own_ignore=0
+if [[ -f "$ROOT/aur/.gitignore" ]]; then
+    have_own_ignore=1
+else
+    printf 'SKIP: aur/.gitignore absent (exported source tree), rows that compare against or copy it not run\n'
+fi
+
 stub="$tmp/bin"
 real_git="$(command -v git)"
 mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
@@ -123,7 +132,9 @@ run_init "$fresh" renamed || fail "aurgen_init failed after renaming package.ins
 
 printf 'package:\n' > "$fresh/aur/aurgen.install.yaml"
 run_init "$fresh" removed || fail "aurgen_init failed after removing package.install" "$tmp/removed.err"
-cmp -s "$ignore" "$ROOT/aur/.gitignore" || fail "removing package.install should restore the default template" "$ignore"
+if (( have_own_ignore )); then
+    cmp -s "$ignore" "$ROOT/aur/.gitignore" || fail "removing package.install should restore the default template" "$ignore"
+fi
 
 # A file written by an older aurgen (which kept PKGBUILD, .SRCINFO and *.install) is upgraded.
 legacy="$tmp/legacy"
@@ -138,17 +149,19 @@ if ! "$real_git" -C "$legacy" check-ignore -q -- aur/PKGBUILD ||
     fail "old aur/.gitignore was not upgraded" "$legacy/aur/.gitignore"
 fi
 
-custom="$tmp/custom"
-prepare_repo "$custom"
-mkdir -p "$custom/aur"
-cp "$ROOT/aur/.gitignore" "$custom/aur/.gitignore"
-printf '!keep-me\n' >> "$custom/aur/.gitignore"
-cp "$custom/aur/.gitignore" "$tmp/custom-rules"
-printf 'package:\n  install: custom.install\n' > "$custom/aur/aurgen.install.yaml"
-touch "$custom/aur/custom.install"
-run_init "$custom" custom || fail "aurgen_init failed when aur/.gitignore already exists" "$tmp/custom.err"
-if ! cmp -s "$tmp/custom-rules" "$custom/aur/.gitignore"; then
-    fail "existing aur/.gitignore was overwritten" "$custom/aur/.gitignore"
+if (( have_own_ignore )); then
+    custom="$tmp/custom"
+    prepare_repo "$custom"
+    mkdir -p "$custom/aur"
+    cp "$ROOT/aur/.gitignore" "$custom/aur/.gitignore"
+    printf '!keep-me\n' >> "$custom/aur/.gitignore"
+    cp "$custom/aur/.gitignore" "$tmp/custom-rules"
+    printf 'package:\n  install: custom.install\n' > "$custom/aur/aurgen.install.yaml"
+    touch "$custom/aur/custom.install"
+    run_init "$custom" custom || fail "aurgen_init failed when aur/.gitignore already exists" "$tmp/custom.err"
+    if ! cmp -s "$tmp/custom-rules" "$custom/aur/.gitignore"; then
+        fail "existing aur/.gitignore was overwritten" "$custom/aur/.gitignore"
+    fi
 fi
 
 run_cli() {
@@ -186,11 +199,13 @@ cat "$tmp/edit-ro.out" "$tmp/edit-ro.err" > "$tmp/edit-ro.all"
 grep -Fq "Cannot update $edited/aur/.gitignore" "$tmp/edit-ro.all" || fail "read-only ignore file: no warning" "$tmp/edit-ro.err"
 cmp -s "$tmp/edited-rules" "$edited/aur/.gitignore" || fail "read-only ignore file changed" "$edited/aur/.gitignore"
 
-# config edit leaves custom rules alone.
-cp "$tmp/custom-rules" "$edited/aur/.gitignore"
-EDITOR="$stub/set-hook" AURGEN_TEST_HOOK=third.install run_cli "$edited" edit-custom config edit ||
-    fail "config edit failed with custom rules" "$tmp/edit-custom.err"
-cmp -s "$tmp/custom-rules" "$edited/aur/.gitignore" || fail "config edit overwrote custom rules" "$edited/aur/.gitignore"
+# config edit leaves custom rules alone; the custom rules extend the repository's own template.
+if (( have_own_ignore )); then
+    cp "$tmp/custom-rules" "$edited/aur/.gitignore"
+    EDITOR="$stub/set-hook" AURGEN_TEST_HOOK=third.install run_cli "$edited" edit-custom config edit ||
+        fail "config edit failed with custom rules" "$tmp/edit-custom.err"
+    cmp -s "$tmp/custom-rules" "$edited/aur/.gitignore" || fail "config edit overwrote custom rules" "$edited/aur/.gitignore"
+fi
 
 # config import: the imported hook can be staged right away.
 imported="$tmp/imported"
@@ -236,12 +251,14 @@ mkdir -p "$preview/aur"
 printf 'package:\n  install: saved.install\n' > "$preview/aur/aurgen.install.yaml"
 printf 'package:\n  install: alt.install\n' > "$preview/alt.yaml"
 touch "$preview/aur/saved.install" "$preview/aur/alt.install"
-cp "$ROOT/aur/.gitignore" "$preview/aur/.gitignore"
-cp "$preview/aur/.gitignore" "$tmp/preview-rules"
-run_init "$preview" preview-alt AURGEN_MODE=golden AURGEN_CONFIG_FILE="$preview/alt.yaml" ||
-    fail "golden preview failed with an alternate config" "$tmp/preview-alt.err"
-cmp -s "$tmp/preview-rules" "$preview/aur/.gitignore" ||
-    fail "alternate-config preview changed aur/.gitignore" "$preview/aur/.gitignore"
+if (( have_own_ignore )); then
+    cp "$ROOT/aur/.gitignore" "$preview/aur/.gitignore"
+    cp "$preview/aur/.gitignore" "$tmp/preview-rules"
+    run_init "$preview" preview-alt AURGEN_MODE=golden AURGEN_CONFIG_FILE="$preview/alt.yaml" ||
+        fail "golden preview failed with an alternate config" "$tmp/preview-alt.err"
+    cmp -s "$tmp/preview-rules" "$preview/aur/.gitignore" ||
+        fail "alternate-config preview changed aur/.gitignore" "$preview/aur/.gitignore"
+fi
 
 # A first preview seeds a missing file from the saved project config.
 rm -f "$preview/aur/.gitignore"
@@ -256,6 +273,7 @@ rc=0
 
 # A hand-edited saved hook reaches an existing template during a dry run or golden preview.
 for preview_mode in local golden; do
+    (( have_own_ignore )) || break
     handed="$tmp/handed-$preview_mode"
     prepare_repo "$handed"
     mkdir -p "$handed/aur"

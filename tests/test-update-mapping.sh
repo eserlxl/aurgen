@@ -11,6 +11,11 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# .gitattributes export-ignores scripts/update-mapping, so an exported source tree cannot run these rows.
+if [[ ! -f "$ROOT/scripts/update-mapping" ]]; then
+    printf 'SKIP: scripts/update-mapping absent (exported source tree), update-mapping rows not run\n'
+    exit 0
+fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-update-mapping.XXXXXX")" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 

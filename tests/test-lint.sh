@@ -310,11 +310,16 @@ fi
 
 # The CI ShellCheck step fails when tracked-file enumeration fails, skips an empty index,
 # and passes a spaced filename as one argument under the workflow's declared shell settings.
-(
-    export PATH="$tmp/stub:$PATH"
-    workflow_script="$tmp/workflow-step.sh"
-    python3 - "$ROOT/.github/workflows/shellcheck.yml" "$workflow_script" >|"$tmp/workflow-shell.nul" 2>|"$tmp/workflow-parse.err" <<'PY' \
-        || fail "could not parse ShellCheck workflow step" "$tmp/workflow-parse.err"
+# An exported source tree has no .github/workflows/shellcheck.yml (.gitattributes
+# export-ignores it), so these rows run only in a repository checkout.
+if [[ ! -f "$ROOT/.github/workflows/shellcheck.yml" ]]; then
+    printf 'SKIP: .github/workflows/shellcheck.yml absent (exported source tree), CI ShellCheck step rows not run\n'
+else
+    (
+        export PATH="$tmp/stub:$PATH"
+        workflow_script="$tmp/workflow-step.sh"
+        python3 - "$ROOT/.github/workflows/shellcheck.yml" "$workflow_script" >|"$tmp/workflow-shell.nul" 2>|"$tmp/workflow-parse.err" <<'PY' \
+            || fail "could not parse ShellCheck workflow step" "$tmp/workflow-parse.err"
 import re, shlex, sys
 
 workflow_path, script_path = sys.argv[1], sys.argv[2]
@@ -495,37 +500,38 @@ else:
 
 sys.stdout.write("\0".join(argv) + "\0")
 PY
-    mapfile -d '' -t workflow_shell < "$tmp/workflow-shell.nul"
-    (( ${#workflow_shell[@]} > 0 )) || fail "ShellCheck workflow step command was empty"
-    [[ -s "$workflow_script" ]] || fail "ShellCheck workflow step script was empty"
+        mapfile -d '' -t workflow_shell < "$tmp/workflow-shell.nul"
+        (( ${#workflow_shell[@]} > 0 )) || fail "ShellCheck workflow step command was empty"
+        [[ -s "$workflow_script" ]] || fail "ShellCheck workflow step script was empty"
 
-    cat >| "$tmp/stub/shellcheck" <<'EOF'
+        cat >| "$tmp/stub/shellcheck" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$#" "$@"
 EOF
-    chmod +x "$tmp/stub/shellcheck"
+        chmod +x "$tmp/stub/shellcheck"
 
-    cd "$empty_repo" || exit 1
-    export GIT_INDEX_FILE="$tmp/workflow-index"
-    args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
-        || fail "ShellCheck workflow failed on an empty index"
-    [[ -z "$args" ]] || fail "ShellCheck workflow invoked shellcheck on an empty index"
+        cd "$empty_repo" || exit 1
+        export GIT_INDEX_FILE="$tmp/workflow-index"
+        args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
+            || fail "ShellCheck workflow failed on an empty index"
+        [[ -z "$args" ]] || fail "ShellCheck workflow invoked shellcheck on an empty index"
 
-    printf '#!/bin/bash\n' >| 'two words.sh'
-    git add -- 'two words.sh' || fail "could not stage the spaced filename"
-    args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
-        || fail "ShellCheck workflow failed on the spaced filename"
-    [[ "$args" == $'2\n--\ntwo words.sh' ]] || fail "unexpected ShellCheck arguments [$args]"
+        printf '#!/bin/bash\n' >| 'two words.sh'
+        git add -- 'two words.sh' || fail "could not stage the spaced filename"
+        args="$(env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}")" \
+            || fail "ShellCheck workflow failed on the spaced filename"
+        [[ "$args" == $'2\n--\ntwo words.sh' ]] || fail "unexpected ShellCheck arguments [$args]"
 
-    no_git="$tmp/not-a-git-repo"
-    mkdir -p "$no_git"
-    if (
-        cd "$no_git" || exit 1
-        unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
-        export GIT_CEILING_DIRECTORIES="$tmp"
-        env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}"
-    ) >|"$tmp/workflow-fail.out" 2>|"$tmp/workflow-fail.err"; then
-        fail "ShellCheck workflow passed when git ls-files failed" "$tmp/workflow-fail.err"
-    fi
-    [[ ! -s "$tmp/workflow-fail.out" ]] || fail "ShellCheck workflow invoked shellcheck after git ls-files failed" "$tmp/workflow-fail.out"
-) || exit 1
+        no_git="$tmp/not-a-git-repo"
+        mkdir -p "$no_git"
+        if (
+            cd "$no_git" || exit 1
+            unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+            export GIT_CEILING_DIRECTORIES="$tmp"
+            env -u SHELLOPTS -u BASHOPTS -u BASH_ENV -u ENV "${workflow_shell[@]}"
+        ) >|"$tmp/workflow-fail.out" 2>|"$tmp/workflow-fail.err"; then
+            fail "ShellCheck workflow passed when git ls-files failed" "$tmp/workflow-fail.err"
+        fi
+        [[ ! -s "$tmp/workflow-fail.out" ]] || fail "ShellCheck workflow invoked shellcheck after git ls-files failed" "$tmp/workflow-fail.out"
+    ) || exit 1
+fi

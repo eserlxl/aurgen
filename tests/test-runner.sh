@@ -9,12 +9,14 @@
 set -euo pipefail
 
 tests_dir="$(dirname "$(realpath "$0")")"
+root="$(dirname "$tests_dir")"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
 mkdir "$tmp"/{bin,empty,passing,failing}
 printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/gpgconf"
 chmod +x "$tmp/bin/gpgconf"
+caller_path="$PATH"
 export PATH="$tmp/bin:$PATH" TMPDIR="$tmp"
 
 printf 'exit 0\n' > "$tmp/passing/test-pass.sh"
@@ -115,3 +117,45 @@ if [[ -n "$offenders" ]]; then
     printf '%s\n' "$offenders" >&2
     exit 1
 fi
+
+# An exported source tree ships bin, lib and tests but not the paths .gitattributes
+# export-ignores. Each test file that reads one of them passes there, naming the absent
+# path on a SKIP line; run where the path exists, it prints no exported-tree SKIP line.
+exported="$tmp/exported"
+mkdir "$exported"
+cp -a -- "$root/bin" "$root/lib" "$root/tests" "$exported/"
+rm -f -- "$exported/tests/.shellcheckrc"
+# Each file runs under a copy of run.sh, so it gets the same isolated HOME, XDG and TMPDIR
+# as in the suite and passes the runner-isolation checks of test-cli.sh. The symlink keeps
+# the file's own ROOT on the tree under test.
+isolated_run() {
+    local tree="$1" test_file="$2" runner
+    runner="$(mktemp -d)"
+    cp -- "$tests_dir/run.sh" "$runner/run.sh"
+    ln -s -- "$tree/tests/$test_file" "$runner/$test_file"
+    PATH="$caller_path" bash "$runner/run.sh" </dev/null 2>&1
+}
+while read -r test_file absent; do
+    for tree in "$exported" "$root"; do
+        [[ "$tree" == "$exported" || -f "$root/$absent" ]] || continue
+        if ! output="$(isolated_run "$tree" "$test_file")"; then
+            printf '%s failed in %s.\n%s\n' "$test_file" "$tree" "$output" >&2
+            exit 1
+        fi
+        if [[ "$tree" == "$exported" ]]; then
+            if ! grep -Fq -- "SKIP: $absent absent (exported source tree)" <<< "$output"; then
+                printf '%s did not report the absent %s in an exported tree.\n%s\n' "$test_file" "$absent" "$output" >&2
+                exit 1
+            fi
+        elif grep -Fq -- '(exported source tree)' <<< "$output"; then
+            printf '%s skipped rows in a tree that has %s.\n%s\n' "$test_file" "$absent" "$output" >&2
+            exit 1
+        fi
+    done
+done <<'EOF'
+test-lint.sh .github/workflows/shellcheck.yml
+test-update-mapping.sh scripts/update-mapping
+test-bump-version.sh scripts/bump-version.sh
+test-aur-gitignore.sh aur/.gitignore
+test-cli.sh aur/aurgen.install.yaml
+EOF

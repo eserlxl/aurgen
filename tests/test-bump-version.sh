@@ -9,6 +9,11 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# .gitattributes export-ignores scripts/bump-version.sh, so an exported source tree cannot run these rows.
+if [[ ! -f "$ROOT/scripts/bump-version.sh" ]]; then
+    printf 'SKIP: scripts/bump-version.sh absent (exported source tree), bump-version rows not run\n'
+    exit 0
+fi
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-bump.XXXXXX")"
