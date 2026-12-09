@@ -669,3 +669,52 @@ printf 'int main(void) { return 0; }\n' > "$copy_repo/tests/probe.c"
 copy_stamp_moves tests-c \
     || fail "adding a first .c file under tests/ left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
 
+# A valid PKGBUILD.0 with no stamp is maintainer-owned: a hand-added line survives a new
+# version tag and reaches the PKGBUILD that a following aur dry run writes.
+owned="$tmp/owned"
+prepare_repo "$owned"
+write_config "$owned" "owned desc"
+printf '#!/bin/bash\necho hi\n' > "$owned/tool"
+chmod +x "$owned/tool"
+"$real_git" -C "$owned" add tool
+"$real_git" -C "$owned" commit -q -m 'add tool'
+"$real_git" -C "$owned" tag -a v1.0.0 -m v1.0.0
+run_init "$owned" owned1 || fail "aurgen_init for the owned template failed" "$tmp/owned1.err"
+rm -f "$owned/aur/.PKGBUILD.0.stamp"
+owned_line='    : maintainer-owned step'
+sed -i "/^package() {\$/a\\
+$owned_line" "$owned/aur/PKGBUILD.0"
+grep -Fxq -- "$owned_line" "$owned/aur/PKGBUILD.0" || fail "could not add the hand-written line" "$owned/aur/PKGBUILD.0"
+"$real_git" -C "$owned" commit -q --allow-empty -m next
+"$real_git" -C "$owned" tag -a v1.1.0 -m v1.1.0
+run_init "$owned" owned2 || fail "aurgen_init after a new tag on the owned template failed" "$tmp/owned2.err"
+grep -Fxq -- "$owned_line" "$owned/aur/PKGBUILD.0" || fail "a new tag regenerated the stamp-less PKGBUILD.0" "$owned/aur/PKGBUILD.0"
+[[ ! -e "$owned/aur/PKGBUILD.0.bak" ]] || fail "a new tag backed up the stamp-less PKGBUILD.0"
+for tool in updpkgsums namcap; do
+    printf '#!/bin/sh\nexit 0\n' >| "$stub/$tool"
+    chmod +x "$stub/$tool"
+done
+if ! (cd "$owned" && PATH="$stub:$PATH" GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN AURGEN_NON_INTERACTIVE=1 \
+    "$ROOT/bin/aurgen" -n --dry-run aur </dev/null) >"$tmp/owned-dry.out" 2>&1; then
+    fail "aur dry run on the owned template failed" "$tmp/owned-dry.out"
+fi
+grep -Fxq -- "$owned_line" "$owned/aur/PKGBUILD.0" || fail "the aur dry run regenerated the stamp-less PKGBUILD.0" "$owned/aur/PKGBUILD.0"
+[[ ! -e "$owned/aur/.PKGBUILD.0.stamp" ]] || fail "the aur dry run stamped the owned PKGBUILD.0"
+grep -Fxq -- "$owned_line" "$owned/aur/dry-run/PKGBUILD" || fail "the aur dry run dropped the hand-written line" "$owned/aur/dry-run/PKGBUILD"
+
+# The guides are export-ignored, so this row runs only in a checkout. A line that names
+# PKGBUILD.0 next to an edit must also name the stamp: a stamped template is regenerated.
+if compgen -G "$ROOT/doc/*.md" >/dev/null; then
+    advice=""
+    for guide in "$ROOT"/doc/*.md; do
+        while IFS= read -r line; do
+            [[ "$line" == *PKGBUILD.0* ]] || continue
+            [[ "$line" =~ (^|[^A-Za-z])([Ee]dit|[Ee]dited|[Ee]diting|[Ee]dits)([^A-Za-z]|$) ]] || continue
+            [[ "$line" == *stamp* || "$line" == *"no hand edit"* ]] && continue
+            advice+="${guide#"$ROOT"/}: $line"$'\n'
+        done <"$guide"
+    done
+    [[ -z "$advice" ]] || fail "a guide advises editing PKGBUILD.0 without naming the stamp condition:"$'\n'"$advice"
+else
+    printf 'SKIP: doc/ absent (exported source tree), guide advice row not run\n'
+fi

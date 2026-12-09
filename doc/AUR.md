@@ -756,7 +756,7 @@ If `PKGBUILD.0` doesn't exist, AURGen can automatically generate a basic templat
 - **License Detection**: Reads an SPDX identifier from `SPDX-License-Identifier` when that line is present. Otherwise maps a recognized license text to an SPDX id (`AGPL-3.0-or-later`, `LGPL-3.0-or-later`, `LGPL-2.1-or-later`, `GPL-3.0-or-later`, `GPL-2.0-or-later`, `Apache-2.0`, `MIT`, `BSD-3-Clause`, `BSD-2-Clause`) or `custom`
 - **Header Generation**: Creates proper copyright headers in `PKGBUILD.HEADER` with maintainer information and license details
 
-The generated `PKGBUILD.0` will be customized for your specific project and can be further edited as needed.
+The generated `PKGBUILD.0` is customized for your specific project. Put further build changes into the `package:` section of `aurgen.install.yaml` (`prepare`, `post_package`, `check`, `install_vars`, `cmake_args`, and the dependency lists). A hand edit to a generated `PKGBUILD.0` lasts only while `aur/.PKGBUILD.0.stamp` matches: the next regeneration (a new version tag is enough) replaces it, and `PKGBUILD.0.bak` keeps only one generation. To maintain the template by hand, delete `aur/.PKGBUILD.0.stamp`; a valid `PKGBUILD.0` without a stamp is left alone.
 
 #### Version Detection
 

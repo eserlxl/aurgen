@@ -413,7 +413,8 @@ On startup, when `aur/.gitignore` does not exist, AURGen creates it. Everything 
 
 - `PKGBUILD.0` is the canonical template for your package's build instructions
 - All automated PKGBUILD generation and updates are based on this file
-- You should edit `PKGBUILD.0` directly for any customizations
+- Put build customizations into the [`package:` section](#package-section) of `aurgen.install.yaml` (`prepare`, `post_package`, `check`, `install_vars`, `cmake_args`, and the dependency lists), which every regeneration reads
+- An edit to a generated `PKGBUILD.0` (one with `aur/.PKGBUILD.0.stamp`) lasts only until the next regeneration: the stamp does not cover the template's own content, and every new version tag regenerates it. `PKGBUILD.0.bak` holds only the previous generation, so the edit is gone after a second one. To own the template, delete `aur/.PKGBUILD.0.stamp`; AURGen then keeps a valid `PKGBUILD.0` as hand-written
 - If the file is missing or invalid, AURGen will regenerate it. An invalid generated (stamped) template is backed up as `PKGBUILD.0.bak`; an invalid hand-written one (no `.PKGBUILD.0.stamp`) is kept as `PKGBUILD.0.handwritten` (or `PKGBUILD.0.handwritten.1`, `.2`, ... when that name is taken), which AURGen never overwrites. See [AUR.md](AUR.md) for details
 - A generated (stamped) `PKGBUILD.0` is also backed up and regenerated when one of its stamp inputs changes: `aurgen.install.yaml`, `PKGBUILD.HEADER`, `VERSION`, the `Makefile`, `README.md`, the presence of the configured `package.install` file, scanned source files, the latest tag, the `origin` remote URL, or the aurgen version. A hand-written `PKGBUILD.0` with no `.PKGBUILD.0.stamp` is kept
 
@@ -458,7 +459,7 @@ AURGen generates a `PKGBUILD.HEADER` file containing metadata and legal informat
 - Delete the file to force regeneration based on current project metadata
 
 **Usage:**
-- Edit `PKGBUILD.0` for build logic
+- Set build logic in the `package:` section of `aurgen.install.yaml`; edit `PKGBUILD.0` itself only after deleting `aur/.PKGBUILD.0.stamp`, since a stamped template is regenerated
 - Edit `PKGBUILD.HEADER` for legal/metadata changes
 
 This separation keeps PKGBUILD files organized and AUR-compliant.
