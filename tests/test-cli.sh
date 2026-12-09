@@ -66,6 +66,29 @@ unset RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG
     [[ -z "$(find "$XDG_STATE_HOME/aurgen" -maxdepth 1 -name 'run.*' -print -quit)" ]] || fail "explicit logs allocated a run directory"
 ) || exit 1
 
+# Without overrides, each run's logs live in a fresh run.* directory, never directly under the state directory.
+(
+    cd "$tmp" || exit 1
+    unset AURGEN_LOG AURGEN_ERROR_LOG
+    export XDG_STATE_HOME="$tmp/default-state"
+    "$ROOT/bin/aurgen" --version >/dev/null 2>"$tmp/default-logs.err" || fail "could not open default logs" "$tmp/default-logs.err"
+    mapfile -t found < <(find "$XDG_STATE_HOME" -name aurgen.log)
+    [[ ${#found[@]} -eq 1 && "${found[0]}" == "$XDG_STATE_HOME"/aurgen/run.*/aurgen.log ]] || fail "default aurgen.log is not inside a run.* directory: ${found[*]}"
+    [[ -f "${found[0]%/*}/aurgen-error.log" ]] || fail "default aurgen-error.log is not beside aurgen.log"
+    grep -Fxq "[aurgen] Output log at ${found[0]}" "$tmp/default-logs.err" || fail "default log path was not printed on stderr" "$tmp/default-logs.err"
+) || exit 1
+
+# .gitattributes export-ignores doc/AUR.md and doc/DEVELOPER_GUIDE.md, so an exported source tree cannot check them.
+for guide in doc/AUR.md doc/DEVELOPER_GUIDE.md; do
+    if [[ ! -f "$ROOT/$guide" ]]; then
+        printf 'SKIP: %s absent (exported source tree), default log location row not run\n' "$guide"
+        continue
+    fi
+    if grep -En 'aurgen/aurgen(-error)?\.log' "$ROOT/$guide"; then
+        fail "$guide names a fixed log file directly under the state directory; default logs live in a per-run run.* directory"
+    fi
+done
+
 # The FIFO keeps both CLI runs active after they open their logs in the same state home.
 (
     unset AURGEN_LOG AURGEN_ERROR_LOG

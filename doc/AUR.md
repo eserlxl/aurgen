@@ -409,7 +409,7 @@ variable_data:
 
 ### Log Files and Directory
 
-By default, all logs are written to `${XDG_STATE_HOME:-~/.local/state}/aurgen/aurgen.log` and errors to `${XDG_STATE_HOME:-~/.local/state}/aurgen/aurgen-error.log`. You can customize these locations using the `AURGEN_LOG` and `AURGEN_ERROR_LOG` environment variables. The script creates that directory (mode 0700) if it does not exist.
+By default, each run writes its output log `aurgen.log` and its error log `aurgen-error.log` into its own new `run.*` directory under `${XDG_STATE_HOME:-~/.local/state}/aurgen` (for example `~/.local/state/aurgen/run.Ab12Cd34/aurgen.log`), so a later run never overwrites or mixes into an earlier run's logs. When either log uses a default destination, AURGen prints both paths on stderr at startup (`[aurgen] Output log at ...` and `[aurgen] Error log at ...`); read those lines to find the logs of a given run. The `AURGEN_LOG` and `AURGEN_ERROR_LOG` environment variables override the output and error log paths independently. AURGen and its children append to these files, and relative paths start in the directory where you invoked AURGen. The script creates the state directory (mode 0700) if it does not exist.
 
 [↑ Back to top](#aurgen-aur-packaging-automation-script)
 
@@ -529,8 +529,8 @@ The script supports several environment variables for automation and customizati
 - **`MAXDEPTH`**: Positive integer search depth for lint and clean (alternative to `--maxdepth`; default 5). `0` and any non-integer are refused
 - **`COLOR`**: `1` or `0` forces color on or off, after `--no-color` and `CI` are applied. Output that is not a terminal stays plain, and `NO_COLOR` still turns color off. Any other non-empty value exits with status `1` (`Invalid COLOR`)
 - **`GH_USER`**: GitHub owner to use instead of the one read from the `url` in `PKGBUILD.0`
-- **`AURGEN_LOG`**: Set to customize the main log file location (default: `${XDG_STATE_HOME:-~/.local/state}/aurgen/aurgen.log`)
-- **`AURGEN_ERROR_LOG`**: Set to customize the error log file location (default: `${XDG_STATE_HOME:-~/.local/state}/aurgen/aurgen-error.log`)
+- **`AURGEN_LOG`**: Set to customize the main log file location (default: `aurgen.log` in a new per-run `run.*` directory under `${XDG_STATE_HOME:-~/.local/state}/aurgen`, printed on stderr at startup). Overrides only the main log; a relative path starts in the directory where you invoked AURGen
+- **`AURGEN_ERROR_LOG`**: Set to customize the error log file location (default: `aurgen-error.log` in the same per-run `run.*` directory, printed on stderr at startup). Overrides only the error log; a relative path starts in the directory where you invoked AURGen
 - **`RELEASE`**: Override automatic mode detection (1=release mode, 0=development mode)
 - **`AURGEN_LIB_DIR`**: Set custom library directory path
 - **`DEBUG_LEVEL`**: Set to 1 or higher to enable debug logging (set to 1 in development mode when unset; release mode sets it to 0)
