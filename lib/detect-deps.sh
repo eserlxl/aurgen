@@ -176,7 +176,11 @@ aurgen_required_deps=$(echo "$content" | LC_ALL=C awk '
 detect_makedepends() {
     local -x LC_ALL=C
     local makedepends=()
-    
+
+    # Standalone callers may not have loaded the source filter; a caller's own
+    # definition (a test stub) is kept.
+    declare -F filter_pkgbuild_sources >/dev/null || _runtime_need_metadata || return 1
+
     # First, detect dependencies from README.md
     local readme_deps
     readme_deps=$(detect_readme_deps)

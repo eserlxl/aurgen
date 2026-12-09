@@ -230,7 +230,7 @@ if ! (
     source "$ROOT/lib/helpers.sh"
     # shellcheck source=../lib/detect-deps.sh
     source "$ROOT/lib/detect-deps.sh"
-    # gen-pkgbuild0.sh defines the real filter; every file here is a source.
+    # lib/project-metadata.sh defines the real filter; every file here is a source.
     filter_pkgbuild_sources() { cat; }
     detect_makedepends
 ) >"$tmp/many.out" 2>"$tmp/many.err"; then
@@ -258,7 +258,7 @@ if ! (
     source "$ROOT/lib/helpers.sh"
     # shellcheck source=../lib/detect-deps.sh
     source "$ROOT/lib/detect-deps.sh"
-    # gen-pkgbuild0.sh defines the real filter; every file here is a source.
+    # lib/project-metadata.sh defines the real filter; every file here is a source.
     filter_pkgbuild_sources() { cat; }
     detect_makedepends
 ) >"$tmp/script.out" 2>"$tmp/script.err"; then
@@ -268,6 +268,54 @@ if ! (
 fi
 if grep -qw curl "$tmp/script.out"; then
     fail "expected no curl in makedepends: [$(cat "$tmp/script.out")]"
+fi
+
+# A caller that sources only helpers.sh and detect-deps.sh, with no filter stub,
+# gets the real source filter loaded on demand: a tracked main.c gives gcc, and
+# build/gen.c, which the filter drops, does not.
+standalone_makedepends() {
+    local repo="$1"
+    (
+        export PROJECT_ROOT="$repo"
+        export AURGEN_MODE=test
+        export color_enabled=0
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/detect-deps.sh
+        source "$ROOT/lib/detect-deps.sh"
+        if declare -F filter_pkgbuild_sources >/dev/null; then
+            echo "filter_pkgbuild_sources was already defined before detect_makedepends" >&2
+            exit 2
+        fi
+        detect_makedepends
+    )
+}
+repo="$tmp/standalone-c"
+mkdir -p "$repo"
+git -C "$repo" init -q
+printf 'int main(void) { return 0; }\n' > "$repo/main.c"
+git -C "$repo" add main.c
+git -C "$repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
+standalone_makedepends "$repo" >"$tmp/standalone-c.out" 2>"$tmp/standalone-c.err" \
+    || fail "standalone detect_makedepends failed: $(cat "$tmp/standalone-c.err")"
+grep -qw gcc "$tmp/standalone-c.out" || fail "standalone detect_makedepends missed gcc for main.c: [$(cat "$tmp/standalone-c.out")]"
+if grep -q 'command not found' "$tmp/standalone-c.err"; then
+    fail "standalone detect_makedepends wrote 'command not found': $(cat "$tmp/standalone-c.err")"
+fi
+
+repo="$tmp/standalone-build"
+mkdir -p "$repo/build"
+git -C "$repo" init -q
+printf 'int main(void) { return 0; }\n' > "$repo/build/gen.c"
+git -C "$repo" add build/gen.c
+git -C "$repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
+standalone_makedepends "$repo" >"$tmp/standalone-build.out" 2>"$tmp/standalone-build.err" \
+    || fail "standalone detect_makedepends failed: $(cat "$tmp/standalone-build.err")"
+if grep -qw gcc "$tmp/standalone-build.out"; then
+    fail "standalone detect_makedepends kept build/gen.c, which the filter drops: [$(cat "$tmp/standalone-build.out")]"
+fi
+if grep -q 'command not found' "$tmp/standalone-build.err"; then
+    fail "standalone detect_makedepends wrote 'command not found': $(cat "$tmp/standalone-build.err")"
 fi
 
 # Direct unit tests for lib/exclude-words.sh (guard and stopword list invariants).
