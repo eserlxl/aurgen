@@ -10,6 +10,8 @@ set -euo pipefail
 set -o noclobber
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-chroot.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 

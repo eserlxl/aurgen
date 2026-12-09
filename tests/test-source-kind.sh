@@ -9,6 +9,8 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-source-kind.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 # aur mode reads pkgrel from the AUR clone dir; never the user's real one.

@@ -15,6 +15,8 @@ fi
 
 SCRIPT="$(realpath -- "$0")"
 ROOT="$(dirname "$(dirname "$SCRIPT")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 bash_bin="$(realpath -- "$BASH")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-e2e.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -355,7 +357,7 @@ PY
     mkdir -p "$exported/.github/workflows" "$exported/tests/fixtures"
     cp -a "$ROOT/bin" "$ROOT/lib" "$exported/" || fail "could not copy bin/lib into exported source tree"
     cp -a "$ROOT/tests/fixtures/tmpcleaner" "$exported/tests/fixtures/" || fail "could not copy tmpcleaner fixture into exported source tree"
-    cp "$ROOT/tests/test-deploy-e2e.sh" "$exported/tests/test-deploy-e2e.sh" || fail "could not copy test-deploy-e2e.sh into exported source tree"
+    cp "$ROOT/tests/test-deploy-e2e.sh" "$ROOT/tests/fixture-env.sh" "$exported/tests/" || fail "could not copy test-deploy-e2e.sh into exported source tree"
     "$bash_bin" "$exported/tests/test-deploy-e2e.sh"
     exit $?
 fi

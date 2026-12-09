@@ -9,12 +9,14 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-bump.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
 export HOME="$tmp/home"
 mkdir -p "$HOME"
-unset GIT_DIR GIT_WORK_TREE ALLOW_DIRTY
+unset ALLOW_DIRTY
 
 fail() {
     printf '%s\n' "$1"
