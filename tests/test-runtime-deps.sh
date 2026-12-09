@@ -553,8 +553,13 @@ git -C "$repo2" remote add origin "https://example.com/testuser/testpkg.git"
 git -C "$repo2" add bin/tool test_tool.sh Makefile
 git -C "$repo2" commit -q -m init
 
+# A private TMPDIR keeps the leak scan below off the caller's shared temp directory,
+# where another aurgen run, or one killed earlier, may hold its own aurgen-rtdep-* dirs.
+rtdep2_tmp="$tmp/rtdep2-tmp"
+mkdir -p "$rtdep2_tmp"
 if ! (
     export PATH="$stub:$PATH"
+    export TMPDIR="$rtdep2_tmp"
     export LIB_INSTALL_DIR="$ROOT/lib"
     export PROJECT_ROOT="$repo2"
     export AUR_DIR="$repo2/aur"
@@ -608,7 +613,7 @@ if ! (
     exit 1
 fi
 # No pipe: under pipefail an early grep -q exit can SIGPIPE find and hide the leak.
-leaked=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'aurgen-rtdep-*' -print)
+leaked=$(find "$rtdep2_tmp" -maxdepth 1 -name 'aurgen-rtdep-*' -print)
 if [[ -n "$leaked" ]]; then
     echo "runtime dependency temp dir was left behind"
     echo "$leaked"
