@@ -312,12 +312,14 @@ package() {
 }
 EOF2
 done
-if ! (cd "$imprepo" && "$ROOT/bin/aurgen" -n config import other/PKGBUILD) >"$tmp/imp.out" 2>"$tmp/imp.err"; then
+# The import reads the recipe in the real bubblewrap sandbox; later rows reuse the repository.
+if ! fixture_bwrap_works; then
+    echo "SKIP: named PKGBUILD import check needs bubblewrap (bwrap)"
+elif ! (cd "$imprepo" && "$ROOT/bin/aurgen" -n config import other/PKGBUILD) >"$tmp/imp.out" 2>"$tmp/imp.err"; then
     echo "config import of a named PKGBUILD failed when aur/PKGBUILD exists"
     cat "$tmp/imp.out" "$tmp/imp.err"
     exit 1
-fi
-if ! grep -q 'wanted' "$imprepo/aur/aurgen.install.yaml" || grep -q 'autoimported' "$imprepo/aur/aurgen.install.yaml"; then
+elif ! grep -q 'wanted' "$imprepo/aur/aurgen.install.yaml" || grep -q 'autoimported' "$imprepo/aur/aurgen.install.yaml"; then
     echo "config import should import other/PKGBUILD, not aur/PKGBUILD"
     cat "$imprepo/aur/aurgen.install.yaml"
     exit 1

@@ -106,6 +106,11 @@ prepare_repo() {
     mkdir -p "$AUR_DIR" || exit 1
     : > "$AUR_DIR/PKGBUILD" || exit 1
     _import_source_pkgbuild() { printf 's pkgname %s\n' "$(printf %s demo | base64)"; }
+    # The stubbed reader never starts a sandbox; import only needs bwrap on PATH.
+    mkdir -p "$tmp/publish-bin" || exit 1
+    printf '#!/bin/bash\nexit 1\n' > "$tmp/publish-bin/bwrap" || exit 1
+    chmod +x "$tmp/publish-bin/bwrap" || exit 1
+    export PATH="$tmp/publish-bin:$PATH"
     config="$AUR_DIR/aurgen.install.yaml"
     printf '%s' '# Keep this comment without a final newline' > "$tmp/original.yaml" || exit 1
     for initial in absent existing; do
@@ -182,6 +187,12 @@ done
     [[ ! -e "$AUR_DIR/aurgen.install.yaml" ]] || { echo "import without bwrap wrote a config"; exit 1; }
     [[ -z "$(ls -A "$tmp/no-bwrap-tmp")" ]] || { echo "import without bwrap left scratch files"; exit 1; }
 ) || exit 1
+
+# Every row below reads a recipe in the real bubblewrap sandbox.
+if ! fixture_bwrap_works; then
+    echo "SKIP: real PKGBUILD import checks need bubblewrap (bwrap)"
+    exit 0
+fi
 
 # A recipe can read project inputs and compute metadata in its private home.
 isolated_repo="$tmp/isolated project"

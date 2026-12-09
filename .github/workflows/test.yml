@@ -32,7 +32,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install dependencies
-        run: pacman -Syu --needed --noconfirm git curl jq gnupg util-linux pacman-contrib python shellcheck
+        run: pacman -Syu --needed --noconfirm git curl jq gnupg util-linux pacman-contrib python shellcheck bubblewrap
       - uses: actions/checkout@v4
       - name: Verify packaging environment
         shell: bash

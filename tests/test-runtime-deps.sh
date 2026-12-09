@@ -514,10 +514,7 @@ fi
 # The install scan runs make install inside bubblewrap and is skipped without it
 # or when unprivileged user namespaces are unavailable (detect-deps warns), so these
 # checks would fail or pass vacuously there.
-if command -v bwrap >/dev/null 2>&1 \
-    && bwrap --unshare-all --new-session --die-with-parent \
-        --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
-        true >/dev/null 2>&1; then
+if fixture_bwrap_works; then
 # An install target ships only what `make install` copies. Scripts left out of
 # that tree, awk program text, and presence checks are not hard depends.
 repo2="$tmp/repo-install"
@@ -1091,7 +1088,7 @@ fi
 
 pkgbuild12="$repo12/aur/PKGBUILD.0"
 [[ -f "$pkgbuild12" ]] || fail "quoted-exclude PKGBUILD.0 was not written"
-if ! grep -F 'copy_tree' "$pkgbuild12" | grep -F -q -- "'test' 'temp'"; then
+if ! grep -F -q -- "'test' 'temp'" < <(grep -F 'copy_tree' "$pkgbuild12"); then
     echo "copy_tree did not receive unquoted test and temp exclusions"
     cat "$pkgbuild12"
     exit 1
@@ -1941,7 +1938,7 @@ if ! (
     fail "detect_runtime_deps failed on unmapped commands"
 fi
 grep -Fq 'no package mapping for: inotifywait xdotool ' "$tmp/unmapped23.err" || fail "unmapped commands were not named (stderr: $(tr '\n' ' ' < "$tmp/unmapped23.err"))"
-if grep 'no package mapping' "$tmp/unmapped23.err" | grep -Eq ' (echo|cd|mytool|nice|stdbuf) '; then
+if grep -Eq ' (echo|cd|mytool|nice|stdbuf) ' < <(grep 'no package mapping' "$tmp/unmapped23.err"); then
     fail "a builtin or the project's own script was reported as unmapped"
 fi
 

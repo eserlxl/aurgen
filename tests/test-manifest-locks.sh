@@ -304,29 +304,34 @@ expect_node_import() {
         exit 1
     fi
 }
-for lockfile in npm-shrinkwrap.json package-lock.json ''; do
-    npm_cmd='npm install' other_cmd='npm ci'
-    if [[ -n "$lockfile" ]]; then
-        printf '{"lockfileVersion":3}\n' > "$import_repo/$lockfile"
-        git -C "$import_repo" add -- "$lockfile"
-        npm_cmd='npm ci' other_cmd='npm install'
-    fi
-    run_gen "$import_repo"
-    # The generated recipe builds the local tree; the hand one an archive.
-    sed -n '/^build() {$/,/^}$/p' "$import_repo/aur/PKGBUILD.0" | while IFS= read -r line; do
-        printf '%s\n' "$line"
-        [[ "$line" != 'build() {' ]] || printf '    cd "$srcdir/node-import-$pkgver"\n'
-    done > "$tmp/node-build"
-    grep -Fq 'workspace_root=(--include-workspace-root)' "$tmp/node-build" || { echo "generated node build() lost the workspace root"; cat "$tmp/node-build"; exit 1; }
-    grep -Eq "^    $npm_cmd \"" "$tmp/node-build" || { echo "generated node build() missing $npm_cmd"; cat "$tmp/node-build"; exit 1; }
-    write_node_hand < "$tmp/node-build"
-    expect_node_import 0 "generated build() with ${lockfile:-no lockfile}"
-    # The same build() with the other install command must be refused.
-    sed "s/^    $npm_cmd \"/    $other_cmd \"/" "$tmp/node-build" | write_node_hand
-    expect_node_import 1 "$other_cmd build() with ${lockfile:-no lockfile}"
-    [[ -z "$lockfile" ]] || git -C "$import_repo" rm -qf -- "$lockfile"
-    rm -f "$import_repo/aur/aurgen.install.yaml"
-done
+# The import reads each recipe in the real bubblewrap sandbox.
+if fixture_bwrap_works; then
+    for lockfile in npm-shrinkwrap.json package-lock.json ''; do
+        npm_cmd='npm install' other_cmd='npm ci'
+        if [[ -n "$lockfile" ]]; then
+            printf '{"lockfileVersion":3}\n' > "$import_repo/$lockfile"
+            git -C "$import_repo" add -- "$lockfile"
+            npm_cmd='npm ci' other_cmd='npm install'
+        fi
+        run_gen "$import_repo"
+        # The generated recipe builds the local tree; the hand one an archive.
+        sed -n '/^build() {$/,/^}$/p' "$import_repo/aur/PKGBUILD.0" | while IFS= read -r line; do
+            printf '%s\n' "$line"
+            [[ "$line" != 'build() {' ]] || printf '    cd "$srcdir/node-import-$pkgver"\n'
+        done > "$tmp/node-build"
+        grep -Fq 'workspace_root=(--include-workspace-root)' "$tmp/node-build" || { echo "generated node build() lost the workspace root"; cat "$tmp/node-build"; exit 1; }
+        grep -Eq "^    $npm_cmd \"" "$tmp/node-build" || { echo "generated node build() missing $npm_cmd"; cat "$tmp/node-build"; exit 1; }
+        write_node_hand < "$tmp/node-build"
+        expect_node_import 0 "generated build() with ${lockfile:-no lockfile}"
+        # The same build() with the other install command must be refused.
+        sed "s/^    $npm_cmd \"/    $other_cmd \"/" "$tmp/node-build" | write_node_hand
+        expect_node_import 1 "$other_cmd build() with ${lockfile:-no lockfile}"
+        [[ -z "$lockfile" ]] || git -C "$import_repo" rm -qf -- "$lockfile"
+        rm -f "$import_repo/aur/aurgen.install.yaml"
+    done
+else
+    echo "SKIP: Node build() import checks need bubblewrap (bwrap)"
+fi
 
 # 4. Higher-priority build systems prevent spurious nodejs runtime depend; optdepends/depends overrides work
 cat > "$node_repo/aur/aurgen.install.yaml" <<'EOF'

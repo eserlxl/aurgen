@@ -251,7 +251,7 @@ rm -f "$repo_pep621/aur/aurgen.install.yaml"
 
 # Importing a hand PKGBUILD that already lists python-<name> does not name that requirement:
 # the import scan runs with an empty PKG_DEPENDS, so it never reports unmapped requirements.
-if bwrap --ro-bind / / --dev /dev true >/dev/null 2>&1; then
+if fixture_bwrap_works; then
     cat > "$repo_pep621/aur/PKGBUILD" <<'EOF'
 pkgname=demo
 pkgver=0.1.0

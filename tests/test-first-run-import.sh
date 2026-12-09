@@ -116,7 +116,14 @@ expect_import_failure() {
     cmp -s "$tmp/PKGBUILD.unimportable" "$repo/aur/PKGBUILD" || fail "failed import changed the hand-written PKGBUILD"
 }
 
-expect_import_failure <<'EOF'
+# Rows that import the recipe need the real bubblewrap sandbox.
+sandbox=1
+if ! fixture_bwrap_works; then
+    sandbox=0
+    echo "SKIP: first-run PKGBUILD import checks need bubblewrap (bwrap)"
+fi
+if (( sandbox )); then
+    expect_import_failure <<'EOF'
 pkgname=hand-written-package
 pkgdesc='A hand-written package with custom install steps'
 package() {
@@ -124,60 +131,61 @@ package() {
 }
 EOF
 
-expect_import_failure <<'EOF'
+    expect_import_failure <<'EOF'
 pkgname=(hand-cli hand-docs)
 package_hand-cli() { make install; }
 package_hand-docs() { make install-docs; }
 EOF
-for name in hand-cli hand-docs; do
-    grep -Fq "$name" "$tmp/git.err" || fail "automatic import did not report split package $name"
-done
+    for name in hand-cli hand-docs; do
+        grep -Fq "$name" "$tmp/git.err" || fail "automatic import did not report split package $name"
+    done
 
-# A validation failure must leave the first import available for retry.
-expect_import_failure < <(cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"; printf '\nepoch=0\n')
-grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "missing imported epoch validation error"
+    # A validation failure must leave the first import available for retry.
+    expect_import_failure < <(cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"; printf '\nepoch=0\n')
+    grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "missing imported epoch validation error"
 
-cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$repo/aur/PKGBUILD" || exit 1
+    cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$repo/aur/PKGBUILD" || exit 1
 
-run_preview || fail "aurgen git failed"
+    run_preview || fail "aurgen git failed"
 
-pkg="$repo/aur/dry-run/PKGBUILD.0"
-[[ -f "$pkg" ]] || fail "PKGBUILD.0 was not written to aur/dry-run"
-[[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "dry-run wrote aur/PKGBUILD.0"
-[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "dry-run wrote aur/aurgen.install.yaml"
-[[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "dry-run did not write aur/dry-run/aurgen.install.yaml"
-grep -qx 'pkgname=linux-tmpcleaner' "$pkg" || fail "pkgname should be linux-tmpcleaner" "$pkg"
-grep -qx "pkgdesc='Systemd timer that deletes old /tmp entries while protecting files in use'" "$pkg" || fail "pkgdesc should keep the hand-written text" "$pkg"
-grep -qx "conflicts=('tmpcleaner')" "$pkg" || fail "conflicts should keep tmpcleaner" "$pkg"
-grep -qx "backup=('etc/tmpcleaner/tmpcleaner.conf')" "$pkg" || fail "backup should keep the hand-written path" "$pkg"
-grep -qx "install='tmpcleaner.install'" "$pkg" || fail "install should keep tmpcleaner.install" "$pkg"
+    pkg="$repo/aur/dry-run/PKGBUILD.0"
+    [[ -f "$pkg" ]] || fail "PKGBUILD.0 was not written to aur/dry-run"
+    [[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "dry-run wrote aur/PKGBUILD.0"
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "dry-run wrote aur/aurgen.install.yaml"
+    [[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "dry-run did not write aur/dry-run/aurgen.install.yaml"
+    grep -qx 'pkgname=linux-tmpcleaner' "$pkg" || fail "pkgname should be linux-tmpcleaner" "$pkg"
+    grep -qx "pkgdesc='Systemd timer that deletes old /tmp entries while protecting files in use'" "$pkg" || fail "pkgdesc should keep the hand-written text" "$pkg"
+    grep -qx "conflicts=('tmpcleaner')" "$pkg" || fail "conflicts should keep tmpcleaner" "$pkg"
+    grep -qx "backup=('etc/tmpcleaner/tmpcleaner.conf')" "$pkg" || fail "backup should keep the hand-written path" "$pkg"
+    grep -qx "install='tmpcleaner.install'" "$pkg" || fail "install should keep tmpcleaner.install" "$pkg"
 
-sed -i -e "s/^pkgdesc=.*/pkgdesc='Updated cleaner description'/" \
-    -e 's/^  make test$/  make test VERBOSE=1/' "$repo/aur/PKGBUILD" || exit 1
-run_preview || fail "dry-run failed after editing the hand-written PKGBUILD"
-preview="$repo/aur/dry-run/PKGBUILD"
-grep -Fxq "pkgdesc='Updated cleaner description'" "$preview" || fail "preview missed the edited description" "$preview"
-grep -Fxq '    make test VERBOSE=1' "$preview" || fail "preview missed the edited check command" "$preview"
+    sed -i -e "s/^pkgdesc=.*/pkgdesc='Updated cleaner description'/" \
+        -e 's/^  make test$/  make test VERBOSE=1/' "$repo/aur/PKGBUILD" || exit 1
+    run_preview || fail "dry-run failed after editing the hand-written PKGBUILD"
+    preview="$repo/aur/dry-run/PKGBUILD"
+    grep -Fxq "pkgdesc='Updated cleaner description'" "$preview" || fail "preview missed the edited description" "$preview"
+    grep -Fxq '    make test VERBOSE=1' "$preview" || fail "preview missed the edited check command" "$preview"
 
-printf '\nepoch=0\n' >> "$repo/aur/PKGBUILD" || exit 1
-if run_preview; then
-    fail "dry-run accepted an invalid edit after a successful import"
+    printf '\nepoch=0\n' >> "$repo/aur/PKGBUILD" || exit 1
+    if run_preview; then
+        fail "dry-run accepted an invalid edit after a successful import"
+    fi
+    grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "preview did not report the invalid edit"
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "re-import wrote aur/aurgen.install.yaml"
+
+    # clean skips the first-run import, so it must keep the recipe that import would capture.
+    printf 'hand srcinfo\n' >| "$repo/aur/.SRCINFO" || exit 1
+    cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.hand" || exit 1
+    cp "$repo/aur/.SRCINFO" "$tmp/SRCINFO.hand" || exit 1
+    [[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "the preview left no dry-run output for clean to remove"
+    (cd "$repo" && "$ROOT/bin/aurgen" clean) >|"$tmp/git.out" 2>|"$tmp/git.err" || fail "aurgen clean failed before any import"
+    cmp -s "$tmp/PKGBUILD.hand" "$repo/aur/PKGBUILD" || fail "aurgen clean changed the unimported PKGBUILD"
+    cmp -s "$tmp/SRCINFO.hand" "$repo/aur/.SRCINFO" || fail "aurgen clean changed the unimported .SRCINFO"
+    grep -Fq "'aurgen config import'" "$tmp/git.out" || fail "aurgen clean did not name aurgen config import"
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "aurgen clean imported the hand-written PKGBUILD"
+    [[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "aurgen clean kept the dry-run output"
+    rm -f -- "$repo/aur/.SRCINFO" || exit 1
 fi
-grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "preview did not report the invalid edit"
-[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "re-import wrote aur/aurgen.install.yaml"
-
-# clean skips the first-run import, so it must keep the recipe that import would capture.
-printf 'hand srcinfo\n' >| "$repo/aur/.SRCINFO" || exit 1
-cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.hand" || exit 1
-cp "$repo/aur/.SRCINFO" "$tmp/SRCINFO.hand" || exit 1
-[[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "the preview left no dry-run output for clean to remove"
-(cd "$repo" && "$ROOT/bin/aurgen" clean) >|"$tmp/git.out" 2>|"$tmp/git.err" || fail "aurgen clean failed before any import"
-cmp -s "$tmp/PKGBUILD.hand" "$repo/aur/PKGBUILD" || fail "aurgen clean changed the unimported PKGBUILD"
-cmp -s "$tmp/SRCINFO.hand" "$repo/aur/.SRCINFO" || fail "aurgen clean changed the unimported .SRCINFO"
-grep -Fq "'aurgen config import'" "$tmp/git.out" || fail "aurgen clean did not name aurgen config import"
-[[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "aurgen clean imported the hand-written PKGBUILD"
-[[ ! -e "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "aurgen clean kept the dry-run output"
-rm -f -- "$repo/aur/.SRCINFO" || exit 1
 
 # PKGBUILD.0 or its stamp marks aur/PKGBUILD as aurgen's own output: a build
 # run with no config must use the defaults, never import that output.
@@ -200,24 +208,26 @@ for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
 done
 cp "$tmp/PKGBUILD.before-marker" "$repo/aur/PKGBUILD" || exit 1
 
-# A first-run import gives the recipe the public origin and only the tracked
-# files, so a credential reaches neither the imported YAML nor the output.
-git -C "$repo" remote set-url origin "https://user:first-run-token-456@github.com/eserlxl/tmpCleaner.git" || exit 1
-printf 'first-run-token-456\n' > "$repo/credentials.txt" || exit 1
-rm -rf "$repo/aur/dry-run" || exit 1
-{
-    cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"
-    cat <<'EOF'
+if (( sandbox )); then
+    # A first-run import gives the recipe the public origin and only the tracked
+    # files, so a credential reaches neither the imported YAML nor the output.
+    git -C "$repo" remote set-url origin "https://user:first-run-token-456@github.com/eserlxl/tmpCleaner.git" || exit 1
+    printf 'first-run-token-456\n' > "$repo/credentials.txt" || exit 1
+    rm -rf "$repo/aur/dry-run" || exit 1
+    {
+        cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"
+        cat <<'EOF'
 url=$(git config --get remote.origin.url)
 [[ "$url" == https://github.com/eserlxl/tmpCleaner.git ]] || { echo "origin URL differs: $url" >&2; exit 1; }
 url=${url%.git}
 [[ ! -e "$(git rev-parse --show-toplevel)/credentials.txt" ]] || { echo "an untracked file is visible" >&2; exit 1; }
 EOF
-} >| "$repo/aur/PKGBUILD" || exit 1
-DEBUG_LEVEL=1 run_preview || fail "first-run import failed with a credential in the origin"
-[[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "first-run import did not write aur/dry-run/aurgen.install.yaml"
-if grep -rFq first-run-token-456 "$repo/aur/dry-run" "$tmp/git.out" "$tmp/git.err"; then
-    fail "first-run import wrote the origin credential"
+    } >| "$repo/aur/PKGBUILD" || exit 1
+    DEBUG_LEVEL=1 run_preview || fail "first-run import failed with a credential in the origin"
+    [[ -f "$repo/aur/dry-run/aurgen.install.yaml" ]] || fail "first-run import did not write aur/dry-run/aurgen.install.yaml"
+    if grep -rFq first-run-token-456 "$repo/aur/dry-run" "$tmp/git.out" "$tmp/git.err"; then
+        fail "first-run import wrote the origin credential"
+    fi
 fi
 
 # A config without package: (config generate, or a -c file) skips the first-run
@@ -287,13 +297,15 @@ grep -Fq "Run 'aurgen config import'" "$tmp/git.err" || fail "the refusal named 
 expect_guard_refusal "-c config" -c alt/alt.yaml
 grep -Fq "Run 'aurgen -c $guard/alt/alt.yaml config import'" "$tmp/git.err" || fail "the refusal dropped the -c config"
 
-# After config import the hand-written recipe builds.
-(cd "$guard" && "$ROOT/bin/aurgen" -n config import) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
-    fail "aurgen config import failed"
-(cd "$guard" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
-    fail "aurgen local failed after config import"
-grep -qx 'pkgname=linux-tmpcleaner' "$guard/aur/PKGBUILD" ||
-    fail "aurgen local after config import did not use the imported recipe" "$guard/aur/PKGBUILD"
+if (( sandbox )); then
+    # After config import the hand-written recipe builds.
+    (cd "$guard" && "$ROOT/bin/aurgen" -n config import) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen config import failed"
+    (cd "$guard" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen local failed after config import"
+    grep -qx 'pkgname=linux-tmpcleaner' "$guard/aur/PKGBUILD" ||
+        fail "aurgen local after config import did not use the imported recipe" "$guard/aur/PKGBUILD"
+fi
 
 # A fresh clone that tracks its unchanged generated recipe builds as before.
 tracked="$tmp/tracked"

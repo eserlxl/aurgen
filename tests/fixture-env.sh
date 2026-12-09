@@ -20,3 +20,12 @@ export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 
 # The runtime-dependency fixture's sandbox stub runs the host's make.
 unset MAKEFILES MAKEFLAGS GNUMAKEFLAGS
+
+# Succeed when bwrap is on PATH and can create the namespaces a real sandbox
+# needs; rows that import a PKGBUILD or scan make install skip otherwise.
+fixture_bwrap_works() {
+    command -v bwrap >/dev/null 2>&1 \
+        && bwrap --unshare-all --new-session --die-with-parent \
+            --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run \
+            true >/dev/null 2>&1
+}
