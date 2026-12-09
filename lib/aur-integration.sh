@@ -402,6 +402,26 @@ _aur_check_replacement_worktrees() {
     fi
 }
 
+# A clone of an empty AUR repo starts on init.defaultBranch, but every push goes
+# to master: make the unborn branch master so @{u} resolves after the first push.
+# A clone with commits keeps the branch its remote HEAD names.
+_aur_track_master_if_unborn() {
+    local clone="$1" head_ref
+    head_ref=$(_aur_clone_git "$clone" symbolic-ref -q HEAD 2>/dev/null) || return 0
+    [[ "$head_ref" != refs/heads/master ]] || return 0
+    ! _aur_clone_git "$clone" rev-parse -q --verify HEAD >/dev/null 2>&1 || return 0
+    if ! _aur_clone_git "$clone" symbolic-ref HEAD refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}" ||
+        ! _aur_clone_git "$clone" config branch.master.remote origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}" ||
+        ! _aur_clone_git "$clone" config branch.master.merge refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        err "[aur-integration] Failed to point the empty clone at master: $clone"
+        return 1
+    fi
+    if [[ "$head_ref" == refs/heads/?* ]]; then
+        _aur_clone_git "$clone" config --remove-section "branch.${head_ref#refs/heads/}" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # Initialize new AUR repository
 # Usage: init_aur_repo <pkgname> [replace [device:inode]]
 init_aur_repo() {
@@ -446,6 +466,7 @@ _aur_init_repo() (
             return 1
         fi
     fi
+    _aur_track_master_if_unborn "$staging" || return 1
     # Keep the confirmed original in place until its replacement is ready.
     local backup_parent="" backup_path=""
     if [[ "${2:-}" == replace ]]; then
@@ -2695,7 +2716,7 @@ _aur_rollback_repo() (
     if ! upstream=$(_aur_clone_git "$aur_repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) \
         || [[ -z "$upstream" ]] \
         || ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" >/dev/null 2>&1; then
-        err "[aur-integration] No valid upstream tracking branch (@{u}) in $aur_repo_path; refusing history rollback to protect pushed commits"
+        err "[aur-integration] No valid upstream tracking branch (@{u}) in $aur_repo_path; refusing history rollback to protect pushed commits. If master was already pushed, set the upstream with: git -C $aur_repo_path branch --set-upstream-to=origin/master"
         return 1
     fi
     upstream_short=$(_aur_clone_git "$aur_repo_path" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || upstream_short="$upstream"

@@ -115,6 +115,105 @@ if [[ "$push_url" != "ssh://aur@aur.archlinux.org/demopkg.git" ]]; then
     exit 1
 fi
 
+# Stub ssh before the first mode_aur_init call so its AUR probe stays offline.
+cat > "$stub/ssh" << 'EOF'
+#!/bin/bash
+[[ -n "${SSH_STUB_LOG:-}" ]] && printf '%s\n' "$*" >> "$SSH_STUB_LOG"
+printf '%s\n' 'AUR help'
+exit 0
+EOF
+chmod +x "$stub/ssh"
+
+# Under init.defaultBranch=main, a clone of an empty AUR repository is put on
+# master, so its upstream resolves once the first commit reaches master.
+(
+    printf '[init]\n\tdefaultBranch = main\n[user]\n\tname = Test\n\temail = test@example.invalid\n' >| "$tmp/gitconfig-main" || exit 1
+    # aur-init resolves the clone directory from the XDG data home.
+    export GIT_CONFIG_GLOBAL="$tmp/gitconfig-main" XDG_DATA_HOME="$tmp/empty-xdg"
+    export AUR_REPO_DIR="$XDG_DATA_HOME/aurgen/aur"
+    mkdir -p -- "$AUR_REPO_DIR" || exit 1
+    empty_main="$tmp/empty-main.git"
+    "$real_git" init -q --bare "$empty_main" || exit 1
+    "$real_git" clone -q "$empty_main" "$tmp/empty-main-plain" 2>/dev/null || exit 1
+    if [[ "$("$real_git" -C "$tmp/empty-main-plain" symbolic-ref HEAD)" != refs/heads/main ]]; then
+        echo "an untouched clone of the empty stand-in is not on main"
+        exit 1
+    fi
+    if ! (
+        # shellcheck source=../lib/modes/aur-init.sh
+        source "$ROOT/lib/modes/aur-init.sh"
+        SILVER="" RESET="" YELLOW="" LIB_INSTALL_DIR="$ROOT/lib" AUR_BARE="$empty_main" \
+            SRCINFO="$tmp/absent.SRCINFO" PKGNAME=emptypkg dry_run=0 SSH_STUB_LOG="$tmp/empty-init.ssh" \
+            mode_aur_init </dev/null
+    ) >|"$tmp/empty-init.out" 2>&1; then
+        echo "aur-init of an empty AUR repository failed"
+        cat "$tmp/empty-init.out"
+        exit 1
+    fi
+    # The AUR ssh probe must reach the stub, never the system ssh.
+    if ! grep -Fq 'aur@aur.archlinux.org' "$tmp/empty-init.ssh" 2>/dev/null; then
+        echo "aur-init of an empty AUR repository did not probe through the ssh stub"
+        cat "$tmp/empty-init.out"
+        exit 1
+    fi
+    empty_clone="$AUR_REPO_DIR/emptypkg"
+    if [[ "$("$real_git" -C "$empty_clone" symbolic-ref HEAD)" != refs/heads/master ||
+        "$("$real_git" -C "$empty_clone" config branch.master.merge)" != refs/heads/master ||
+        "$("$real_git" -C "$empty_clone" config branch.master.remote)" != origin ]] ||
+        "$real_git" -C "$empty_clone" config --get-regexp '^branch\.main\.' >/dev/null; then
+        echo "aur-init left the empty clone off master or without master tracking"
+        "$real_git" -C "$empty_clone" config --list --local
+        exit 1
+    fi
+    if [[ "$("$real_git" -C "$empty_clone" remote get-url --push origin)" != "ssh://aur@aur.archlinux.org/emptypkg.git" ]]; then
+        echo "aur-init of an empty AUR repository lost the ssh push URL"
+        exit 1
+    fi
+    "$real_git" -C "$empty_clone" remote set-url origin "$empty_main" || exit 1
+    "$real_git" -C "$empty_clone" remote set-url --push origin "$empty_main" || exit 1
+    "$real_git" -C "$empty_clone" commit -q --allow-empty -m first || exit 1
+    "$real_git" -C "$empty_clone" push -q origin "HEAD:refs/heads/master" 2>/dev/null || exit 1
+    if [[ "$("$real_git" -C "$empty_clone" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" != refs/remotes/origin/master ]]; then
+        echo "the upstream of an initialized empty clone does not resolve to origin/master after the first push"
+        exit 1
+    fi
+
+    # A non-empty AUR repository keeps the branch its remote HEAD names.
+    nonempty="$tmp/nonempty-main.git"
+    "$real_git" init -q --bare "$nonempty" || exit 1
+    "$real_git" -C "$empty_clone" push -q "$nonempty" "HEAD:refs/heads/main" 2>/dev/null || exit 1
+    AUR_BARE="$nonempty" init_aur_repo nonemptypkg >|"$tmp/nonempty-init.out" 2>&1 || {
+        echo "init_aur_repo of a non-empty AUR repository failed"
+        cat "$tmp/nonempty-init.out"
+        exit 1
+    }
+    if [[ "$("$real_git" -C "$AUR_REPO_DIR/nonemptypkg" symbolic-ref HEAD)" != refs/heads/main ||
+        "$("$real_git" -C "$AUR_REPO_DIR/nonemptypkg" config branch.main.merge)" != refs/heads/main ]]; then
+        echo "init_aur_repo moved a non-empty clone off the branch its remote HEAD names"
+        exit 1
+    fi
+
+    # A clone initialized before the fix tracks origin/main; the rollback refusal names the recovery.
+    old_bare="$tmp/empty-old.git"
+    "$real_git" init -q --bare "$old_bare" || exit 1
+    "$real_git" clone -q "$old_bare" "$AUR_REPO_DIR/oldpkg" 2>/dev/null || exit 1
+    "$real_git" -C "$AUR_REPO_DIR/oldpkg" commit -q --allow-empty -m first || exit 1
+    "$real_git" -C "$AUR_REPO_DIR/oldpkg" push -q origin "HEAD:refs/heads/master" 2>/dev/null || exit 1
+    recovery="git -C $AUR_REPO_DIR/oldpkg branch --set-upstream-to=origin/master"
+    if dry_run=1 rollback_aur_repo oldpkg >|"$tmp/old-rb.out" 2>|"$tmp/old-rb.err" ||
+        ! grep -Fq 'No valid upstream tracking branch (@{u})' "$tmp/old-rb.err" ||
+        ! grep -Fq "$recovery" "$tmp/old-rb.err"; then
+        echo "rollback refusal for a clone tracking origin/main did not name the upstream recovery"
+        cat "$tmp/old-rb.out" "$tmp/old-rb.err"
+        exit 1
+    fi
+    "$real_git" -C "$AUR_REPO_DIR/oldpkg" branch -q --set-upstream-to=origin/master || exit 1
+    if [[ "$("$real_git" -C "$AUR_REPO_DIR/oldpkg" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" != refs/remotes/origin/master ]]; then
+        echo "the printed recovery did not restore the upstream of an older clone"
+        exit 1
+    fi
+) || exit 1
+
 # Under a shared parent and umask, an initialized checkout grants the same
 # group access as a direct clone while keeping its temporary parent private.
 (
@@ -642,13 +741,6 @@ fi
 ) || exit 1
 
 # Atomic reinit backup/restore and non-git collision protection
-cat > "$stub/ssh" << 'EOF'
-#!/bin/bash
-printf '%s\n' 'AUR help'
-exit 0
-EOF
-chmod +x "$stub/ssh"
-
 export PATH="$stub:$saved_path"
 export LIB_INSTALL_DIR="$ROOT/lib"
 export SILVER="" RESET="" YELLOW="" PKGNAME="demopkg"
