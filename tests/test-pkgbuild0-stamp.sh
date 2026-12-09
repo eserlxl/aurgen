@@ -715,6 +715,23 @@ if compgen -G "$ROOT/doc/*.md" >/dev/null; then
         done <"$guide"
     done
     [[ -z "$advice" ]] || fail "a guide advises editing PKGBUILD.0 without naming the stamp condition:"$'\n'"$advice"
+    # A stamp-less template is never regenerated, so a new tag no longer reaches its
+    # pkgver=. A line that tells the reader to own the template (delete the stamp or
+    # force-add PKGBUILD.0) must say that pkgver then needs a hand update, and the
+    # "no hand edit" promise must be limited to the generated template.
+    own_re='[Dd]elet(e|es|ed|ing)[[:space:]]+`(aur/)?\.PKGBUILD\.0\.stamp`|git add -f aur/PKGBUILD\.0([^.A-Za-z]|$)'
+    owning=""
+    for guide in "$ROOT"/doc/*.md; do
+        while IFS= read -r line; do
+            if [[ "$line" =~ $own_re ]] && [[ "$line" != *pkgver*"by hand"* ]]; then
+                owning+="${guide#"$ROOT"/}: $line"$'\n'
+            fi
+            if [[ "$line" == *"no hand edit"* && "$line" != *generated* ]]; then
+                owning+="${guide#"$ROOT"/}: $line"$'\n'
+            fi
+        done <"$guide"
+    done
+    [[ -z "$owning" ]] || fail "a guide hands over PKGBUILD.0 without saying pkgver then needs a hand update:"$'\n'"$owning"
 else
     printf 'SKIP: doc/ absent (exported source tree), guide advice row not run\n'
 fi
