@@ -34,6 +34,19 @@ if ! declare -F aurgen_ls_files >/dev/null 2>&1; then
     aurgen_ls_files() { local root="$1"; shift; git -C "$root" ls-files -z "$@" | perl -0ne 'chomp; print "$_\n" unless /\n/'; }
 fi
 
+# Source the pyproject.toml and package.json readers
+# shellcheck source=/dev/null
+source "$_detect_deps_lib_dir/manifest-read.sh"
+
+# Source the packaging filter (filter_pkgbuild_sources, pkg_shipped_source_files) once,
+# so its definitions do not depend on which detect function runs first. It sources
+# only manifest-read.sh, never this file. A caller that loaded it already keeps its
+# definitions, and a stub defined after this file is sourced still wins.
+if ! declare -F pkg_shipped_source_files >/dev/null 2>&1; then
+    # shellcheck source=/dev/null
+    source "$_detect_deps_lib_dir/project-metadata.sh"
+fi
+
 # Configuration
 # Note: Using git ls-files with filter_pkgbuild_sources instead of find for better performance
 
@@ -176,10 +189,6 @@ aurgen_required_deps=$(echo "$content" | LC_ALL=C awk '
 detect_makedepends() {
     local -x LC_ALL=C
     local makedepends=()
-
-    # Standalone callers may not have loaded the source filter; a caller's own
-    # definition (a test stub) is kept.
-    declare -F filter_pkgbuild_sources >/dev/null || _runtime_need_metadata || return 1
 
     # First, detect dependencies from README.md
     local readme_deps
@@ -520,355 +529,11 @@ _python_modules() {
     done < "$file"
 }
 
-pyproject_is_pep517() {
-    local -x LC_ALL=C
-    local file="$1"
-    [[ -f "$file" ]] || return 1
-    grep -Eq '^[[:space:]]*\[(build-system|project)\][[:space:]]*(#.*)?$' "$file"
-}
-
-# Print the repo-relative readme file a PEP 517 pyproject.toml under <root> names in
-# [project] readme: the string form, the inline {file = "..."} table or a
-# [project.readme] table's file key. Only for build backends that abort when that
-# file is missing (hatchling, flit-core, pdm-backend), so the release filter keeps
-# it; other backends (setuptools only warns) print nothing, which leaves release
-# tarballs they already built unchanged. Prints nothing for an absolute path or
-# one containing "..".
-# Usage: pyproject_readme_path <root>
-pyproject_readme_path() {
-    local -x LC_ALL=C
-    local file="$1/pyproject.toml" path
-    pyproject_is_pep517 "$file" || return 0
-    case "$(_toml_extract "$file" "build-system" "build-backend" "scalar")" in
-        hatchling.build|flit_core.buildapi|pdm.backend) ;;
-        *) return 0 ;;
-    esac
-    path=$(awk '
-        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
-        function unquote(s,   q) {
-            q = substr(s, 1, 1)
-            if (q != "\"" && q != "\047") return ""
-            s = substr(s, 2)
-            if (index(s, q) == 0) return ""
-            return substr(s, 1, index(s, q) - 1)
-        }
-        {
-            line = $0
-            sub(/\r$/, "", line)
-            t = trim(line)
-            if (substr(t, 1, 1) == "[") {
-                hdr = t
-                sub(/[ \t]*#.*$/, "", hdr)
-                gsub(/[ \t]/, "", hdr)
-                section = hdr
-                next
-            }
-            pos = index(t, "=")
-            if (pos == 0) next
-            key = trim(substr(t, 1, pos - 1))
-            val = trim(substr(t, pos + 1))
-            if (section == "[project]" && key == "readme") {
-                if (substr(val, 1, 1) == "{") {
-                    if (match(val, /[{,][ \t]*file[ \t]*=[ \t]*/)) {
-                        print unquote(substr(val, RSTART + RLENGTH))
-                    }
-                } else {
-                    print unquote(val)
-                }
-                exit
-            }
-            if (section == "[project.readme]" && key == "file") {
-                print unquote(val)
-                exit
-            }
-        }
-    ' "$file" 2>/dev/null) || return 0
-    while [[ "$path" == ./* ]]; do
-        path="${path#./}"
-    done
-    [[ -n "$path" && "$path" != /* && "$path" != *..* && "$path" != *$'\n'* ]] || return 0
-    printf '%s\n' "$path"
-}
-
-_toml_extract() {
-    local -x LC_ALL=C
-    local file="$1" sec="$2" key="$3" kind="$4"
-    [[ -f "$file" ]] || return 0
-    awk -v sec="$sec" -v key="$key" -v kind="$kind" -v dq='"' -v sq="'" '
-        function trim(s) {
-            gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
-            return s
-        }
-        function emit_item(val) {
-            if (!cap) return
-            if (kind == "scalar") {
-                gsub(/[\r\n]+/, " ", val)
-                val = trim(val)
-                if (val != "") print val
-                done = 1
-                exit
-            } else if (kind == "list" && bracket_depth > 0) {
-                if (val != "") print val
-            }
-        }
-        BEGIN {
-            section = ""; in_ml = ""; in_dq = 0; in_sq = 0; esc = 0
-            bracket_depth = 0; cap = 0; item = ""; done = 0
-        }
-        {
-            line = $0
-            sub(/\r$/, "", line)
-            if (in_ml == "" && bracket_depth == 0 && !in_dq && !in_sq) {
-                trimmed = trim(line)
-                if (trimmed == "" || substr(trimmed, 1, 1) == "#") next
-                if (substr(trimmed, 1, 2) == "[[") {
-                    hdr = trimmed
-                    sub(/#.*$/, "", hdr)
-                    hdr = trim(hdr)
-                    if (hdr ~ /^\[\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]\]$/) {
-                        section = hdr
-                        cap = 0
-                    }
-                    next
-                }
-                if (substr(trimmed, 1, 1) == "[") {
-                    hdr = trimmed
-                    sub(/#.*$/, "", hdr)
-                    hdr = trim(hdr)
-                    if (hdr ~ /^\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]$/) {
-                        sub(/^\[[ \t]*/, "", hdr)
-                        sub(/[ \t]*\]$/, "", hdr)
-                        section = hdr
-                        cap = 0
-                    }
-                    next
-                }
-                pos = index(line, "=")
-                if (pos > 0) {
-                    lhs = trim(substr(line, 1, pos - 1))
-                    if (lhs ~ /^[A-Za-z0-9_-]+$/) {
-                        cap = (section == sec && lhs == key) ? 1 : 0
-                        s = substr(line, pos + 1)
-                    } else {
-                        next
-                    }
-                } else {
-                    next
-                }
-            } else {
-                s = line
-            }
-
-            n = length(s)
-            i = 1
-            while (i <= n) {
-                c = substr(s, i, 1)
-                if (in_ml == "dq3") {
-                    if (esc) {
-                        if (cap) item = item ((c == "n" || c == "t" || c == "r") ? " " : c)
-                        esc = 0; i++; continue
-                    }
-                    if (c == "\\") {
-                        esc = 1; i++; continue
-                    }
-                    if (substr(s, i, 3) == dq dq dq) {
-                        in_ml = ""
-                        emit_item(item)
-                        if (done) exit
-                        item = ""; i += 3; continue
-                    }
-                    if (cap) item = item c
-                    i++; continue
-                }
-                if (in_ml == "sq3") {
-                    if (substr(s, i, 3) == sq sq sq) {
-                        in_ml = ""
-                        emit_item(item)
-                        if (done) exit
-                        item = ""; i += 3; continue
-                    }
-                    if (cap) item = item c
-                    i++; continue
-                }
-                if (in_dq) {
-                    if (esc) {
-                        if (cap) item = item ((c == "n" || c == "t" || c == "r") ? " " : c)
-                        esc = 0; i++; continue
-                    }
-                    if (c == "\\") {
-                        esc = 1; i++; continue
-                    }
-                    if (c == dq) {
-                        in_dq = 0
-                        emit_item(item)
-                        if (done) exit
-                        item = ""; i++; continue
-                    }
-                    if (cap) item = item c
-                    i++; continue
-                }
-                if (in_sq) {
-                    if (c == sq) {
-                        in_sq = 0
-                        emit_item(item)
-                        if (done) exit
-                        item = ""; i++; continue
-                    }
-                    if (cap) item = item c
-                    i++; continue
-                }
-                if (c == "#") break
-                if (substr(s, i, 3) == dq dq dq) {
-                    in_ml = "dq3"; item = ""; i += 3; continue
-                }
-                if (substr(s, i, 3) == sq sq sq) {
-                    in_ml = "sq3"; item = ""; i += 3; continue
-                }
-                if (c == dq) {
-                    in_dq = 1; item = ""; i++; continue
-                }
-                if (c == sq) {
-                    in_sq = 1; item = ""; i++; continue
-                }
-                if (c == "[") {
-                    bracket_depth++
-                } else if (c == "]") {
-                    if (bracket_depth > 0) bracket_depth--
-                    if (bracket_depth == 0) {
-                        if (cap && kind == "list") {
-                            done = 1; exit
-                        }
-                        cap = 0
-                    }
-                }
-                i++
-            }
-            if ((in_ml == "dq3" || in_ml == "sq3") && cap && item != "") {
-                item = item " "
-            }
-            if (in_dq || in_sq) {
-                in_dq = 0; in_sq = 0; esc = 0; item = ""
-            }
-            if (in_ml == "" && bracket_depth == 0) {
-                if (cap) exit
-                cap = 0
-            }
-        }
-    ' "$file"
-}
-
-_package_json_description() {
-    local file="$1" raw=""
-    [[ -f "$file" ]] || return 0
-    command -v jq >/dev/null 2>&1 || return 0
-    raw=$(jq -er '.description | select(type == "string")' "$file" 2>/dev/null) || return 0
-    raw="${raw//$'\r'/ }"
-    raw="${raw//$'\n'/ }"
-    raw="${raw#"${raw%%[![:space:]]*}"}"
-    raw="${raw%"${raw##*[![:space:]]}"}"
-    [[ -n "$raw" ]] && printf '%s\n' "$raw"
-    return 0
-}
-
 _node_is_buildsys() {
     local root="${1:-}"
     [[ -n "$root" && -f "$root/package.json" ]] || return 1
     [[ ! -f "$root/CMakeLists.txt" && ! -f "$root/Makefile" && ! -f "$root/setup.py" ]] || return 1
     ! pyproject_is_pep517 "$root/pyproject.toml"
-}
-
-_pyproject_marker_excludes_linux() {
-    local marker="${1,,}" possible="" variable literal
-    local variable_re='([a-z_]+)' literal_re="('[^']*'|\"[^\"]*\")"
-    local comparator_re='[[:space:]]*(===?|!=|~=|[<>]=?|in|not[[:space:]]+in)[[:space:]]*'
-    local comparison_re="^[[:space:]]*$variable_re$comparator_re$literal_re"
-    local reversed_re="^[[:space:]]*$literal_re$comparator_re$variable_re"
-    local operator_re='^[[:space:]]*(and|or|[()])'
-    while [[ "$marker" == *[![:space:]]* ]]; do
-        if [[ "$marker" =~ $comparison_re || "$marker" =~ $reversed_re ]]; then
-            # The platform exclusions below use equality, so operand order is immaterial.
-            if [[ "${BASH_REMATCH[1]}" == [\'\"]* ]]; then
-                variable="${BASH_REMATCH[3]}" literal="${BASH_REMATCH[1]:1:-1}"
-            else
-                variable="${BASH_REMATCH[1]}" literal="${BASH_REMATCH[3]:1:-1}"
-            fi
-            case "$variable ${BASH_REMATCH[2]} $literal" in
-                'sys_platform == win32'|'sys_platform == cygwin'|'sys_platform == darwin'|\
-                'platform_system == windows'|'platform_system == darwin'|'os_name == nt') possible+=' 0' ;;
-                *) possible+=' 1' ;; # Other comparisons may hold on Linux.
-            esac
-        elif [[ "$marker" =~ $operator_re ]]; then
-            case "${BASH_REMATCH[1]}" in
-                and) possible+=' &&' ;;
-                or)  possible+=' ||' ;;
-                '(') possible+=' (' ;;
-                ')') possible+=' )' ;;
-            esac
-        else
-            return 1
-        fi
-        marker="${marker:${#BASH_REMATCH[0]}}"
-    done
-    # Only generated tokens reach arithmetic evaluation. A syntax error keeps the requirement eligible.
-    [[ -n "$possible" ]] && (( ! possible )) 2>/dev/null
-}
-
-_pyproject_pep508_name() {
-    local -x LC_ALL=C
-    local spec="$1" name marker
-    if [[ "$spec" == *";"* ]]; then
-        marker="${spec#*;}"
-        spec="${spec%%;*}"
-        if _pyproject_marker_excludes_linux "$marker"; then
-            return 0
-        fi
-    fi
-    name="${spec%%@*}"
-    name="${name%%\[*}"
-    name="${name%%[<>=!~[:space:]]*}"
-    name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[._-]+/-/g; s/^-+//; s/-+$//')"
-    [[ "$name" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || return 0
-    printf '%s\n' "$name"
-}
-
-_pyproject_backend_to_pkg() {
-    local -x LC_ALL=C
-    local raw="$1" mod
-    mod="${raw%%:*}"
-    mod="$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]' | sed -E 's/[._-]+/-/g; s/^-+//; s/-+$//')"
-    case "$mod" in
-        setuptools|setuptools-*) map_tool_to_package "python-setuptools" ;;
-        hatchling|hatchling-*) map_tool_to_package "python-hatchling" ;;
-        flit-core|flit-core-*|flit|flit-*) map_tool_to_package "python-flit-core" ;;
-        poetry-core|poetry-core-*|poetry|poetry-*) map_tool_to_package "python-poetry-core" ;;
-        pdm-backend|pdm-backend-*|pdm-pep517|pdm-pep517-*) map_tool_to_package "python-pdm-backend" ;;
-        maturin|maturin-*) map_tool_to_package "maturin" ;;
-        scikit-build-core|scikit-build-core-*) map_tool_to_package "python-scikit-build-core" ;;
-        mesonpy|mesonpy-*|meson-python|meson-python-*) map_tool_to_package "meson-python" ;;
-    esac
-}
-
-pyproject_is_compiled() {
-    local -x LC_ALL=C
-    local file="$1" backend req norm pkg
-    pyproject_is_pep517 "$file" || return 1
-    backend="$(_toml_extract "$file" "build-system" "build-backend" "scalar")"
-    if [[ -n "$backend" ]]; then
-        pkg="$(_pyproject_backend_to_pkg "$backend")"
-        case "$pkg" in
-            maturin|python-scikit-build-core|meson-python) return 0 ;;
-        esac
-    fi
-    while IFS= read -r req; do
-        [[ -n "$req" ]] || continue
-        norm="$(_pyproject_pep508_name "$req")"
-        [[ -n "$norm" ]] || continue
-        pkg="$(_pyproject_backend_to_pkg "$norm")"
-        case "$pkg" in
-            maturin|python-scikit-build-core|meson-python) return 0 ;;
-        esac
-    done < <(_toml_extract "$file" "build-system" "requires" "list")
-    return 1
 }
 
 _pyproject_makedepends() {
@@ -952,14 +617,6 @@ _runtime_install_cleanup() {
     exit "$status"
 }
 
-_runtime_need_metadata() {
-    if ! declare -F pkg_shipped_source_files >/dev/null; then
-        # Standalone callers may not have loaded the packaging filter yet.
-        # shellcheck source=/dev/null
-        source "$_detect_deps_lib_dir/project-metadata.sh" || return 1
-    fi
-}
-
 # Read newline-separated project paths on stdin; print, NUL-delimited, the files and
 # symlinks whose directory is that same directory on disk. A tracked directory replaced
 # by a symlink would otherwise lead the scan into whatever tree the link names.
@@ -990,7 +647,6 @@ _RUNTIME_PACKAGED=()
 _RUNTIME_PACKAGED_READY=0
 _runtime_packaged_load() {
     local rel
-    _runtime_need_metadata || return 1
     _RUNTIME_PACKAGED=()
     while IFS= read -r -d '' rel; do
         _RUNTIME_PACKAGED+=("$rel")
@@ -1161,8 +817,6 @@ _runtime_collect_files() {
     _RUNTIME_PACKAGED_READY=0
     if [[ "$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _runtime_packaged_load || return 1
-    else
-        _runtime_need_metadata || return 1
     fi
     if _runtime_try_install; then
         warn "[detect_runtime_deps] source: installed files" >&2

@@ -46,6 +46,7 @@ Helper libraries and mode scripts that provide the core functionality:
 - `expand-mapping.sh` — Tool mapping expansion and update system
 - `gen-pkgbuild0.sh` — PKGBUILD generation with install function creation
 - `project-metadata.sh` — Read-only project inspection, license SPDX detection, source filtering, and input-stamp calculation
+- `manifest-read.sh` — Read-only `pyproject.toml` and `package.json` readers; a leaf library that `project-metadata.sh` and `detect-deps.sh` both source (`detect-deps.sh` sources `project-metadata.sh`, never the reverse)
 - `check-pkgbuild0.sh` — PKGBUILD validation and checking
 - `config.sh` — Loading and validating `aur/aurgen.install.yaml`
 - `config-import.sh` — Importing a hand-written PKGBUILD into `aurgen.install.yaml`

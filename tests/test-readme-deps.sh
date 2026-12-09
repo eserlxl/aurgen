@@ -271,8 +271,8 @@ if grep -qw curl "$tmp/script.out"; then
 fi
 
 # A caller that sources only helpers.sh and detect-deps.sh, with no filter stub,
-# gets the real source filter loaded on demand: a tracked main.c gives gcc, and
-# build/gen.c, which the filter drops, does not.
+# gets the real source filter at load, before any detect function runs: a tracked
+# main.c gives gcc, and build/gen.c, which the filter drops, does not.
 standalone_makedepends() {
     local repo="$1"
     (
@@ -283,10 +283,12 @@ standalone_makedepends() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/detect-deps.sh
         source "$ROOT/lib/detect-deps.sh"
-        if declare -F filter_pkgbuild_sources >/dev/null; then
-            echo "filter_pkgbuild_sources was already defined before detect_makedepends" >&2
-            exit 2
-        fi
+        for fn in filter_pkgbuild_sources pkg_shipped_source_files pyproject_is_pep517; do
+            if ! declare -F "$fn" >/dev/null; then
+                echo "$fn was not defined when detect-deps.sh finished loading" >&2
+                exit 2
+            fi
+        done
         detect_makedepends
     )
 }

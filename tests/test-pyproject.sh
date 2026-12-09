@@ -477,3 +477,46 @@ for marker in Makefile CMakeLists.txt; do
     sel="$(release_files "$repo_rd")" || fail "release selection failed for hatchling with $marker"
     ! selection_has "$sel" README.md || fail "release selection kept README.md for a $marker build"
 done
+
+# 7. The manifest readers live in lib/manifest-read.sh, a leaf library. Sourcing
+# lib/project-metadata.sh alone gives the readers and the source filter without the
+# detect functions, and the compiled-backend check still reaches its private
+# helpers (a marker requirement goes through _pyproject_marker_excludes_linux).
+# A LIB_INSTALL_DIR without the libraries falls back to the sourced file's directory.
+compiled_toml="$tmp/compiled-pyproject.toml"
+printf '%s\n' '[build-system]' "requires = [\"maturin>=1; sys_platform == 'linux'\"]" > "$compiled_toml"
+win_toml="$tmp/win-pyproject.toml"
+printf '%s\n' '[build-system]' "requires = [\"maturin>=1; sys_platform == 'win32'\"]" \
+    'build-backend = "hatchling.build"' > "$win_toml"
+mkdir -p "$tmp/nolib"
+for lib_dir in "$ROOT/lib" "$tmp/nolib"; do
+    (
+        export LIB_INSTALL_DIR="$lib_dir"
+        # shellcheck source=../lib/project-metadata.sh
+        # shellcheck disable=SC1091
+        source "$ROOT/lib/project-metadata.sh" || exit 1
+        for fn in pyproject_is_pep517 pyproject_readme_path pyproject_is_compiled _toml_extract \
+            _package_json_description filter_pkgbuild_sources; do
+            declare -F "$fn" >/dev/null || { echo "missing $fn"; exit 1; }
+        done
+        for fn in detect_makedepends detect_runtime_deps _pyproject_makedepends; do
+            ! declare -F "$fn" >/dev/null || { echo "project-metadata.sh pulled in $fn"; exit 1; }
+        done
+        pyproject_is_compiled "$compiled_toml" || { echo "linux-marked maturin requirement not compiled"; exit 1; }
+        ! pyproject_is_compiled "$win_toml" || { echo "win32-marked maturin requirement counted as compiled"; exit 1; }
+    ) >"$tmp/leaf.out" 2>&1 || fail "standalone project-metadata.sh readers failed (LIB_INSTALL_DIR=$lib_dir)" "$tmp/leaf.out"
+    [[ ! -s "$tmp/leaf.out" ]] || fail "standalone project-metadata.sh readers wrote output (LIB_INSTALL_DIR=$lib_dir)" "$tmp/leaf.out"
+done
+
+# Sourcing lib/detect-deps.sh alone defines the source filter at load, before any
+# detect function runs, and a stub defined after sourcing still wins.
+(
+    # shellcheck source=../lib/detect-deps.sh
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/detect-deps.sh" || exit 1
+    for fn in filter_pkgbuild_sources pkg_shipped_source_files pyproject_is_pep517 detect_makedepends; do
+        declare -F "$fn" >/dev/null || { echo "missing $fn after sourcing detect-deps.sh"; exit 1; }
+    done
+    filter_pkgbuild_sources() { printf 'stub\n'; }
+    [[ "$(printf 'main.c\n' | filter_pkgbuild_sources)" == stub ]] || { echo "a stub defined after sourcing lost"; exit 1; }
+) >"$tmp/leaf-dd.out" 2>&1 || fail "standalone detect-deps.sh did not define the source filter at load" "$tmp/leaf-dd.out"

@@ -16,7 +16,7 @@ fi
 set -euo pipefail
 
 _project_metadata_lib_dir="${LIB_INSTALL_DIR:-$(dirname "${BASH_SOURCE[0]}")}"
-if [[ ! -f "$_project_metadata_lib_dir/detect-deps.sh" ]]; then
+if [[ ! -f "$_project_metadata_lib_dir/manifest-read.sh" ]]; then
     _project_metadata_lib_dir="$(dirname "${BASH_SOURCE[0]}")"
 fi
 if ! declare -F aurgen_ls_files >/dev/null 2>&1; then
@@ -24,9 +24,11 @@ if ! declare -F aurgen_ls_files >/dev/null 2>&1; then
     aurgen_ls_files() { local root="$1"; shift; git -C "$root" ls-files -z "$@" | perl -0ne 'chomp; print "$_\n" unless /\n/'; }
 fi
 if ! declare -F pyproject_is_pep517 >/dev/null 2>&1; then
-    # shellcheck source=lib/detect-deps.sh
+    # The manifest readers live in a leaf library; lib/detect-deps.sh sources this
+    # file, never the other way round.
+    # shellcheck source=lib/manifest-read.sh
     # shellcheck disable=SC1091
-    . "$_project_metadata_lib_dir/detect-deps.sh"
+    . "$_project_metadata_lib_dir/manifest-read.sh"
 fi
 unset _project_metadata_lib_dir
 
