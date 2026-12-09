@@ -289,6 +289,8 @@ EOF
     command grep -Fq "python-unmapped-pypi-pkg" "$repo_pep621/aur/aurgen.install.yaml" \
         || fail "config import lost the hand PKGBUILD's python dependency" "$repo_pep621/aur/aurgen.install.yaml"
     rm -f "$repo_pep621/aur/PKGBUILD" "$repo_pep621/aur/aurgen.install.yaml"
+else
+    echo "SKIP: config import check needs bubblewrap (bwrap)"
 fi
 
 # 3. [tool.*]-only pyproject.toml stays legacy setup.py when setup.py exists, or no-build alone.

@@ -125,7 +125,10 @@ check_pkgbuild python 'python setup.py install --root="$pkgdir" --optimize=1 --s
 generate package.json
 check_pkgbuild node "depends=('nodejs')"
 (
-    command -v npm >/dev/null || exit 0
+    if ! command -v npm >/dev/null; then
+        echo "SKIP: node build() and package() checks need npm"
+        exit 0
+    fi
     cd "$repo" || exit 1
     # shellcheck disable=SC1091
     source ./aur/PKGBUILD.0 || exit 1
