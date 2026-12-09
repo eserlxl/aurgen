@@ -204,7 +204,12 @@ case "$1 $action" in
     "release view")
         if [[ "$*" == *"--json"* ]]; then
             if [[ -f "$GH_STATE/$tag.assets" ]]; then
-                cat "$GH_STATE/$tag.assets"
+                if [[ "$*" == *databaseId* ]]; then
+                    cat "$GH_STATE/$tag.assets"
+                else
+                    # A names-only query never sees the release line or the asset IDs.
+                    awk -F '\t' '!(NR == 1 && $1 == "public") { print $1 }' "$GH_STATE/$tag.assets"
+                fi
                 exit 0
             fi
             exit 1
@@ -222,6 +227,70 @@ case "$1 $action" in
             fi
         done
         exit 0
+        ;;
+    "api "*)
+        # ID-based asset calls against an inventory of "public<TAB>release id" followed by
+        # "name<TAB>state<TAB>asset id" rows.
+        endpoint="" method=GET file="" name=""
+        shift
+        while (( $# )); do
+            case "$1" in
+                https://*) endpoint="$1"; shift ;;
+                --method) method="$2"; shift 2 ;;
+                --input) method=POST; file="$2"; shift 2 ;;
+                -f) name="${2#name=}"; shift 2 ;;
+                -H|-q) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        case "$endpoint" in
+            https://uploads.github.com/repos/example/demo/releases/*/assets)
+                [[ "$method" == POST && -f "$file" && "${file##*/}" == "$name" ]] || exit 2
+                release_id="${endpoint%/assets}"
+                release_id="${release_id##*/}"
+                for inventory in "$GH_STATE"/*.assets; do
+                    [[ -f "$inventory" && "$(head -n 1 "$inventory")" == $'public\t'"$release_id" ]] || continue
+                    awk -F '\t' -v name="$name" '$1 == name { found = 1 } END { exit found }' "$inventory" || exit 1
+                    last=100
+                    [[ ! -f "$GH_STATE/last-id" ]] || read -r last < "$GH_STATE/last-id"
+                    id=$((last + 1))
+                    echo "$id" > "$GH_STATE/last-id"
+                    mkdir -p "$GH_STATE/uploaded"
+                    cp -f -- "$file" "$GH_STATE/uploaded/$name"
+                    printf '%s\tuploaded\t%s\n' "$name" "$id" >> "$inventory"
+                    printf 'upload %s\n' "$name" >> "$GH_LOG.actions"
+                    printf '%s\t%s\n' "$name" "$id"
+                    exit 0
+                done
+                exit 1
+                ;;
+            https://api.github.com/repos/example/demo/releases/assets/*)
+                id="${endpoint##*/}"
+                for inventory in "$GH_STATE"/*.assets; do
+                    [[ -f "$inventory" ]] || continue
+                    name=$(awk -F '\t' -v id="$id" 'NR > 1 && $3 == id { print $1; exit }' "$inventory")
+                    [[ -n "$name" ]] || continue
+                    case "$method" in
+                        GET)
+                            if [[ "$name" == *.sig || "$name" == *.asc ]]; then
+                                cat "$PUBLISHED_SIG"
+                            else
+                                cat "$PUBLISHED_TARBALL"
+                            fi
+                            ;;
+                        DELETE)
+                            awk -F '\t' -v id="$id" 'NR == 1 || $3 != id' "$inventory" > "$inventory.new" \
+                                && mv -f -- "$inventory.new" "$inventory" || exit 1
+                            printf 'delete %s\n' "$id" >> "$GH_LOG.actions"
+                            ;;
+                        *) exit 2 ;;
+                    esac
+                    exit
+                done
+                exit 1
+                ;;
+        esac
+        exit 2
         ;;
 esac
 exit 1
@@ -496,14 +565,25 @@ grep -F -q 'was signed by 0000000000000000000000000000000000000000, not the sele
 [[ ! -s "$UPD_LOG" ]] || fail "updpkgsums ran after a signature by another key" "$UPD_LOG"
 
 # The advised --overwrite-assets rerun replaces a release whose tarball differs and whose
-# signature is missing.
+# signature is missing. The inventory names the release and asset IDs, so the run takes the
+# ID-based delete-and-upload path rather than a plain upload of missing names.
 rm -rf "$GH_STATE"
 mkdir -p "$GH_STATE"
-mark_release "v1.0.0" "demo-1.0.0.tar.gz"
+mark_release "v1.0.0" $'public\t42\ndemo-1.0.0.tar.gz\tuploaded\t7'
 printf 'different-published-tarball-bytes\n' >| "$PUBLISHED_TARBALL"
 reset_pkgbuild
 if ! AURGEN_OVERWRITE_ASSETS=1 CURL_HEAD_STATUS=22 GPG_STATUS=0 run_aur; then
     fail "--overwrite-assets did not replace a release with a differing tarball and no signature" "$tmp/aur.err"
 fi
-grep -Fq 'demo-1.0.0.tar.gz' "$GH_LOG.actions" || fail "--overwrite-assets did not upload the tarball" "$GH_LOG.actions"
+if grep -q '^release upload ' "$GH_LOG"; then
+    fail "--overwrite-assets used a plain upload instead of replacing assets by ID" "$GH_LOG"
+fi
+grep -Fxq 'delete 7' "$GH_LOG.actions" || fail "--overwrite-assets did not delete the differing tarball" "$GH_LOG.actions"
+grep -Fxq 'upload demo-1.0.0.tar.gz' "$GH_LOG.actions" || fail "--overwrite-assets did not upload the tarball" "$GH_LOG.actions"
+grep -Fxq 'upload demo-1.0.0.tar.gz.sig' "$GH_LOG.actions" || fail "--overwrite-assets did not upload the signature" "$GH_LOG.actions"
+cmp -s "$repo/aur/demo-1.0.0.tar.gz" "$GH_STATE/uploaded/demo-1.0.0.tar.gz" \
+    || fail "--overwrite-assets did not publish the local tarball"
+if awk -F '\t' 'NR > 1 && $3 == 7 { found = 1 } END { exit !found }' "$GH_STATE/v1.0.0.assets"; then
+    fail "the differing tarball is still listed on the release" "$GH_STATE/v1.0.0.assets"
+fi
 
