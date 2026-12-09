@@ -30,6 +30,14 @@ libraries:
   permissions: read-only
   exclude: []
 
+# User guides (package.keep below keeps doc/ in the release sources).
+# Fixed path, not $pkgname: aurgen-git must install them where the help text points.
+documentation:
+  source: doc
+  destination: usr/share/doc/aurgen
+  permissions: read-only
+  exclude: []
+
 # Configuration files
 config:
   source: etc
@@ -80,5 +88,6 @@ package:
     - "namcap: PKGBUILD checks in test mode"
     - "bubblewrap: PKGBUILD import and sandboxed make install for runtime dependency detection"
   makedepends: []
+  keep: [doc/]
   post_package:
     - echo "$pkgver" > "$pkgdir/usr/lib/aurgen/VERSION"

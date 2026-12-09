@@ -200,11 +200,11 @@ require() {
         if (( color_enabled )); then
             printf '%b\n' "${RED:-}" >&2
             printf '%bPlease install the missing tools and try again.%b\n' "${RED:-}" "${RESET:-}" >&2
-            printf '%bFor more information, see the documentation at %b%s%b\n' "${RED:-}" "${CYAN:-}" "doc/AUR.md" "${RESET:-}" >&2
+            printf '%bFor more information, see the documentation at %b%s%b\n' "${RED:-}" "${CYAN:-}" "doc/AUR.md (installed as /usr/share/doc/aurgen/AUR.md)" "${RESET:-}" >&2
         else
             err ""
             err "Please install the missing tools and try again."
-            err "For more information, see the documentation at doc/AUR.md"
+            err "For more information, see the documentation at doc/AUR.md (installed as /usr/share/doc/aurgen/AUR.md)"
         fi
         return 1
     fi

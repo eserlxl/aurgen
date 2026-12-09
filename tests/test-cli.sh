@@ -78,7 +78,7 @@ unset RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG
     grep -Fxq "[aurgen] Output log at ${found[0]}" "$tmp/default-logs.err" || fail "default log path was not printed on stderr" "$tmp/default-logs.err"
 ) || exit 1
 
-# .gitattributes export-ignores doc/AUR.md and doc/DEVELOPER_GUIDE.md, so an exported source tree cannot check them.
+# Release archives before package.keep listed doc/ export-ignored the guides, so an exported source tree may lack them.
 for guide in doc/AUR.md doc/DEVELOPER_GUIDE.md; do
     if [[ ! -f "$ROOT/$guide" ]]; then
         printf 'SKIP: %s absent (exported source tree), default log location row not run\n' "$guide"
@@ -579,6 +579,59 @@ else
         [[ "$COPY_RULES_LIB" == usr/lib/aurgen:* ]] || { echo "lib rule: $COPY_RULES_LIB"; exit 1; }
         [[ "${PKG_POST_PACKAGE[*]}" == *'/usr/lib/aurgen/VERSION'* ]] || { echo "post_package: ${PKG_POST_PACKAGE[*]}"; exit 1; }
     ) >"$tmp/own-config.out" 2>&1 || fail "aurgen's own config installs its lib outside /usr/lib/aurgen" "$tmp/own-config.out"
+
+    # The help text names /usr/share/doc/aurgen, so the package must install the guides there
+    # and the release archive must carry them (no export-ignore on doc/).
+    own_guides=(doc/USAGE.md doc/AUR-INTEGRATION.md doc/AUR.md)
+    if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        ignored_guides="$(git -C "$ROOT" check-attr export-ignore -- "${own_guides[@]}")" || fail "git check-attr failed on the user guides"
+        if grep -F -q ': export-ignore: set' <<<"$ignored_guides"; then
+            fail "the release archive drops a user guide the help text names: $ignored_guides"
+        fi
+        (
+            own="$tmp/own-docs"
+            mkdir -p "$own" || exit 1
+            # Copy every tracked file so the regenerated .gitattributes block is comparable.
+            git -C "$ROOT" ls-files -z | (cd "$ROOT" && xargs -0 cp --parents -P -t "$own") || exit 1
+            git -C "$own" init -q || exit 1
+            git -C "$own" config user.email "t@example.com"
+            git -C "$own" config user.name "t"
+            git -C "$own" remote add origin "https://github.com/example/aurgen.git" || exit 1
+            git -C "$own" add -A || exit 1
+            git -C "$own" commit -q -m init || exit 1
+            (
+                export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$own" AUR_DIR="$own/aur"
+                export PKGNAME=aurgen AURGEN_ERROR_LOG="$tmp/own-docs.err" AURGEN_MODE=test
+                export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0 DEBUG_LEVEL=0
+                # shellcheck source=../lib/gen-pkgbuild0.sh
+                source "$ROOT/lib/gen-pkgbuild0.sh"
+                load_aurgen_config || exit 1
+                gen_pkgbuild0
+            ) || { echo "gen_pkgbuild0 failed"; exit 1; }
+            # gen_pkgbuild0 rewrites the export-ignore block from package.keep; the tracked file must match.
+            cmp -- "$ROOT/.gitattributes" "$own/.gitattributes" || { diff -u -- "$ROOT/.gitattributes" "$own/.gitattributes"; exit 1; }
+            cd "$own" || exit 1
+            # shellcheck disable=SC1091 # Generated at run time.
+            source "$own/aur/PKGBUILD.0" || exit 1
+            pkgdir="$tmp/own-docs-pkg" package || { echo "package() failed"; exit 1; }
+            for guide in "${own_guides[@]}"; do
+                installed="$tmp/own-docs-pkg/usr/share/doc/aurgen/${guide#doc/}"
+                [[ -f "$installed" ]] || { echo "missing $installed"; exit 1; }
+                [[ "$(stat -c %a "$installed")" == 644 ]] || { echo "$installed is not 644"; exit 1; }
+            done
+            [[ -f "$tmp/own-docs-pkg/usr/lib/aurgen/VERSION" ]] || { echo "post_package VERSION line did not run"; exit 1; }
+            # git mode rewrites only pkgname= to aurgen-git and keeps package(); the guides must still
+            # land where the help text points, not under /usr/share/doc/aurgen-git.
+            # shellcheck disable=SC2034 # Read by package() from PKGBUILD.0.
+            pkgname=aurgen-git
+            pkgdir="$tmp/own-docs-git-pkg" package || { echo "package() failed for aurgen-git"; exit 1; }
+            for guide in "${own_guides[@]}"; do
+                installed="$tmp/own-docs-git-pkg/usr/share/doc/aurgen/${guide#doc/}"
+                [[ -f "$installed" ]] || { echo "aurgen-git: missing $installed"; exit 1; }
+            done
+            [[ ! -e "$tmp/own-docs-git-pkg/usr/share/doc/aurgen-git" ]] || { echo "aurgen-git installs guides under /usr/share/doc/aurgen-git"; exit 1; }
+        ) >"$tmp/own-docs.out" 2>&1 || fail "aurgen's own package does not install the user guides under /usr/share/doc/aurgen" "$tmp/own-docs.out"
+    fi
 fi
 
 # www.github.com is GitHub too: it gets past the refusal.
@@ -731,6 +784,8 @@ color_count="$(color_run COLOR=1 -n)" || exit 1
 # aur and git only write packaging files; the AUR push is aur-deploy (or --deploy).
 "$ROOT/bin/aurgen" --help >"$tmp/help.out" 2>&1 || fail "--help failed" "$tmp/help.out"
 grep -F -q -- 'on stdout (aur, aur-status, doctor' "$tmp/help.out" || fail "--help does not list aur among the --json modes" "$tmp/help.out"
+# The doc/ paths exist only in a checkout; an installed aurgen must name where the package puts them.
+grep -F -q -- '/usr/share/doc/aurgen/' "$tmp/help.out" || fail "--help does not name the installed guides under /usr/share/doc/aurgen/" "$tmp/help.out"
 if grep -E -q '^  (aur|git) .*upload to AUR' "$tmp/help.out"; then
     fail "--help says aur or git uploads to the AUR" "$tmp/help.out"
 fi
