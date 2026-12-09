@@ -549,6 +549,19 @@ project_compiles() {
     return 1
 }
 
+# Whether a root-level lock file reaches the build: release tarballs and tag
+# archives carry tracked files only, so in a Git work tree the file must be in
+# the index (committed or staged); a leftover ignored lock does not count.
+# Outside a work tree plain existence decides.
+project_lock_file_tracked() {
+    local root="$1" name="$2"
+    if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$root" ls-files --error-unmatch -- "$name" >/dev/null 2>&1
+    else
+        [[ -f "$root/$name" ]]
+    fi
+}
+
 # The check() command generation writes when package.check is empty or true.
 # For Make only a ^check: rule counts: check is the GNU self-test target, while
 # test is not standard and often a developer suite that needs git, network or
@@ -565,7 +578,7 @@ default_check_command() {
             echo 'ctest --test-dir build'
             ;;
         rust)
-            if [[ -f "$root/Cargo.lock" ]]; then
+            if project_lock_file_tracked "$root" Cargo.lock; then
                 echo 'cargo test --release --locked'
             else
                 echo 'cargo test --release'

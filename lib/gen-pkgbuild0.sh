@@ -779,7 +779,8 @@ EOB
                 ;;
             node)
                 local npm_install='npm install'
-                if [[ -f "$PROJECT_ROOT/package-lock.json" || -f "$PROJECT_ROOT/npm-shrinkwrap.json" ]]; then
+                if project_lock_file_tracked "$PROJECT_ROOT" package-lock.json ||
+                    project_lock_file_tracked "$PROJECT_ROOT" npm-shrinkwrap.json; then
                     npm_install='npm ci'
                 fi
                 # shellcheck disable=SC2016 # $workspace_root is for makepkg
@@ -798,7 +799,7 @@ EOB
                 ;;
             rust)
                 local cargo_build='cargo build --release'
-                if [[ -f "$PROJECT_ROOT/Cargo.lock" ]]; then
+                if project_lock_file_tracked "$PROJECT_ROOT" Cargo.lock; then
                     cargo_build+=' --locked'
                 fi
                 cat >> "$PKGBUILD0" <<EOB

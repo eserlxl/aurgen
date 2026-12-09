@@ -124,6 +124,8 @@ assert_check "$repo" "cargo test --release"
 repo="$(new_repo rust-locked)"
 printf '[package]\nname = "testpkg"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
 printf 'version = 3\n' > "$repo/Cargo.lock"
+# Only a tracked Cargo.lock reaches release archives, so stage it.
+git -C "$repo" add Cargo.lock
 run_gen "$repo"
 assert_check "$repo" "cargo test --release --locked"
 

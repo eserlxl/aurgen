@@ -150,8 +150,24 @@ if ! (
     exit 1
 fi
 
+# A gitignored Cargo.lock left by a local build is not in release archives.
 printf 'version = 3\n' > "$rust_repo/Cargo.lock"
-git -C "$rust_repo" add Cargo.toml Cargo.lock
+printf 'Cargo.lock\n' > "$rust_repo/.gitignore"
+run_gen "$rust_repo"
+if grep -Fq -- '--locked' "$rust_pkg"; then
+    echo "rust with an untracked, ignored Cargo.lock unexpectedly used --locked"
+    cat "$rust_pkg"
+    exit 1
+fi
+grep -Fxq '    cargo test --release' "$rust_pkg" || { echo "rust with an untracked Cargo.lock missing plain check"; cat "$rust_pkg"; exit 1; }
+
+# Staged is enough: the index is what an archive of the next commit carries.
+git -C "$rust_repo" add -f Cargo.lock
+run_gen "$rust_repo"
+grep -Eq '^[[:space:]]+cargo build --release --locked( |$)' "$rust_pkg" || { echo "rust with staged Cargo.lock missing --locked build"; cat "$rust_pkg"; exit 1; }
+grep -Fxq '    cargo test --release --locked' "$rust_pkg" || { echo "rust with staged Cargo.lock missing --locked check"; cat "$rust_pkg"; exit 1; }
+
+git -C "$rust_repo" add Cargo.toml .gitignore
 git -C "$rust_repo" commit -q -m lock
 run_gen "$rust_repo"
 grep -Eq '^[[:space:]]+cargo build --release --locked( |$)' "$rust_pkg" || { echo "rust with Cargo.lock missing --locked build"; cat "$rust_pkg"; exit 1; }
@@ -212,12 +228,19 @@ if ! (
 fi
 
 printf '{"lockfileVersion":3}\n' > "$node_repo/package-lock.json"
+# An untracked lock file is not in release archives, so npm ci would fail there.
+run_gen "$node_repo"
+grep -Fxq '    npm install "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with untracked package-lock.json missing npm install"; cat "$node_pkg"; exit 1; }
+git -C "$node_repo" add package-lock.json
 run_gen "$node_repo"
 grep -Fxq '    npm ci "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with package-lock.json missing npm ci"; cat "$node_pkg"; exit 1; }
 grep -Fxq '    npm run build --if-present "${workspace_root[@]}"' "$node_pkg" || { echo "node build() missing npm run build --if-present"; cat "$node_pkg"; exit 1; }
 
-rm -f "$node_repo/package-lock.json"
+git -C "$node_repo" rm -qf package-lock.json
 printf '{"lockfileVersion":3}\n' > "$node_repo/npm-shrinkwrap.json"
+run_gen "$node_repo"
+grep -Fxq '    npm install "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with untracked npm-shrinkwrap.json missing npm install"; cat "$node_pkg"; exit 1; }
+git -C "$node_repo" add npm-shrinkwrap.json
 run_gen "$node_repo"
 grep -Fxq '    npm ci "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node with npm-shrinkwrap.json missing npm ci"; cat "$node_pkg"; exit 1; }
 
@@ -285,6 +308,7 @@ for lockfile in npm-shrinkwrap.json package-lock.json ''; do
     npm_cmd='npm install' other_cmd='npm ci'
     if [[ -n "$lockfile" ]]; then
         printf '{"lockfileVersion":3}\n' > "$import_repo/$lockfile"
+        git -C "$import_repo" add -- "$lockfile"
         npm_cmd='npm ci' other_cmd='npm install'
     fi
     run_gen "$import_repo"
@@ -300,7 +324,7 @@ for lockfile in npm-shrinkwrap.json package-lock.json ''; do
     # The same build() with the other install command must be refused.
     sed "s/^    $npm_cmd \"/    $other_cmd \"/" "$tmp/node-build" | write_node_hand
     expect_node_import 1 "$other_cmd build() with ${lockfile:-no lockfile}"
-    [[ -z "$lockfile" ]] || rm -f "$import_repo/$lockfile"
+    [[ -z "$lockfile" ]] || git -C "$import_repo" rm -qf -- "$lockfile"
     rm -f "$import_repo/aur/aurgen.install.yaml"
 done
 
