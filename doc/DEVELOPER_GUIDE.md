@@ -55,9 +55,6 @@ aurgen test
 
 # Run linting checks
 aurgen lint
-
-# Clean up test artifacts
-aurgen clean
 ```
 
 ### Code Quality

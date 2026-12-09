@@ -548,3 +548,50 @@ rm -f "$wf_gh_log"
 run_wf "$wf2" wf2-test3 "HOME=$tmp/wf2-home" -- test
 [[ ! -e "$wf_gh_log" ]] || { echo "wf2: test after real local probed gh"; cat "$wf_gh_log"; exit 1; }
 assert_wf_test_matched wf2-test3
+
+# The guides are export-ignored, so this row runs only in a checkout. aurgen clean deletes
+# the published PKGBUILD and .SRCINFO and the goldens with no backup, so a guide step or
+# fenced block that lists it under a testing or cleanup label must name what it deletes.
+if compgen -G "$ROOT/doc/*.md" >/dev/null; then
+    clean_label_re='(^|[^A-Za-z])([Tt]est|[Cc]lean[- ]?up|[Ll]int)'
+    names_clean_losses() {
+        [[ "$1" == *golden* && "$1" == *PKGBUILD* && "$1" == *.SRCINFO* ]]
+    }
+    unsafe_clean=""
+    for guide in "$ROOT"/doc/*.md; do
+        heading="" prev="" in_fence=0 block="" block_label="" lists_clean=0
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*\`\`\` ]]; then
+                if (( in_fence )); then
+                    if (( lists_clean )) && [[ "$block_label" =~ $clean_label_re ]] \
+                        && ! names_clean_losses "$block_label"$'\n'"$block"; then
+                        unsafe_clean+="${guide#"$ROOT"/}: block under: ${block_label//$'\n'/ | }"$'\n'
+                    fi
+                    in_fence=0
+                else
+                    in_fence=1 block="" lists_clean=0 block_label="$heading"$'\n'"$prev"
+                fi
+                continue
+            fi
+            if (( in_fence )); then
+                block+="$line"$'\n'
+                [[ "$line" =~ ^[[:space:]]*aurgen[[:space:]]+clean([[:space:]]|$) ]] && lists_clean=1
+                [[ "$line" =~ ^[[:space:]]*# ]] && block_label+=$'\n'"$line"
+                continue
+            fi
+            [[ "$line" =~ ^# ]] && heading="$line"
+            if [[ "$line" =~ ^[[:space:]]*([0-9]+\.|[-*])[[:space:]] && "$line" == *'`aurgen clean`'* ]] \
+                && [[ "$line" =~ $clean_label_re ]] && ! names_clean_losses "$line"; then
+                unsafe_clean+="${guide#"$ROOT"/}: $line"$'\n'
+            fi
+            [[ -n "${line//[[:space:]]/}" ]] && prev="$line"
+        done <"$guide"
+    done
+    [[ -z "$unsafe_clean" ]] || {
+        echo "a guide lists aurgen clean as test cleanup without naming the goldens and the published PKGBUILD/.SRCINFO:"
+        printf '%s' "$unsafe_clean"
+        exit 1
+    }
+else
+    printf 'SKIP: doc/ absent (exported source tree), aurgen clean guide row not run\n'
+fi

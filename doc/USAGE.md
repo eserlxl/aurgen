@@ -542,10 +542,7 @@ aurgen --usage
    aurgen lint
    ```
 
-3. **Clean up after testing:**
-   ```bash
-   aurgen clean
-   ```
+`aurgen test` writes only under `aur/dry-run/` and `aur/test/`, so a test run needs no cleanup. `aurgen clean` is not a test cleanup step: it also deletes the published `aur/PKGBUILD` and `aur/.SRCINFO`, their `.prev` copies, and the `aur/golden/PKGBUILD.*.golden` reference files, with no backup. Only `aurgen golden` (the goldens) and `aurgen aur` (the published files) recreate them, and the next `aurgen test` skips every regression comparison until the goldens exist again.
 
 ## Configuration
 
@@ -664,9 +661,6 @@ aurgen test
 
 # Check code quality
 aurgen lint
-
-# Clean up
-aurgen clean
 ```
 
 ### AUR Repository Management
