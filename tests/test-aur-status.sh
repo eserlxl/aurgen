@@ -27,7 +27,8 @@ unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_MODE AURGEN
     DRY_RUN OUT_DIR AUR_DIR PROJECT_ROOT PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
     AURGEN_TEST_DESC AURGEN_TEST_GH_DESC \
     PKG_NAME PKG_DESCRIPTION PKG_GPG_KEY PKG_INSTALL PKG_CHECK PKG_SOURCE \
-    PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+    PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS \
+    AURGEN_DOCTOR_ONLINE SSH_AUTH_SOCK SSH_AGENT_PID
 
 export color_enabled=0
 export DEBUG_LEVEL=0
@@ -58,6 +59,15 @@ printf '%s\n' "$*" >> "$GH_ARGV_LOG"
 exit 1
 EOF
 chmod +x "$stub/gh"
+# OpenSSH ignores the redirected HOME: record any direct ssh call instead of logging in to the AUR.
+export SSH_ARGV_LOG="$tmp/ssh.argv"
+: >| "$SSH_ARGV_LOG"
+cat >| "$stub/ssh" << 'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$SSH_ARGV_LOG"
+exit 255
+EOF
+chmod +x "$stub/ssh"
 
 export AUR_REPO_DIR="$tmp/aur"
 repo="$AUR_REPO_DIR/demopkg"
@@ -739,6 +749,11 @@ for ro_mode in aur-status doctor; do
     git -C "$ro_repo" remote add origin "https://github.com/example/demo.git"
     (cd "$ro_repo" && env DEBUG_LEVEL=0 PATH="$stub:$PATH" XDG_STATE_HOME="$tmp/ro-state" XDG_DATA_HOME="$tmp/ro-data" \
         "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/ro-$ro_mode.out" 2>&1 || true
+    if [[ -s "$SSH_ARGV_LOG" ]]; then
+        echo "$ro_mode ran ssh on a read-only offline run"
+        cat "$SSH_ARGV_LOG"
+        exit 1
+    fi
     if [[ -e "$tmp/ro-$ro_mode.marker" ]]; then
         echo "$ro_mode sourced the untrusted aur/PKGBUILD"
         exit 1
@@ -761,6 +776,11 @@ for ro_mode in aur-status doctor; do
     git -C "$noaur_repo" remote add origin "https://github.com/example/demo.git"
     (cd "$noaur_repo" && env DEBUG_LEVEL=0 PATH="$stub:$PATH" XDG_STATE_HOME="$tmp/ro-state" XDG_DATA_HOME="$tmp/ro-data" \
         "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/noaur-$ro_mode.out" 2>&1 || true
+    if [[ -s "$SSH_ARGV_LOG" ]]; then
+        echo "$ro_mode ran ssh on a read-only offline run"
+        cat "$SSH_ARGV_LOG"
+        exit 1
+    fi
     if [[ -e "$noaur_repo/aur" ]]; then
         echo "$ro_mode created aur/"
         ls -a "$noaur_repo/aur"
