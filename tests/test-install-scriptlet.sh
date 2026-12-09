@@ -150,6 +150,16 @@ if load_aurgen_config 2>| "$tmp/invalid.err"; then
     fail 'non-list message accepted'
 fi
 
+# A hook name outside post_install/post_upgrade/pre_remove is rejected, not dropped.
+for bad_hook in post_remove post_instal; do
+    printf 'package:\n  install_messages:\n    %s:\n      - notice\n' "$bad_hook" >| "$AUR_DIR/aurgen.install.yaml"
+    if load_aurgen_config 2>| "$tmp/hook.err"; then
+        fail "unknown install_messages hook $bad_hook accepted"
+    fi
+    grep -Fxq "[config] Unknown install_messages hook: $bad_hook" "$tmp/hook.err" || fail "unknown hook $bad_hook not named"
+    [[ ${#PKG_POST_INSTALL[@]} == 0 && ${#PKG_POST_UPGRADE[@]} == 0 && ${#PKG_PRE_REMOVE[@]} == 0 ]] || fail "unknown hook $bad_hook filled a message field"
+done
+
 # An unrelated package gets no scriptlet, and parsing resets all message fields.
 printf 'package:\n  source: archive\n' >| "$AUR_DIR/aurgen.install.yaml"
 generate
