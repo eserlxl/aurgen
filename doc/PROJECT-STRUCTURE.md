@@ -113,7 +113,7 @@ GitHub-specific files for automation, documentation, and project governance:
   - `test.yml` — Runs `bash tests/run.sh` functional tests on `push` and `pull_request` in an `archlinux:base-devel` container (which supplies makepkg and updpkgsums) on a GitHub-hosted runner; the workflows do not run `./bin/aurgen lint` or `./bin/aurgen test`, which remain local checks in the release gate
 - `dependabot.yml` — Automated dependency updates for GitHub Actions
 - `SECURITY.md` — Security policy and vulnerability reporting guidelines
-- `CONTRIBUTING.md` — Contribution guidelines and development setup
+- `CONTRIBUTING.md` — Contribution guidelines and the local gate commands; development setup lives in `doc/DEVELOPER_GUIDE.md`
 - `CODE_OF_CONDUCT.md` — Community code of conduct
 - `pull_request_template.md` — Pull request template for standardized submissions
 - `ISSUE_TEMPLATE/` — Issue templates for bug reports and feature requests

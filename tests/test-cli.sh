@@ -89,6 +89,16 @@ for guide in doc/AUR.md doc/DEVELOPER_GUIDE.md; do
     fi
 done
 
+# CONTRIBUTING.md is the page GitHub shows on a pull request, so it must name the local gate and
+# point at the developer guide. .gitattributes export-ignores .github/, so an exported tree may lack it.
+contributing="$ROOT/.github/CONTRIBUTING.md"
+if [[ ! -f "$contributing" ]]; then
+    printf 'SKIP: .github/CONTRIBUTING.md absent (exported source tree), local gate row not run\n'
+else
+    grep -F -q -- 'bash tests/run.sh' "$contributing" || fail "CONTRIBUTING.md does not name the 'bash tests/run.sh' gate command"
+    grep -E -q -- '\]\(\.\./doc/DEVELOPER_GUIDE\.md(#[^)]*)?\)' "$contributing" || fail "CONTRIBUTING.md does not link doc/DEVELOPER_GUIDE.md"
+fi
+
 # The FIFO keeps both CLI runs active after they open their logs in the same state home.
 (
     unset AURGEN_LOG AURGEN_ERROR_LOG

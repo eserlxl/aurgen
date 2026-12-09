@@ -88,7 +88,7 @@ aurgen lint
 
 Bug reports and feature requests go to the GitHub issue tracker. A pull request should include documentation updates when the behavior changes.
 
-For more detailed contributing guidelines, see [CONTRIBUTING.md](../.github/CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](../.github/CODE_OF_CONDUCT.md).
+[CONTRIBUTING.md](../.github/CONTRIBUTING.md) is the short contributor summary GitHub shows on issues and pull requests: how to report bugs and open pull requests, and the three local gate commands. Community rules are in [CODE_OF_CONDUCT.md](../.github/CODE_OF_CONDUCT.md).
 
 ## Security
 
