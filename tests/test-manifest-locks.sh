@@ -335,7 +335,10 @@ assert_array_contains "$node_pkg" depends nodejs 0
 bad_repo="$(new_repo bad-manifests)"
 printf 'x\n' > "$bad_repo/Cargo.toml"
 printf 'x\n' > "$bad_repo/package.json"
-tr_loc="$(locale -a 2>/dev/null | grep -im1 '^tr_TR\.utf-\?8$' || true)"
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -z "$tr_loc" ]]; then
+    printf 'SKIP: tr_TR.UTF-8 unavailable, invalid-manifest fallback row runs under C only\n'
+fi
 run_gen "$bad_repo" "${tr_loc:-C}"
 if ! (
     pkgdesc=""

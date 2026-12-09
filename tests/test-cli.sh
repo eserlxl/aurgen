@@ -590,7 +590,8 @@ fi
 git -C "$other" remote set-url origin "https://www.github.com/example/imagetool.git"
 
 # A Turkish locale must not drop i from the [a-z] ranges that validate names.
-if locale -a 2>/dev/null | grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     trrepo="$tmp/linux-cleaner"
     mkdir -p "$trrepo/bin"
     git -C "$trrepo" init -q -b main
@@ -628,6 +629,8 @@ if locale -a 2>/dev/null | grep -qix 'tr_TR\.utf-\?8'; then
         fail "a Turkish LC_ALL folded ImageTool into an invalid package name" "$tmp/trcap.err"
     fi
     grep -F -q 'pkgname=imagetool' "$caprepo/aur/dry-run/PKGBUILD" || fail "ImageTool did not become the package name imagetool" "$caprepo/aur/dry-run/PKGBUILD"
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale linux-cleaner and ImageTool name rows not run\n'
 fi
 
 # Installed layout: bin/ and lib/ live apart and VERSION sits in the lib dir.

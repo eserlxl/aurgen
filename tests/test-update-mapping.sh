@@ -191,7 +191,7 @@ grep -q '^ *clang++) echo "clang" ;;' "$repo/lib/tool-mapping.sh" || fail "apply
 
 # The standalone entrypoint and direct library sourcing must keep ASCII i and I in
 # existing and new mapping names and pin C locale for pacman -Qo under Turkish LC_ALL.
-tr_loc="$(locale -a 2>/dev/null | grep -im1 '^tr_TR\.utf-\?8$' || true)"
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
 if [[ -n "$tr_loc" ]]; then
     mkdir -p "$tmp/tr-home" "$tmp/tr-tmp" "$tmp/tr-direct-tmp" "$tmp/tr-bin"
     cat >| "$tmp/tr-bin/pacman" << 'EOF'

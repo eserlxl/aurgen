@@ -815,7 +815,8 @@ if _git_depends_has_git "$PKGBUILD0"; then
 fi
 
 # Turkish LC_ALL must accept default branch main and strip arch-qualified b2sums_i686 arrays.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     prepare_repo "$tmp/tr-git" main origin
     cat >| "$PKGBUILD0" <<'PKG'
 pkgname=linux-demo
@@ -835,6 +836,8 @@ PKG
         fail "mode_git left b2sums_i686 in VCS PKGBUILD under LC_ALL=tr_TR.UTF-8"
     fi
     LC_ALL=C grep -q '#branch=main' "$PKGBUILD" || fail "mode_git lost #branch=main under LC_ALL=tr_TR.UTF-8"
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale branch main and b2sums_i686 rows not run\n'
 fi
 
 # prepare() cd rewriting, nested $srcdir/<dir>/sub preservation, and consistent top-level array matching.

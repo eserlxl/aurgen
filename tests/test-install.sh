@@ -283,7 +283,8 @@ printf 'install:\n\t@true\n' > "$repo/Makefile"
 ) || exit 1
 
 # Turkish LC_ALL must not misparse INSTALL_DIR := in makefile_default_goal or reject UNITDIR install_vars.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     repo="$(new_repo make-tr)"
     printf 'INSTALL_DIR := /usr/bin\ninstall:\n\t@true\n' > "$repo/Makefile"
     cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
@@ -298,4 +299,6 @@ EOF
         fail "makefile_default_goal treated INSTALL_DIR := as a build goal under Turkish LC_ALL" "$repo/aur/PKGBUILD.0"
     fi
     LC_ALL=C grep -F -q 'UNITDIR=/usr/lib/systemd/system' "$repo/aur/PKGBUILD.0" || fail "UNITDIR missing from PKGBUILD.0 under Turkish LC_ALL" "$repo/aur/PKGBUILD.0"
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale INSTALL_DIR and UNITDIR rows not run\n'
 fi

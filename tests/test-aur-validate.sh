@@ -160,7 +160,8 @@ if ! grep -F -q "sha256sums_aarch64 is SKIP for downloaded source ftp://example.
 fi
 
 # Turkish LC_ALL must still match source_i686 and b2sums_i686 = SKIP in .SRCINFO.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     cat > "$tmp/i686-skip.srcinfo" <<'EOF'
 pkgbase = demopkg
 	pkgver = 1.0.0
@@ -179,6 +180,8 @@ EOF
         cat "$tmp/i686.err"
         exit 1
     fi
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale source_i686 and b2sums_i686 rows not run\n'
 fi
 
 # validate_aur_repo must also reject missing pkgbase/pkgname, unpinned download SKIP sums,

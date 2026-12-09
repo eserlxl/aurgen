@@ -95,12 +95,15 @@ run_detect "$repo"
 assert_deps "$(cat "$tmp/out")" "jq meson "
 
 # A Turkish locale must still recognise headings that start with I and package names with i.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     repo="$tmp/tr-install"
     mkdir -p "$repo"
     printf '%s\n' '## Installation' '- jq' '- ninja' > "$repo/README.md"
     LC_ALL=tr_TR.UTF-8 run_detect "$repo"
     assert_deps "$(cat "$tmp/out")" "jq ninja "
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale README heading rows not run\n'
 fi
 
 # Required/Optional backticks count only inside a dependency section. Outside one,

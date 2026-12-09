@@ -379,7 +379,7 @@ done
 
 # Turkish locale case-folding (bin/aurgen's LANG=tr_TR.UTF-8 LC_COLLATE=C state and direct LC_ALL)
 # must still match ASCII I/i in SPDX-License-Identifier headers.
-tr_loc="$(locale -a 2>/dev/null | grep -im1 '^tr_TR\.utf-\?8$' || true)"
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
 if [[ -n "$tr_loc" ]]; then
     spdx_upper="$(write_sample spdx-upper.txt 'SPDX-LICENSE-IDENTIFIER: ISC')"
     spdx_lower="$(write_sample spdx-lower.txt 'spdx-license-identifier: MIT')"
@@ -396,4 +396,6 @@ if [[ -n "$tr_loc" ]]; then
         detect_license_spdx "$3"
     ' _ "$ROOT" "$AURGEN_ERROR_LOG" "$spdx_lower")" || fail "Turkish LC_ALL detect_license_spdx failed on lowercase SPDX header"
     [[ "$got_mit" == "MIT" ]] || fail "Turkish LC_ALL lowercase SPDX header: got [$got_mit] want [MIT]"
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale SPDX header rows not run\n'
 fi

@@ -1464,7 +1464,8 @@ if ! (
 fi
 
 # Turkish LC_ALL must keep IFS=... prefixes and commands containing i/I in _shell_commands.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     if ! (
         export LC_ALL=tr_TR.UTF-8
         source "$ROOT/lib/detect-deps.sh" || exit 1
@@ -1477,6 +1478,8 @@ if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
         cat "$tmp/tr-rt.err"
         exit 1
     fi
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale _shell_commands and _resolved_package rows not run\n'
 fi
 
 # Deterministic stubbed-bwrap make install scan:

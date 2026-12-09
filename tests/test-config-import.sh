@@ -1839,7 +1839,8 @@ for cd_line in 'cd "$srcdir/demo-1.0/"' 'cd "$srcdir/demo-1.0" || return' 'cd "$
 done
 
 # Turkish LC_ALL must not reject ASCII i/I in install_vars during config_import.
-if locale -a 2>/dev/null | LC_ALL=C grep -qix 'tr_TR\.utf-\?8'; then
+tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
+if [[ -n "$tr_loc" ]]; then
     tr_imp="$tmp/tr-import/aur"
     mkdir -p "$tr_imp" || exit 1
     cat >| "$tr_imp/PKGBUILD" <<'EOF'
@@ -1867,6 +1868,8 @@ EOF
         cat "$tmp/tr-imp.out" "$tmp/tr-imp.err"
         exit 1
     fi
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale install_vars import rows not run\n'
 fi
 
 # A config with a commented package: header must be recognized without duplicating package:.
