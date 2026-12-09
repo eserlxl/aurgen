@@ -405,9 +405,13 @@ On startup, when `aur/.gitignore` does not exist, AURGen creates it. Everything 
 *
 !.gitignore
 !aurgen.install.yaml
+# BEGIN aurgen package.install
+# END aurgen package.install
 ```
 
-`PKGBUILD` and `.SRCINFO` are regenerated on every run and are not committed; the install scriptlet is rewritten whenever `PKGBUILD.0` is generated and is not committed either. A file written by an older AURGen, which also re-included `PKGBUILD`, `.SRCINFO`, and `*.install`, is replaced with these rules. Any other existing `aur/.gitignore` is left unchanged.
+When `package.install` names a scriptlet, AURGen writes a `!/<file>` line for it between the `# BEGIN aurgen package.install` and `# END aurgen package.install` lines and rewrites that block when the setting changes, so the configured scriptlet can be committed. `PKGBUILD` and `.SRCINFO` are regenerated on every run and are not committed; a generated install scriptlet is rewritten whenever `PKGBUILD.0` is generated and is not committed either. A file written by an older AURGen, which also re-included `PKGBUILD`, `.SRCINFO`, and `*.install`, is replaced with these rules. Any other existing `aur/.gitignore` is left unchanged.
+
+`PKGBUILD.HEADER` and `PKGBUILD.0` are ignored too. A missing one is recreated: the header from the local git identity and the detected license, the template from the project. A fresh clone, a second machine or `git clean -fdx` therefore loses a customized header or a hand-written template, and `aurgen aur` then publishes different maintainer and copyright lines or a different recipe (and bumps `pkgrel` for the changed text). To keep either file, commit it with `git add -f aur/PKGBUILD.HEADER` or `git add -f aur/PKGBUILD.0`. Git tracks a force-added file from then on despite the ignore rule, so later edits show in `git status`, and AURGen leaves the managed `aur/.gitignore` unchanged. Delete `aur/.PKGBUILD.0.stamp` before committing a template (see [PKGBUILD.0 Template](#pkgbuild0-template)): the stamp stays ignored, so a committed `PKGBUILD.0` is hand-written in every fresh clone, while a stamped local copy is still regenerated.
 
 ## PKGBUILD.0 Template
 
@@ -417,6 +421,7 @@ On startup, when `aur/.gitignore` does not exist, AURGen creates it. Everything 
 - An edit to a generated `PKGBUILD.0` (one with `aur/.PKGBUILD.0.stamp`) lasts only until the next regeneration: the stamp does not cover the template's own content, and every new version tag regenerates it. `PKGBUILD.0.bak` holds only the previous generation, so the edit is gone after a second one. To own the template, delete `aur/.PKGBUILD.0.stamp`; AURGen then keeps a valid `PKGBUILD.0` as hand-written
 - If the file is missing or invalid, AURGen will regenerate it. An invalid generated (stamped) template is backed up as `PKGBUILD.0.bak`; an invalid hand-written one (no `.PKGBUILD.0.stamp`) is kept as `PKGBUILD.0.handwritten` (or `PKGBUILD.0.handwritten.1`, `.2`, ... when that name is taken), which AURGen never overwrites. See [AUR.md](AUR.md) for details
 - A generated (stamped) `PKGBUILD.0` is also backed up and regenerated when one of its stamp inputs changes: `aurgen.install.yaml`, `PKGBUILD.HEADER`, `VERSION`, the `Makefile`, `README.md`, the presence of the configured `package.install` file, scanned source files, the latest tag, the `origin` remote URL, or the aurgen version. A hand-written `PKGBUILD.0` with no `.PKGBUILD.0.stamp` is kept
+- `aur/.gitignore` ignores `PKGBUILD.0`, so a hand-written template is not committed by `git add aur`: a fresh clone, another machine or `git clean -fdx` has no `PKGBUILD.0` and gets a generated one. Commit it with `git add -f aur/PKGBUILD.0` to keep it (see [aur/.gitignore](#aurgitignore))
 
 ### Hand-file equivalence
 
@@ -455,12 +460,13 @@ AURGen generates a `PKGBUILD.HEADER` file containing metadata and legal informat
 **Workflow:**
 - Created automatically during PKGBUILD.0 generation
 - Combined with `PKGBUILD.0` to produce the final `PKGBUILD`
-- An existing `PKGBUILD.HEADER` is never changed, so customizations are kept
+- An existing `PKGBUILD.HEADER` is never changed, so customizations are kept in this working tree
 - Delete the file to force regeneration based on current project metadata
+- `aur/.gitignore` ignores `PKGBUILD.HEADER`, so `git add aur` does not commit it. A fresh clone, another machine or `git clean -fdx` has no header, and the next run writes a new one from that machine's git identity: the published `PKGBUILD` gets different maintainer and copyright lines, and the changed text bumps `pkgrel`. Commit a customized header with `git add -f aur/PKGBUILD.HEADER`; AURGen reads the tracked file and leaves the managed `aur/.gitignore` unchanged (see [aur/.gitignore](#aurgitignore))
 
 **Usage:**
 - Set build logic in the `package:` section of `aurgen.install.yaml`; edit `PKGBUILD.0` itself only after deleting `aur/.PKGBUILD.0.stamp`, since a stamped template is regenerated
-- Edit `PKGBUILD.HEADER` for legal/metadata changes
+- Edit `PKGBUILD.HEADER` for legal/metadata changes, then commit it with `git add -f aur/PKGBUILD.HEADER`
 
 This separation keeps PKGBUILD files organized and AUR-compliant.
 

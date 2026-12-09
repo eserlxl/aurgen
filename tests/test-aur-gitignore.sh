@@ -299,3 +299,74 @@ run_init "$legacy_dry" legacy-dry AURGEN_MODE=local dry_run=1 ||
     fail "dry run did not migrate the legacy aur/.gitignore" "$legacy_dry/aur/.gitignore"
 "$real_git" -C "$legacy_dry" add -- aur/kept.install 2>/dev/null ||
     fail "dry run migration dropped the saved hook" "$legacy_dry/aur/.gitignore"
+
+# The managed template written when no package.install is configured.
+managed_ignore="$tmp/managed-ignore"
+printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml' '# BEGIN aurgen package.install' \
+    '# END aurgen package.install' > "$managed_ignore"
+
+# aur/.gitignore ignores PKGBUILD.HEADER. A header committed with `git add -f` reaches
+# the PKGBUILD a fresh clone generates, and the managed ignore file stays as written.
+kept="$tmp/kept"
+mkdir -p "$kept"
+printf '#!/bin/bash\necho hi\n' > "$kept/tool"
+chmod +x "$kept/tool"
+printf '0.1.0\n' > "$kept/VERSION"
+"$real_git" init -q -b main "$kept"
+"$real_git" -C "$kept" add -A
+"$real_git" -C "$kept" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m init
+"$real_git" -C "$kept" -c tag.gpgsign=false tag v0.1.0
+"$real_git" -C "$kept" remote add origin "https://github.com/example/kept.git"
+run_init "$kept" kept-init || fail "aurgen_init failed on the header fixture" "$tmp/kept-init.err"
+cmp -s "$managed_ignore" "$kept/aur/.gitignore" || fail "the header fixture did not get the managed aur/.gitignore" "$kept/aur/.gitignore"
+printf '%s\n' '# Copyright (C) 2020 Kept Maintainer <kept@example.invalid>' '# SPDX-License-Identifier: MIT' \
+    '# Maintainer: Kept Maintainer <kept@example.invalid>' > "$kept/aur/PKGBUILD.HEADER"
+cp "$kept/aur/PKGBUILD.HEADER" "$tmp/kept-header"
+"$real_git" -C "$kept" check-ignore -q -- aur/PKGBUILD.HEADER ||
+    fail "aur/.gitignore no longer ignores PKGBUILD.HEADER; update the guides" "$kept/aur/.gitignore"
+"$real_git" -C "$kept" add -- aur/.gitignore
+"$real_git" -C "$kept" add -f -- aur/PKGBUILD.HEADER
+"$real_git" -C "$kept" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m header
+kept_clone="$tmp/kept-clone"
+"$real_git" clone -q -- "$kept" "$kept_clone"
+"$real_git" -C "$kept_clone" remote set-url origin "https://github.com/example/kept.git"
+"$real_git" -C "$kept_clone" config user.name "Other Machine"
+"$real_git" -C "$kept_clone" config user.email "other@example.invalid"
+aur_stub="$tmp/aur-bin"
+mkdir -p "$aur_stub"
+printf '#!/bin/bash\nif [[ "${1:-}" == --printsrcinfo ]]; then\n    printf "pkgbase = kept\\n"\nfi\nexit 0\n' > "$aur_stub/makepkg"
+for tool in updpkgsums namcap; do
+    printf '#!/bin/bash\nexit 0\n' > "$aur_stub/$tool"
+done
+for tool in curl gpg; do
+    printf '#!/bin/bash\nexit 1\n' > "$aur_stub/$tool"
+done
+chmod +x "$aur_stub"/*
+if ! (cd "$kept_clone" && PATH="$aur_stub:$stub:$PATH" GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN AURGEN_NON_INTERACTIVE=1 \
+    "$ROOT/bin/aurgen" -n --dry-run aur </dev/null) >"$tmp/kept-dry.out" 2>&1; then
+    fail "aur dry run failed in a fresh clone with a committed header" "$tmp/kept-dry.out"
+fi
+kept_lines=$(wc -l < "$tmp/kept-header")
+cmp -s "$tmp/kept-header" <(head -n "$kept_lines" "$kept_clone/aur/dry-run/PKGBUILD") ||
+    fail "the fresh clone's PKGBUILD does not start with the committed header" "$kept_clone/aur/dry-run/PKGBUILD"
+cmp -s "$tmp/kept-header" "$kept_clone/aur/PKGBUILD.HEADER" ||
+    fail "the aur dry run changed the committed header" "$kept_clone/aur/PKGBUILD.HEADER"
+cmp -s "$managed_ignore" "$kept_clone/aur/.gitignore" ||
+    fail "the force-added header changed the managed aur/.gitignore" "$kept_clone/aur/.gitignore"
+kept_status=$("$real_git" -C "$kept_clone" status --porcelain -- aur/.gitignore aur/PKGBUILD.HEADER)
+[[ -z "$kept_status" ]] || fail "the fresh clone shows changes to tracked aur files: $kept_status"
+
+# The guides are export-ignored, so this row runs only in a checkout. The PKGBUILD.HEADER
+# section must say the file is git-ignored and how to keep it, and the aur/.gitignore
+# listing must match the managed template.
+gen_guide="$ROOT/doc/PKGBUILD-GENERATION.md"
+if [[ -f "$gen_guide" ]]; then
+    header_section=$(awk '/^## /{on = ($0 == "## PKGBUILD.HEADER")} on' "$gen_guide")
+    [[ "$header_section" == *'aur/.gitignore'* && "$header_section" == *'git add -f aur/PKGBUILD.HEADER'* ]] ||
+        fail "the PKGBUILD.HEADER section does not say aur/.gitignore ignores the file and that git add -f keeps it"
+    listing=$(awk '/^##+ /{on = ($0 == "### aur/.gitignore")} on && /^```/{n++; next} on && n == 1' "$gen_guide")
+    [[ "$listing" == "$(<"$managed_ignore")" ]] ||
+        fail "the aur/.gitignore listing in doc/PKGBUILD-GENERATION.md differs from the managed template:"$'\n'"$listing"
+else
+    printf 'SKIP: doc/PKGBUILD-GENERATION.md absent (exported source tree), guide rows not run\n'
+fi
