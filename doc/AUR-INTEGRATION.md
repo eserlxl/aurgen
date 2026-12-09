@@ -187,27 +187,47 @@ With `--dry-run`, only the one-step `aurgen --dry-run --deploy aur` previews the
 
 `aur-status --json` exits `3` whenever something is pending, and its `release_pending` field names a
 version that was tagged (or written to `VERSION`) but never packaged. A timer or CI job can use that
-to release and deploy without a person in the loop:
+to release and deploy without a person in the loop.
+
+The job needs a persistent project checkout whose `aur/` outputs survive between runs, and an
+existing AUR clone (`aurgen aur-init`). A fresh CI checkout has neither: `aur/PKGBUILD` and
+`aur/.SRCINFO` are git-ignored, and with no AUR clone `aur-status` exits `0`, so the job does
+nothing. Give the job a checkout of its own: the script deploys only what it generated itself, so
+outputs left by a hand-run `aurgen aur`, `aurgen git` or `aurgen local` are not published, but they
+are replaced when the next release is generated. `release_pending` is only computed when the
+generated `aur/.SRCINFO` exists, so the script also regenerates when `generated_version` is null
+(after `aurgen clean`, for example). It keeps a copy of the PKGBUILD it generated in
+`aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
+retried rather than skipped:
 
 ```bash
 #!/bin/bash
-# Run from the project checkout. Needs a usable GPG signing key, gh logged in to github.com,
-# and SSH access to the AUR (see AUR Setup Requirements below).
+# Run from a persistent project checkout dedicated to this job, with an existing AUR clone. Needs a
+# usable GPG signing key, gh logged in to github.com, and SSH access to the AUR (see AUR Setup
+# Requirements below).
 set -euo pipefail
+marker=aur/.scheduled-release   # the PKGBUILD this job generated and has not deployed yet
 status=0
 json=$(aurgen --json aur-status) || status=$?
-(( status == 0 )) && exit 0      # up to date, or no AUR clone yet
+(( status == 0 )) && exit 0      # up to date, or no AUR clone to deploy into
 (( status == 3 )) || exit "$status"
-if [[ "$(jq -r '.release_pending // empty' <<< "$json")" != "" ]]; then
+pending=$(jq -r '.release_pending // empty' <<< "$json")
+generated=$(jq -r '.generated_version // empty' <<< "$json")
+if [[ -n "$pending" || -z "$generated" ]]; then
     aurgen --non-interactive --no-wait --json aur > release.json   # tag, tarball URL, uploads
-    aurgen --non-interactive aur-deploy
+    cp aur/PKGBUILD "$marker"
 fi
-aurgen --non-interactive aur-push   # pushes deployed commits; with nothing to push it says so
+if [[ -f "$marker" ]] && cmp -s "$marker" aur/PKGBUILD; then
+    aurgen --non-interactive aur-deploy   # a failure keeps the marker, so the next run retries
+fi
+rm -f "$marker"                      # deployed, or aur/ now holds files this job did not generate
+aurgen --non-interactive aur-push    # pushes deployed commits; with nothing to push it says so
 ```
 
-`aurgen --json aur` prints `package`, `version`, `release_tag`, `tarball_url`, `release` and
-`uploaded` (see [USAGE.md](USAGE.md#--json)); `--json` cannot be combined with `--deploy`, so the
-deploy is its own step.
+Any failing step (a diverged clone, validation, signing) ends the script non-zero, so the timer or
+CI job reports it. `aurgen --json aur` prints `package`, `version`, `release_tag`, `tarball_url`,
+`release` and `uploaded` (see [USAGE.md](USAGE.md#--json)); `--json` cannot be combined with
+`--deploy`, so the deploy is its own step.
 
 ## AUR Setup Requirements
 
