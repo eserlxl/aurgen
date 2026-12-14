@@ -230,6 +230,63 @@ grep -Fq "[aur] Tag v1.0.0 is not on https://github.com/team/tool; push it first
 git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
 check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"
 
+# An archive tag whose commit is absent locally has its tree fetched from the repository the
+# tag check read it from: GH_USER's, not origin, which lacks these tags.
+pusher="$tmp/team-pusher"
+git clone -q "$tag_repo" "$pusher" || exit 1
+git -C "$pusher" config user.email "t@example.com" || exit 1
+git -C "$pusher" config user.name "t" || exit 1
+git -C "$pusher" config commit.gpgsign false || exit 1
+git -C "$pusher" config tag.gpgsign false || exit 1
+printf 'v2\n' > "$pusher/release-note" || exit 1
+git -C "$pusher" add release-note || exit 1
+git -C "$pusher" commit -q -m v2 || exit 1
+git -C "$pusher" tag -a v2.0.0 -m v2.0.0 || exit 1
+git -C "$pusher" update-index --add --cacheinfo "160000,$(git -C "$pusher" rev-parse HEAD),vendor/lib" || exit 1
+git -C "$pusher" commit -q -m 'v3 with a submodule' || exit 1
+git -C "$pusher" tag -a v3.0.0 -m v3.0.0 || exit 1
+git -C "$pusher" push -q "$tmp/remote-team/tool.git" refs/tags/v2.0.0 refs/tags/v3.0.0 || exit 1
+for tag in v2.0.0 v3.0.0; do
+    commit=$(git -C "$pusher" rev-parse "$tag^{commit}") || exit 1
+    if git -C "$tag_repo" cat-file -e "$commit" 2>/dev/null; then
+        fail "setup error: the $tag commit should be absent from the local object store"
+    fi
+done
+check_archive_tag() {
+    (
+        cd "$tag_repo" || exit 1
+        export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tag_repo" REPO_NAME=tool PKGNAME=tool GH_USER=team
+        export AURGEN_LOG="$tmp/tag.log" AURGEN_ERROR_LOG="$tmp/tag-error.log" color_enabled=0
+        export RELEASE_TAG="$1" dry_run=0
+        # shellcheck source=../lib/colors.sh
+        source "$ROOT/lib/colors.sh"
+        init_colors
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        _aur_prepare_archive_source
+    ) >"$tmp/tag.out" 2>"$tmp/tag.err"
+}
+check_archive_tag v2.0.0 || fail "the archive tree check did not fetch the tag from the GH_USER repository" "$tmp/tag.err"
+if check_archive_tag v3.0.0; then
+    fail "the archive tree check accepted a GH_USER tag with a selected submodule" "$tmp/tag.err"
+fi
+grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/tag.err" \
+    || fail "the GH_USER tag refusal should name vendor/lib" "$tmp/tag.err"
+grep -Fq '[aur] Tag v3.0.0 on https://github.com/team/tool cannot be archived' "$tmp/tag.err" \
+    || fail "the GH_USER tag refusal should name the GH_USER repository" "$tmp/tag.err"
+if grep -Fq 'origin' "$tmp/tag.err"; then
+    fail "the GH_USER tag refusal should not name origin" "$tmp/tag.err"
+fi
+for tag in v2.0.0 v3.0.0; do
+    git -C "$tag_repo" show-ref --verify --quiet "refs/tags/$tag" && fail "the archive tree check created local tag $tag"
+    if git -C "$tag_repo" cat-file -e "$(git -C "$pusher" rev-parse "$tag^{commit}")" 2>/dev/null; then
+        fail "the archive tree check wrote the $tag commit into the local object store"
+    fi
+done
+[[ ! -e "$tag_repo/.git/FETCH_HEAD" ]] || fail "the archive tree check wrote FETCH_HEAD"
+
 # Release archives before package.keep listed doc/ export-ignored the guides, so an exported source tree may lack them.
 for guide in doc/AUR.md doc/USAGE.md; do
     if [[ ! -f "$ROOT/$guide" ]]; then

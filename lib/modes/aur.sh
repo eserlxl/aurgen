@@ -857,19 +857,28 @@ _aur_read_remote_tag() {
     : "${_remote_commit:=$_remote_oid}"
 }
 
+# The repository the release tag is checked on and fetched from. The source downloads from
+# GH_USER's repository when it overrides the origin owner, so the tag has to be there, not
+# only on origin. Sets the git remote argument and the name messages show.
+# Usage: _aur_tag_remote remote_var name_var
+_aur_tag_remote() {
+    local -n _tag_remote="$1" _tag_remote_name="$2"
+    local override_url=""
+    _aur_load_source_filter || return 1
+    override_url=$(aurgen_owner_override_url) || return 1
+    _tag_remote=origin _tag_remote_name=origin
+    if [[ -n "$override_url" ]]; then
+        _tag_remote="$override_url.git"
+        _tag_remote_name="$override_url"
+    fi
+}
+
 # Signed tags supply the verified object ID. Archives compare the commit when available.
 aur_require_remote_tag() {
     local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}" out_commit_var="${3:-}"
     local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" local_oid="" local_commit=""
-    # The source downloads from GH_USER's repository when it overrides the origin owner,
-    # so the tag has to be there, not only on origin.
-    local remote=origin remote_name=origin override_url=""
-    _aur_load_source_filter || exit 1
-    override_url=$(aurgen_owner_override_url) || exit 1
-    if [[ -n "$override_url" ]]; then
-        remote="$override_url.git"
-        remote_name="$override_url"
-    fi
+    local remote="" remote_name=""
+    _aur_tag_remote remote remote_name || exit 1
     _aur_read_remote_tag "$remote" "$ref" remote_oid remote_commit || status=$?
     if (( status == 2 )) && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
         if [[ -n "$verified_oid" && "$local_oid" != "$verified_oid" ]]; then
@@ -2750,12 +2759,14 @@ _aur_prepare_release_archive() {
 }
 
 # Reject an archive tag whose tree contains a selected submodule (mode 160000).
-# For a remote-only tag whose commit is absent locally, fetch the tag objects
-# into a scratch object directory without modifying $PROJECT_ROOT.
+# For a remote-only tag whose commit is absent locally, fetch the tag objects from
+# remote (the one aur_require_remote_tag checked, shown as remote_name) into a
+# scratch object directory without modifying $PROJECT_ROOT.
+# Usage: _aur_check_archive_tree tag target_oid [allow_fetch] [remote] [remote_name]
 _aur_check_archive_tree() (
     set -o pipefail
     trap '' ERR
-    local tag="$1" target_oid="$2" allow_fetch="${3:-0}"
+    local tag="$1" target_oid="$2" allow_fetch="${3:-0}" remote="${4:-origin}" remote_name="${5:-${4:-origin}}"
     local scratch="" objdir="" commit_oid="" fetched=0
     scratch=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$scratch"' EXIT
@@ -2763,7 +2774,7 @@ _aur_check_archive_tree() (
     if ! commit_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify --end-of-options "${target_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$commit_oid" ]]; then
         if git -C "$PROJECT_ROOT" cat-file -e --end-of-options "$target_oid" 2>/dev/null; then
             if (( allow_fetch )); then
-                err "[aur] Tag ${tag} on origin does not point to a commit"
+                err "[aur] Tag ${tag} on ${remote_name} does not point to a commit"
             else
                 err "[aur] Local tag ${tag} does not point to a commit"
             fi
@@ -2781,9 +2792,9 @@ _aur_check_archive_tree() (
         printf '%s\n' "$objdir" >| "$scratch/objects/info/alternates" || exit 1
         if ! GIT_OBJECT_DIRECTORY="$scratch/objects" \
             git -C "$PROJECT_ROOT" -c gc.auto=0 -c fetch.writeCommitGraph=false \
-            fetch --no-tags --no-write-fetch-head --no-recurse-submodules -q origin "refs/tags/$tag" \
+            fetch --no-tags --no-write-fetch-head --no-recurse-submodules -q "$remote" "refs/tags/$tag" \
             >/dev/null 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
-            err "[aur] Could not fetch tag ${tag} from origin to verify its tree; see ${AURGEN_ERROR_LOG:-/dev/null}"
+            err "[aur] Could not fetch tag ${tag} from ${remote_name} to verify its tree; see ${AURGEN_ERROR_LOG:-/dev/null}"
             exit 1
         fi
         fetched=1
@@ -2792,17 +2803,20 @@ _aur_check_archive_tree() (
             2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$commit_oid" ]]; then
             if GIT_OBJECT_DIRECTORY="$scratch/objects" \
                 git -C "$PROJECT_ROOT" cat-file -e --end-of-options "$target_oid" 2>/dev/null; then
-                err "[aur] Tag ${tag} on origin does not point to a commit"
+                err "[aur] Tag ${tag} on ${remote_name} does not point to a commit"
             else
-                err "[aur] Tag ${tag} on origin changed while verifying its tree"
+                err "[aur] Tag ${tag} on ${remote_name} changed while verifying its tree"
             fi
             exit 1
         fi
     fi
 
     if (( fetched )); then
-        GIT_OBJECT_DIRECTORY="$scratch/objects" \
-            aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$commit_oid" || exit 1
+        if ! GIT_OBJECT_DIRECTORY="$scratch/objects" \
+            aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$commit_oid"; then
+            err "[aur] Tag ${tag} on ${remote_name} cannot be archived as selected"
+            exit 1
+        fi
     else
         aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$commit_oid" || exit 1
     fi
@@ -2811,6 +2825,7 @@ _aur_check_archive_tree() (
 # Dynamic scope contract with mode_aur: reads RELEASE_TAG, dry_run; sets RELEASE_COMMIT.
 _aur_prepare_archive_source() {
     local ref="refs/tags/$RELEASE_TAG" local_oid="" local_commit="" checked_commit=""
+    local tag_remote="" tag_remote_name=""
     if local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$local_oid" ]]; then
         if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$local_commit" ]]; then
             err "[aur] Local tag ${RELEASE_TAG} does not point to a commit"
@@ -2822,7 +2837,9 @@ _aur_prepare_archive_source() {
     if (( ! ${dry_run:-0} )); then
         aur_require_remote_tag "$RELEASE_TAG" "" RELEASE_COMMIT || return 1
         if [[ -n "$RELEASE_COMMIT" && "$RELEASE_COMMIT" != "$checked_commit" ]]; then
-            _aur_check_archive_tree "$RELEASE_TAG" "$RELEASE_COMMIT" 1 || return 1
+            # Fetch from the repository aur_require_remote_tag read RELEASE_COMMIT from.
+            _aur_tag_remote tag_remote tag_remote_name || return 1
+            _aur_check_archive_tree "$RELEASE_TAG" "$RELEASE_COMMIT" 1 "$tag_remote" "$tag_remote_name" || return 1
         fi
     fi
 }
