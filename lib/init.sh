@@ -128,14 +128,31 @@ _init_update_aur_gitignore() {
     fi
 }
 
-# Replace the previous preview only after validating a fresh import.
+# First line of a staged import preview, followed by the SHA-256 of the rest.
+_INIT_IMPORT_PREVIEW_TAG='# aurgen import preview, removed once the recipe is gone; sha256'
+
+# Replace the previous preview only after validating a fresh import. The tag
+# lets a later dry run tell this file from a generated or hand-edited config.
 _init_import_preview() (
-    local pkgbuild="$1" config_file="$2" staging
+    local pkgbuild="$1" config_file="$2" staging sum
     staging="$(mktemp -d -- "${config_file%/*}/.aurgen-import.XXXXXX")" || return 1
     trap 'rm -rf -- "$staging"' EXIT
-    config_import "$pkgbuild" "$staging/aurgen.install.yaml" || return 1
+    config_import "$pkgbuild" "$staging/import.yaml" || return 1
+    sum=$(sha256sum < "$staging/import.yaml") || return 1
+    { printf '%s %s\n' "$_INIT_IMPORT_PREVIEW_TAG" "${sum%% *}" &&
+        cat -- "$staging/import.yaml"; } >| "$staging/aurgen.install.yaml" || return 1
     mv -fT -- "$staging/aurgen.install.yaml" "$config_file"
 )
+
+# True when <file> is an import preview exactly as _init_import_preview wrote it.
+_init_is_import_preview() {
+    local file="$1" first sum
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    IFS= read -r first < "$file" || return 1
+    [[ "$first" == "$_INIT_IMPORT_PREVIEW_TAG "* ]] || return 1
+    sum=$(tail -n +2 -- "$file" | sha256sum) || return 1
+    [[ "${first#"$_INIT_IMPORT_PREVIEW_TAG "}" == "${sum%% *}" ]]
+}
 
 # A valid unstamped template is hand-written. A generated one needs both its
 # original inputs and any install scriptlet it generated beside PKGBUILD.0.
@@ -402,6 +419,18 @@ aurgen_init() {
             exit "$import_status"
         fi
         log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
+    fi
+    # An unedited import preview this run did not stage is left over from an
+    # earlier dry run whose recipe is gone or now marked as aurgen's own
+    # output, so the real run would generate the default config. Remove it
+    # rather than skip it: the stamp fallbacks probe the same path. A generated
+    # default, or a preview the maintainer edited, carries no matching tag and
+    # is still adopted below.
+    if (( template_isolated && ! import_previewed )) &&
+        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" ]] &&
+        _init_is_import_preview "$template_out/aurgen.install.yaml"; then
+        rm -f -- "$template_out/aurgen.install.yaml" || exit 1
+        log "[aurgen] Removed the import preview $template_out/aurgen.install.yaml left by an earlier dry run; no hand-written recipe is imported now."
     fi
     if (( template_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$template_out/aurgen.install.yaml" ]]; then
         config_file="$template_out/aurgen.install.yaml"

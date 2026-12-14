@@ -214,6 +214,67 @@ for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
 done
 cp "$tmp/PKGBUILD.before-marker" "$repo/aur/PKGBUILD" || exit 1
 
+# A dry run that imports nothing must not adopt an import an earlier dry run
+# staged: once the recipe has left aur/, the real run generates the default
+# config and the repository's package name.
+stale="$tmp/stale"
+mkdir -p "$stale" || exit 1
+cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$stale/" || exit 1
+rm -rf -- "$stale/hand" || exit 1
+rm -f -- "$stale/aur/aurgen.install.yaml" || exit 1
+git -C "$stale" init -q -b master || exit 1
+git -C "$stale" config user.email "t@example.com" || exit 1
+git -C "$stale" config user.name "t" || exit 1
+git -C "$stale" config commit.gpgsign false || exit 1
+git -C "$stale" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+git -C "$stale" add -A || exit 1
+git -C "$stale" commit -q -m init || exit 1
+# Write <body> as the import preview an earlier dry run staged: the tag line
+# and the SHA-256 of the YAML below it, as lib/init.sh writes them.
+plant_import_preview() {
+    local body="$1" sum
+    rm -rf -- "$stale/aur/dry-run" || exit 1
+    mkdir -p "$stale/aur/dry-run" || exit 1
+    sum=$(printf '%s\n' "$body" | sha256sum) || exit 1
+    printf '%s %s\n%s\n' '# aurgen import preview, removed once the recipe is gone; sha256' "${sum%% *}" "$body" \
+        >| "$stale/aur/dry-run/aurgen.install.yaml" || exit 1
+}
+run_stale_preview() {
+    (cd "$stale" && "$ROOT/bin/aurgen" -n --dry-run git) >|"$tmp/git.out" 2>|"$tmp/git.err"
+}
+plant_import_preview $'package:\n  name: stale-import'
+run_stale_preview || fail "a dry run beside a leftover import preview failed"
+grep -qx 'pkgname=tmpcleaner' "$stale/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
+    fail "a dry run adopted a leftover import preview" "$stale/aur/dry-run/PKGBUILD.0"
+if grep -rFq stale-import "$stale/aur/dry-run"; then
+    fail "a dry run kept the leftover import preview in aur/dry-run"
+fi
+[[ ! -e "$stale/aur/aurgen.install.yaml" ]] || fail "a dry run beside a leftover import preview wrote aur/aurgen.install.yaml"
+
+# A preview the maintainer edited after it was staged no longer matches its
+# tag: it is their config now, kept and honoured.
+plant_import_preview $'package:\n  name: stale-import'
+sed -i 's/stale-import/edited-preview/' "$stale/aur/dry-run/aurgen.install.yaml" || exit 1
+cp "$stale/aur/dry-run/aurgen.install.yaml" "$tmp/edited-preview.yaml" || exit 1
+run_stale_preview || fail "a dry run beside an edited import preview failed"
+grep -qx 'pkgname=edited-preview' "$stale/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
+    fail "a dry run dropped an import preview the maintainer edited" "$stale/aur/dry-run/PKGBUILD.0"
+cmp -s "$tmp/edited-preview.yaml" "$stale/aur/dry-run/aurgen.install.yaml" ||
+    fail "a dry run changed an import preview the maintainer edited" "$stale/aur/dry-run/aurgen.install.yaml"
+
+# The default config the first dry run generates, with package: added by
+# hand as its hint suggests, carries no tag: later dry runs keep and honour it.
+rm -rf -- "$stale/aur/dry-run" || exit 1
+run_stale_preview || fail "a first dry run without any config failed"
+[[ -f "$stale/aur/dry-run/aurgen.install.yaml" ]] || fail "a first dry run wrote no default config to aur/dry-run"
+printf '%s\n' 'package:' '  name: hand-edited' >> "$stale/aur/dry-run/aurgen.install.yaml" || exit 1
+cp "$stale/aur/dry-run/aurgen.install.yaml" "$tmp/hand-edited.yaml" || exit 1
+run_stale_preview || fail "a dry run beside a hand-edited default config failed"
+grep -qx 'pkgname=hand-edited' "$stale/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
+    fail "a dry run dropped the hand-edited default config in aur/dry-run" "$stale/aur/dry-run/PKGBUILD.0"
+cmp -s "$tmp/hand-edited.yaml" "$stale/aur/dry-run/aurgen.install.yaml" ||
+    fail "a dry run changed the hand-edited default config in aur/dry-run" "$stale/aur/dry-run/aurgen.install.yaml"
+
 if (( sandbox )); then
     # A first-run import gives the recipe the public origin and only the tracked
     # files, so a credential reaches neither the imported YAML nor the output.
