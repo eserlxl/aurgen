@@ -590,7 +590,8 @@ if (( dry_run )) && [[ "$MODE" == "clean" ]]; then
     exit 1
 fi
 if (( dry_run )) && [[ "$MODE" == "golden" ]]; then
-    err "[golden] golden has no dry run: it cleans and regenerates aur/ outputs"
+    # Same text as mode_golden in lib/modes/golden.sh; tests/test-cli.sh keeps the two equal.
+    err "[golden] golden has no dry run: it regenerates the files in aur/golden/"
     exit 1
 fi
 # config's writing actions have no dry run; show, validate, detect and help only read.

@@ -559,13 +559,20 @@ if (cd "$repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --dry-run clean) >"$tmp/
 fi
 [[ -f "$repo/aur/PKGBUILD" ]] || fail "--dry-run clean deleted aur/PKGBUILD" "$tmp/dry-clean.err"
 
-# golden cleans and regenerates outputs, so it has no dry run either.
+# golden replaces the files in aur/golden/, so it has no dry run either. The CLI refuses
+# before mode_golden runs, so its text must match the one in lib/modes/golden.sh.
+golden_refusal="$(sed -n 's/^[[:space:]]*err "\(\[golden\] golden has no dry run: [^"]*\)"$/\1/p' "$ROOT/lib/modes/golden.sh")"
+[[ -n "$golden_refusal" && "$golden_refusal" != *$'\n'* ]] || fail "could not read the golden dry-run refusal from lib/modes/golden.sh" "$ROOT/lib/modes/golden.sh"
 if (cd "$repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --dry-run golden) >|"$tmp/dry-golden.out" 2>|"$tmp/dry-golden.err"; then
     fail "--dry-run golden should fail" "$tmp/dry-golden.out"
 fi
 [[ -f "$repo/aur/PKGBUILD" ]] || fail "--dry-run golden deleted aur/PKGBUILD" "$tmp/dry-golden.err"
 [[ "$(cat "$repo/aur/PKGBUILD")" == 'pkgname=demo' ]] || fail "--dry-run golden changed aur/PKGBUILD" "$tmp/dry-golden.err"
-grep -F -q '[golden] golden has no dry run: it cleans and regenerates aur/ outputs' "$tmp/dry-golden.err" || fail "--dry-run golden did not explain the error" "$tmp/dry-golden.err"
+grep -F -q -- "$golden_refusal" "$tmp/dry-golden.err" || fail "--dry-run golden did not give the mode_golden refusal text" "$tmp/dry-golden.err"
+grep -F -q 'aur/golden/' "$tmp/dry-golden.err" || fail "--dry-run golden refusal did not name aur/golden/" "$tmp/dry-golden.err"
+if grep -F -q 'cleans' "$tmp/dry-golden.err"; then
+    fail "--dry-run golden refusal still claims golden cleans" "$tmp/dry-golden.err"
+fi
 
 # A non-GitHub remote is refused before cleanup removes existing artifacts, even
 # when github.com appears elsewhere in the URL.
