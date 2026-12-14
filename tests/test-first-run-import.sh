@@ -366,3 +366,52 @@ git -C "$tracked" commit -q -m recipe || exit 1
 [[ -f "$tracked/aur/PKGBUILD.0" ]] || fail "aurgen local did not generate beside a tracked recipe"
 grep -qx 'pkgname=tmpcleaner' "$tracked/aur/PKGBUILD" ||
     fail "aurgen local beside a tracked recipe did not use the config" "$tracked/aur/PKGBUILD"
+
+if (( sandbox )); then
+    # aur-init takes its clone name from the first-run import (linux-tmpcleaner),
+    # not from the repository name (tmpcleaner), in the preview as in the real run.
+    aurinit="$tmp/aurinit"
+    mkdir -p "$aurinit" || exit 1
+    cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$aurinit/" || exit 1
+    rm -f "$aurinit/aur/aurgen.install.yaml" "$aurinit/aur/.SRCINFO" || exit 1
+    cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$aurinit/aur/PKGBUILD" || exit 1
+    cp "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$aurinit/aur/" || exit 1
+    git -C "$aurinit" init -q -b master || exit 1
+    git -C "$aurinit" config user.email "t@example.com" || exit 1
+    git -C "$aurinit" config user.name "t" || exit 1
+    git -C "$aurinit" config commit.gpgsign false || exit 1
+    git -C "$aurinit" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+    git -C "$aurinit" add -A || exit 1
+    git -C "$aurinit" commit -q -m init || exit 1
+
+    # A clone records its URL and creates an empty repository; ssh never reaches the AUR.
+    clone_bin="$tmp/clone-bin"
+    mkdir -p "$clone_bin" || exit 1
+    REAL_GIT="$(command -v git)" || exit 1
+    export REAL_GIT GIT_CLONE_LOG="$tmp/clone-url"
+    printf '%s\n' '#!/bin/bash' \
+        'if [[ "${1:-}" == clone ]]; then' \
+        '    printf "%s\n" "${@: -2:1}" >> "$GIT_CLONE_LOG"' \
+        '    exec "$REAL_GIT" init -q "${@: -1}"' \
+        'fi' \
+        'exec "$REAL_GIT" "$@"' > "$clone_bin/git" || exit 1
+    printf '%s\n' '#!/bin/bash' 'echo "ssh: connect to host aur.archlinux.org: Network is unreachable" >&2' 'exit 255' \
+        > "$clone_bin/ssh" || exit 1
+    chmod +x "$clone_bin/git" "$clone_bin/ssh" || exit 1
+
+    (cd "$aurinit" && PATH="$clone_bin:$PATH" "$ROOT/bin/aurgen" -n --dry-run aur-init) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen --dry-run aur-init failed on an unimported hand-written PKGBUILD"
+    grep -Fq "would clone https://aur.archlinux.org/linux-tmpcleaner.git into" "$tmp/git.out" ||
+        fail "the aur-init preview did not name the imported package's clone"
+    [[ ! -e "$GIT_CLONE_LOG" ]] || fail "the aur-init preview cloned"
+    [[ ! -e "$aurinit/aur/aurgen.install.yaml" ]] || fail "the aur-init preview wrote aur/aurgen.install.yaml"
+    [[ -f "$aurinit/aur/dry-run/aurgen.install.yaml" ]] || fail "the aur-init preview did not stage the import in aur/dry-run"
+
+    (cd "$aurinit" && PATH="$clone_bin:$PATH" "$ROOT/bin/aurgen" -n aur-init) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen aur-init failed on an unimported hand-written PKGBUILD"
+    [[ "$(<"$GIT_CLONE_LOG")" == "https://aur.archlinux.org/linux-tmpcleaner.git" ]] ||
+        fail "aur-init did not clone the imported package's repository" "$GIT_CLONE_LOG"
+    # The imported config names aur_repo_dir: ~/.local/share/aurgen/aur.
+    [[ -d "$HOME/.local/share/aurgen/aur/linux-tmpcleaner" ]] || fail "aur-init left no linux-tmpcleaner clone"
+    [[ -f "$aurinit/aur/aurgen.install.yaml" ]] || fail "aur-init did not write aur/aurgen.install.yaml"
+fi

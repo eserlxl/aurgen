@@ -366,15 +366,28 @@ aurgen_init() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/config-import.sh"
     fi
-    if (( dry_isolated || ${dry_run:-0} == 0 )) &&
+    # The AUR modes take their clone name from the import, so their dry runs
+    # stage it under aur/dry-run/ too. A rollback preview creates nothing under aur/.
+    local import_preview=0 import_previewed=0
+    if (( ${dry_run:-0} )); then
+        case "${AURGEN_MODE:-}" in
+            aur-init|aur-push) import_preview=1 ;;
+            aur-deploy) (( ${AURGEN_ROLLBACK:-0} )) || import_preview=1 ;;
+        esac
+    fi
+    if (( dry_isolated || import_preview || ${dry_run:-0} == 0 )) &&
         [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
            "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
            "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]] &&
         _import_recipe_unimported "$config_file" "$AUR_DIR"; then
         local import_status=0
-        if (( template_isolated )); then
-            mkdir -p -- "$template_out" || exit 1
-            config_file="$template_out/aurgen.install.yaml"
+        if (( template_isolated || import_preview )); then
+            local preview_dir="$AUR_DIR/dry-run"
+            (( template_isolated )) && preview_dir="$template_out"
+            aurgen_validate_output_dirs "$preview_dir" || exit 1
+            mkdir -p -- "$preview_dir" || exit 1
+            config_file="$preview_dir/aurgen.install.yaml"
+            import_previewed=1
             _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         else
             config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
@@ -414,7 +427,7 @@ aurgen_init() {
         exit 1
     fi
     if [[ -n "$ignore_file" ]]; then
-        if (( template_isolated )); then
+        if (( template_isolated || import_previewed )); then
             # A preview's hook (alternate or imported config) never reaches the
             # project's rules. A preview of the saved config syncs them with it,
             # as a real run would; otherwise only a missing file is seeded.
