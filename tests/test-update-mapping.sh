@@ -104,6 +104,16 @@ if grep -E -qi 'expand[[:space:]]*→[[:space:]]*clean|clean unnecessary|AUR pac
     fail "usage still advertises the removed clean step or AUR queries" "$tmp/help"
 fi
 grep -Fq 'pacman -Qo' "$tmp/help" || fail "usage did not describe pacman -Qo expansion" "$tmp/help"
+# expand applies to the tracked mapping like workflow does; its help row must not read as a preview.
+help_expand=$(grep -E '^[[:space:]]+expand[[:space:]]' "$tmp/help")
+[[ -n "$help_expand" ]] || fail "usage has no expand command row" "$tmp/help"
+if ! grep -qi 'apply' <<< "$help_expand" || ! grep -Fq 'lib/tool-mapping.sh' <<< "$help_expand" ||
+    grep -qiw 'only' <<< "$help_expand"; then
+    fail "usage does not say expand applies to lib/tool-mapping.sh" "$tmp/help"
+fi
+if grep -E -qi 'expand(ion)?( tool)?( mappings)? only|expand only' "$ROOT/doc/MAPPING-SYSTEM.md"; then
+    fail "doc/MAPPING-SYSTEM.md still describes expand as expansion only"
+fi
 
 if ! "$repo/scripts/update-mapping" check >| "$tmp/check" 2>| "$tmp/err"; then
     fail "check failed" "$tmp/err"

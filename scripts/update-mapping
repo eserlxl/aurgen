@@ -36,7 +36,7 @@ Usage: $(basename "$0") [OPTIONS] COMMAND
 
 Commands:
   workflow    Run complete workflow: expand → apply (default)
-  expand      Expand tool mappings only
+  expand      Expand and apply mappings to lib/tool-mapping.sh (no final statistics)
   check       Check current state and available updates
   status      Show current mapping statistics
 
@@ -46,7 +46,7 @@ Options:
 
 Examples:
   $(basename "$0") workflow    # Run complete workflow
-  $(basename "$0") expand      # Expand mappings only
+  $(basename "$0") expand      # Expand and apply, without final statistics
   $(basename "$0") --dry-run   # Show what would be done
 
 The complete workflow performs:
@@ -228,7 +228,7 @@ main() {
                 echo "DRY RUN: would expand tool mappings (expand_tool_mapping)"
                 echo "Run without --dry-run to apply changes."
             else
-                echo "Running mapping expansion only..."
+                echo "Running mapping expansion and applying it to lib/tool-mapping.sh (no final statistics)..."
                 run_expansion
             fi
             ;;

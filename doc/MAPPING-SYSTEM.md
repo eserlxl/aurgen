@@ -23,7 +23,7 @@ AURGen includes an intelligent tool mapping system that automatically maps tool 
 # Check current status
 ./scripts/update-mapping status
 
-# Expand mappings only
+# Expand and apply mappings to lib/tool-mapping.sh (no final statistics)
 ./scripts/update-mapping expand
 
 # Check what's available
@@ -54,7 +54,7 @@ The mapping table holds **388 tools** (count the case entries in `lib/tool-mappi
 
 ```bash
 ./scripts/update-mapping workflow    # Run complete workflow (expand + apply)
-./scripts/update-mapping expand      # Expand mappings only
+./scripts/update-mapping expand      # Expand and apply
 ./scripts/update-mapping status      # Show current statistics
 ./scripts/update-mapping check       # Check what's available
 ```
@@ -106,7 +106,7 @@ Expansion only adds tools that have no mapping yet. A tool that is already in `l
 # Run complete workflow
 ./scripts/update-mapping workflow
 
-# Or expand only
+# Or expand and apply without the final statistics
 ./scripts/update-mapping expand
 ```
 
