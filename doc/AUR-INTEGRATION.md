@@ -194,20 +194,35 @@ existing AUR clone (`aurgen aur-init`). A fresh CI checkout has neither: `aur/PK
 `aur/.SRCINFO` are git-ignored, and with no AUR clone `aur-status` exits `0`, so the job does
 nothing. Give the job a checkout of its own: the script deploys only what it generated itself, so
 outputs left by a hand-run `aurgen aur`, `aurgen git` or `aurgen local` are not published, but they
-are replaced when the next release is generated. `release_pending` is only computed when the
-generated `aur/.SRCINFO` exists, so the script also regenerates when `generated_version` is null
-(after `aurgen clean`, for example). It keeps a copy of the PKGBUILD it generated in
+are replaced when the next release is generated. `release_pending` reads the checkout's local tags
+(or its local `VERSION`), so the script first updates the checkout with
+`git pull --ff-only --force --tags`: the checkout must track the release branch, a pull that cannot
+fast-forward ends the job non-zero, and `--force` lets an upstream tag that was moved replace the
+local one instead of failing every run. That pull needs git read access to the project's remote
+without a prompt (an SSH key the job can use, or `gh auth setup-git` for an HTTPS remote), and a
+run that cannot reach the remote ends non-zero. Before pulling, the script discards its own changes
+to a tracked `.gitattributes`: `aurgen aur` rewrites the export-ignore block there whenever the
+tracked files changed, and that local edit would otherwise stop the pull once upstream commits its
+own version; the next `aurgen aur` writes the block again. After generating a pending release, the script compares
+the packaged version with `release_pending` and stops non-zero, before deploying, when they differ
+(a `PKGBUILD.0` without a version stamp keeps a stale `pkgver=`). `release_pending` is only
+computed when the generated `aur/.SRCINFO` exists, so the script also regenerates when
+`generated_version` is null (after `aurgen clean`, for example). It keeps a copy of the PKGBUILD it generated in
 `aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
 retried rather than skipped:
 
 ```bash
 #!/bin/bash
-# Run from a persistent project checkout dedicated to this job, with an existing AUR clone. Needs a
-# usable GPG signing key, gh logged in to github.com, and SSH access to the AUR (see AUR Setup
-# Requirements below).
+# Run from a persistent project checkout dedicated to this job, with an existing AUR clone. Needs
+# git read access to the project's remote without a prompt (an SSH key the job can use, or
+# `gh auth setup-git`), a usable GPG signing key, gh logged in to github.com, and SSH access to the
+# AUR (see AUR Setup Requirements below).
 set -euo pipefail
 marker=aur/.scheduled-release   # the PKGBUILD this job generated and has not deployed yet
 status=0
+# aurgen aur rewrites a tracked .gitattributes; drop that edit so the pull can fast-forward.
+git diff --quiet HEAD -- .gitattributes || git restore --staged --worktree -- .gitattributes
+git pull --ff-only --force --tags    # see tags and VERSION bumps pushed from elsewhere
 json=$(aurgen --json aur-status) || status=$?
 (( status == 0 )) && exit 0      # up to date, or no AUR clone to deploy into
 (( status == 3 )) || exit "$status"
@@ -215,6 +230,13 @@ pending=$(jq -r '.release_pending // empty' <<< "$json")
 generated=$(jq -r '.generated_version // empty' <<< "$json")
 if [[ -n "$pending" || -z "$generated" ]]; then
     aurgen --non-interactive --no-wait --json aur > release.json   # tag, tarball URL, uploads
+    built=$(jq -r '.version // empty' release.json)   # [epoch:]pkgver-pkgrel
+    built=${built#*:}
+    built=${built%-*}
+    if [[ -n "$pending" && "$built" != "$pending" ]]; then
+        echo "aur packaged ${built:-no version}, not $pending: stale pkgver= in a PKGBUILD.0 without a version stamp?" >&2
+        exit 1
+    fi
     cp aur/PKGBUILD "$marker"
 fi
 if [[ -f "$marker" ]] && cmp -s "$marker" aur/PKGBUILD; then
