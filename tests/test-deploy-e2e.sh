@@ -355,7 +355,7 @@ PY
         # The guides that describe test.yml must state its real environment: the
         # Arch container (with pacman-contrib for updpkgsums), not a bare Ubuntu host,
         # and the developer guide must note the default-container bubblewrap skip.
-        # .gitattributes export-ignores both.
+        # Release archives before package.keep listed doc/ export-ignored both.
         for guide in doc/PROJECT-STRUCTURE.md doc/DEVELOPER_GUIDE.md; do
             if [[ ! -f "$ROOT/$guide" ]]; then
                 echo "SKIP: $guide is absent; functional CI environment wording not checked"

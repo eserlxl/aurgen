@@ -549,7 +549,8 @@ run_wf "$wf2" wf2-test3 "HOME=$tmp/wf2-home" -- test
 [[ ! -e "$wf_gh_log" ]] || { echo "wf2: test after real local probed gh"; cat "$wf_gh_log"; exit 1; }
 assert_wf_test_matched wf2-test3
 
-# The guides are export-ignored, so this row runs only in a checkout. aurgen clean deletes
+# Release archives before package.keep listed doc/ export-ignored the guides, so an exported
+# source tree may lack them. aurgen clean deletes
 # the published PKGBUILD and .SRCINFO and the goldens with no backup, so a guide step or
 # fenced block that lists it under a testing or cleanup label must name what it deletes.
 if compgen -G "$ROOT/doc/*.md" >/dev/null; then
