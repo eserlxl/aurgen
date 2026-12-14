@@ -238,6 +238,40 @@ if ( aur_require_remote_tag ) >|"$tmp/blob-remote.out" 2>|"$tmp/blob-remote.err"
 fi
 grep -F -q "[aur] Local tag v1.4.3 does not point to a commit" "$tmp/blob-remote.err" || exit 1
 
+# A signed-tag source passes the verified tag object ID; a local tag that no longer
+# matches it must not be pushed.
+export AURGEN_PUSH_TAG=1
+PKGVER=1.5.0
+git -C "$repo" -c tag.gpgsign=false tag -a v1.5.0 -m 'annotated tag' || exit 1
+annot_oid=$(git -C "$repo" rev-parse refs/tags/v1.5.0) || exit 1
+annot_commit=$(git -C "$repo" rev-parse 'refs/tags/v1.5.0^{commit}') || exit 1
+if [[ "$annot_oid" == "$annot_commit" ]]; then
+    echo "annotated tag object ID should differ from its commit"
+    exit 1
+fi
+if ( aur_require_remote_tag v1.5.0 "$annot_commit" ) >|"$tmp/changed.out" 2>|"$tmp/changed.err"; then
+    echo "expected failure when the local tag differs from the verified object"
+    exit 1
+fi
+grep -F -q "[aur] Local tag v1.5.0 changed after signature verification" "$tmp/changed.err" || exit 1
+if git -C "$bare" rev-parse -q --verify refs/tags/v1.5.0 >/dev/null; then
+    echo "a tag that changed after verification reached origin"
+    exit 1
+fi
+
+# The tag's own object ID is pushed and accepted.
+if ! ( aur_require_remote_tag v1.5.0 "$annot_oid" ) >|"$tmp/verified.out" 2>|"$tmp/verified.err"; then
+    echo "expected the verified annotated tag to be pushed"
+    cat "$tmp/verified.err"
+    exit 1
+fi
+grep -F -q "[aur] AURGEN_PUSH_TAG=1: pushing tag v1.5.0 to origin" "$tmp/verified.out" || exit 1
+if [[ "$(git -C "$bare" rev-parse -q --verify refs/tags/v1.5.0)" != "$annot_oid" ]]; then
+    echo "origin does not hold the verified tag object for v1.5.0"
+    exit 1
+fi
+unset AURGEN_PUSH_TAG
+
 # A pre-receive hook that exits 1 rejects the push and stops the run.
 git -C "$repo" -c tag.gpgsign=false tag v1.3.0
 PKGVER=1.3.0
