@@ -100,8 +100,8 @@ grep -Fq '[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblew
     fail "missing bubblewrap requirement message"
 grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error without bwrap"
 # config generate alone leaves the recipe untracked, and the overwrite guard then refuses it.
-grep -Fq "or move it out of $repo/aur, or commit it and, when present, $repo/aur/.SRCINFO to Git and leave both unmodified, before writing aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err" ||
-    fail "import error offers config generate without committing the recipe and its .SRCINFO or moving it"
+grep -Fq "or move it out of $repo/aur, or stage it and, when present, $repo/aur/.SRCINFO with 'git add -f', commit them to Git and leave both unmodified, before writing aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err" ||
+    fail "import error offers config generate without force-adding and committing the recipe and its .SRCINFO or moving it"
 if grep -Fq "fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err"; then
     fail "import error still offers config generate as a way out on its own"
 fi
@@ -290,6 +290,8 @@ expect_guard_refusal() {
     fi
     grep -Fq "config import' to adopt the recipe" "$tmp/git.err" ||
         fail "aurgen local ($label) did not name aurgen config import"
+    grep -Fq "aur/.SRCINFO with 'git add -f', commit them" "$tmp/git.err" ||
+        fail "aurgen local ($label) did not name the force-add the ignored recipe needs"
     cmp -s "$tmp/guard.PKGBUILD" "$guard/aur/PKGBUILD" || fail "aurgen local ($label) changed the hand-written PKGBUILD"
     cmp -s "$tmp/guard.SRCINFO" "$guard/aur/.SRCINFO" || fail "aurgen local ($label) changed the hand-written .SRCINFO"
     cmp -s "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$guard/aur/tmpcleaner.install" ||
@@ -328,8 +330,14 @@ git -C "$advised" commit -q -m "hand recipe" || exit 1
 if (cd "$advised" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
     fail "aurgen local overwrote a recipe whose .SRCINFO Git cannot restore"
 fi
-grep -Fq "or commit $advised/aur/PKGBUILD and, when present, $advised/aur/.SRCINFO to Git and leave both unmodified" "$tmp/git.err" ||
-    fail "the refusal did not name the .SRCINFO the guard requires"
+grep -Fq "or stage $advised/aur/PKGBUILD and, when present, $advised/aur/.SRCINFO with 'git add -f', commit them to Git and leave both unmodified" "$tmp/git.err" ||
+    fail "the refusal did not name the .SRCINFO the guard requires, or the force-add it needs"
+# config generate wrote an aur/.gitignore that ignores all but itself and the
+# config, so a plain git add refuses the files the refusal names.
+[[ -f "$advised/aur/.gitignore" ]] || fail "config generate wrote no aur/.gitignore"
+if git -C "$advised" add aur/.SRCINFO 2>/dev/null; then
+    fail "a plain git add staged the ignored aur/.SRCINFO, so the hint's -f goes untested"
+fi
 cmp -s "$tmp/advised.PKGBUILD" "$advised/aur/PKGBUILD" || fail "the refusal changed the committed PKGBUILD"
 [[ ! -e "$advised/aur/PKGBUILD.0" ]] || fail "the refusal wrote aur/PKGBUILD.0"
 git -C "$advised" add -f aur/PKGBUILD aur/.SRCINFO || exit 1
