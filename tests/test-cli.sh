@@ -196,7 +196,7 @@ caller_state() {
 before=$(caller_state) || exit 1
 runner_dir="$tmp/runner"
 mkdir -p "$runner_dir"
-cp "$ROOT/tests/run.sh" "$runner_dir/run.sh" || fail "could not copy the test runner"
+cp "$ROOT/tests/run.sh" "$ROOT/tests/fixture-env.sh" "$runner_dir/" || fail "could not copy the test runner"
 cat > "$runner_dir/test-git.sh" <<'EOF'
 set -eu
 git init -q "$TMPDIR/fixture"

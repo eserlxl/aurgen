@@ -40,7 +40,7 @@ export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
 unset SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO
 # aurgen settings from the caller's shell, as listed in fixture-env.sh. A subshell reads the
 # list, so its Git exports (GIT_ALLOW_PROTOCOL=file) do not reach files that never source it.
-# A copy of this runner without fixture-env.sh beside it still runs, with a warning.
+# Every test file sources it too, so a copy of this runner without it beside it stops.
 if [[ -f "$TESTS_DIR/fixture-env.sh" ]]; then
     aurgen_vars=$(
         # fixture-env.sh assigns fixture_aurgen_vars.
@@ -50,7 +50,8 @@ if [[ -f "$TESTS_DIR/fixture-env.sh" ]]; then
     mapfile -t aurgen_var_list <<< "$aurgen_vars"
     unset -v "${aurgen_var_list[@]}"
 else
-    echo "warning: no fixture-env.sh beside ${0##*/}; aurgen settings from the caller are kept" >&2
+    echo "no fixture-env.sh beside ${0##*/}; it lists the aurgen settings to clear" >&2
+    exit 1
 fi
 # gen_pkgbuild0 lists secret keys; tests that need keys set their own GNUPGHOME.
 chmod 700 "$gnupg_home"

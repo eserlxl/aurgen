@@ -12,6 +12,8 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-clone.XXXXXX")"
 trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
@@ -22,17 +24,9 @@ export XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state"
 export XDG_CACHE_HOME="$tmp/cache"
 export GIT_CONFIG_GLOBAL="$tmp/gitconfig"
-export GIT_CONFIG_SYSTEM=/dev/null
-export GIT_ALLOW_PROTOCOL=file
-mapfile -t git_local_vars < <(git rev-parse --local-env-vars)
-wait "$!" || exit 1
-unset -v "${git_local_vars[@]}" || exit 1
 export AURGEN_ERROR_LOG="$tmp/err.log"
 export color_enabled=0
 export DEBUG_LEVEL=0
-unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH \
-    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 : >| "$GIT_CONFIG_GLOBAL"
 : >| "$AURGEN_ERROR_LOG"

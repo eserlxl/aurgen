@@ -9,16 +9,13 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pkgbuild0-stamp.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
-unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG GIT_CONFIG_PARAMETERS
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
-# Scratch-repo commits must never sign with the user's key (commit.gpgsign in ~/.gitconfig).
-export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
-export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
-unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+unset RELEASE AURGEN_LIB_DIR
 
 fail() {
     echo "$1"

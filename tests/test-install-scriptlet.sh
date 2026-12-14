@@ -9,14 +9,14 @@
 set -euo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-install-scriptlet.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache" AURGEN_LOG="$tmp/aurgen.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
-unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH AURGEN_KEEP_PREV _AURGEN_RECOVERY_DIR _AURGEN_OFFLINE_DRY_RUN \
-    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
+unset RELEASE AURGEN_LIB_DIR _AURGEN_RECOVERY_DIR
 
 fail() {
     echo "$1" >&2

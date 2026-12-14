@@ -50,7 +50,8 @@ for name in RELEASE AURGEN_LIB_DIR DRY_RUN AURGEN_CONFIG_FILE GH_USER GPG_KEY_ID
     fi
 done
 # A second source in a subshell keeps what the test exported since the first; a child
-# process clears again, even when the parent exported the guard.
+# process clears again, even when the parent exported the guard, and then a subshell of
+# that child keeps what the child exported since.
 scrub_check="$(cat <<'EOF'
 fixture_env="$1"
 shift
@@ -64,7 +65,15 @@ export PKGNAME=kept-by-test DRY_RUN=1
     [[ "${PKGNAME-}" == kept-by-test && "${DRY_RUN-}" == 1 ]] || echo "a second source cleared what the test set"
 )
 export fixture_env_cleared
-bash -c 'source "$1" || exit 1; [[ ! -v DRY_RUN && ! -v PKGNAME ]] || echo "a child process kept its parent test'"'"'s settings"' _ "$fixture_env"
+bash -c '
+    source "$1" || exit 1
+    [[ ! -v DRY_RUN && ! -v PKGNAME ]] || echo "a child process kept its parent test'"'"'s settings"
+    export PKGNAME=kept-by-child
+    (
+        source "$1" || exit 1
+        [[ "${PKGNAME-}" == kept-by-child ]] || echo "a second source in a child process cleared what it set"
+    )
+' _ "$fixture_env"
 EOF
 )"
 if ! output="$(bash -c "$scrub_check" _ "$tests_dir/fixture-env.sh" "${fixture_vars[@]}" 2>&1)" || [[ -n "$output" ]]; then
@@ -99,6 +108,16 @@ expected="$(printf '%s\n' "${fixture_vars[@]}" "${agent_vars[@]}" | sort -u)"
 if [[ "$removed" != "$expected" ]]; then
     printf 'run.sh and fixture-env.sh clear different aurgen settings.\n%s\n' \
         "$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$removed"))" >&2
+    exit 1
+fi
+
+# A copy of run.sh without fixture-env.sh beside it cannot clear the caller's settings, so it
+# stops before running a test file and names the missing file.
+mkdir "$tmp/no-fixture-env"
+cp -- "$tests_dir/run.sh" "$tmp/passing/test-pass.sh" "$tmp/no-fixture-env/"
+if output="$(bash "$tmp/no-fixture-env/run.sh" </dev/null 2>&1)" \
+    || ! grep -Fq -- 'no fixture-env.sh beside run.sh' <<< "$output" || grep -Fq -- 'PASS test-pass.sh' <<< "$output"; then
+    printf 'run.sh without fixture-env.sh beside it did not stop naming the file.\n%s\n' "$output" >&2
     exit 1
 fi
 
@@ -476,6 +495,78 @@ if [[ "$actual" != "$expected" ]]; then
 fi
 
 offenders="$(cli_after_unchained_cd "$tests_dir"/test-*.sh)"
+if [[ -n "$offenders" ]]; then
+    printf '%s\n' "$offenders" >&2
+    exit 1
+fi
+
+# Each test file run alone must clear the aurgen settings a caller exported from the one list
+# run.sh reads, so it sources fixture-env.sh. Print each file but test-runner.sh, which runs
+# copies of run.sh instead, that never does. Comments and here-document bodies are not commands.
+fixture_env_unsourced() {
+    awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
+function report() {
+    if (!sourced && file !~ /(^|\/)test-runner\.sh$/)
+        printf "%s: does not source fixture-env.sh\n", file
+}
+FNR == 1 {
+    if (NR > 1) report()
+    file = FILENAME; sourced = 0; doc = ""; buf = ""
+}
+doc != "" {
+    body = $0
+    if (dash) sub(/^\t+/, "", body)
+    if (body == doc) doc = ""
+    next
+}
+!in_string() && /^[[:space:]]*#/ { next }
+{
+    if (sub(/\\$/, "")) { buf = buf $0 " "; next }
+    line = buf $0; buf = ""
+}
+line ~ /(^|[[:space:];&|(])(source|\.)[[:space:]]+[^#]*fixture-env\.sh/ { sourced = 1 }
+{ open_heredoc(line) }
+END { if (NR > 0) report() }
+AWK
+}
+
+mkdir "$tmp/fixture-env-scan"
+cat > "$tmp/fixture-env-scan/test-missing.sh" <<'EOF'
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+unset RELEASE AURGEN_LIB_DIR
+EOF
+cat > "$tmp/fixture-env-scan/test-hidden.sh" <<'EOF'
+# source "$ROOT/tests/fixture-env.sh" || exit 1
+cat > stub <<'STUB'
+source "$ROOT/tests/fixture-env.sh" || exit 1
+STUB
+out="$(cat <<-END
+	. "$ROOT/tests/fixture-env.sh"
+	END
+)"
+EOF
+cat > "$tmp/fixture-env-scan/test-sourced.sh" <<'EOF'
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+EOF
+cat > "$tmp/fixture-env-scan/test-dot.sh" <<'EOF'
+cat <<END
+text
+END
+[[ -n "$ROOT" ]] && . "$ROOT/tests/fixture-env.sh"
+EOF
+printf 'exit 0\n' > "$tmp/fixture-env-scan/test-runner.sh"
+expected="$tmp/fixture-env-scan/test-missing.sh: does not source fixture-env.sh
+$tmp/fixture-env-scan/test-hidden.sh: does not source fixture-env.sh"
+actual="$(fixture_env_unsourced "$tmp/fixture-env-scan/test-missing.sh" "$tmp/fixture-env-scan/test-hidden.sh" \
+    "$tmp/fixture-env-scan/test-sourced.sh" "$tmp/fixture-env-scan/test-dot.sh" "$tmp/fixture-env-scan/test-runner.sh")"
+if [[ "$actual" != "$expected" ]]; then
+    printf 'The fixture-env.sh check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
+    exit 1
+fi
+
+offenders="$(fixture_env_unsourced "$tests_dir"/test-*.sh)"
 if [[ -n "$offenders" ]]; then
     printf '%s\n' "$offenders" >&2
     exit 1

@@ -9,6 +9,8 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pkgbuild-prev.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -20,7 +22,6 @@ export XDG_CACHE_HOME="$tmp/cache"
 export GNUPGHOME="$tmp/gnupg"
 export AURGEN_LOG="$tmp/aurgen.log"
 export AURGEN_ERROR_LOG="$tmp/aurgen-error.log"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 mkdir -m 700 "$GNUPGHOME"
 
@@ -30,9 +31,7 @@ printf '#!/bin/bash\nexit 1\n' > "$stub/gh"
 chmod +x "$stub/gh"
 export PATH="$stub:$PATH"
 
-unset GIT_CONFIG GIT_CONFIG_PARAMETERS AURGEN_KEEP_PREV RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE MAXDEPTH \
-    GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
+unset RELEASE AURGEN_LIB_DIR
 
 export PROJECT_ROOT="$tmp"
 export LIB_INSTALL_DIR="$ROOT/lib"

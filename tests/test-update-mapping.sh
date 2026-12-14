@@ -16,6 +16,8 @@ if [[ ! -f "$ROOT/scripts/update-mapping" ]]; then
     printf 'SKIP: scripts/update-mapping absent (exported source tree), update-mapping rows not run\n'
     exit 0
 fi
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-update-mapping.XXXXXX")" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 

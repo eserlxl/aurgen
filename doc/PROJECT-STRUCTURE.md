@@ -28,6 +28,7 @@ AURGen follows a modular design with clear separation of concerns:
 
 - `run.sh` — Runs `tests/test-*.sh`
 - `test-*.sh` — One functional test suite per feature, each runnable on its own (`bash tests/test-cli.sh`)
+- `fixture-env.sh` — Sourced by `run.sh` and every test file: clears the aurgen settings and Git variables a caller exported and keeps scratch-repo signing off
 - `fixtures/` — Reference projects (`cleaner/`, `ramcleaner/`, `tmpcleaner/`) the tests package
 - `.shellcheckrc` — ShellCheck settings for the test scripts
 

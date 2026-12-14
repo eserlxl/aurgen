@@ -210,13 +210,15 @@ fi
 trap 'rm -rf -- "$tmp"' EXIT
 SCRIPT="$(realpath -- "$0")" || exit 1
 ROOT="$(dirname "$(dirname "$SCRIPT")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 export TMPDIR="$tmp/tmp" GH_STATE="$tmp/remote" GH_LOG="$tmp/gh.log"
 export AUR_DIR="$tmp/local" PROJECT_ROOT="$tmp" RELEASE_TAG=1.0.0 GH_USER=example
 export TARBALL=demo-1.0.0.tar.gz
 export TARBALL_URL="https://github.com/example/demo/releases/download/$RELEASE_TAG/$TARBALL"
 export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log" color_enabled=0 DEBUG_LEVEL=0
-unset OUT_DIR AURGEN_RELEASE_NOTES_FILE AURGEN_OVERWRITE_ASSETS AURGEN_JSON ascii_armor
+unset ascii_armor
 stub="$tmp/bin"
 mkdir -p "$stub" "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" "$AUR_DIR" "$GH_STATE" || exit 1
 install_release_gh "$stub/gh" || exit 1

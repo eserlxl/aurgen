@@ -9,6 +9,8 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-namcap-pkg.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -30,7 +32,7 @@ export color_enabled=0
 export DEBUG_LEVEL=0
 export PKGNAME=demo
 export dry_run=0 build_only=0
-unset AURGEN_CHROOT_DIR AURGEN_NOCHECK nocheck AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS TEST_LOG_FILE TEST_ERRORS MAKEPKG_CONF EMIT_PACKAGES
+unset TEST_LOG_FILE TEST_ERRORS MAKEPKG_CONF EMIT_PACKAGES
 : > "$AURGEN_ERROR_LOG"
 : > "$AURGEN_LOG"
 : > "$trace"
