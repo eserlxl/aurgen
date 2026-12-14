@@ -623,7 +623,7 @@ The value is a 40-hex fingerprint or a hex suffix of one (16 characters or more)
 - `RELEASE`: Override automatic mode detection
 - `AURGEN_LIB_DIR`: Set custom library directory path
 - `COLOR`: `1` or `0` forces color on or off, after `--no-color` and `CI` are applied. Output that is not a terminal stays plain, and `NO_COLOR` still turns color off. Any other non-empty value exits with status `1` (`Invalid COLOR`)
-- `GH_USER`: GitHub owner to use instead of the one read from the `url` in `PKGBUILD.0`
+- `GH_USER`: GitHub owner to use instead of the one taken from the project's `remote.origin.url`. The `url` in `PKGBUILD.0` is the homepage and does not select the owner, so a fork whose recipe keeps the upstream homepage still points its sources at the fork. Without `GH_USER`, the modes that generate a PKGBUILD stop when the origin is not a GitHub repository
 - `AURGEN_LOG` and `AURGEN_ERROR_LOG` override the output and error log paths independently. AURGen and its children append to these files. Relative paths start in the directory where you invoked AURGen.
 - `MAXDEPTH`: Positive integer search depth for lint and clean (default 5)
 - `DEBUG_LEVEL`: Set to `1` or higher to enable debug logging (defaults to `1` in development mode and `0` in release mode)
