@@ -801,7 +801,7 @@ export GIT_DIFF_STATUS=0
 export GIT_REV_LIST_COUNT=0
 # git also reads an identity from its environment; the refused cases need none.
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
-identity_msg="[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $clone config user.name ... && git -C $clone config user.email ..."
+identity_msg="[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $(printf '%q' "$clone") config user.name ... && git -C $(printf '%q' "$clone") config user.email ..."
 
 seed_clone_markers() {
     printf 'pkgver=source-marker\n' >| "$PKGBUILD"

@@ -199,7 +199,7 @@ chmod +x "$stub/ssh"
     "$real_git" clone -q "$old_bare" "$AUR_REPO_DIR/oldpkg" 2>/dev/null || exit 1
     "$real_git" -C "$AUR_REPO_DIR/oldpkg" commit -q --allow-empty -m first || exit 1
     "$real_git" -C "$AUR_REPO_DIR/oldpkg" push -q origin "HEAD:refs/heads/master" 2>/dev/null || exit 1
-    recovery="git -C $AUR_REPO_DIR/oldpkg branch --set-upstream-to=origin/master"
+    recovery="git -C $(printf '%q' "$AUR_REPO_DIR/oldpkg") branch --set-upstream-to=origin/master"
     if dry_run=1 rollback_aur_repo oldpkg >|"$tmp/old-rb.out" 2>|"$tmp/old-rb.err" ||
         ! grep -Fq 'No valid upstream tracking branch (@{u})' "$tmp/old-rb.err" ||
         ! grep -Fq "$recovery" "$tmp/old-rb.err"; then
