@@ -95,7 +95,11 @@ contributing="$ROOT/.github/CONTRIBUTING.md"
 if [[ ! -f "$contributing" ]]; then
     printf 'SKIP: .github/CONTRIBUTING.md absent (exported source tree), local gate row not run\n'
 else
-    grep -F -q -- 'bash tests/run.sh' "$contributing" || fail "CONTRIBUTING.md does not name the 'bash tests/run.sh' gate command"
+    # Anchored at line start: the prose below the command block names the same commands.
+    for gate_re in 'bash tests/run\.sh' '\./bin/aurgen lint' '\./bin/aurgen test'; do
+        grep -E -q -- "^${gate_re}([[:space:]]|$)" "$contributing" \
+            || fail "CONTRIBUTING.md command block does not name the '${gate_re//\\/}' gate command"
+    done
     grep -E -q -- '\]\(\.\./doc/DEVELOPER_GUIDE\.md(#[^)]*)?\)' "$contributing" || fail "CONTRIBUTING.md does not link doc/DEVELOPER_GUIDE.md"
 fi
 
@@ -964,6 +968,7 @@ if (cd "$preflight" && PATH="$min_bin" "$ROOT/bin/aurgen" -n local) >"$tmp/pf-no
     fail "missing makepkg/updpkgsums should be refused" "$tmp/pf-notool.out"
 fi
 grep -F -q "Missing required tool(s) for 'local' mode" "$tmp/pf-notool.out" "$tmp/pf-notool.err" || fail "missing-tool error not printed" "$tmp/pf-notool.err"
+grep -F -q "/usr/share/doc/aurgen/AUR.md" "$tmp/pf-notool.out" "$tmp/pf-notool.err" || fail "missing-tool error does not name the installed guide path" "$tmp/pf-notool.err"
 grep -F -q "sudo pacman -S pacman-contrib" "$tmp/pf-notool.out" "$tmp/pf-notool.err" || fail "missing-tool hint for updpkgsums not printed" "$tmp/pf-notool.out"
 [[ ! -e "$preflight/aur" ]] || fail "missing-tool refusal created aur/"
 [[ -z "$(git -C "$preflight" status --porcelain)" ]] || fail "missing-tool refusal modified .gitattributes"
