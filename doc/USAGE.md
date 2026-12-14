@@ -225,7 +225,8 @@ aurgen clean
 ```
 
 **What it does:**
-- Removes generated `aur/PKGBUILD`, `aur/PKGBUILD.git`, `aur/.SRCINFO`, `aur/PKGBUILD.prev`, `aur/.SRCINFO.prev`, tarballs, signatures, built packages, `aur/golden/PKGBUILD.*.golden`, and `aur/lint/`
+- Removes generated `aur/PKGBUILD`, `aur/PKGBUILD.git`, `aur/.SRCINFO`, `aur/PKGBUILD.prev`, `aur/.SRCINFO.prev`, tarballs, signatures, built packages, and `aur/golden/PKGBUILD.*.golden`
+- Removes the lint reports under `aur/lint/` (`*.shellcheck.txt`, `*.bashn.txt`) and the directories they leave empty. Other files there stay, and a tree there that holds a repository or backup is left whole
 - Removes the same generated files under `aur/dry-run/`, then the directory when nothing else is left in it
 - Removes `aur/<pkgname>-*` build directories
 - Leaves `PKGBUILD.0`, `PKGBUILD.HEADER`, `aurgen.install.yaml`, and `*.install` in place in `aur/`; under `aur/dry-run/` it removes them too, with `PKGBUILD.0.bak`, `.PKGBUILD.0.stamp` and `aurgen.install.yaml.example`
@@ -264,6 +265,8 @@ aurgen --json lint   # Machine-readable JSON lint summary on stdout
 **What it does:**
 - Runs shellcheck on the selected scripts when installed, and on the install scriptlet `package.install` names (else the one `aur/PKGBUILD.0`, then `aur/dry-run/PKGBUILD.0`, names) (as bash). Sourced files are not followed; a project that wants that adds `external-sources=true` to a `.shellcheckrc`
 - Validates the selected scripts' syntax with `bash -n`
+- Writes each script's reports under `aur/lint/`, mirroring its path in the project (`<path>.shellcheck.txt`, `<path>.bashn.txt`). A run first clears only the reports earlier runs left there; other files stay
+- Exits 1 without writing reports when `aur/lint` is a symlink or not a directory, holds a symlink, or holds a repository or backup (a tree clean also keeps). Move it away, then rerun `aurgen lint`
 - Reports code quality issues and suggestions (or structured per-file JSON with `--json`)
 
 **Use case:** Ensure code quality and catch potential issues

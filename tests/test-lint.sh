@@ -208,6 +208,40 @@ fi
 [[ ! -e "$repo/aur/lint" ]] || fail "aurgen clean did not remove $repo/aur/lint"
 [[ -f "$repo/aur/PKGBUILD.0" ]] || fail "aurgen clean removed aur/PKGBUILD.0"
 
+# 4b. The guides must describe what sections 3b and 4 pin: clean removes only the lint reports under
+# aur/lint/, and lint writes its reports there. A trimmed source tree may lack a guide.
+# Print the lines of a guide's entry for a mode: its #### section, or its - **`mode`** bullet.
+_doc_mode_entry() {
+    awk -v mode="$2" '
+        /^#### / { in_section = ($0 == "#### `" mode "`"); if (in_section) print; next }
+        in_section { print; next }
+        index($0, "- **`" mode "`**") == 1 { print }
+    ' "$1"
+}
+for guide in doc/USAGE.md doc/AUR.md; do
+    if [[ ! -f "$ROOT/$guide" ]]; then
+        printf 'SKIP: %s absent (trimmed source tree), lint report doc row not run\n' "$guide"
+        continue
+    fi
+    entry="$(_doc_mode_entry "$ROOT/$guide" clean)"
+    [[ -n "$entry" ]] || fail "$guide has no clean entry"
+    reports_phrase='lint reports under `aur/lint/`'
+    grep -F -q -- "$reports_phrase" <<<"$entry" \
+        || fail "$guide clean entry does not limit aur/lint/ to the lint reports"
+    # Every other mention of aur/lint would list it as a path clean removes whole.
+    grep -F -q -- 'aur/lint' <<<"${entry//"$reports_phrase"/}" \
+        && fail "$guide clean entry lists aur/lint/ as a path clean removes, not only its reports"
+    grep -F -q -- 'repository or backup' <<<"$entry" \
+        || fail "$guide clean entry does not say a tree holding a repository or backup is kept"
+done
+if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+    entry="$(_doc_mode_entry "$ROOT/doc/USAGE.md" lint)"
+    grep -F -q -- 'reports under `aur/lint/`' <<<"$entry" \
+        || fail "doc/USAGE.md lint section does not name aur/lint/ as the report directory"
+    grep -F -q -- 'holds a repository or backup' <<<"$entry" \
+        || fail "doc/USAGE.md lint section does not explain the exit 1 refusal for aur/lint"
+fi
+
 # 5. aurgen --json lint emits clean structured JSON on stdout for passing, failing, empty, and missing-shellcheck runs.
 json_repo="$tmp/json-repo"
 mkdir -p "$json_repo/sub"
