@@ -444,6 +444,37 @@ for key in check-depends check.depends 'check depends' 1depends; do
     done
 done
 
+# A block list under a scalar key fails loudly instead of dropping the configured value.
+AUR_DIR="$tmp/scalar-list"
+mkdir -p "$AUR_DIR"
+for key in name description url epoch gpg_key install check source; do
+    printf 'package:\n  depends: [git]\n  %s:\n    - make test\n' "$key" >|"$AUR_DIR/aurgen.install.yaml"
+    if load_aurgen_config >|"$tmp/scalar-list.out" 2>|"$tmp/scalar-list.err"; then
+        fail "block list under scalar key $key should fail"
+    fi
+    if ! grep -F -q "[config] package.$key takes a single value, not a list, in $AUR_DIR/aurgen.install.yaml:4;" "$tmp/scalar-list.err"; then
+        fail "scalar list error should name $key and the line" "$tmp/scalar-list.err"
+    fi
+done
+
+# The scalar forms around that error keep loading: key: value, a bare key with nothing under it,
+# and a block list under a list key right after a bare scalar key.
+cat >|"$AUR_DIR/aurgen.install.yaml" <<'EOF'
+package:
+  check: make test
+EOF
+load_aurgen_config || fail "load scalar check value failed"
+expect_eq "$PKG_CHECK" "make test" "scalar PKG_CHECK"
+cat >|"$AUR_DIR/aurgen.install.yaml" <<'EOF'
+package:
+  check:
+  depends:
+    - git
+EOF
+load_aurgen_config || fail "load bare check key failed"
+expect_eq "${PKG_CHECK:-}" "" "bare check leaves PKG_CHECK empty"
+expect_eq "$(csv "${PKG_DEPENDS[@]}")" "git" "block depends after bare check"
+
 # Every documented package key still loads.
 AUR_DIR="$tmp/allkeys"
 mkdir -p "$AUR_DIR"

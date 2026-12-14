@@ -574,6 +574,13 @@ parse_yaml_config() {
                 _config_invalid_line "$config_file" "$line_no" "$line" "$prev_line"
                 return 1
             fi
+            case "$pkg_list_key" in
+                name|description|url|epoch|gpg_key|install|check|source)
+                    # A scalar key takes no list; dropping the items would lose the value silently.
+                    echo "[config] package.${pkg_list_key} takes a single value, not a list, in ${config_file}:${line_no}; write it on the key's own line (${pkg_list_key}: value)" >&2
+                    return 1
+                    ;;
+            esac
             item="$(_yaml_trim "${BASH_REMATCH[1]}")"
             if [[ "$pkg_list_key" == post_package || "$pkg_list_key" == prepare ]]; then
                 item="$(_yaml_unquote_whole "$item")"
