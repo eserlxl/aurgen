@@ -139,6 +139,97 @@ fi
 grep -Fq "only supports GitHub projects" "$tmp/gitlab.err" || fail "missing GitHub-only error with GH_USER set" "$tmp/gitlab.err"
 [[ ! -e "$gitlab/aur/dry-run/PKGBUILD.0" ]] || fail "a non-GitHub origin with GH_USER generated aur/dry-run/PKGBUILD.0"
 
+# archive and signed-tag sources download from GH_USER's repository, not from $url (the origin
+# owner's), and a later run without the override regenerates the template for the origin again.
+# shellcheck disable=SC2016 # makepkg variables stay literal in the expected source lines
+for kind in archive signed-tag; do
+    team_repo="$tmp/team-$kind"
+    init_repo "$team_repo" "https://github.com/fork/tool.git"
+    sed -i "s/^  source: archive$/  source: $kind/" "$team_repo/aur/aurgen.install.yaml" || exit 1
+    grep -Fxq "  source: $kind" "$team_repo/aur/aurgen.install.yaml" || fail "could not set package.source $kind" "$team_repo/aur/aurgen.install.yaml"
+    git -C "$team_repo" diff --quiet || git -C "$team_repo" commit -q -am "source $kind" || exit 1
+    for override in team '' team; do
+        status=0
+        (
+            cd "$team_repo" || exit 1
+            GH_USER="$override" "$ROOT/bin/aurgen" -n --dry-run aur
+        ) >"$tmp/team.out" 2>"$tmp/team.err" || status=$?
+        if [[ "$kind" == archive ]]; then
+            (( status == 0 )) || fail "aurgen aur failed for $kind with GH_USER='$override'" "$tmp/team.err"
+            pkgbuild="$team_repo/aur/dry-run/PKGBUILD"
+        else
+            # The fixture has no signed tag, so aur stops after writing the template;
+            # its source= line is the one the published recipe keeps.
+            grep -Fq '[aur] signed-tag requires local tag v1.0.0' "$tmp/team.err" || fail "aurgen aur for $kind with GH_USER='$override' stopped early" "$tmp/team.err"
+            pkgbuild="$team_repo/aur/dry-run/PKGBUILD.0"
+        fi
+        if [[ -n "$override" ]]; then
+            base="https://github.com/$override/tool"
+        else
+            base='$url'
+        fi
+        if [[ "$kind" == archive ]]; then
+            want="source=(\"\$pkgname-\$pkgver.tar.gz::$base/archive/refs/tags/v\$pkgver.tar.gz\")"
+        else
+            want="source=(\"\$pkgname::git+$base.git#tag=v\$pkgver?signed\")"
+        fi
+        grep -Fxq "$want" "$pkgbuild" || fail "$kind with GH_USER='$override' should download from ${override:-fork} ($want)" "$pkgbuild"
+        grep -Fxq "url='https://github.com/fork/tool'" "$pkgbuild" || fail "$kind with GH_USER='$override' changed the homepage" "$pkgbuild"
+    done
+done
+
+# An invalid override is refused before it reaches the template's source= line.
+if (cd "$tmp/team-archive" && GH_USER=bad_owner "$ROOT/bin/aurgen" -n --dry-run aur) >"$tmp/team.out" 2>"$tmp/team.err"; then
+    fail "an invalid GH_USER was accepted for an archive source" "$tmp/team.out"
+fi
+grep -Fq "[gen-pkgbuild0] Invalid GitHub owner 'bad_owner'" "$tmp/team.err" || fail "the template writer did not reject the invalid owner" "$tmp/team.err"
+if grep -Fq bad_owner "$tmp/team-archive/aur/dry-run/PKGBUILD.0" 2>/dev/null; then
+    fail "an invalid GH_USER was written into PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
+fi
+
+# A custom package.url stays the homepage while the source follows GH_USER.
+printf '  url: https://example.org/tool\n' >> "$tmp/team-archive/aur/aurgen.install.yaml" || exit 1
+if ! (cd "$tmp/team-archive" && GH_USER=team "$ROOT/bin/aurgen" -n --dry-run aur) >"$tmp/team.out" 2>"$tmp/team.err"; then
+    fail "aurgen aur failed for archive with package.url and GH_USER" "$tmp/team.err"
+fi
+grep -Fxq "url='https://example.org/tool'" "$tmp/team-archive/aur/dry-run/PKGBUILD" || fail "package.url was not kept as the homepage" "$tmp/team-archive/aur/dry-run/PKGBUILD"
+# shellcheck disable=SC2016 # makepkg variables stay literal
+grep -Fxq 'source=("$pkgname-$pkgver.tar.gz::https://github.com/team/tool/archive/refs/tags/v$pkgver.tar.gz")' "$tmp/team-archive/aur/dry-run/PKGBUILD" \
+    || fail "package.url with GH_USER should still download from team/tool" "$tmp/team-archive/aur/dry-run/PKGBUILD"
+
+# The release tag must be on the repository the source downloads from, not only on origin.
+tag_repo="$tmp/team-tag"
+init_repo "$tag_repo" "https://github.com/fork/tool.git"
+for owner in fork team; do
+    git init -q --bare "$tmp/remote-$owner/tool.git" || exit 1
+    git -C "$tag_repo" config "url.$tmp/remote-$owner/tool.git.insteadOf" "https://github.com/$owner/tool.git" || exit 1
+done
+git -C "$tag_repo" tag -a v1.0.0 -m v1.0.0 || exit 1
+git -C "$tag_repo" push -q origin refs/tags/v1.0.0 || exit 1
+check_remote_tag() {
+    (
+        cd "$tag_repo" || exit 1
+        export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tag_repo" REPO_NAME=tool PKGNAME=tool GH_USER="$1"
+        export AURGEN_LOG="$tmp/tag.log" AURGEN_ERROR_LOG="$tmp/tag-error.log" color_enabled=0
+        # shellcheck source=../lib/colors.sh
+        source "$ROOT/lib/colors.sh"
+        init_colors
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        aur_require_remote_tag v1.0.0
+    ) >"$tmp/tag.out" 2>"$tmp/tag.err"
+}
+check_remote_tag fork || fail "the origin owner's tag check failed" "$tmp/tag.err"
+if check_remote_tag team; then
+    fail "the tag check accepted a tag that is only on origin while GH_USER names team" "$tmp/tag.err"
+fi
+grep -Fq "[aur] Tag v1.0.0 is not on https://github.com/team/tool; push it first: git push https://github.com/team/tool.git v1.0.0" "$tmp/tag.err" \
+    || fail "the missing tag error should name the GH_USER repository" "$tmp/tag.err"
+git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
+check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"
+
 # Release archives before package.keep listed doc/ export-ignored the guides, so an exported source tree may lack them.
 for guide in doc/AUR.md doc/USAGE.md; do
     if [[ ! -f "$ROOT/$guide" ]]; then

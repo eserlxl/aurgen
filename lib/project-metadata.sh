@@ -232,6 +232,21 @@ pkg_source_mode() {
     esac
 }
 
+# The GitHub repository archive and signed-tag sources download from when GH_USER names an
+# owner other than origin's: https://github.com/<GH_USER>/<repo>, without .git. Prints
+# nothing without GH_USER, when it matches the origin owner, or when origin is not a GitHub
+# repository; the source then keeps $url and the tag check keeps origin. The owner is not
+# validated here; the template writer checks it before writing it.
+# Usage: aurgen_owner_override_url
+aurgen_owner_override_url() {
+    local origin
+    [[ -n "${GH_USER:-}" ]] || return 0
+    origin=$(git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null) || return 0
+    aurgen_is_github_remote "$origin" && [[ "$origin" =~ github\.com[:/]([^/]+)/[^/]+$ ]] || return 0
+    [[ "$GH_USER" != "${BASH_REMATCH[1]}" ]] || return 0
+    printf 'https://github.com/%s/%s\n' "$GH_USER" "${REPO_NAME:-${PKGNAME:-}}"
+}
+
 # Tracked files the active source mode ships, one per line. A release tarball holds the
 # filtered local files. archive and signed-tag build from a full checkout of the tag; its
 # aur/ holds generated output, left out unless kept so regenerating it changes nothing.
@@ -669,6 +684,12 @@ pkgbuild0_input_stamp() {
     # Hash the full origin so every change invalidates the template without storing credentials.
     sum=$({ git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null || true; } | sha256sum) || return 1
     printf '%s\n' "${sum%% *}"
+    # archive and signed-tag sources name an overriding GH_USER's repository. The line is
+    # absent without an override, so templates written without one keep their stamps.
+    if [[ "$(pkg_source_mode)" != release ]]; then
+        sum=$(aurgen_owner_override_url) || return 1
+        [[ -z "$sum" ]] || printf 'source-repo %s\n' "$sum"
+    fi
     if pkgbuild0_has_configured_install; then
         printf '1\n'
     else

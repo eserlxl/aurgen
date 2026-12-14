@@ -843,9 +843,9 @@ _aur_changelog_notes() {
 
 # Read both IDs from one advertisement. A lightweight tag has only the direct ref.
 _aur_read_remote_tag() {
-    local ref="$1" refs oid name
-    local -n _remote_oid="$2" _remote_commit="$3"
-    refs=$(git -C "$PROJECT_ROOT" ls-remote --exit-code --tags origin "$ref" "$ref^{}" 2>>"$AURGEN_ERROR_LOG") || return $?
+    local remote="$1" ref="$2" refs oid name
+    local -n _remote_oid="$3" _remote_commit="$4"
+    refs=$(git -C "$PROJECT_ROOT" ls-remote --exit-code --tags "$remote" "$ref" "$ref^{}" 2>>"$AURGEN_ERROR_LOG") || return $?
     _remote_oid="" _remote_commit=""
     while IFS=$'\t' read -r oid name; do
         case "$name" in
@@ -861,7 +861,16 @@ _aur_read_remote_tag() {
 aur_require_remote_tag() {
     local tag="${1:-$(version_tag_name)}" verified_oid="${2:-}" out_commit_var="${3:-}"
     local ref="refs/tags/$tag" status=0 remote_oid="" remote_commit="" local_oid="" local_commit=""
-    _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+    # The source downloads from GH_USER's repository when it overrides the origin owner,
+    # so the tag has to be there, not only on origin.
+    local remote=origin remote_name=origin override_url=""
+    _aur_load_source_filter || exit 1
+    override_url=$(aurgen_owner_override_url) || exit 1
+    if [[ -n "$override_url" ]]; then
+        remote="$override_url.git"
+        remote_name="$override_url"
+    fi
+    _aur_read_remote_tag "$remote" "$ref" remote_oid remote_commit || status=$?
     if (( status == 2 )) && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
         if [[ -n "$verified_oid" && "$local_oid" != "$verified_oid" ]]; then
             err "[aur] Local tag ${tag} changed after signature verification"
@@ -872,20 +881,20 @@ aur_require_remote_tag() {
             exit 1
         fi
         if [[ "${AURGEN_PUSH_TAG:-0}" == 1 ]]; then
-            log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to origin"
-            if ! git -C "$PROJECT_ROOT" push origin "$local_oid:$ref"; then
-                err "[aur] Failed to push tag ${tag} to origin"
+            log "[aur] AURGEN_PUSH_TAG=1: pushing tag ${tag} to ${remote_name}"
+            if ! git -C "$PROJECT_ROOT" push "$remote" "$local_oid:$ref"; then
+                err "[aur] Failed to push tag ${tag} to ${remote_name}"
                 exit 1
             fi
             status=0
-            _aur_read_remote_tag "$ref" remote_oid remote_commit || status=$?
+            _aur_read_remote_tag "$remote" "$ref" remote_oid remote_commit || status=$?
         fi
     fi
     if (( status == 2 )); then
-        err "[aur] Tag ${tag} is not on origin; push it first: git push origin ${tag}"
+        err "[aur] Tag ${tag} is not on ${remote_name}; push it first: git push ${remote} ${tag}"
         exit 1
     elif (( status != 0 )); then
-        err "[aur] Could not check origin for tag ${tag}; see ${AURGEN_ERROR_LOG}"
+        err "[aur] Could not check ${remote_name} for tag ${tag}; see ${AURGEN_ERROR_LOG}"
         exit 1
     fi
 
@@ -894,7 +903,7 @@ aur_require_remote_tag() {
             [[ -z "$out_commit_var" ]] || printf -v "$out_commit_var" '%s' "$remote_commit"
             return 0
         fi
-        err "[aur] Tag ${tag} on origin does not match the verified local tag object (origin $remote_oid, local $verified_oid)"
+        err "[aur] Tag ${tag} on ${remote_name} does not match the verified local tag object (remote $remote_oid, local $verified_oid)"
         exit 1
     fi
     if [[ -z "$local_commit" ]] && local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
@@ -904,7 +913,7 @@ aur_require_remote_tag() {
         fi
     fi
     if [[ -n "$local_commit" && "$remote_commit" != "$local_commit" ]]; then
-        err "[aur] Tag ${tag} on origin does not match the local commit (origin $remote_commit, local $local_commit)"
+        err "[aur] Tag ${tag} on ${remote_name} does not match the local commit (remote $remote_commit, local $local_commit)"
         exit 1
     fi
     [[ -z "$out_commit_var" ]] || printf -v "$out_commit_var" '%s' "$remote_commit"

@@ -682,9 +682,22 @@ _pkgbuild0_emit_depends_and_sources() {
     } >> "$PKGBUILD0"
 
     # shellcheck disable=SC2016 # $url and source lines hold makepkg variables when PKG_URL is unset
-    local source_repo_url='$url'
+    local source_repo_url='$url' override_url=""
     if [[ -n "${PKG_URL:-}" ]]; then
         source_repo_url="$gh_repo_url"
+    fi
+    # An exported GH_USER that differs from the origin owner names the repository the
+    # source downloads from; url= keeps the origin repository or package.url.
+    if [[ "$source_kind" == "archive" || "$source_kind" == "signed-tag" ]]; then
+        override_url=$(GH_USER="$caller_gh_user" aurgen_owner_override_url) || return 1
+        if [[ -n "$override_url" ]]; then
+            # The owner lands in a double-quoted source= entry: only GitHub's owner characters pass.
+            if ! (LC_ALL=C; [[ "$caller_gh_user" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]); then
+                err "[gen-pkgbuild0] Invalid GitHub owner '$caller_gh_user' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+                return 1
+            fi
+            source_repo_url="$override_url"
+        fi
     fi
     # shellcheck disable=SC2016 # the source lines hold makepkg variables
     if [[ "$source_kind" == "archive" ]]; then
@@ -1458,6 +1471,8 @@ _pkgbuild0_write_template() {
         generate_example_config "$template_dir/aurgen.install.yaml.example" || return 1
     fi
 
+    # The metadata below refills GH_USER from origin; keep the caller's override for source=.
+    local caller_gh_user="${GH_USER:-}"
     local PKGBUILD0 GH_USER GH_REPO PKGVER PKGREL DESC LICENSE LICENSE_FILE_DETECTED BUILDSYS
     local MAKEDEPENDS RUNTIME_DEPENDS USER_NAME GH_USER_EMAIL
     local source_kind archive_repo source_tag="v\$pkgver"
@@ -1496,5 +1511,6 @@ _pkgbuild0_write_template() {
     else
         log "${GREEN:-}[gen-pkgbuild0] Generated $PKGBUILD0 for $PKGNAME ($BUILDSYS)${RESET:-}"
     fi
-    _aurgen_write_pkgbuild0_stamp "$template_dir" || return 1
+    # The stamp records the caller's owner override, as the next run's check sees it.
+    GH_USER="$caller_gh_user" _aurgen_write_pkgbuild0_stamp "$template_dir" || return 1
 }
