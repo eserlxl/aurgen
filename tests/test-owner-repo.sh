@@ -186,11 +186,19 @@ grep -Fq "[gen-pkgbuild0] Invalid GitHub owner 'bad_owner'" "$tmp/team.err" || f
 if grep -Fq bad_owner "$tmp/team-archive/aur/dry-run/PKGBUILD.0" 2>/dev/null; then
     fail "an invalid GH_USER was written into PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
 fi
+# The rejected run leaves no truncated template that the next run would back up over
+# PKGBUILD.0.bak or keep as a hand-written recipe.
+[[ ! -e "$tmp/team-archive/aur/dry-run/PKGBUILD.0" ]] || fail "the rejected owner left a partial PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
+grep -Fq 'package()' "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak" || fail "setup error: PKGBUILD.0.bak should hold the previous template" "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak"
 
 # A custom package.url stays the homepage while the source follows GH_USER.
 printf '  url: https://example.org/tool\n' >> "$tmp/team-archive/aur/aurgen.install.yaml" || exit 1
 if ! (cd "$tmp/team-archive" && GH_USER=team "$ROOT/bin/aurgen" -n --dry-run aur) >"$tmp/team.out" 2>"$tmp/team.err"; then
     fail "aurgen aur failed for archive with package.url and GH_USER" "$tmp/team.err"
+fi
+grep -Fq 'package()' "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak" || fail "the run after a rejected owner backed up a partial template" "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak"
+if compgen -G "$tmp/team-archive/aur/dry-run/PKGBUILD.0.handwritten*" >/dev/null; then
+    fail "the run after a rejected owner kept a partial template as hand-written" "$tmp/team-archive/aur/dry-run"
 fi
 grep -Fxq "url='https://example.org/tool'" "$tmp/team-archive/aur/dry-run/PKGBUILD" || fail "package.url was not kept as the homepage" "$tmp/team-archive/aur/dry-run/PKGBUILD"
 # shellcheck disable=SC2016 # makepkg variables stay literal

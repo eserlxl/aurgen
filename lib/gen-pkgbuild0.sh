@@ -689,11 +689,13 @@ _pkgbuild0_emit_depends_and_sources() {
     # An exported GH_USER that differs from the origin owner names the repository the
     # source downloads from; url= keeps the origin repository or package.url.
     if [[ "$source_kind" == "archive" || "$source_kind" == "signed-tag" ]]; then
-        override_url=$(GH_USER="$caller_gh_user" aurgen_owner_override_url) || return 1
+        override_url=$(GH_USER="$caller_gh_user" aurgen_owner_override_url) || { rm -f "$PKGBUILD0"; return 1; }
         if [[ -n "$override_url" ]]; then
             # The owner lands in a double-quoted source= entry: only GitHub's owner characters pass.
             if ! (LC_ALL=C; [[ "$caller_gh_user" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]); then
                 err "[gen-pkgbuild0] Invalid GitHub owner '$caller_gh_user' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+                # Leave no truncated template: a rerun would take it for the previous recipe.
+                rm -f "$PKGBUILD0"
                 return 1
             fi
             source_repo_url="$override_url"
