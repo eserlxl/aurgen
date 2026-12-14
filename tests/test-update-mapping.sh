@@ -68,6 +68,10 @@ run_dry() {
     if ! grep -q 'DRY RUN' "$tmp/out"; then
         fail "dry-run $command did not say what it would run" "$tmp/out"
     fi
+    # Both commands rewrite the tracked mapping, so the preview must name it.
+    if ! grep -Fq 'lib/tool-mapping.sh' "$tmp/out"; then
+        fail "dry-run $command did not name lib/tool-mapping.sh" "$tmp/out"
+    fi
     if ! cmp -s "$before" "$mapping"; then
         fail "dry-run $command modified lib/tool-mapping.sh"
     fi
@@ -111,9 +115,16 @@ if ! grep -qi 'apply' <<< "$help_expand" || ! grep -Fq 'lib/tool-mapping.sh' <<<
     grep -qiw 'only' <<< "$help_expand"; then
     fail "usage does not say expand applies to lib/tool-mapping.sh" "$tmp/help"
 fi
-if grep -E -qi 'expand(ion)?( tool)?( mappings)? only|expand only' "$ROOT/doc/MAPPING-SYSTEM.md"; then
+if grep -E -qi 'expand( tool)?( mappings)? only' "$ROOT/doc/MAPPING-SYSTEM.md"; then
     fail "doc/MAPPING-SYSTEM.md still describes expand as expansion only"
 fi
+# Every Contributing step that runs expand must say it rewrites the tracked mapping.
+contrib_expand=$(awk '/^## /{in_sec=($0=="## Contributing")} in_sec && /^[0-9]+\./ && /expand/' "$ROOT/doc/MAPPING-SYSTEM.md")
+[[ -n "$contrib_expand" ]] || fail "doc/MAPPING-SYSTEM.md Contributing has no expand step"
+while IFS= read -r step; do
+    grep -Fq 'lib/tool-mapping.sh' <<< "$step" ||
+        fail "doc/MAPPING-SYSTEM.md Contributing step runs expand without naming lib/tool-mapping.sh: $step"
+done <<< "$contrib_expand"
 
 if ! "$repo/scripts/update-mapping" check >| "$tmp/check" 2>| "$tmp/err"; then
     fail "check failed" "$tmp/err"

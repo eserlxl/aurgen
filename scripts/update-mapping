@@ -225,7 +225,7 @@ main() {
             ;;
         expand)
             if [[ "$dry_run" == "true" ]]; then
-                echo "DRY RUN: would expand tool mappings (expand_tool_mapping)"
+                echo "DRY RUN: would expand tool mappings and apply them to lib/tool-mapping.sh"
                 echo "Run without --dry-run to apply changes."
             else
                 echo "Running mapping expansion and applying it to lib/tool-mapping.sh (no final statistics)..."

@@ -167,8 +167,8 @@ git checkout lib/tool-mapping.sh
 
 When contributing to the mapping system:
 
-1. Run `./scripts/update-mapping expand` to discover new tools
-2. Review the generated mappings
+1. Run `./scripts/update-mapping expand` to discover new tools and apply them to lib/tool-mapping.sh
+2. Review the changes in lib/tool-mapping.sh
 3. Test with various project types
 4. Commit the updated mapping file
 
