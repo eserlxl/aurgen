@@ -249,6 +249,45 @@ py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependenci
 ) || fail "configured pyproject dependency missing from depends" "$pkg"
 rm -f "$repo_pep621/aur/aurgen.install.yaml"
 
+# A requirement whose PyPI name already starts with python- is covered by that name itself:
+# python-dateutil in depends, optdepends or dropped as !python-dateutil silences it.
+repo_pyprefix="$(new_repo pyprefix)"
+cat > "$repo_pyprefix/pyproject.toml" <<'EOF'
+[project]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+  "python-dateutil>=2.8",
+  "unmapped-pypi-pkg >= 1.0",
+]
+EOF
+git -C "$repo_pyprefix" add pyproject.toml
+git -C "$repo_pyprefix" commit -q -m add-pyproject
+run_gen "$repo_pyprefix" "" || fail "gen_pkgbuild0 failed for python-prefixed requirement" "$tmp/gen.err"
+py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependencies:' "$tmp/gen.err" || true)"
+[[ "$py_unmapped_line" == *' python-dateutil '* ]] || fail "python-prefixed requirement not named before it is configured" "$tmp/gen.err"
+[[ "$py_unmapped_line" == *' unmapped-pypi-pkg '* ]] || fail "unmapped requirement not named beside python-dateutil" "$tmp/gen.err"
+[[ "$(command grep -c 'no package mapping for pyproject dependencies:' "$tmp/gen.err")" == 1 ]] \
+    || fail "python-prefixed requirement reported more than once" "$tmp/gen.err"
+for cfg in '  depends:\n    - "python-dateutil>=2.8"' \
+    '  optdepends:\n    - "python-dateutil: date parsing"' \
+    '  depends:\n    - "!python-dateutil"'; do
+    printf 'package:\n%b\n' "$cfg" > "$repo_pyprefix/aur/aurgen.install.yaml"
+    run_gen "$repo_pyprefix" "" || fail "gen_pkgbuild0 failed with configured python-dateutil" "$tmp/gen.err"
+    py_unmapped_line="$(command grep -F 'no package mapping for pyproject dependencies:' "$tmp/gen.err" || true)"
+    [[ "$py_unmapped_line" != *' python-dateutil '* ]] \
+        || fail "configured python-dateutil still named as unmapped: $cfg" "$tmp/gen.err"
+    [[ "$py_unmapped_line" == *' unmapped-pypi-pkg '* ]] \
+        || fail "unmapped requirement not named beside configured python-dateutil: $cfg" "$tmp/gen.err"
+    (
+        depends=()
+        # shellcheck disable=SC1090
+        source "$repo_pyprefix/aur/PKGBUILD.0" || exit 1
+        ! array_contains "python-python-dateutil" "${depends[@]}" || exit 1
+    ) || fail "python-prefixed requirement was guessed into depends: $cfg" "$repo_pyprefix/aur/PKGBUILD.0"
+done
+rm -f "$repo_pyprefix/aur/aurgen.install.yaml"
+
 # Importing a hand PKGBUILD that already lists python-<name> does not name that requirement:
 # the import scan runs with an empty PKG_DEPENDS, so it never reports unmapped requirements.
 if fixture_bwrap_works; then

@@ -1030,14 +1030,17 @@ _detect_runtime_deps_impl() {
     if (( ${#unmapped[@]} )); then
         warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${!unmapped[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2
     fi
-    # A declared requirement the config already covers as python-<name> is not reported.
+    # A declared requirement the config already covers as python-<name> is not reported;
+    # a name that already starts with python- (python-dateutil) is also covered as itself.
     # Only a generation scan (--units, as gen_pkgbuild0 and config detect ask) reports:
     # config_import calls with an empty PKG_DEPENDS while the hand PKGBUILD's depends
     # are not in it, so every requirement it already lists would be named.
     [[ "${1:-}" == --units ]] || unmapped_py=()
     for mod in "${!unmapped_py[@]}"; do
-        base="python-$mod"
-        [[ -n "${configured[$base]:-}" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && unset 'unmapped_py[$mod]'
+        for base in "python-$mod" "$mod"; do
+            [[ "$base" == python-* ]] || continue
+            [[ -n "${configured[$base]:-}" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && unset 'unmapped_py[$mod]'
+        done
     done
     if (( ${#unmapped_py[@]} )); then
         warn "[detect_runtime_deps] no package mapping for pyproject dependencies: $(printf '%s\n' "${!unmapped_py[@]}" | sort | tr '\n' ' ')(add the Arch package for each to package.depends)" >&2
