@@ -734,6 +734,30 @@ if compgen -G "$ROOT/doc/*.md" >/dev/null; then
         done <"$guide"
     done
     [[ -z "$owning" ]] || fail "a guide hands over PKGBUILD.0 without saying pkgver then needs a hand update:"$'\n'"$owning"
+    # Every non-dry local, aur or git run rewrites the .gitattributes block (see the rows
+    # above), so the guide must not tie it to a PKGBUILD.0 regeneration, which a current or
+    # stamp-less template never gets.
+    attr_bullet=$(command grep -F -- '**.gitattributes Updates:**' "$ROOT/doc/AUR.md")
+    [[ -n "$attr_bullet" ]] || fail "doc/AUR.md has no .gitattributes Updates bullet"
+    [[ "$attr_bullet" != *regenerat* ]] || fail "doc/AUR.md ties the .gitattributes block to PKGBUILD.0 regeneration:"$'\n'"$attr_bullet"
+    [[ "$attr_bullet" == *'every non-dry `local`, `aur` or `git` run'* && "$attr_bullet" == *hand-written* ]] ||
+        fail "doc/AUR.md must say every non-dry run maintains the block, hand-written template included:"$'\n'"$attr_bullet"
+    # Both guides give the code's rule for lines outside the block (_gitattr_write_contents).
+    outside_rule='Lines outside the block are never touched once a block exists; only the run that creates the block drops outside lines, and only those that equal a new block line or the unanchored `<path> export-ignore` form older AURGen versions wrote for a file that is still excluded.'
+    for guide in AUR.md PKGBUILD-GENERATION.md; do
+        command grep -Fq -- "$outside_rule" "$ROOT/doc/$guide" ||
+            fail "doc/$guide does not state the rule for .gitattributes lines outside the block"
+    done
+    # A stamp-less template is used as written, but its .gitattributes block is not.
+    as_written=""
+    for guide in "$ROOT"/doc/*.md; do
+        while IFS= read -r line; do
+            if [[ "$line" == *"stamp-less template is used as written"* && "$line" != *'`.gitattributes`'* ]]; then
+                as_written+="${guide#"$ROOT"/}: $line"$'\n'
+            fi
+        done <"$guide"
+    done
+    [[ -z "$as_written" ]] || fail "a guide says a stamp-less template is used as written without the .gitattributes block:"$'\n'"$as_written"
 else
     printf 'SKIP: doc/ absent (exported source tree), guide advice row not run\n'
 fi
