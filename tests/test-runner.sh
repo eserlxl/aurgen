@@ -118,6 +118,82 @@ if [[ -n "$offenders" ]]; then
     exit 1
 fi
 
+# bin/aurgen loads the library from AURGEN_LIB_DIR, or from /usr/lib/aurgen under RELEASE=1,
+# so a test file run alone with either exported by the caller would test another library.
+# Print each file that names "$ROOT/bin/aurgen" before an unset of both variables. Comments
+# and here-document bodies are not commands; a per-command RELEASE= prefix after the unset
+# stays allowed.
+cli_before_clearing() {
+    awk -f /dev/stdin "$@" <<'AWK'
+function report() {
+    if (cli_line && (!clear_line || clear_line > cli_line))
+        printf "%s:%d: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared\n", file, cli_line
+}
+FNR == 1 {
+    if (NR > 1) report()
+    file = FILENAME; cli_line = 0; clear_line = 0; doc = ""; buf = ""
+}
+doc != "" {
+    body = $0
+    if (dash) sub(/^\t+/, "", body)
+    if (body == doc) doc = ""
+    next
+}
+/^[[:space:]]*#/ { next }
+{
+    if (buf == "") start = FNR
+    if (sub(/\\$/, "")) { buf = buf $0 " "; next }
+    line = buf $0; buf = ""
+}
+!clear_line && line ~ /(^|[[:space:];&|(])unset[[:space:]]/ &&
+    line ~ /[[:space:]]RELEASE([[:space:];]|$)/ && line ~ /[[:space:]]AURGEN_LIB_DIR([[:space:];]|$)/ {
+    clear_line = start
+}
+!cli_line && line ~ /\$\{?ROOT\}?\/bin\/aurgen/ {
+    cli_line = start
+}
+match(line, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(line, RSTART - 1, 1) != "<" {
+    doc = substr(line, RSTART, RLENGTH)
+    dash = doc ~ /^<<-/
+    gsub(/^<<-?[[:space:]]*|["']/, "", doc)
+}
+END { if (NR > 0) report() }
+AWK
+}
+
+mkdir "$tmp/cli-env"
+cat > "$tmp/cli-env/test-late.sh" <<'EOF'
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+"$ROOT/bin/aurgen" --version
+unset RELEASE AURGEN_LIB_DIR
+EOF
+cat > "$tmp/cli-env/test-partial.sh" <<'EOF'
+unset RELEASE AURGEN_LIB_DIR_OLD AURGEN_CONFIG_FILE
+out="$(cd "$repo" && PATH="$stub:$PATH" "${ROOT}/bin/aurgen" -n git)"
+EOF
+cat > "$tmp/cli-env/test-cleared.sh" <<'EOF'
+cat > stub <<'STUB'
+"$ROOT/bin/aurgen" -n git
+STUB
+# "$ROOT/bin/aurgen" -n git
+unset GIT_CONFIG RELEASE \
+    AURGEN_CONFIG_FILE AURGEN_LIB_DIR
+RELEASE=0 "$ROOT/bin/aurgen" -n git
+EOF
+expected="$tmp/cli-env/test-late.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
+$tmp/cli-env/test-partial.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared"
+actual="$(cli_before_clearing "$tmp/cli-env/test-late.sh" "$tmp/cli-env/test-partial.sh" "$tmp/cli-env/test-cleared.sh")"
+if [[ "$actual" != "$expected" ]]; then
+    printf 'The library-variable check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
+    exit 1
+fi
+
+offenders="$(cli_before_clearing "$tests_dir"/test-*.sh)"
+if [[ -n "$offenders" ]]; then
+    printf '%s\n' "$offenders" >&2
+    exit 1
+fi
+
 # An exported source tree ships bin, lib and tests but not the paths .gitattributes
 # export-ignores. Each test file that reads one of them passes there, naming the absent
 # path on a SKIP line; run where the path exists, it prints no exported-tree SKIP line.

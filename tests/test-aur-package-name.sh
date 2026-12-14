@@ -11,7 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-package-name.XXXXXX")"
 trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
-unset AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only dry_run AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
+unset RELEASE AURGEN_LIB_DIR AURGEN_CONFIG_FILE AURGEN_NOCHECK nocheck build_only dry_run AURGEN_MAKEPKG_FLAGS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
 export TMPDIR="$tmp" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 

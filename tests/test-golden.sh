@@ -17,6 +17,8 @@ trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+# Run the checkout's lib, not one named by the caller's RELEASE or AURGEN_LIB_DIR.
+unset RELEASE AURGEN_LIB_DIR
 export GOLDEN_TEST_CLI="$ROOT/bin/aurgen"
 printf '%s\n' 'pkgver=1.0.0' > "$tmp/PKGBUILD.0"
 : > "$tmp/out.log"
