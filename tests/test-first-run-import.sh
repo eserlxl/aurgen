@@ -370,19 +370,25 @@ grep -qx 'pkgname=tmpcleaner' "$tracked/aur/PKGBUILD" ||
 if (( sandbox )); then
     # aur-init takes its clone name from the first-run import (linux-tmpcleaner),
     # not from the repository name (tmpcleaner), in the preview as in the real run.
+    # XDG_DATA_HOME lies outside $HOME/.local/share, so a preview that ignores the
+    # staged import's aur_repo_dir names a clone directory the real run never uses.
+    make_aurinit_repo() {
+        mkdir -p "$1" || exit 1
+        cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$1/" || exit 1
+        rm -f "$1/aur/aurgen.install.yaml" "$1/aur/.SRCINFO" || exit 1
+        cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$1/aur/PKGBUILD" || exit 1
+        cp "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$1/aur/" || exit 1
+        git -C "$1" init -q -b master || exit 1
+        git -C "$1" config user.email "t@example.com" || exit 1
+        git -C "$1" config user.name "t" || exit 1
+        git -C "$1" config commit.gpgsign false || exit 1
+        git -C "$1" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+        git -C "$1" add -A || exit 1
+        git -C "$1" commit -q -m init || exit 1
+    }
     aurinit="$tmp/aurinit"
-    mkdir -p "$aurinit" || exit 1
-    cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$aurinit/" || exit 1
-    rm -f "$aurinit/aur/aurgen.install.yaml" "$aurinit/aur/.SRCINFO" || exit 1
-    cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$aurinit/aur/PKGBUILD" || exit 1
-    cp "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$aurinit/aur/" || exit 1
-    git -C "$aurinit" init -q -b master || exit 1
-    git -C "$aurinit" config user.email "t@example.com" || exit 1
-    git -C "$aurinit" config user.name "t" || exit 1
-    git -C "$aurinit" config commit.gpgsign false || exit 1
-    git -C "$aurinit" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
-    git -C "$aurinit" add -A || exit 1
-    git -C "$aurinit" commit -q -m init || exit 1
+    make_aurinit_repo "$aurinit"
+    imported_clone="$HOME/.local/share/aurgen/aur/linux-tmpcleaner"
 
     # A clone records its URL and creates an empty repository; ssh never reaches the AUR.
     clone_bin="$tmp/clone-bin"
@@ -401,8 +407,10 @@ if (( sandbox )); then
 
     (cd "$aurinit" && PATH="$clone_bin:$PATH" "$ROOT/bin/aurgen" -n --dry-run aur-init) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
         fail "aurgen --dry-run aur-init failed on an unimported hand-written PKGBUILD"
-    grep -Fq "would clone https://aur.archlinux.org/linux-tmpcleaner.git into" "$tmp/git.out" ||
+    grep -Fq "would clone https://aur.archlinux.org/linux-tmpcleaner.git into $imported_clone" "$tmp/git.out" ||
         fail "the aur-init preview did not name the imported package's clone"
+    ! grep -Fq "AUR configuration file not found" "$tmp/git.out" "$tmp/git.err" ||
+        fail "the aur-init preview did not read the staged import's AUR settings"
     [[ ! -e "$GIT_CLONE_LOG" ]] || fail "the aur-init preview cloned"
     [[ ! -e "$aurinit/aur/aurgen.install.yaml" ]] || fail "the aur-init preview wrote aur/aurgen.install.yaml"
     [[ -f "$aurinit/aur/dry-run/aurgen.install.yaml" ]] || fail "the aur-init preview did not stage the import in aur/dry-run"
@@ -412,6 +420,23 @@ if (( sandbox )); then
     [[ "$(<"$GIT_CLONE_LOG")" == "https://aur.archlinux.org/linux-tmpcleaner.git" ]] ||
         fail "aur-init did not clone the imported package's repository" "$GIT_CLONE_LOG"
     # The imported config names aur_repo_dir: ~/.local/share/aurgen/aur.
-    [[ -d "$HOME/.local/share/aurgen/aur/linux-tmpcleaner" ]] || fail "aur-init left no linux-tmpcleaner clone"
+    [[ -d "$imported_clone" ]] || fail "aur-init left no linux-tmpcleaner clone"
     [[ -f "$aurinit/aur/aurgen.install.yaml" ]] || fail "aur-init did not write aur/aurgen.install.yaml"
+
+    # aur-push previews the clone the real run's import names, under its aur_repo_dir.
+    aurpush="$tmp/aurpush"
+    make_aurinit_repo "$aurpush"
+    (cd "$aurpush" && PATH="$clone_bin:$PATH" "$ROOT/bin/aurgen" -n --dry-run aur-push) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen --dry-run aur-push failed on an unimported hand-written PKGBUILD"
+    grep -Fq "[aur-push] Nothing to push" "$tmp/git.out" ||
+        fail "the aur-push preview did not inspect the imported package's clone"
+    [[ ! -e "$aurpush/aur/aurgen.install.yaml" ]] || fail "the aur-push preview wrote aur/aurgen.install.yaml"
+    [[ -f "$aurpush/aur/dry-run/aurgen.install.yaml" ]] || fail "the aur-push preview did not stage the import in aur/dry-run"
+
+    # aur-deploy previews read the settings the real run's import would write.
+    aurdeploy="$tmp/aurdeploy"
+    make_aurinit_repo "$aurdeploy"
+    (cd "$aurdeploy" && PATH="$clone_bin:$PATH" "$ROOT/bin/aurgen" -n --dry-run aur-deploy) >|"$tmp/git.out" 2>|"$tmp/git.err"
+    [[ ! -e "$aurdeploy/aur/aurgen.install.yaml" ]] || fail "the aur-deploy preview wrote aur/aurgen.install.yaml"
+    [[ -f "$aurdeploy/aur/dry-run/aurgen.install.yaml" ]] || fail "the aur-deploy preview did not stage the import in aur/dry-run"
 fi

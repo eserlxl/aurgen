@@ -366,8 +366,12 @@ aurgen_init() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/config-import.sh"
     fi
-    # The AUR modes take their clone name from the import, so their dry runs
-    # stage it under aur/dry-run/ too. A rollback preview creates nothing under aur/.
+    # The AUR modes read their settings (aur_repo_dir, and for aur-init and
+    # aur-push the clone name) from the config the real run's import writes, so
+    # their dry runs stage that import under aur/dry-run/ too and fail when it
+    # fails. A rollback preview creates nothing under aur/.
+    # AURGEN_IMPORT_PREVIEW_CONFIG names the staged file for load_aur_integration_config.
+    AURGEN_IMPORT_PREVIEW_CONFIG=""
     local import_preview=0 import_previewed=0
     if (( ${dry_run:-0} )); then
         case "${AURGEN_MODE:-}" in
@@ -387,6 +391,7 @@ aurgen_init() {
             aurgen_validate_output_dirs "$preview_dir" || exit 1
             mkdir -p -- "$preview_dir" || exit 1
             config_file="$preview_dir/aurgen.install.yaml"
+            AURGEN_IMPORT_PREVIEW_CONFIG="$config_file"
             import_previewed=1
             _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         else
@@ -400,6 +405,8 @@ aurgen_init() {
     fi
     if (( template_isolated )) && [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$template_out/aurgen.install.yaml" ]]; then
         config_file="$template_out/aurgen.install.yaml"
+        # shellcheck disable=SC2034 # read by load_aur_integration_config
+        AURGEN_IMPORT_PREVIEW_CONFIG="$config_file"
     fi
     # A config without package: (from config generate/edit, or a -c file) skips
     # the import above, and a real build would then move a hand-written recipe

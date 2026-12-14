@@ -46,6 +46,12 @@ load_aur_integration_config() {
     local aur_config_file
     if declare -F aurgen_config_file >/dev/null 2>&1; then
         aur_config_file="$(aurgen_config_file)"
+        # A dry run that staged the first-run import reads it, as the real run
+        # reads the config its import writes. An explicit or saved config wins.
+        if [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$aur_config_file" &&
+              -n "${AURGEN_IMPORT_PREVIEW_CONFIG:-}" && -f "$AURGEN_IMPORT_PREVIEW_CONFIG" ]]; then
+            aur_config_file="$AURGEN_IMPORT_PREVIEW_CONFIG"
+        fi
     elif [[ -n "${AURGEN_CONFIG_FILE:-}" ]]; then
         aur_config_file="$AURGEN_CONFIG_FILE"
     else
