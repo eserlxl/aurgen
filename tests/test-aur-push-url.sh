@@ -77,6 +77,23 @@ fi
 grep -Fq "remote set-url --push origin ssh://aur@aur.archlinux.org/demo.git" "$tmp/https.err" || \
     fail "push_to_aur did not name the set-url fix" "$tmp/https.err"
 
+# The set-url fix names a clone path with a space as one shell word, and runs as printed.
+spaced="$tmp/aur space/demo"
+git init -q -b master "$spaced"
+git -C "$spaced" remote add origin "https://aur.archlinux.org/demo.git"
+if aur_check_push_destination "$spaced" demo 2>"$tmp/spaced.err"; then
+    fail "the spaced clone's anonymous https push URL was accepted"
+fi
+fix="$(grep -F "remote set-url --push origin" "$tmp/spaced.err")"
+fix="${fix#*run: }"
+eval "words=($fix)"
+# shellcheck disable=SC2154 # words is assigned by the eval above.
+[[ "${words[1]}" == -C && "${words[2]}" == "$spaced" && "${words[3]}" == remote ]] || \
+    fail "the set-url fix split the spaced clone path" "$tmp/spaced.err"
+eval "$fix" || fail "the printed set-url fix failed" "$tmp/spaced.err"
+[[ "$(git -C "$spaced" config --get remote.origin.pushurl)" == "ssh://aur@aur.archlinux.org/demo.git" ]] || \
+    fail "the printed set-url fix did not set the AUR push URL"
+
 git init -q --bare -b master "$upstream"
 # A local path is not the AUR: the old check pushed anywhere except the https URL,
 # so a publication could reach an unrelated repository.

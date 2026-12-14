@@ -1056,6 +1056,28 @@ if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; th
 fi
 assert_identity_refused "git name without an email"
 
+# The identity fix names a clone path with a space as one shell word.
+(
+    export PATH="${PATH#"$stub:"}"
+    AUR_GIT_USER_NAME=""
+    AUR_GIT_USER_EMAIL=""
+    spaced="$tmp/identity space/$PKGNAME"
+    git init -q -b master "$spaced" || exit 1
+    if AUR_REPO_DIR="${spaced%/*}" dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; then
+        echo "deploy without a git identity succeeded in a spaced clone path"
+        exit 1
+    fi
+    hint="$(grep -F "No git identity" "$tmp/ident.err")"
+    hint="${hint#*or run: }"
+    eval "words=(${hint%% && *})"
+    # shellcheck disable=SC2154 # words is assigned by the eval above.
+    if [[ "${words[0]}" != git || "${words[1]}" != -C || "${words[2]}" != "$spaced" || "${words[3]}" != config ]]; then
+        echo "the identity fix split the spaced clone path"
+        cat "$tmp/ident.err"
+        exit 1
+    fi
+) || exit 1
+
 # An identity from git's environment is enough when config has none.
 seed_clone_markers
 AUR_GIT_USER_NAME=""

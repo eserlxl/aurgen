@@ -1448,7 +1448,7 @@ aur_check_push_destination() {
     # The anonymous https URL clones but cannot push; the AUR takes pushes over SSH only.
     if push_url="$(aur_https_push_url "$aur_repo_path")"; then
         push_url=$(_aur_display_push_url "$push_url")
-        err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $aur_repo_path remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
+        err "[aur-integration] AUR clone $aur_repo_path pushes to $push_url, which the AUR does not accept; run: git -C $(printf '%q' "$aur_repo_path") remote set-url --push origin ssh://aur@aur.archlinux.org/${pkgname}.git"
         return 1
     fi
     aur_verify_push_destination "$aur_repo_path" "$pkgname"
@@ -1775,7 +1775,7 @@ _aur_deploy_to_repo() {
     git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
     git_email="${git_email:-${GIT_AUTHOR_EMAIL:-${GIT_COMMITTER_EMAIL:-${EMAIL:-}}}}"
     if [[ -z "$git_name" || -z "$git_email" ]]; then
-        err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $aur_repo_path config user.name ... && git -C $aur_repo_path config user.email ..."
+        err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $(printf '%q' "$aur_repo_path") config user.name ... && git -C $(printf '%q' "$aur_repo_path") config user.email ..."
         return 1
     fi
 
