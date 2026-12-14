@@ -770,6 +770,82 @@ for guide in "$ROOT/doc/MAPPING-EXPANSION.md" "$ROOT/doc/MAPPING-SYSTEM.md"; do
         fail "restoring checkout-exp modified checkout-wf"
 done
 
+# A case arm outside the one-line `name) echo "pkg" ;;` form stops the update before anything is
+# staged, since the rebuilt file would drop it; the one-line rewrite of the same arm then applies.
+arm_checkout="$tmp/arm-checkout"
+cp -a "$repo" "$arm_checkout"
+arm_live="$arm_checkout/lib/tool-mapping.sh"
+arm_rows=(
+    "alternation|py|py3) echo \"python\" ;;"
+    "single-quoted|py) echo 'python' ;;"
+)
+for row in "${arm_rows[@]}"; do
+    arm_name="${row%%|*}"
+    arm_line="${row#*|}"
+    cat >| "$arm_live" <<EOF
+#!/bin/bash
+# Hand-edited mapping
+map_tool_to_package() {
+    case "\$1" in
+        kept-tool) echo "kept-pkg" ;;
+        $arm_line
+        *) echo "\$1" ;;
+    esac
+}
+EOF
+    cp "$arm_live" "$arm_checkout/arm.want"
+    rm -f "$arm_checkout/arm.orig"
+    ln "$arm_live" "$arm_checkout/arm.orig"
+    for entry in apply expand; do
+        arm_out="$arm_checkout/$arm_name-$entry.out"
+        if [[ "$entry" == apply ]]; then
+            (
+                export TMPDIR="$arm_checkout/tmp-$arm_name"
+                mkdir -p "$TMPDIR"
+                # shellcheck source=/dev/null
+                source "$arm_checkout/lib/expand-mapping.sh" || exit 1
+                printf '%s\n' 'added-tool:added-pkg' >| "$MAPPING_OUTPUT"
+                apply_expanded_mapping
+            ) >| "$arm_out" 2>&1
+        else
+            TMPDIR="$arm_checkout/tmp-$arm_name" "$arm_checkout/scripts/update-mapping" expand >| "$arm_out" 2>&1
+        fi
+        arm_rc=$?
+        (( arm_rc != 0 )) || fail "$entry accepted a mapping with an $arm_name arm" "$arm_out"
+        grep -Fq "tool-mapping.sh:6: unsupported case arm: $arm_line" "$arm_out" ||
+            fail "$entry did not name the $arm_name arm" "$arm_out"
+        if grep -Fq 'Updated lib/tool-mapping.sh' "$arm_out"; then
+            fail "$entry reported an update for an $arm_name arm" "$arm_out"
+        fi
+        cmp -s "$arm_checkout/arm.want" "$arm_live" || fail "$entry changed the mapping with an $arm_name arm"
+        [[ "$arm_live" -ef "$arm_checkout/arm.orig" ]] || fail "$entry replaced the mapping inode for an $arm_name arm"
+        if compgen -G "$arm_checkout/lib/.tool-mapping.sh.*" >/dev/null; then
+            fail "$entry left a staged library behind for an $arm_name arm"
+        fi
+    done
+done
+cat >| "$arm_live" <<'EOF'
+#!/bin/bash
+map_tool_to_package() {
+    case "$1" in
+        kept-tool) echo "kept-pkg" ;;
+        py) echo "python" ;; # rewritten in the one-line form
+        py3) echo "python" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+mkdir -p "$arm_checkout/tmp-rewritten"
+if ! TMPDIR="$arm_checkout/tmp-rewritten" TEST_OWNER="arm-owner" \
+    "$arm_checkout/scripts/update-mapping" expand >| "$arm_checkout/rewritten.out" 2>&1; then
+    fail "expand refused the one-line rewrite of the arm" "$arm_checkout/rewritten.out"
+fi
+for pair in kept-tool:kept-pkg py:python py3:python getopt:arm-owner; do
+    got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$arm_live" "${pair%%:*}") ||
+        fail "could not use the library after the one-line rewrite"
+    [[ "$got" == "${pair#*:}" ]] || fail "after the one-line rewrite ${pair%%:*} mapped to [$got], want ${pair#*:}"
+done
+
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"
 rm -f "$mapping"

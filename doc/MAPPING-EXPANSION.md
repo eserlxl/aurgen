@@ -47,6 +47,7 @@ Expansion only adds tools that have no mapping yet:
 - Every existing mapping in `lib/tool-mapping.sh` is kept as it is
 - A tool that is already mapped is never re-mapped, even when the repositories now name a newer package (GTK4, Qt6, etc.)
 - To update an outdated mapping, edit `lib/tool-mapping.sh` by hand
+- A hand edit keeps the one-line `name) echo "pkg" ;;` form; an update refuses a case block that holds any other arm (such as `a|b)` or a single-quoted body) and leaves the file untouched
 
 ## Output Files
 

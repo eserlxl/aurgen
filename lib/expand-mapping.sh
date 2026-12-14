@@ -438,12 +438,29 @@ _apply_expanded_mapping_locked() {
     # Create backup
     cp --preserve=mode -- "$target_file" "$backup_file" || return 1
     
-    # Read existing mappings
+    # Read existing mappings. The file is rebuilt from the recognised arms only, so any
+    # other line inside the case block would be dropped: refuse the update instead.
     local existing_mappings=()
     local existing_re='^[[:space:]]*([a-zA-Z0-9_.+-]+)\)[[:space:]]*echo[[:space:]]+"([^"]+)"[[:space:]]*;;[[:space:]]*(#.*)?$'
+    local case_re='^[[:space:]]*case[[:space:]].*[[:space:]]in[[:space:]]*(#.*)?$'
+    local esac_re='^[[:space:]]*esac([[:space:]]|;|$)'
+    local skip_re='^[[:space:]]*(#.*)?$'
+    local default_re='^[[:space:]]*\*\)'
+    local in_case=0 line_no=0
     while IFS= read -r line || [[ -n "$line" ]]; do
+        line_no=$((line_no + 1))
         if [[ "$line" =~ $existing_re ]]; then
             existing_mappings+=("${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
+        elif (( in_case )); then
+            if [[ "$line" =~ $esac_re ]]; then
+                in_case=0
+            elif [[ ! "$line" =~ $skip_re && ! "$line" =~ $default_re ]]; then
+                echo "[expand-mapping] $target_file:$line_no: unsupported case arm: ${line#"${line%%[![:space:]]*}"}" >&2
+                echo "[expand-mapping] Rewrite it as one-line arms of the form: name) echo \"pkg\" ;;" >&2
+                return 1
+            fi
+        elif [[ "$line" =~ $case_re ]]; then
+            in_case=1
         fi
     done < "$backup_file" || return 1
     

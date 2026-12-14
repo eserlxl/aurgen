@@ -89,7 +89,7 @@ map_tool_to_package() {
 
 ## Existing Mappings Are Kept
 
-Expansion only adds tools that have no mapping yet. A tool that is already in `lib/tool-mapping.sh` keeps its package, so an older mapping (for example a GTK3 or Qt5 package) is not upgraded automatically; edit that line by hand.
+Expansion only adds tools that have no mapping yet. A tool that is already in `lib/tool-mapping.sh` keeps its package, so an older mapping (for example a GTK3 or Qt5 package) is not upgraded automatically; edit that line by hand. A hand edit keeps the one-line `name) echo "pkg" ;;` form; an update refuses a case block that holds any other arm (such as `a|b)` or a single-quoted body) and leaves the file untouched.
 
 ## Safety Features
 
