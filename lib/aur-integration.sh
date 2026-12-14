@@ -2716,7 +2716,7 @@ _aur_rollback_repo() (
     if ! upstream=$(_aur_clone_git "$aur_repo_path" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) \
         || [[ -z "$upstream" ]] \
         || ! _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" >/dev/null 2>&1; then
-        err "[aur-integration] No valid upstream tracking branch (@{u}) in $aur_repo_path; refusing history rollback to protect pushed commits. If master was already pushed, set the upstream with: git -C $aur_repo_path branch --set-upstream-to=origin/master"
+        err "[aur-integration] No valid upstream tracking branch (@{u}) in $aur_repo_path; refusing history rollback to protect pushed commits. If master was already pushed, set the upstream with: git -C $(printf '%q' "$aur_repo_path") branch --set-upstream-to=origin/master"
         return 1
     fi
     upstream_short=$(_aur_clone_git "$aur_repo_path" rev-parse --abbrev-ref '@{u}' 2>/dev/null) || upstream_short="$upstream"

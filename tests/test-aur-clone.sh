@@ -212,6 +212,24 @@ chmod +x "$stub/ssh"
         echo "the printed recovery did not restore the upstream of an older clone"
         exit 1
     fi
+
+    # Under a clone directory with a space, the printed recovery still runs as pasted.
+    spaced_dir="$tmp/aur clones"
+    mkdir -p -- "$spaced_dir" || exit 1
+    "$real_git" clone -q -b master "$old_bare" "$spaced_dir/oldpkg" 2>/dev/null || exit 1
+    "$real_git" -C "$spaced_dir/oldpkg" branch -q --unset-upstream || exit 1
+    if AUR_REPO_DIR="$spaced_dir" dry_run=1 rollback_aur_repo oldpkg >|"$tmp/spaced-rb.out" 2>|"$tmp/spaced-rb.err"; then
+        echo "rollback without an upstream under a spaced clone directory was not refused"
+        exit 1
+    fi
+    spaced_recovery=$(sed -n 's/.*set the upstream with: //p' "$tmp/spaced-rb.err")
+    if [[ "$spaced_recovery" != "git -C $(printf '%q' "$spaced_dir/oldpkg") branch --set-upstream-to=origin/master" ]] ||
+        ! bash -c "$spaced_recovery" >|"$tmp/spaced-fix.out" 2>&1 ||
+        [[ "$("$real_git" -C "$spaced_dir/oldpkg" rev-parse --symbolic-full-name '@{u}' 2>/dev/null)" != refs/remotes/origin/master ]]; then
+        echo "the printed recovery under a spaced clone directory did not run as pasted"
+        cat "$tmp/spaced-rb.err" "$tmp/spaced-fix.out"
+        exit 1
+    fi
 ) || exit 1
 
 # Under a shared parent and umask, an initialized checkout grants the same

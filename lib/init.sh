@@ -380,7 +380,7 @@ aurgen_init() {
             config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         fi
         if (( import_status )); then
-            err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'."
+            err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD so it imports, or commit it to Git (or move it out of $AUR_DIR) before writing aur/aurgen.install.yaml with 'aurgen config generate', which does not adopt the recipe."
             exit "$import_status"
         fi
         log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"

@@ -99,6 +99,12 @@ fi
 grep -Fq '[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblewrap)' "$tmp/git.err" ||
     fail "missing bubblewrap requirement message"
 grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error without bwrap"
+# config generate alone leaves the recipe untracked, and the overwrite guard then refuses it.
+grep -Fq "or commit it to Git (or move it out of $repo/aur) before writing aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err" ||
+    fail "import error offers config generate without committing or moving the recipe"
+if grep -Fq "fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err"; then
+    fail "import error still offers config generate as a way out on its own"
+fi
 if grep -Fq 'PKGBUILD was sourced' "$tmp/git.err"; then
     fail "automatic import sourced the PKGBUILD without bwrap"
 fi
