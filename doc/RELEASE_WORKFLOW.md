@@ -31,7 +31,7 @@ The commit includes only `VERSION`, even with `ALLOW_DIRTY=1`, and works from an
 
 ## Release gate
 
-Run these three commands from the repository root after the bump and before the commit, the tag, and the push. They are the local release gate: `test.yml` runs `bash tests/run.sh` on pushes and pull requests when the change touches `bin/`, `scripts/`, `lib/`, `tests/`, `doc/`, `.gitattributes`, `aur/aurgen.install.yaml`, `aur/.gitignore`, `.github/CONTRIBUTING.md` or either workflow file (the suite reads all of them), and `shellcheck.yml` runs `shellcheck` when the change touches `bin/`, `scripts/`, `lib/`, `tests/` or its workflow file (a `VERSION`-only commit starts neither), while `./bin/aurgen lint` and `./bin/aurgen test` are not run by the GitHub workflows.
+Run these three commands from the repository root after the bump and before the commit, the tag, and the push. They are the local release gate: `test.yml` runs `bash tests/run.sh` on every push and pull request except a `VERSION`-only change (the suite reads the whole set of tracked files, so any other change can break it), and `shellcheck.yml` runs `shellcheck` when the change touches `bin/`, `scripts/`, `lib/`, `tests/` or its workflow file (a `VERSION`-only commit starts neither), while `./bin/aurgen lint` and `./bin/aurgen test` are not run by the GitHub workflows.
 
 ```bash
 bash tests/run.sh

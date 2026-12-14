@@ -383,22 +383,28 @@ PY
             fi
         done
 
-        # Both trigger path lists must start the suite for every repository file it
-        # reads outside bin/, scripts/, lib/ and tests/, or a docs- or config-only
-        # change starts no run and its breakage surfaces on the next code push.
-        # VERSION is exempt: the suite cannot fail on it alone.
-        python3 - "$ROOT/.github/workflows/test.yml" "$ROOT" >|"$tmp/ci-paths.out" 2>&1 <<'PY' \
-            || { cat "$tmp/ci-paths.out"; fail "functional CI trigger paths miss files the suite reads"; }
-import glob, os, re, subprocess, sys
+        # The suite reads the whole set of tracked files (it regenerates the
+        # export-ignore block from `git ls-files`), so adding, removing or renaming
+        # any file can break it. Both events must therefore start the suite for
+        # every change except a VERSION-only one: no `paths` allow-list, and a
+        # `paths-ignore` list that is exactly VERSION.
+        trigger_check="$tmp/ci-trigger-check.py"
+        cat >| "$trigger_check" <<'PY'
+import sys
 
-workflow_path, root = sys.argv[1], sys.argv[2]
-with open(workflow_path, encoding="utf-8") as fh:
+with open(sys.argv[1], encoding="utf-8") as fh:
     lines = fh.read().splitlines()
 
-triggers = {"push": None, "pull_request": None}
+def scalar(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
+
+events = {}
 in_on = False
 event = None
-in_paths = False
+key = None
 for line in lines:
     stripped = line.split(" #", 1)[0].rstrip()
     if not stripped.strip() or stripped.lstrip().startswith("#"):
@@ -407,85 +413,71 @@ for line in lines:
     text = stripped.strip()
     if indent == 0:
         in_on = text in ("on:", '"on":', "'on':")
-        event = None
-        in_paths = False
+        event = key = None
         continue
     if not in_on:
         continue
     if indent == 2:
-        event = text[:-1] if text.endswith(":") else None
-        in_paths = False
-        if event in triggers:
-            triggers[event] = []
+        event = text[:-1] if text.endswith(":") else text
+        events[event] = {}
+        key = None
         continue
-    if indent == 4:
-        in_paths = text == "paths:"
+    if event is None:
         continue
-    if in_paths and event in triggers and text.startswith("- "):
-        triggers[event].append(text[2:].strip().strip("'\""))
-
-def to_regex(pattern):
-    out = []
-    i = 0
-    while i < len(pattern):
-        if pattern.startswith("**", i):
-            out.append(".*")
-            i += 2
-        elif pattern[i] == "*":
-            out.append("[^/]*")
-            i += 1
-        else:
-            out.append(re.escape(pattern[i]))
-            i += 1
-    return re.compile("".join(out) + r"\Z")
-
-def covered(patterns, path):
-    return any(to_regex(p).match(path) for p in patterns)
-
-def probes(path):
-    # A directory the suite reads stands for its tracked files (aur/ also holds
-    # generated, git-ignored output); a glob stands for any file it matches.
-    if "*" not in path and os.path.isdir(os.path.join(root, path)):
-        listed = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", path],
-                                capture_output=True, text=True)
-        tracked = [p for p in listed.stdout.split("\0") if p] if listed.returncode == 0 else []
-        return tracked or [path + "/x"]
-    return [path.replace("*", "x")]
-
-required = {"doc/**", ".gitattributes", "aur/aurgen.install.yaml", ".github/CONTRIBUTING.md"}
-read_paths = set()
-ref = re.compile(r'\$\{?ROOT\}?"?/([A-Za-z0-9_.*/-]+)')
-for script in sorted(glob.glob(os.path.join(root, "tests", "*.sh"))):
-    with open(script, encoding="utf-8") as fh:
-        for match in ref.finditer(fh.read()):
-            path = match.group(1)
-            while path.endswith("/.") or path.endswith("/"):
-                path = path[:-2] if path.endswith("/.") else path[:-1]
-            top = path.split("/", 1)[0]
-            if not path or path == "." or top in ("bin", "scripts", "lib", "tests", "VERSION"):
-                continue
-            read_paths.add(path)
+    if indent == 4 and ":" in text:
+        key, _, value = text.partition(":")
+        key = key.strip()
+        value = value.strip()
+        events[event][key] = []
+        if value.startswith("[") and value.endswith("]"):
+            events[event][key] = [scalar(v) for v in value[1:-1].split(",") if v.strip()]
+            key = None
+        elif value:
+            events[event][key] = [scalar(value)]
+            key = None
+        continue
+    if key is not None and indent > 4 and text.startswith("- "):
+        events[event][key].append(scalar(text[2:]))
 
 errors = []
-for event, patterns in triggers.items():
-    if patterns is None:
-        errors.append(f"on.{event}.paths is missing")
+for name in ("push", "pull_request"):
+    filters = events.get(name)
+    if filters is None:
+        errors.append(f"on.{name} is missing")
         continue
-    for pattern in sorted(required - set(patterns)):
-        errors.append(f"on.{event}.paths omits {pattern}")
-    for path in sorted(read_paths):
-        for probe in probes(path):
-            if not covered(patterns, probe):
-                shown = path if "*" in path else probe
-                errors.append(f"on.{event}.paths does not cover {shown}, which the suite reads")
-    for path in ("VERSION",):
-        if covered(patterns, path):
-            errors.append(f"on.{event}.paths starts the suite for a {path}-only change")
-if not read_paths:
-    errors.append("found no repository file the suite reads outside bin/, scripts/, lib/ and tests/")
+    if "paths" in filters:
+        errors.append(f"on.{name}.paths limits the suite to listed paths; use paths-ignore: ['VERSION']")
+    ignored = filters.get("paths-ignore")
+    if ignored is None:
+        errors.append(f"on.{name}.paths-ignore is missing; a VERSION-only change would start the suite")
+    elif ignored != ["VERSION"]:
+        errors.append(f"on.{name}.paths-ignore is {ignored!r}, not exactly ['VERSION']")
 if errors:
-    sys.exit("\n".join(dict.fromkeys(errors)))
+    sys.exit("\n".join(errors))
 PY
+        python3 "$trigger_check" "$ROOT/.github/workflows/test.yml" >|"$tmp/ci-trigger.out" 2>&1 \
+            || { cat "$tmp/ci-trigger.out"; fail "functional CI triggers do not start the suite for every non-VERSION change"; }
+
+        # Each mutant must be rejected, naming the event and filter it breaks.
+        trigger_mutant() {
+            local name="$1" expect="$2" program="$3" wf="$tmp/wf-trigger-$1.yml"
+            awk "$program" "$ROOT/.github/workflows/test.yml" >| "$wf"
+            if python3 "$trigger_check" "$wf" >|"$tmp/ci-trigger-$name.out" 2>&1; then
+                fail "functional CI trigger check accepted the $name mutant"
+            fi
+            grep -Fq "$expect" "$tmp/ci-trigger-$name.out" \
+                || { cat "$tmp/ci-trigger-$name.out"; fail "functional CI trigger check did not report the $name mutant as: $expect"; }
+        }
+        trigger_mutant push-paths "on.push.paths limits" \
+            '{ print } /^  push:/ { print "    paths:"; print "      - '"'"'bin/**'"'"'" }'
+        trigger_mutant pr-paths "on.pull_request.paths limits" \
+            '/^  pull_request:/ { pr = 1 } pr && /^    paths-ignore:/ { print "    paths:"; next } { print }'
+        trigger_mutant push-extra-ignore "on.push.paths-ignore is" \
+            '{ print } /^  push:/ { push = 1 } push && /^    paths-ignore:/ { print "      - '"'"'README.md'"'"'"; push = 0 }'
+        trigger_mutant pr-other-ignore "on.pull_request.paths-ignore is" \
+            '/^[^ ]/ { pr = 0 } /^  pull_request:/ { pr = 1 } pr && /^      - / { print "      - '"'"'doc/**'"'"'"; next } { print }'
+        trigger_mutant push-no-ignore "on.push.paths-ignore is missing" \
+            '/^  push:/ { push = 1; print; next } push && /^    / { next } /^  [^ ]/ { push = 0 } { print }'
     ) || exit 1
 
     exported="$tmp/exported"

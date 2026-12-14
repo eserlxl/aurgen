@@ -10,33 +10,16 @@ name: Functional Tests
 permissions:
   contents: read
 
+# The suite reads the whole set of tracked files (export-ignore regeneration,
+# release-filter checks), so any change can break it; only a VERSION-only
+# change cannot.
 on:
   push:
-    paths:
-      - 'bin/**'
-      - 'scripts/**'
-      - 'lib/**'
-      - 'tests/**'
-      - 'doc/**'
-      - '.gitattributes'
-      - 'aur/aurgen.install.yaml'
-      - 'aur/.gitignore'
-      - '.github/CONTRIBUTING.md'
-      - '.github/workflows/shellcheck.yml'
-      - '.github/workflows/test.yml'
+    paths-ignore:
+      - 'VERSION'
   pull_request:
-    paths:
-      - 'bin/**'
-      - 'scripts/**'
-      - 'lib/**'
-      - 'tests/**'
-      - 'doc/**'
-      - '.gitattributes'
-      - 'aur/aurgen.install.yaml'
-      - 'aur/.gitignore'
-      - '.github/CONTRIBUTING.md'
-      - '.github/workflows/shellcheck.yml'
-      - '.github/workflows/test.yml'
+    paths-ignore:
+      - 'VERSION'
 
 jobs:
   test:
