@@ -130,3 +130,24 @@ for override in '' 'bad/override'; do
     grep -Fq "Invalid GitHub owner '${override:-bad_owner}'" "$tmp/bad.err" || fail "missing invalid owner error" "$tmp/bad.err"
 done
 
+# GH_USER only overrides the owner; it does not lift the GitHub origin requirement.
+gitlab="$tmp/gitlab"
+init_repo "$gitlab" "https://gitlab.com/someone/tool.git"
+if (cd "$gitlab" && GH_USER=someone "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/gitlab.out" 2>"$tmp/gitlab.err"; then
+    fail "GH_USER let a non-GitHub origin through" "$tmp/gitlab.out"
+fi
+grep -Fq "only supports GitHub projects" "$tmp/gitlab.err" || fail "missing GitHub-only error with GH_USER set" "$tmp/gitlab.err"
+[[ ! -e "$gitlab/aur/dry-run/PKGBUILD.0" ]] || fail "a non-GitHub origin with GH_USER generated aur/dry-run/PKGBUILD.0"
+
+# Release archives before package.keep listed doc/ export-ignored the guides, so an exported source tree may lack them.
+for guide in doc/AUR.md doc/USAGE.md; do
+    if [[ ! -f "$ROOT/$guide" ]]; then
+        printf 'SKIP: %s absent (exported source tree), GH_USER guide row not run\n' "$guide"
+        continue
+    fi
+    if grep -Fn 'Without `GH_USER`, the modes that generate a PKGBUILD stop' "$ROOT/$guide"; then
+        fail "$guide still says only generating modes stop without GH_USER"
+    fi
+    grep -Fq '`GH_USER` only overrides the owner' "$ROOT/$guide" || fail "$guide does not say GH_USER only overrides the owner"
+done
+
