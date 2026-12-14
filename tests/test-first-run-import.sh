@@ -172,6 +172,24 @@ EOF
     grep -Fxq "pkgdesc='Updated cleaner description'" "$preview" || fail "preview missed the edited description" "$preview"
     grep -Fxq '    make test VERBOSE=1' "$preview" || fail "preview missed the edited check command" "$preview"
 
+    # The import preview the real writer just staged must be recognised and
+    # dropped by a later dry run once the recipe has left aur/, as the real
+    # run would then generate the default config and package name.
+    mv -- "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.moved" || exit 1
+    run_preview || fail "a dry run after the recipe left aur/ failed"
+    grep -qx 'pkgname=tmpcleaner' "$pkg" || fail "a dry run adopted the import preview a real dry run staged" "$pkg"
+    staged="$repo/aur/dry-run/aurgen.install.yaml"
+    if [[ -e "$staged" ]]; then
+        IFS= read -r first_line < "$staged" || first_line=
+        [[ "$first_line" != '# aurgen import preview, removed once the recipe is gone; sha256 '* ]] ||
+            fail "a dry run kept the tagged import preview" "$staged"
+        if grep -Fq linux-tmpcleaner "$staged"; then
+            fail "a dry run kept the imported package name in aur/dry-run/aurgen.install.yaml" "$staged"
+        fi
+    fi
+    [[ ! -e "$repo/aur/aurgen.install.yaml" ]] || fail "a dry run after the recipe left aur/ wrote aur/aurgen.install.yaml"
+    mv -- "$tmp/PKGBUILD.moved" "$repo/aur/PKGBUILD" || exit 1
+
     printf '\nepoch=0\n' >> "$repo/aur/PKGBUILD" || exit 1
     if run_preview; then
         fail "dry-run accepted an invalid edit after a successful import"
