@@ -117,10 +117,25 @@ chmod +x "$base_bin/gpg"
 # --usage and option rejections
 usage_out="$("$ROOT/bin/aurgen" --usage 2>&1)" || fail "--usage failed"
 grep -Fq "doctor" <<< "$usage_out" || fail "--usage does not list doctor" "$usage_out"
+# Each refusal runs from a scratch repository, never the caller's directory, and must
+# print its own text: doctor exits non-zero by itself in an unready directory.
+declare -A bad_flag_refusal=(
+    [--build-only]="--build-only is only valid with local, aur or git"
+    [--diff]="--diff is only valid with aur-status"
+    [--deploy]="--deploy is only valid with aur or git"
+    [--nocheck]="--nocheck is only valid with local, or aur/git with --build-only"
+)
 for bad_flag in --build-only --diff --deploy --nocheck; do
-    if "$ROOT/bin/aurgen" "$bad_flag" doctor >|"$tmp/bad-$bad_flag.out" 2>|"$tmp/bad-$bad_flag.err"; then
-        fail "$bad_flag doctor unexpectedly succeeded"
+    bad_flag_repo="$tmp/bad-flag-repo$bad_flag"
+    mkdir -p "$bad_flag_repo"
+    git -C "$bad_flag_repo" init -q -b main
+    git -C "$bad_flag_repo" remote add origin "https://github.com/example/bad-flag-demo.git"
+    if (cd "$bad_flag_repo" && PATH="$base_bin:$PATH" "$ROOT/bin/aurgen" "$bad_flag" doctor) </dev/null >|"$tmp/bad-$bad_flag.out" 2>|"$tmp/bad-$bad_flag.err"; then
+        fail "$bad_flag doctor unexpectedly succeeded" "$tmp/bad-$bad_flag.out"
     fi
+    grep -Fq -- "${bad_flag_refusal[$bad_flag]}" "$tmp/bad-$bad_flag.err" \
+        || fail "$bad_flag doctor refusal missing" "$tmp/bad-$bad_flag.err"
+    [[ ! -e "$bad_flag_repo/aur" ]] || fail "$bad_flag doctor refusal created aur/"
 done
 
 # 2. Clean ready repository (exits 0, creates nothing in aur/)

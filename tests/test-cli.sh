@@ -249,6 +249,23 @@ run_in_repo() {
     fi
 }
 
+# Run a refused option combination from a fresh scratch repository, never from the
+# caller's directory: a regressed refusal must not act on the checkout the suite was
+# started from. The row needs the refusal text and must leave the scratch repo without aur/.
+expect_refused_in_scratch() {
+    local name="$1" expected="$2"
+    shift 2
+    local scratch="$tmp/refused-$name"
+    mkdir -p "$scratch"
+    git -C "$scratch" init -q -b main
+    git -C "$scratch" remote add origin "https://github.com/example/refused-demo.git"
+    if (cd "$scratch" && env EDITOR=true VISUAL=true PATH="$stub:$PATH" "$ROOT/bin/aurgen" "$@") </dev/null >|"$tmp/$name.out" 2>|"$tmp/$name.err"; then
+        fail "aurgen $* unexpectedly succeeded" "$tmp/$name.out"
+    fi
+    grep -F -q -- "$expected" "$tmp/$name.err" || fail "aurgen $* did not print: $expected" "$tmp/$name.err"
+    [[ ! -e "$scratch/aur" ]] || fail "refused aurgen $* created aur/ in its scratch repository"
+}
+
 mkdir -p "$repo/aur"
 printf 'package:\n  name: demo\n' >| "$repo/aur/aurgen.install.yaml"
 run_in_repo release-debug env PATH="$stub:$PATH" RELEASE=1 DEBUG_LEVEL=1 AURGEN_LIB_DIR="$ROOT/lib" "$ROOT/bin/aurgen" lint
@@ -531,12 +548,7 @@ EOF
     grep -Fx -q "makepkg $repo/aur|-sf --nocheck" "$BUILD_TRACE" || fail "AURGEN_MAKEPKG_FLAGS=--nocheck did not build under --build-only" "$BUILD_TRACE"
 ) || exit 1
 
-if "$ROOT/bin/aurgen" --maxdepth abc lint >"$tmp/maxdepth.out" 2>"$tmp/maxdepth.err"; then
-    fail "--maxdepth abc should fail" "$tmp/maxdepth.out"
-fi
-if ! grep -F -q 'Invalid --maxdepth: abc (expected a positive integer)' "$tmp/maxdepth.err"; then
-    fail "--maxdepth abc did not explain the error" "$tmp/maxdepth.err"
-fi
+expect_refused_in_scratch maxdepth 'Invalid --maxdepth: abc (expected a positive integer)' --maxdepth abc lint
 run_in_repo maxdepth-ok env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --maxdepth 3 lint
 
 # clean has no dry run, so --dry-run clean is refused and deletes nothing.
@@ -1131,23 +1143,11 @@ grep -F -q -- "--diff" <<< "$help_out" || fail "--help missing --diff" "$help_ou
 grep -F -q -- "--json" <<< "$help_out" || fail "--help missing --json" "$help_out"
 grep -F -q -- "--non-interactive" <<< "$help_out" || fail "--help missing --non-interactive" "$help_out"
 
-if "$ROOT/bin/aurgen" --diff local >|"$tmp/diff-badmode.out" 2>|"$tmp/diff-badmode.err"; then
-    fail "--diff unexpectedly accepted with local"
-fi
-grep -F -q -- "--diff is only valid with aur-status" "$tmp/diff-badmode.err" || fail "--diff mode mismatch error absent" "$tmp/diff-badmode.err"
-
-if "$ROOT/bin/aurgen" --json clean >|"$tmp/json-badmode.out" 2>|"$tmp/json-badmode.err"; then
-    fail "--json unexpectedly accepted with clean"
-fi
-grep -F -q -- "--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test" "$tmp/json-badmode.err" || fail "--json mode mismatch error absent" "$tmp/json-badmode.err"
-if "$ROOT/bin/aurgen" --json --deploy aur >|"$tmp/json-deploy.out" 2>|"$tmp/json-deploy.err"; then
-    fail "--json unexpectedly accepted with --deploy"
-fi
-grep -F -q -- "--json cannot be combined with --deploy" "$tmp/json-deploy.err" || fail "--json --deploy error absent" "$tmp/json-deploy.err"
-if "$ROOT/bin/aurgen" --json config edit >|"$tmp/json-badcfg.out" 2>|"$tmp/json-badcfg.err"; then
-    fail "--json unexpectedly accepted with config edit"
-fi
-grep -F -q -- "--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test" "$tmp/json-badcfg.err" || fail "--json config action mismatch error absent" "$tmp/json-badcfg.err"
+json_modes_refusal="--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test"
+expect_refused_in_scratch diff-badmode "--diff is only valid with aur-status" --diff local
+expect_refused_in_scratch json-badmode "$json_modes_refusal" --json clean
+expect_refused_in_scratch json-deploy "--json cannot be combined with --deploy" --json --deploy aur
+expect_refused_in_scratch json-badcfg "$json_modes_refusal" --json config edit
 
 lint_json_repo="$tmp/lint-json-repo"
 mkdir -p "$lint_json_repo"
@@ -1508,10 +1508,7 @@ if (
 fi
 [[ "$(cat "$nonint_repo/aur/aurgen.install.yaml")" == "$before_nonint_cfg" ]] || fail "AURGEN_NON_INTERACTIVE=1 config edit modified existing config"
 
-if "$ROOT/bin/aurgen" --diff --json aur-status >|"$tmp/diff-json.out" 2>|"$tmp/diff-json.err"; then
-    fail "--diff --json unexpectedly accepted together"
-fi
-grep -F -q -- "--diff cannot be combined with --json" "$tmp/diff-json.err" || fail "--diff --json conflict error absent" "$tmp/diff-json.err"
+expect_refused_in_scratch diff-json "--diff cannot be combined with --json" --diff --json aur-status
 
 # --nocheck and AURGEN_MAKEPKG_FLAGS preflight checks
 grep -F -q -- "--nocheck" <<< "$usage_out" || fail "--usage missing --nocheck" "$usage_out"
