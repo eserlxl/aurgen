@@ -1118,6 +1118,19 @@ if grep -Fq "Remote tag" "$tmp/rtag-offline.out"; then
 fi
 grep -Eq '\[PASS\][[:space:]]+Release tag:[[:space:]]+v1\.2\.3' "$tmp/rtag-offline.out" || fail "offline doctor did not reach the release tag check" "$tmp/rtag-offline.out"
 
+# 13b. GH_USER overriding the origin owner moves the tag check to its repository, as aur does.
+tag_team="$tmp/tag-team.git"
+git init -q --bare -b main "$tag_team"
+git -C "$tag_repo" remote set-url origin "https://github.com/fork/tool.git"
+git -C "$tag_repo" config "url.$tag_origin.insteadOf" "https://github.com/fork/tool.git"
+git -C "$tag_repo" config "url.$tag_team.insteadOf" "https://github.com/team/tool.git"
+(cd "$tag_repo" && GH_USER=team GIT_ALLOW_PROTOCOL=file DOCTOR_SSH_STATE=ok PATH="$vc_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/rtag-team-missing.out" 2>|"$tmp/rtag-team-missing.err" || true
+grep -Eq '\[WARN\][[:space:]]+Remote tag:.*v1\.2\.3 is not on https://github\.com/team/tool$' "$tmp/rtag-team-missing.out" || fail "a tag only on origin passed while GH_USER names team" "$tmp/rtag-team-missing.out"
+grep -Fq "git push https://github.com/team/tool.git v1.2.3" "$tmp/rtag-team-missing.out" || fail "the push hint should name the GH_USER repository" "$tmp/rtag-team-missing.out"
+git -C "$tag_repo" push -q "https://github.com/team/tool.git" v1.2.3 2>/dev/null
+(cd "$tag_repo" && GH_USER=team GIT_ALLOW_PROTOCOL=file DOCTOR_SSH_STATE=ok PATH="$vc_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/rtag-team-ok.out" 2>|"$tmp/rtag-team-ok.err" || true
+grep -Eq '\[PASS\][[:space:]]+Remote tag:.*v1\.2\.3 is on https://github\.com/team/tool$' "$tmp/rtag-team-ok.out" || fail "a tag pushed to the GH_USER repository was not reported" "$tmp/rtag-team-ok.out"
+
 # A VERSION that is not a valid pkgver fails doctor before a build would.
 badver_repo="$tmp/badver-repo"
 cp -a "$ready_repo" "$badver_repo"

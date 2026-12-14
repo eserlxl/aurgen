@@ -401,17 +401,23 @@ _doctor_check_signing() {
             _doctor_hint "Run git verify-tag refs/tags/$release_tag with the signer's public key in your local keyring"
         else
             _doctor_emit PASS "Release tag" "$release_tag"
-            # archive and signed-tag download the tag from GitHub, so it must be pushed.
+            # archive and signed-tag download the tag from GitHub, so it must be pushed, to
+            # GH_USER's repository when it overrides the origin owner (as aur checks it).
             if [[ "${AURGEN_DOCTOR_ONLINE:-0}" == "1" ]]; then
-                local remote_rc=0
-                timeout 15 git -C "$PROJECT_ROOT" ls-remote --exit-code --tags origin "refs/tags/$release_tag" >/dev/null 2>&1 || remote_rc=$?
+                local remote_rc=0 tag_remote=origin tag_remote_name=origin override_url=""
+                override_url=$(aurgen_owner_override_url 2>/dev/null) || override_url=""
+                if [[ -n "$override_url" ]]; then
+                    tag_remote="$override_url.git"
+                    tag_remote_name="$override_url"
+                fi
+                timeout 15 git -C "$PROJECT_ROOT" ls-remote --exit-code --tags "$tag_remote" "refs/tags/$release_tag" >/dev/null 2>&1 || remote_rc=$?
                 case "$remote_rc" in
-                    0) _doctor_emit PASS "Remote tag" "$release_tag is on origin" ;;
+                    0) _doctor_emit PASS "Remote tag" "$release_tag is on $tag_remote_name" ;;
                     2)
-                        _doctor_emit WARN "Remote tag" "$release_tag is not on origin"
-                        _doctor_hint "Push it: git push origin $release_tag"
+                        _doctor_emit WARN "Remote tag" "$release_tag is not on $tag_remote_name"
+                        _doctor_hint "Push it: git push $tag_remote $release_tag"
                         ;;
-                    *) _doctor_emit WARN "Remote tag" "could not check origin for $release_tag" ;;
+                    *) _doctor_emit WARN "Remote tag" "could not check $tag_remote_name for $release_tag" ;;
                 esac
             fi
         fi
