@@ -26,7 +26,7 @@ printf 'exit 1\n' > "$tmp/failing/test-fail.sh"
 check_suite() {
     local suite="$1" expected_result="$2" summary="$3"
     local output result=success
-    cp -- "$tests_dir/run.sh" "$tmp/$suite/run.sh"
+    cp -- "$tests_dir/run.sh" "$tests_dir/fixture-env.sh" "$tmp/$suite/"
     output="$(bash "$tmp/$suite/run.sh")" || result=failure
     if [[ "$result" != "$expected_result" ]] || ! grep -Fxq -- "$summary" <<< "$output"; then
         printf 'Expected %s suite to return %s and report "%s". Got %s.\n%s\n' \
@@ -38,6 +38,69 @@ check_suite() {
 check_suite empty failure '0 test file(s), 0 failed'
 check_suite passing success '1 test file(s), 0 failed'
 check_suite failing failure '2 test file(s), 1 failed'
+
+# A test file run alone must not see the aurgen settings a caller exported: fixture-env.sh
+# clears each one it lists, and the list names the settings a real CLI run would follow.
+fixture_list="$(bash -c 'source "$1" >/dev/null && printf "%s\n" "${fixture_aurgen_vars[@]}"' _ "$tests_dir/fixture-env.sh")"
+mapfile -t fixture_vars <<< "$fixture_list"
+for name in RELEASE AURGEN_LIB_DIR DRY_RUN AURGEN_CONFIG_FILE GH_USER GPG_KEY_ID AURGEN_OVERWRITE_ASSETS; do
+    if ! grep -Fxq -- "$name" <<< "$fixture_list"; then
+        printf 'fixture-env.sh does not clear %s.\n' "$name" >&2
+        exit 1
+    fi
+done
+# A second source in a subshell keeps what the test exported since the first; a child
+# process clears again, even when the parent exported the guard.
+scrub_check="$(cat <<'EOF'
+fixture_env="$1"
+shift
+for name; do export "$name=caller value"; done
+export DRY_RUN=1 AURGEN_OVERWRITE_ASSETS=bogus
+source "$fixture_env" || exit 1
+for name; do [[ ! -v $name ]] || echo "kept the caller's $name"; done
+export PKGNAME=kept-by-test DRY_RUN=1
+(
+    source "$fixture_env" || exit 1
+    [[ "${PKGNAME-}" == kept-by-test && "${DRY_RUN-}" == 1 ]] || echo "a second source cleared what the test set"
+)
+export fixture_env_cleared
+bash -c 'source "$1" || exit 1; [[ ! -v DRY_RUN && ! -v PKGNAME ]] || echo "a child process kept its parent test'"'"'s settings"' _ "$fixture_env"
+EOF
+)"
+if ! output="$(bash -c "$scrub_check" _ "$tests_dir/fixture-env.sh" "${fixture_vars[@]}" 2>&1)" || [[ -n "$output" ]]; then
+    printf 'fixture-env.sh did not clear the caller'"'"'s aurgen settings once.\n%s\n' "$output" >&2
+    exit 1
+fi
+
+# run.sh clears the same names, read from fixture-env.sh: export every name its unset commands
+# or that list name, and only the listed names and the caller's agent sockets may be gone in
+# a child test file.
+agent_vars=(SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO)
+mapfile -t run_sh_unset < <(awk '
+{ if (sub(/\\$/, "")) { buf = buf $0 " "; next }; line = buf $0; buf = "" }
+line ~ /^[[:space:]]*unset[[:space:]]/ {
+    n = split(line, word, /[[:space:]]+/)
+    for (i = 1; i <= n; i++) {
+        if (word[i] ~ /^(#|;|&&|\|\|)/) break
+        if (word[i] ~ /^[A-Za-z_][A-Za-z0-9_]*$/ && word[i] != "unset") print word[i]
+    }
+}' "$tests_dir/run.sh")
+mkdir "$tmp/scrub"
+cp -- "$tests_dir/run.sh" "$tests_dir/fixture-env.sh" "$tmp/scrub/"
+printf 'compgen -e > "$SCRUB_PROBE_OUT"\n' > "$tmp/scrub/test-probe.sh"
+mapfile -t candidates < <(printf '%s\n' "${fixture_vars[@]}" "${agent_vars[@]}" "${run_sh_unset[@]}" | sort -u)
+removed="$(
+    for name in "${candidates[@]}"; do export "$name=caller value"; done
+    SCRUB_PROBE_OUT="$tmp/scrub/env" bash "$tmp/scrub/run.sh" </dev/null >"$tmp/scrub/out" 2>&1 \
+        || { cat "$tmp/scrub/out" >&2; exit 1; }
+    for name in "${candidates[@]}"; do grep -Fxq -- "$name" "$tmp/scrub/env" || echo "$name"; done
+)"
+expected="$(printf '%s\n' "${fixture_vars[@]}" "${agent_vars[@]}" | sort -u)"
+if [[ "$removed" != "$expected" ]]; then
+    printf 'run.sh and fixture-env.sh clear different aurgen settings.\n%s\n' \
+        "$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$removed"))" >&2
+    exit 1
+fi
 
 # The scanners below share this awk prelude. open_heredoc sets doc to the delimiter of the
 # here-document a line opens, and dash for <<-. A << inside a single-quoted, double-quoted or
@@ -431,7 +494,7 @@ rm -f -- "$exported/tests/.shellcheckrc"
 isolated_run() {
     local tree="$1" test_file="$2" runner
     runner="$(mktemp -d)"
-    cp -- "$tests_dir/run.sh" "$runner/run.sh"
+    cp -- "$tests_dir/run.sh" "$tree/tests/fixture-env.sh" "$runner/"
     ln -s -- "$tree/tests/$test_file" "$runner/$test_file"
     PATH="$caller_path" bash "$runner/run.sh" </dev/null 2>&1
 }

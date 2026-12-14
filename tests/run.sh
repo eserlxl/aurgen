@@ -38,20 +38,20 @@ done <<< "$git_local_vars"
 export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
 : > "$GIT_CONFIG_GLOBAL" || exit 1
 unset SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO
-# aurgen settings from the caller's shell; RELEASE=1 would test the installed lib.
-unset RELEASE AURGEN_LIB_DIR AURGEN_MODE AURGEN_PUSH_TAG AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_CHROOT_DIR \
-    AURGEN_RELEASE_NOTES_FILE AURGEN_DOCTOR_ONLINE _AURGEN_OFFLINE_DRY_RUN \
-    AURGEN_CONFIG_FILE AURGEN_MAKEPKG_FLAGS AURGEN_NOCHECK AURGEN_NON_INTERACTIVE AURGEN_OVERWRITE_ASSETS AURGEN_JSON AURGEN_STATUS_DIFF AURGEN_ROLLBACK AURGEN_CONFIG_ACTION \
-    GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH \
-    DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT ALLOW_DIRTY SOURCE_DATE_EPOCH nocheck build_only \
-    AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
-    AURGEN_TEST_DESC AURGEN_TEST_GH_DESC \
-    PKG_NAME PKG_DESCRIPTION PKG_GPG_KEY PKG_INSTALL PKG_CHECK PKG_SOURCE \
-    PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS \
-    PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CONFLICTS PKG_PROVIDES \
-    PKG_BACKUP PKG_ARCH PKG_LICENSE PKG_INSTALL_VARS PKG_POST_PACKAGE PKG_KEEP \
-    PROJECT_ROOT \
-    DEBUG_LEVEL COLOR NO_COLOR CI
+# aurgen settings from the caller's shell, as listed in fixture-env.sh. A subshell reads the
+# list, so its Git exports (GIT_ALLOW_PROTOCOL=file) do not reach files that never source it.
+# A copy of this runner without fixture-env.sh beside it still runs, with a warning.
+if [[ -f "$TESTS_DIR/fixture-env.sh" ]]; then
+    aurgen_vars=$(
+        # fixture-env.sh assigns fixture_aurgen_vars.
+        # shellcheck source=fixture-env.sh disable=SC2154
+        source "$TESTS_DIR/fixture-env.sh" >/dev/null && printf '%s\n' "${fixture_aurgen_vars[@]}"
+    ) && [[ -n "$aurgen_vars" ]] || { echo "could not read the aurgen settings from fixture-env.sh" >&2; exit 1; }
+    mapfile -t aurgen_var_list <<< "$aurgen_vars"
+    unset -v "${aurgen_var_list[@]}"
+else
+    echo "warning: no fixture-env.sh beside ${0##*/}; aurgen settings from the caller are kept" >&2
+fi
 # gen_pkgbuild0 lists secret keys; tests that need keys set their own GNUPGHOME.
 chmod 700 "$gnupg_home"
 export GNUPGHOME="$gnupg_home"
