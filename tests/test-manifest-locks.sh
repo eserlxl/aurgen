@@ -379,3 +379,24 @@ if ! (
     cat "$bad_repo/aur/PKGBUILD.0"
     exit 1
 fi
+
+# 6. Guide row: generation picks npm ci / --locked only for a lock file in the Git
+# index (release archives carry tracked files only), so every guide line naming
+# either command must say the lock file is tracked, not merely present.
+if [[ -d "$ROOT/doc" ]]; then
+    lock_lines=""
+    for guide in "$ROOT"/doc/AUR.md "$ROOT"/doc/PKGBUILD-GENERATION.md; do
+        while IFS= read -r line; do
+            [[ "$line" == *'`npm ci`'* || "$line" == *'--locked`'* ]] || continue
+            if [[ "$line" != *"tracked by Git"* || "$line" =~ (is[[:space:]]+present|[[:space:]]exists)([[:space:]]|[[:punct:]]) ]]; then
+                lock_lines+="${guide#"$ROOT"/}: $line"$'\n'
+            fi
+        done <"$guide"
+    done
+    if [[ -n "$lock_lines" ]]; then
+        printf 'a guide line naming npm ci or --locked does not say the lock file is tracked by Git:\n%s' "$lock_lines"
+        exit 1
+    fi
+else
+    printf 'SKIP: doc/ absent (exported source tree), lock-file guide row not run\n'
+fi

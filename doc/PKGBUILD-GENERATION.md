@@ -379,7 +379,7 @@ From those files it records the shebang interpreter, mapped shell commands, and 
 
 - Make: `make check` when the Makefile has a `check:` target (the GNU Coding Standards self-test target, which Arch packages run in `check()`). Make is not executed to discover the target. `test` is not a standard target, so a `test:` target alone gives no `check()`.
 - CMake: `ctest --test-dir build`
-- Rust: `cargo test --release` (or `cargo test --release --locked` when `Cargo.lock` exists)
+- Rust: `cargo test --release` (or `cargo test --release --locked` when `Cargo.lock` is tracked by Git, committed or staged)
 - Go: `go test ./...`
 - Meson: `meson test -C build`
 
@@ -393,7 +393,7 @@ From those files it records the shebang interpreter, mapped shell commands, and 
 
 When the build system is Make and the Makefile has an `install:` target, copy rules are skipped. The function runs `make install DESTDIR="$pkgdir" PREFIX=/usr` with each `install_vars` entry appended. Without that target, copy rules are the install step and `make` is not run. `build()` runs `make` only when the Makefile's default goal is something other than empty, `install`, `uninstall`, `test`, `check`, `clean`, `help`, or `lint`.
 
-A Node `build()` runs `npm ci` when `package-lock.json` or `npm-shrinkwrap.json` is present (else `npm install`) and then `npm run build --if-present`. A `build` script that fails stops the function. A package with no `build` script does not. A Rust `build()` runs `cargo build --release --locked` when `Cargo.lock` is present (else `cargo build --release`).
+A Node `build()` runs `npm ci` when `package-lock.json` or `npm-shrinkwrap.json` is tracked by Git, committed or staged (else `npm install`) and then `npm run build --if-present`. A `build` script that fails stops the function. A package with no `build` script does not. A Rust `build()` runs `cargo build --release --locked` when `Cargo.lock` is tracked by Git, committed or staged (else `cargo build --release`).
 
 Every other build system keeps the copy rules and then adds its own install command (CMake `--install`, Python PEP 517 `python -m installer --destdir="$pkgdir" dist/*.whl` or legacy `setup.py install`, npm, the Rust or Go binary, or Meson `install`). `post_package` lines are appended after that command.
 
