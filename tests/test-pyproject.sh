@@ -505,6 +505,46 @@ done
 repo_rd="$(readme_repo readme-setuptools 'readme = "README.md"' setuptools.build_meta)"
 sel="$(release_files "$repo_rd")" || fail "release selection failed for setuptools"
 ! selection_has "$sel" README.md || fail "release selection kept README.md for setuptools, changing its release tarball"
+repo_rd="$(readme_repo readme-setuptools-poetry "$(printf '\n[tool.poetry]\nreadme = "README.md"')" setuptools.build_meta)"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for setuptools with [tool.poetry]"
+! selection_has "$sel" README.md || fail "release selection read [tool.poetry] readme for setuptools"
+
+# poetry-core aborts without its readme too; it reads [project] readme, else
+# [tool.poetry] readme as a string or a list of strings.
+poetry_backend=poetry.core.masonry.api
+repo_rd="$(readme_repo readme-poetry-project 'readme = "README.md"' "$poetry_backend")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for poetry [project] readme"
+selection_has "$sel" README.md || fail "release selection dropped the poetry [project] readme"
+! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for poetry"
+
+repo_rd="$(readme_repo readme-poetry-tool "$(printf '\n[tool.poetry]\nname = "x"\nreadme = "README.md"')" "$poetry_backend")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for [tool.poetry] readme"
+selection_has "$sel" README.md || fail "release selection dropped the [tool.poetry] readme"
+! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for [tool.poetry] readme"
+sel="$(release_files "$repo_rd" README.md)" || fail "release selection failed for [tool.poetry] readme with exclude"
+! selection_has "$sel" README.md || fail "package.exclude did not drop the [tool.poetry] readme"
+
+repo_rd="$(readme_repo readme-poetry-list "$(printf '\n[tool.poetry]\nreadme = ["README.md", %s]' "'doc/README.md'")" "$poetry_backend")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for a [tool.poetry] readme list"
+selection_has "$sel" README.md || fail "release selection dropped README.md from a [tool.poetry] readme list"
+selection_has "$sel" doc/README.md || fail "release selection dropped doc/README.md from a [tool.poetry] readme list"
+! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for a [tool.poetry] readme list"
+
+repo_rd="$(readme_repo readme-poetry-multiline "$(printf '\n[tool.poetry]\nreadme = [\n    "./README.md", # main\n    "../CHANGES.md",\n]\nversion = "1.0.0"')" "$poetry_backend")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for a multi-line [tool.poetry] readme list"
+selection_has "$sel" README.md || fail "release selection dropped README.md from a multi-line [tool.poetry] readme list"
+! selection_has "$sel" CHANGES.md || fail "release selection honoured ../CHANGES.md in a [tool.poetry] readme list"
+
+# [project] readme wins over [tool.poetry] readme, whichever comes first.
+repo_rd="$(readme_repo readme-poetry-both "$(printf 'readme = "CHANGES.md"\n\n[tool.poetry]\nreadme = "README.md"')" "$poetry_backend")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for poetry with both readmes"
+selection_has "$sel" CHANGES.md || fail "release selection dropped the poetry [project] readme next to [tool.poetry]"
+! selection_has "$sel" README.md || fail "release selection kept the [tool.poetry] readme over [project] readme"
+
+# Another backend never reads [tool.poetry].
+repo_rd="$(readme_repo readme-hatch-poetry "$(printf '\n[tool.poetry]\nreadme = "README.md"')")"
+sel="$(release_files "$repo_rd")" || fail "release selection failed for hatchling with [tool.poetry]"
+! selection_has "$sel" README.md || fail "release selection read [tool.poetry] readme for hatchling"
 
 # A Makefile or CMake build next to a hatchling manifest never runs the backend,
 # so its release tarball stays as before.

@@ -35,23 +35,26 @@ pyproject_is_pep517() {
     grep -Eq '^[[:space:]]*\[(build-system|project)\][[:space:]]*(#.*)?$' "$file"
 }
 
-# Print the repo-relative readme file a PEP 517 pyproject.toml under <root> names in
-# [project] readme: the string form, the inline {file = "..."} table or a
-# [project.readme] table's file key. Only for build backends that abort when that
-# file is missing (hatchling, flit-core, pdm-backend), so the release filter keeps
+# Print the repo-relative readme files a PEP 517 pyproject.toml under <root> names,
+# one per line: [project] readme in the string form, the inline {file = "..."}
+# table or a [project.readme] table's file key. For poetry-core, when [project]
+# names no readme, [tool.poetry] readme is read instead, as a string or a list of
+# strings. Only for build backends that abort when that file is missing
+# (hatchling, flit-core, pdm-backend, poetry-core), so the release filter keeps
 # it; other backends (setuptools only warns) print nothing, which leaves release
-# tarballs they already built unchanged. Prints nothing for an absolute path or
-# one containing "..".
+# tarballs they already built unchanged. Skips an absolute path or one
+# containing "..".
 # Usage: pyproject_readme_path <root>
 pyproject_readme_path() {
     local -x LC_ALL=C
-    local file="$1/pyproject.toml" path
+    local file="$1/pyproject.toml" path paths poetry=0
     pyproject_is_pep517 "$file" || return 0
     case "$(_toml_extract "$file" "build-system" "build-backend" "scalar")" in
         hatchling.build|flit_core.buildapi|pdm.backend) ;;
+        poetry.core.masonry.api) poetry=1 ;;
         *) return 0 ;;
     esac
-    path=$(awk '
+    paths=$(awk -v poetry="$poetry" '
         function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
         function unquote(s,   q) {
             q = substr(s, 1, 1)
@@ -60,10 +63,33 @@ pyproject_readme_path() {
             if (index(s, q) == 0) return ""
             return substr(s, 1, index(s, q) - 1)
         }
+        # Collect the quoted strings of a [tool.poetry] readme list from s;
+        # returns 1 once the closing bracket is seen.
+        function scan_list(s,   c, rest) {
+            while (s != "") {
+                c = substr(s, 1, 1)
+                if (c == "]") return 1
+                if (c == "#") return 0
+                if (c == "\"" || c == "\047") {
+                    rest = substr(s, 2)
+                    if (index(rest, c) == 0) return 0
+                    poetry_paths[++npoetry] = substr(rest, 1, index(rest, c) - 1)
+                    s = substr(rest, index(rest, c) + 1)
+                    continue
+                }
+                s = substr(s, 2)
+            }
+            return 0
+        }
+        BEGIN { npoetry = 0; in_list = 0; found = 0; seen_poetry = 0 }
         {
             line = $0
             sub(/\r$/, "", line)
             t = trim(line)
+            if (in_list) {
+                if (scan_list(t)) in_list = 0
+                next
+            }
             if (substr(t, 1, 1) == "[") {
                 hdr = t
                 sub(/[ \t]*#.*$/, "", hdr)
@@ -83,19 +109,36 @@ pyproject_readme_path() {
                 } else {
                     print unquote(val)
                 }
+                found = 1
                 exit
             }
             if (section == "[project.readme]" && key == "file") {
                 print unquote(val)
+                found = 1
                 exit
             }
+            if (poetry && section == "[tool.poetry]" && key == "readme" && !seen_poetry) {
+                seen_poetry = 1
+                if (substr(val, 1, 1) == "[") {
+                    if (!scan_list(substr(val, 2))) in_list = 1
+                } else {
+                    poetry_paths[++npoetry] = unquote(val)
+                }
+            }
+        }
+        # [project] readme wins over [tool.poetry] readme wherever either appears.
+        END {
+            if (found) exit
+            for (i = 1; i <= npoetry; i++) print poetry_paths[i]
         }
     ' "$file" 2>/dev/null) || return 0
-    while [[ "$path" == ./* ]]; do
-        path="${path#./}"
-    done
-    [[ -n "$path" && "$path" != /* && "$path" != *..* && "$path" != *$'\n'* ]] || return 0
-    printf '%s\n' "$path"
+    while IFS= read -r path; do
+        while [[ "$path" == ./* ]]; do
+            path="${path#./}"
+        done
+        [[ -n "$path" && "$path" != /* && "$path" != *..* ]] || continue
+        printf '%s\n' "$path"
+    done <<< "$paths"
 }
 
 _toml_extract() {
