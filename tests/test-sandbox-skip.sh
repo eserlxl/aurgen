@@ -32,13 +32,8 @@ fail() {
 suites=(test-config-import.sh test-first-run-import.sh test-config-mode.sh test-manifest-locks.sh)
 skip_line='^SKIP: .*bubblewrap \(bwrap\)'
 
-# The functional CI job installs bubblewrap, so it runs the import rows.
-# Exported source trees omit .github/workflows/test.yml (.gitattributes).
-workflow="$ROOT/.github/workflows/test.yml"
-if [[ -f "$workflow" ]]; then
-    grep -Eq '^ +run: pacman -Syu .*[[:space:]]bubblewrap([[:space:]]|$)' "$workflow" ||
-        fail "the functional CI install line does not name bubblewrap" "$workflow"
-fi
+# Import rows run wherever an unprivileged bubblewrap sandbox works and skip
+# elsewhere (for example, in a default container that denies namespace creation).
 
 # A PATH that offers every host tool except bwrap.
 no_bwrap_bin="$tmp/no-bwrap-bin"

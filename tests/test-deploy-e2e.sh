@@ -353,7 +353,9 @@ PY
             || { cat "$tmp/ci-noupdpkgsums.err"; fail "missing-updpkgsums CI check did not name updpkgsums"; }
 
         # The guides that describe test.yml must state its real environment: the
-        # Arch container, not a bare Ubuntu host. .gitattributes export-ignores both.
+        # Arch container (with pacman-contrib for updpkgsums), not a bare Ubuntu host,
+        # and the developer guide must note the default-container bubblewrap skip.
+        # .gitattributes export-ignores both.
         for guide in doc/PROJECT-STRUCTURE.md doc/DEVELOPER_GUIDE.md; do
             if [[ ! -f "$ROOT/$guide" ]]; then
                 echo "SKIP: $guide is absent; functional CI environment wording not checked"
@@ -366,6 +368,19 @@ PY
             fi
             grep -Fq 'archlinux:base-devel' <<<"$ci_lines" \
                 || fail "$guide does not name the archlinux:base-devel container that runs tests/run.sh"
+            grep -Fq 'pacman-contrib' <<<"$ci_lines" \
+                || fail "$guide does not name pacman-contrib for updpkgsums in test.yml"
+            while IFS= read -r ci_line; do
+                if [[ "$ci_line" == *updpkgsums* && "$ci_line" != *pacman-contrib* ]]; then
+                    fail "$guide names updpkgsums on a test.yml line without pacman-contrib"
+                fi
+            done <<<"$ci_lines"
+            if [[ "$guide" == doc/DEVELOPER_GUIDE.md ]]; then
+                grep -Fq 'bubblewrap' <<<"$ci_lines" \
+                    || fail "$guide does not mention bubblewrap on its test.yml CI bullet"
+                grep -Fqi 'skip' <<<"$ci_lines" \
+                    || fail "$guide does not note that bubblewrap rows skip in a default job container"
+            fi
         done
     ) || exit 1
 
