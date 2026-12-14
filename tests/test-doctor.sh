@@ -1131,6 +1131,39 @@ git -C "$tag_repo" push -q "https://github.com/team/tool.git" v1.2.3 2>/dev/null
 (cd "$tag_repo" && GH_USER=team GIT_ALLOW_PROTOCOL=file DOCTOR_SSH_STATE=ok PATH="$vc_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/rtag-team-ok.out" 2>|"$tmp/rtag-team-ok.err" || true
 grep -Eq '\[PASS\][[:space:]]+Remote tag:.*v1\.2\.3 is on https://github\.com/team/tool$' "$tmp/rtag-team-ok.out" || fail "a tag pushed to the GH_USER repository was not reported" "$tmp/rtag-team-ok.out"
 
+# 13c. A hand-written PKGBUILD.0 (no stamp) whose source stays on $url keeps the check on
+# origin under GH_USER, as aur does: the package never downloads from the GH_USER repository.
+tag_origin_c="$tmp/tag-origin-c.git"
+tag_team_c="$tmp/tag-team-c.git"
+git init -q --bare -b main "$tag_origin_c"
+git init -q --bare -b main "$tag_team_c"
+git -C "$tag_repo" config --unset "url.$tag_origin.insteadOf"
+git -C "$tag_repo" config --unset "url.$tag_team.insteadOf"
+git -C "$tag_repo" config "url.$tag_origin_c.insteadOf" "https://github.com/fork/tool.git"
+git -C "$tag_repo" config "url.$tag_team_c.insteadOf" "https://github.com/team/tool.git"
+cat >| "$tag_repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=tool
+pkgver=1.2.3
+pkgrel=1
+pkgdesc="Hand-written recipe"
+arch=('any')
+url="https://github.com/fork/tool"
+license=('MIT')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+EOF
+rm -f "$tag_repo/aur/.PKGBUILD.0.stamp"
+(cd "$tag_repo" && GH_USER=team GIT_ALLOW_PROTOCOL=file DOCTOR_SSH_STATE=ok PATH="$vc_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/rtag-hand-missing.out" 2>|"$tmp/rtag-hand-missing.err" || true
+grep -Eq '\[WARN\][[:space:]]+Remote tag:.*v1\.2\.3 is not on origin$' "$tmp/rtag-hand-missing.out" || fail "a hand-written PKGBUILD.0 on \$url should keep the tag check on origin" "$tmp/rtag-hand-missing.out"
+grep -Fq "git push origin v1.2.3" "$tmp/rtag-hand-missing.out" || fail "the push hint for a hand-written PKGBUILD.0 should name origin" "$tmp/rtag-hand-missing.out"
+if grep -Fq "github.com/team/tool" "$tmp/rtag-hand-missing.out"; then
+    fail "a hand-written PKGBUILD.0 on \$url should never hint the GH_USER repository" "$tmp/rtag-hand-missing.out"
+fi
+git -C "$tag_repo" push -q origin v1.2.3 2>/dev/null
+(cd "$tag_repo" && GH_USER=team GIT_ALLOW_PROTOCOL=file DOCTOR_SSH_STATE=ok PATH="$vc_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/rtag-hand-ok.out" 2>|"$tmp/rtag-hand-ok.err" || true
+grep -Eq '\[PASS\][[:space:]]+Remote tag:.*v1\.2\.3 is on origin$' "$tmp/rtag-hand-ok.out" || fail "a hand-written PKGBUILD.0 with the tag on origin should pass" "$tmp/rtag-hand-ok.out"
+rm -f "$tag_repo/aur/PKGBUILD.0"
+
 # A VERSION that is not a valid pkgver fails doctor before a build would.
 badver_repo="$tmp/badver-repo"
 cp -a "$ready_repo" "$badver_repo"

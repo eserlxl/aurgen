@@ -403,9 +403,16 @@ _doctor_check_signing() {
             _doctor_emit PASS "Release tag" "$release_tag"
             # archive and signed-tag download the tag from GitHub, so it must be pushed, to
             # GH_USER's repository when it overrides the origin owner (as aur checks it).
+            # A hand-written PKGBUILD.0 (no stamp) whose source does not name that repository
+            # is never regenerated, so aur keeps origin for it and so does this check.
             if [[ "${AURGEN_DOCTOR_ONLINE:-0}" == "1" ]]; then
-                local remote_rc=0 tag_remote=origin tag_remote_name=origin override_url=""
+                local remote_rc=0 tag_remote=origin tag_remote_name=origin override_url="" names_rc=0
+                local tag_pkgbuild0="${PKGBUILD0:-$AUR_DIR/PKGBUILD.0}"
                 override_url=$(aurgen_owner_override_url 2>/dev/null) || override_url=""
+                if [[ -n "$override_url" && ! -f "$(dirname -- "$tag_pkgbuild0")/.PKGBUILD.0.stamp" ]]; then
+                    PKGVER="$tag_pkgver" _aur_recipe_names_repo "$tag_pkgbuild0" "$override_url" || names_rc=$?
+                    (( names_rc != 1 )) || override_url=""
+                fi
                 if [[ -n "$override_url" ]]; then
                     tag_remote="$override_url.git"
                     tag_remote_name="$override_url"
