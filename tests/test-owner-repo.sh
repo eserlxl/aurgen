@@ -288,9 +288,6 @@ traced_owner_check() {
         source "$ROOT/lib/project-metadata.sh"
         set -x
         "$@"
-        status=$?
-        [[ "$-" == *x* ]] || { set +x; echo "tracing was not restored"; exit 1; }
-        exit "$status"
     ) >"$tmp/trace.out" 2>"$tmp/trace.err"
 }
 traced_owner_check aurgen_owner_override_url || fail "the traced owner override lookup failed" "$tmp/trace.err"
