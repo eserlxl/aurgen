@@ -241,7 +241,8 @@ pkg_source_mode() {
 aurgen_owner_override_url() {
     local origin
     [[ -n "${GH_USER:-}" ]] || return 0
-    origin=$(git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null) || return 0
+    # Read without tracing and without userinfo: aur reaches this after set -x under DEBUG_LEVEL=2.
+    origin=$(_import_origin_url git -C "${PROJECT_ROOT:-.}") || return 0
     aurgen_is_github_remote "$origin" && [[ "$origin" =~ github\.com[:/]([^/]+)/[^/]+$ ]] || return 0
     [[ "$GH_USER" != "${BASH_REMATCH[1]}" ]] || return 0
     printf 'https://github.com/%s/%s\n' "$GH_USER" "${REPO_NAME:-${PKGNAME:-}}"

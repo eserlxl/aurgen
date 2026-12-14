@@ -269,6 +269,39 @@ fi
 git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
 check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"
 
+# A DEBUG_LEVEL=2 aur run traces the override lookup; an origin with a credential must not reach stderr.
+token="ghp_ownerOverrideSecret0123456789"
+git -C "$tag_repo" remote set-url origin "https://user:$token@github.com/fork/tool.git" || exit 1
+traced_owner_check() {
+    (
+        cd "$tag_repo" || exit 1
+        export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tag_repo" REPO_NAME=tool PKGNAME=tool GH_USER=team
+        export AURGEN_LOG="$tmp/tag.log" AURGEN_ERROR_LOG="$tmp/tag-error.log" color_enabled=0
+        # shellcheck source=../lib/colors.sh
+        source "$ROOT/lib/colors.sh"
+        init_colors
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        # shellcheck source=../lib/project-metadata.sh
+        source "$ROOT/lib/project-metadata.sh"
+        set -x
+        "$@"
+        status=$?
+        [[ "$-" == *x* ]] || { set +x; echo "tracing was not restored"; exit 1; }
+        exit "$status"
+    ) >"$tmp/trace.out" 2>"$tmp/trace.err"
+}
+traced_owner_check aurgen_owner_override_url || fail "the traced owner override lookup failed" "$tmp/trace.err"
+[[ "$(cat "$tmp/trace.out")" == "https://github.com/team/tool" ]] || fail "the traced owner override printed the wrong URL" "$tmp/trace.out"
+grep -Fq aurgen_owner_override_url "$tmp/trace.err" || fail "the owner override lookup was not traced" "$tmp/trace.err"
+grep -Fq -- "$token" "$tmp/trace.out" "$tmp/trace.err" && fail "the traced owner override lookup printed the origin credential" "$tmp/trace.err"
+traced_owner_check aur_require_remote_tag v1.0.0 || fail "the traced tag check failed with the tag on the GH_USER repository" "$tmp/trace.err"
+grep -Fq aur_require_remote_tag "$tmp/trace.err" || fail "the tag check was not traced" "$tmp/trace.err"
+grep -Fq -- "$token" "$tmp/trace.out" "$tmp/trace.err" && fail "the traced tag check printed the origin credential" "$tmp/trace.err"
+git -C "$tag_repo" remote set-url origin "https://github.com/fork/tool.git" || exit 1
+
 # An archive tag whose commit is absent locally has its tree fetched from the repository the
 # tag check read it from: GH_USER's, not origin, which lacks these tags.
 pusher="$tmp/team-pusher"
