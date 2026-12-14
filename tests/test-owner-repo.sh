@@ -218,7 +218,7 @@ check_remote_tag() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
-        aur_require_remote_tag v1.0.0
+        aur_require_remote_tag "${2:-v1.0.0}"
     ) >"$tmp/tag.out" 2>"$tmp/tag.err"
 }
 check_remote_tag fork || fail "the origin owner's tag check failed" "$tmp/tag.err"
@@ -227,6 +227,37 @@ if check_remote_tag team; then
 fi
 grep -Fq "[aur] Tag v1.0.0 is not on https://github.com/team/tool; push it first: git push https://github.com/team/tool.git v1.0.0" "$tmp/tag.err" \
     || fail "the missing tag error should name the GH_USER repository" "$tmp/tag.err"
+
+# A recipe's source decides the repository the tag is checked on and pushed to: a hand-written
+# (unstamped) PKGBUILD.0 on $url keeps origin under GH_USER, a generated override template
+# moves to GH_USER's repository.
+mkdir -p "$tmp/recipe-url" "$tmp/recipe-team" || exit 1
+# shellcheck disable=SC2016 # makepkg variables stay literal in the recipes
+{
+    printf '%s\n' 'pkgname=tool' 'pkgver=1.0.0' 'pkgrel=1' "url='https://github.com/fork/tool'"
+    printf '%s\n' 'source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")'
+} > "$tmp/recipe-url/PKGBUILD.0" || exit 1
+sed 's|::\$url/|::https://github.com/team/tool/|' "$tmp/recipe-url/PKGBUILD.0" > "$tmp/recipe-team/PKGBUILD.0" || exit 1
+grep -Fq '::https://github.com/team/tool/archive/' "$tmp/recipe-team/PKGBUILD.0" || fail "setup error: the team recipe does not name team/tool" "$tmp/recipe-team/PKGBUILD.0"
+remote_has_tag() {
+    git --git-dir="$tmp/remote-$1/tool.git" show-ref --verify --quiet "refs/tags/$2"
+}
+PKGBUILD0="$tmp/recipe-url/PKGBUILD.0" check_remote_tag team \
+    || fail "the tag check refused a tag on origin for a recipe that downloads from \$url" "$tmp/tag.err"
+git -C "$tag_repo" tag -a v1.1.0 -m v1.1.0 || exit 1
+PKGBUILD0="$tmp/recipe-url/PKGBUILD.0" AURGEN_PUSH_TAG=1 check_remote_tag team v1.1.0 \
+    || fail "AURGEN_PUSH_TAG=1 failed for a recipe that downloads from \$url" "$tmp/tag.err"
+remote_has_tag fork v1.1.0 || fail "AURGEN_PUSH_TAG=1 did not push v1.1.0 to origin for a recipe on \$url" "$tmp/tag.err"
+if remote_has_tag team v1.1.0; then
+    fail "AURGEN_PUSH_TAG=1 pushed v1.1.0 to team for a recipe that downloads from \$url" "$tmp/tag.err"
+fi
+git -C "$tag_repo" tag -a v1.2.0 -m v1.2.0 || exit 1
+PKGBUILD0="$tmp/recipe-team/PKGBUILD.0" AURGEN_PUSH_TAG=1 check_remote_tag team v1.2.0 \
+    || fail "AURGEN_PUSH_TAG=1 failed for a recipe that downloads from team/tool" "$tmp/tag.err"
+remote_has_tag team v1.2.0 || fail "AURGEN_PUSH_TAG=1 did not push v1.2.0 to team for a recipe on team/tool" "$tmp/tag.err"
+if remote_has_tag fork v1.2.0; then
+    fail "AURGEN_PUSH_TAG=1 pushed v1.2.0 to origin for a recipe that downloads from team/tool" "$tmp/tag.err"
+fi
 git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
 check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"
 

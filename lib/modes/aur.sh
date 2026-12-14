@@ -857,15 +857,38 @@ _aur_read_remote_tag() {
     : "${_remote_commit:=$_remote_oid}"
 }
 
-# The repository the release tag is checked on and fetched from. The source downloads from
-# GH_USER's repository when it overrides the origin owner, so the tag has to be there, not
-# only on origin. Sets the git remote argument and the name messages show.
+# Return 0 when a source entry of <pkgbuild> downloads from the repository at <repo-url>,
+# 1 when none does, and 2 when <pkgbuild> is unset, unreadable or cannot be parsed.
+# Usage: _aur_recipe_names_repo pkgbuild repo-url
+_aur_recipe_names_repo() {
+    local pkgbuild="$1" repo_id="" entries="" varname entry entry_id
+    [[ -n "$pkgbuild" && -f "$pkgbuild" && -r "$pkgbuild" ]] || return 2
+    repo_id=$(_aur_normalize_repo_id "$2") || return 2
+    entries=$(_aur_pkgbuild_source_entries "$pkgbuild" "${PKGNAME:-}" "${PKGVER:-}" 2>/dev/null) || return 2
+    while IFS=$'\t' read -r varname entry; do
+        # The leading url line is the homepage, not a source entry.
+        [[ -n "$varname" && "$varname" != url ]] || continue
+        entry_id=$(_aur_normalize_repo_id "${entry#*::}") || continue
+        [[ "$entry_id" == "$repo_id" || "$entry_id" == "$repo_id"/* ]] && return 0
+    done <<< "$entries"
+    return 1
+}
+
+# The repository the release tag is checked on, pushed to and fetched from. The source
+# downloads from GH_USER's repository when it overrides the origin owner, so the tag has to
+# be there, not only on origin. A PKGBUILD.0 whose source stays elsewhere (a hand-written
+# recipe on $url is never regenerated) keeps origin; without a readable PKGBUILD.0 the
+# override applies. Sets the git remote argument and the name messages show.
 # Usage: _aur_tag_remote remote_var name_var
 _aur_tag_remote() {
     local -n _tag_remote="$1" _tag_remote_name="$2"
-    local override_url=""
+    local override_url="" names_rc=0
     _aur_load_source_filter || return 1
     override_url=$(aurgen_owner_override_url) || return 1
+    if [[ -n "$override_url" ]]; then
+        _aur_recipe_names_repo "${PKGBUILD0:-}" "$override_url" || names_rc=$?
+        (( names_rc != 1 )) || override_url=""
+    fi
     _tag_remote=origin _tag_remote_name=origin
     if [[ -n "$override_url" ]]; then
         _tag_remote="$override_url.git"
