@@ -194,6 +194,91 @@ if [[ -n "$offenders" ]]; then
     exit 1
 fi
 
+# The test files run without set -e, so a line ending in `cd <dir> &&` guards only the
+# commands its && chain reaches. A "$ROOT/bin/aurgen" call after the chain ends, before the
+# enclosing subshell or group closes, runs in the caller's directory when cd fails and
+# rewrites that checkout. Print each such cd line. Comments and here-document bodies are not
+# commands; backslash-continued lines count as one.
+cli_after_unchained_cd() {
+    awk -f /dev/stdin "$@" <<'AWK'
+FNR == 1 { file = FILENAME; chain = 0; after = 0; doc = ""; buf = "" }
+doc != "" {
+    body = $0
+    if (dash) sub(/^\t+/, "", body)
+    if (body == doc) doc = ""
+    next
+}
+/^[[:space:]]*#/ { next }
+{
+    if (buf == "") start = FNR
+    if (sub(/\\$/, "")) { buf = buf $0 " "; next }
+    line = buf $0; buf = ""
+}
+match(line, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(line, RSTART - 1, 1) != "<" {
+    doc = substr(line, RSTART, RLENGTH)
+    dash = doc ~ /^<<-/
+    gsub(/^<<-?[[:space:]]*|["']/, "", doc)
+}
+line ~ /(^|[[:space:];&|(!{])cd[[:space:]][^;&|]*&&[[:space:]]*$/ {
+    chain = 1; after = 0; cd_line = start
+    next
+}
+chain {
+    if (line !~ /(&&|\|\|?)[[:space:]]*$/) { chain = 0; after = 1 }
+    next
+}
+after && line ~ /^[[:space:]]*[)}]/ { after = 0 }
+after && line ~ /\$\{?ROOT\}?\/bin\/aurgen/ {
+    printf "%s:%d: bin/aurgen runs after the && chain of this cd ends\n", file, cd_line
+    after = 0
+}
+AWK
+}
+
+mkdir "$tmp/cd-chain"
+cat > "$tmp/cd-chain/test-unchained.sh" <<'EOF'
+if ! (
+    cd "$repo" &&
+    unset AURGEN_BIN PKGBUILD0
+    PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n git
+) >out 2>err; then exit 1; fi
+EOF
+cat > "$tmp/cd-chain/test-chained.sh" <<'EOF'
+if ! (
+    cd "$repo" &&
+    unset GIT_SSH_COMMAND &&
+    GIT_SSH=ssh \
+        "$ROOT/bin/aurgen" -n aur-push
+) >out 2>err; then exit 1; fi
+(
+    cd "$repo" || exit 1
+    unset AURGEN_BIN
+    "$ROOT/bin/aurgen" -n golden
+)
+out="$(cd "$repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n git)"
+(
+    cd "$repo" &&
+    unset AURGEN_BIN
+)
+cat > stub <<'STUB'
+cd "$repo" &&
+true
+"$ROOT/bin/aurgen" -n git
+STUB
+EOF
+expected="$tmp/cd-chain/test-unchained.sh:2: bin/aurgen runs after the && chain of this cd ends"
+actual="$(cli_after_unchained_cd "$tmp/cd-chain/test-unchained.sh" "$tmp/cd-chain/test-chained.sh")"
+if [[ "$actual" != "$expected" ]]; then
+    printf 'The cd-chain check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
+    exit 1
+fi
+
+offenders="$(cli_after_unchained_cd "$tests_dir"/test-*.sh)"
+if [[ -n "$offenders" ]]; then
+    printf '%s\n' "$offenders" >&2
+    exit 1
+fi
+
 # An exported source tree ships bin, lib and tests but not the paths .gitattributes
 # export-ignores. Each test file that reads one of them passes there, naming the absent
 # path on a SKIP line; run where the path exists, it prints no exported-tree SKIP line.

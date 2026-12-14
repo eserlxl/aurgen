@@ -198,7 +198,7 @@ git -C "$cli_repo" commit -q -m init
 git -C "$cli_repo" tag v1.0.0
 
 if ! (
-    cd "$cli_repo" &&
+    cd "$cli_repo" || exit 1
     unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO
     PATH="$cli_stub:$PATH" "$ROOT/bin/aurgen" -n git
 ) >"$tmp/cli-pub.out" 2>"$tmp/cli-pub.err"; then
@@ -229,7 +229,7 @@ mkdir -p "$cli_repo/aur/dry-run"
 ln -s -- "$ext_golden_hook" "$cli_repo/aur/dry-run/demo.install"
 
 if ! (
-    cd "$cli_repo" &&
+    cd "$cli_repo" || exit 1
     unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO
     PATH="$cli_stub:$PATH" "$ROOT/bin/aurgen" -n golden
 ) >"$tmp/cli-golden.out" 2>"$tmp/cli-golden.err"; then
@@ -424,7 +424,7 @@ run_wf() {
     done
     shift
     if ! (
-        cd "$repo" &&
+        cd "$repo" || exit 1
         unset AURGEN_BIN PKGBUILD0 PKGBUILD AUR_DIR GOLDEN_DIR OUT_DIR SRCINFO GPG_KEY_ID GH_USER _AURGEN_OFFLINE_DRY_RUN DRY_RUN NO_WAIT
         env PATH="$wf_stub:$PATH" ${envs[@]+"${envs[@]}"} "$ROOT/bin/aurgen" -n "$@"
     ) >| "$tmp/$label.out" 2>| "$tmp/$label.err" < /dev/null; then
