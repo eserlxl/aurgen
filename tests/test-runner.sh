@@ -39,12 +39,53 @@ check_suite empty failure '0 test file(s), 0 failed'
 check_suite passing success '1 test file(s), 0 failed'
 check_suite failing failure '2 test file(s), 1 failed'
 
+# The scanners below share this awk prelude. open_heredoc sets doc to the delimiter of the
+# here-document a line opens, and dash for <<-. A << inside a single-quoted, double-quoted or
+# $'...' string is text, not a redirection, so the copy it matches masks each < in quoted
+# text; a $( ) inside double quotes is code again.
+heredoc_awk="$(cat <<'AWK'
+function code_only(s,    out, i, c, t, n, ctx) {
+    n = 0; out = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1); t = n ? ctx[n] : ""
+        if (t == "'") {
+            if (c == "'") n--
+        } else if (c == "\\") {
+            c = substr(s, ++i, 1); c = "\\" (c == "<" ? " " : c)
+        } else if (t == "\"" || t == "$'") {
+            if (c == substr(t, length(t), 1)) n--
+            else if (t == "\"" && substr(s, i, 2) == "$(") { ctx[++n] = "("; c = "$("; i++ }
+        } else if (c == "'" || c == "\"") {
+            ctx[++n] = c
+        } else if (substr(s, i, 2) == "$'") {
+            ctx[++n] = "$'"; c = "$'"; i++
+        } else if (c == "(") {
+            ctx[++n] = "("
+        } else if (c == ")" && t == "(") {
+            n--
+        }
+        if (t != "" && t != "(" && c == "<") c = " "
+        out = out c
+    }
+    return out
+}
+function open_heredoc(s) {
+    s = code_only(s)
+    if (match(s, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(s, RSTART - 1, 1) != "<") {
+        doc = substr(s, RSTART, RLENGTH)
+        dash = doc ~ /^<<-/
+        gsub(/^<<-?[[:space:]]*|["']/, "", doc)
+    }
+}
+AWK
+)"
+
 # Each test file must run alone from a Git hook, whose exported GIT_DIR, GIT_WORK_TREE and
 # GIT_INDEX_FILE take precedence over git -C. Print each file whose first git command comes
 # before it clears them: by sourcing fixture-env.sh, by the --local-env-vars loop, or by an
 # unset of at least those three. Comments and here-document bodies are not commands.
 git_before_clearing() {
-    awk -f /dev/stdin "$@" <<'AWK'
+    awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
 function report() {
     if (git_line && (!clear_line || clear_line > git_line))
         printf "%s:%d: git runs before the inherited Git variables are cleared\n", file, git_line
@@ -72,11 +113,7 @@ doc != "" {
 !git_line && line ~ /(^|[;&|(!{]|(^|[[:space:]])(then|do|else|if|while|until|command|exec|time))[[:space:]]*(git|"?\$\{?(real_git|REAL_GIT)\}?"?)[[:space:]]+[-[:alnum:]]/ {
     git_line = start
 }
-match(line, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(line, RSTART - 1, 1) != "<" {
-    doc = substr(line, RSTART, RLENGTH)
-    dash = doc ~ /^<<-/
-    gsub(/^<<-?[[:space:]]*|["']/, "", doc)
-}
+{ open_heredoc(line) }
 END { if (NR > 0) report() }
 AWK
 }
@@ -94,10 +131,29 @@ unset GIT_DIR GIT_WORK_TREE ALLOW_DIRTY
 repo="$(mktemp -d)"
 if ! "$real_git" -C "$repo" init -q; then exit 1; fi
 EOF
+cat > "$tmp/git-env/test-quoted.sh" <<'EOF'
+check $'cat <<END\nEND' "say <<END" 'x <<-END' $'don\'t <<END' <<<"$x"
+git -C "$repo" init -q
+source "$ROOT/tests/fixture-env.sh" || exit 1
+EOF
 cat > "$tmp/git-env/test-cleared.sh" <<'EOF'
 cat > stub <<'STUB'
 git -C "$repo" init -q
 STUB
+out="$(cat <<END
+git -C "$repo" init -q
+END
+)"
+python3 - "$repo" "a <b" <<'PY' \
+    || exit 1
+git -C "$repo" init -q
+PY
+cat <<-END
+	git -C "$repo" init -q
+	END
+cat << 'END'
+git -C "$repo" init -q
+END
 # git -C "$repo" init -q
 echo "--- git stderr ---"
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
@@ -105,8 +161,10 @@ source "$ROOT/tests/fixture-env.sh" || exit 1
 git -C "$repo" init -q
 EOF
 expected="$tmp/git-env/test-early.sh:3: git runs before the inherited Git variables are cleared
-$tmp/git-env/test-partial.sh:3: git runs before the inherited Git variables are cleared"
-actual="$(git_before_clearing "$tmp/git-env/test-early.sh" "$tmp/git-env/test-partial.sh" "$tmp/git-env/test-cleared.sh")"
+$tmp/git-env/test-partial.sh:3: git runs before the inherited Git variables are cleared
+$tmp/git-env/test-quoted.sh:2: git runs before the inherited Git variables are cleared"
+actual="$(git_before_clearing "$tmp/git-env/test-early.sh" "$tmp/git-env/test-partial.sh" \
+    "$tmp/git-env/test-quoted.sh" "$tmp/git-env/test-cleared.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The Git-variable check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
@@ -124,7 +182,7 @@ fi
 # and here-document bodies are not commands; a per-command RELEASE= prefix after the unset
 # stays allowed.
 cli_before_clearing() {
-    awk -f /dev/stdin "$@" <<'AWK'
+    awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
 function report() {
     if (cli_line && (!clear_line || clear_line > cli_line))
         printf "%s:%d: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared\n", file, cli_line
@@ -152,11 +210,7 @@ doc != "" {
 !cli_line && line ~ /\$\{?ROOT\}?\/bin\/aurgen/ {
     cli_line = start
 }
-match(line, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(line, RSTART - 1, 1) != "<" {
-    doc = substr(line, RSTART, RLENGTH)
-    dash = doc ~ /^<<-/
-    gsub(/^<<-?[[:space:]]*|["']/, "", doc)
-}
+{ open_heredoc(line) }
 END { if (NR > 0) report() }
 AWK
 }
@@ -171,7 +225,16 @@ cat > "$tmp/cli-env/test-partial.sh" <<'EOF'
 unset RELEASE AURGEN_LIB_DIR_OLD AURGEN_CONFIG_FILE
 out="$(cd "$repo" && PATH="$stub:$PATH" "${ROOT}/bin/aurgen" -n git)"
 EOF
+cat > "$tmp/cli-env/test-quoted.sh" <<'EOF'
+printf '%s\n' 'msg="$(cat <<END' 'text' 'END'
+"$ROOT/bin/aurgen" --version
+unset RELEASE AURGEN_LIB_DIR
+EOF
 cat > "$tmp/cli-env/test-cleared.sh" <<'EOF'
+out="$(cat <<END
+"$ROOT/bin/aurgen" -n git
+END
+)"
 cat > stub <<'STUB'
 "$ROOT/bin/aurgen" -n git
 STUB
@@ -181,8 +244,10 @@ unset GIT_CONFIG RELEASE \
 RELEASE=0 "$ROOT/bin/aurgen" -n git
 EOF
 expected="$tmp/cli-env/test-late.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
-$tmp/cli-env/test-partial.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared"
-actual="$(cli_before_clearing "$tmp/cli-env/test-late.sh" "$tmp/cli-env/test-partial.sh" "$tmp/cli-env/test-cleared.sh")"
+$tmp/cli-env/test-partial.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
+$tmp/cli-env/test-quoted.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared"
+actual="$(cli_before_clearing "$tmp/cli-env/test-late.sh" "$tmp/cli-env/test-partial.sh" \
+    "$tmp/cli-env/test-quoted.sh" "$tmp/cli-env/test-cleared.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The library-variable check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
@@ -200,7 +265,7 @@ fi
 # rewrites that checkout. Print each such cd line. Comments and here-document bodies are not
 # commands; backslash-continued lines count as one.
 cli_after_unchained_cd() {
-    awk -f /dev/stdin "$@" <<'AWK'
+    awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
 FNR == 1 { file = FILENAME; chain = 0; after = 0; doc = ""; buf = "" }
 doc != "" {
     body = $0
@@ -214,11 +279,7 @@ doc != "" {
     if (sub(/\\$/, "")) { buf = buf $0 " "; next }
     line = buf $0; buf = ""
 }
-match(line, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(line, RSTART - 1, 1) != "<" {
-    doc = substr(line, RSTART, RLENGTH)
-    dash = doc ~ /^<<-/
-    gsub(/^<<-?[[:space:]]*|["']/, "", doc)
-}
+{ open_heredoc(line) }
 line ~ /(^|[[:space:];&|(!{])cd[[:space:]][^;&|]*&&[[:space:]]*$/ {
     chain = 1; after = 0; cd_line = start
     next
@@ -243,7 +304,21 @@ if ! (
     PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n git
 ) >out 2>err; then exit 1; fi
 EOF
+cat > "$tmp/cd-chain/test-quoted.sh" <<'EOF'
+assert_refs heredoc $'build() {\n  cat <<END\n{\nEND\n}' "no <<END here"
+(
+    cd "$repo" &&
+    true
+    "$ROOT/bin/aurgen" -n git
+)
+EOF
 cat > "$tmp/cd-chain/test-chained.sh" <<'EOF'
+python3 - "$repo" <<'PY' \
+    || exit 1
+cd "$repo" &&
+true
+"$ROOT/bin/aurgen" -n git
+PY
 if ! (
     cd "$repo" &&
     unset GIT_SSH_COMMAND &&
@@ -266,8 +341,10 @@ true
 "$ROOT/bin/aurgen" -n git
 STUB
 EOF
-expected="$tmp/cd-chain/test-unchained.sh:2: bin/aurgen runs after the && chain of this cd ends"
-actual="$(cli_after_unchained_cd "$tmp/cd-chain/test-unchained.sh" "$tmp/cd-chain/test-chained.sh")"
+expected="$tmp/cd-chain/test-unchained.sh:2: bin/aurgen runs after the && chain of this cd ends
+$tmp/cd-chain/test-quoted.sh:3: bin/aurgen runs after the && chain of this cd ends"
+actual="$(cli_after_unchained_cd "$tmp/cd-chain/test-unchained.sh" "$tmp/cd-chain/test-quoted.sh" \
+    "$tmp/cd-chain/test-chained.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The cd-chain check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
