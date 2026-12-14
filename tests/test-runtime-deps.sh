@@ -536,8 +536,14 @@ cat > "$repo2/test_tool.sh" <<'EOF'
 #!/bin/bash
 npm install
 EOF
-# The second recipe line writes outside DESTDIR; the sandbox must keep that from landing.
-printf '%s\n' 'install:' $'\tinstall -Dm755 bin/tool "$(DESTDIR)$(PREFIX)/bin/tool"' \
+# The touch line writes outside DESTDIR; the sandbox must keep that from landing.
+# $tmp sits under /tmp, which the sandbox covers with its own tmpfs, so the touch
+# alone cannot see a writable root. The first recipe line reads the visible root
+# mount's options without writing anywhere and fails make install unless it is
+# read-only, which turns the scan below away from "installed files".
+printf '%s\n' 'install:' \
+    $'\tawk \'$$5 == "/" { o = $$6 } END { exit o !~ /^ro(,|$$)/ }\' /proc/self/mountinfo' \
+    $'\tinstall -Dm755 bin/tool "$(DESTDIR)$(PREFIX)/bin/tool"' \
     $'\t-touch '"$tmp/escaped" $'\tsleep 9.271 >/dev/null 2>&1 &' > "$repo2/Makefile"
 cat > "$repo2/aur/aurgen.install.yaml" <<'EOF'
 package:
