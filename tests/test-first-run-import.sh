@@ -100,8 +100,8 @@ grep -Fq '[config] Importing a PKGBUILD needs bubblewrap (sudo pacman -S bubblew
     fail "missing bubblewrap requirement message"
 grep -Fq "Could not import $repo/aur/PKGBUILD" "$tmp/git.err" || fail "missing import error without bwrap"
 # config generate alone leaves the recipe untracked, and the overwrite guard then refuses it.
-grep -Fq "or commit it to Git (or move it out of $repo/aur) before writing aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err" ||
-    fail "import error offers config generate without committing or moving the recipe"
+grep -Fq "or move it out of $repo/aur, or commit it and, when present, $repo/aur/.SRCINFO to Git and leave both unmodified, before writing aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err" ||
+    fail "import error offers config generate without committing the recipe and its .SRCINFO or moving it"
 if grep -Fq "fix the PKGBUILD, or write aur/aurgen.install.yaml with 'aurgen config generate'" "$tmp/git.err"; then
     fail "import error still offers config generate as a way out on its own"
 fi
@@ -302,6 +302,41 @@ expect_guard_refusal "generated config"
 grep -Fq "Run 'aurgen config import'" "$tmp/git.err" || fail "the refusal named the wrong import command"
 expect_guard_refusal "-c config" -c alt/alt.yaml
 grep -Fq "Run 'aurgen -c $guard/alt/alt.yaml config import'" "$tmp/git.err" || fail "the refusal dropped the -c config"
+
+# Follow the commit route the hints advise, step by step: committing only the
+# PKGBUILD leaves the .SRCINFO beside it unrecoverable, so the guard still
+# refuses and must name it; committing what the refusal names passes.
+advised="$tmp/advised"
+mkdir -p "$advised" || exit 1
+cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$advised/" || exit 1
+rm -rf -- "$advised/aur" "$advised/hand" || exit 1
+git -C "$advised" init -q -b master || exit 1
+git -C "$advised" config user.email "t@example.com" || exit 1
+git -C "$advised" config user.name "t" || exit 1
+git -C "$advised" config commit.gpgsign false || exit 1
+git -C "$advised" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+git -C "$advised" add -A || exit 1
+git -C "$advised" commit -q -m init || exit 1
+mkdir -p "$advised/aur" || exit 1
+cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$advised/aur/PKGBUILD" || exit 1
+printf 'hand srcinfo\n' >| "$advised/aur/.SRCINFO" || exit 1
+cp "$advised/aur/PKGBUILD" "$tmp/advised.PKGBUILD" || exit 1
+git -C "$advised" add -f aur/PKGBUILD || exit 1
+git -C "$advised" commit -q -m "hand recipe" || exit 1
+(cd "$advised" && "$ROOT/bin/aurgen" -n config generate) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen config generate failed beside a committed hand-written PKGBUILD"
+if (cd "$advised" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+    fail "aurgen local overwrote a recipe whose .SRCINFO Git cannot restore"
+fi
+grep -Fq "or commit $advised/aur/PKGBUILD and, when present, $advised/aur/.SRCINFO to Git and leave both unmodified" "$tmp/git.err" ||
+    fail "the refusal did not name the .SRCINFO the guard requires"
+cmp -s "$tmp/advised.PKGBUILD" "$advised/aur/PKGBUILD" || fail "the refusal changed the committed PKGBUILD"
+[[ ! -e "$advised/aur/PKGBUILD.0" ]] || fail "the refusal wrote aur/PKGBUILD.0"
+git -C "$advised" add -f aur/PKGBUILD aur/.SRCINFO || exit 1
+git -C "$advised" commit -q -m "hand srcinfo" || exit 1
+(cd "$advised" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen local refused after committing the files the refusal names"
+[[ -f "$advised/aur/PKGBUILD.0" ]] || fail "aurgen local did not generate after the advised commit"
 
 if (( sandbox )); then
     # After config import the hand-written recipe builds.

@@ -380,7 +380,7 @@ aurgen_init() {
             config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         fi
         if (( import_status )); then
-            err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD so it imports, or commit it to Git (or move it out of $AUR_DIR) before writing aur/aurgen.install.yaml with 'aurgen config generate', which does not adopt the recipe."
+            err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD so it imports, or move it out of $AUR_DIR, or commit it and, when present, $AUR_DIR/.SRCINFO to Git and leave both unmodified, before writing aur/aurgen.install.yaml with 'aurgen config generate', which does not adopt the recipe."
             exit "$import_status"
         fi
         log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
@@ -397,7 +397,7 @@ aurgen_init() {
         case "${AURGEN_MODE:-}" in
             local|aur|git)
                 if _import_recipe_unimported "$config_file" "$AUR_DIR" && ! _import_recipe_in_git "$AUR_DIR"; then
-                    err "[aurgen] $AUR_DIR/PKGBUILD is a hand-written recipe that $(basename -- "$config_file") does not import (it has no package: section); this run would overwrite it. Run '$(aurgen_next_cmd) config import' to adopt the recipe, or commit it to let aurgen replace it."
+                    err "[aurgen] $AUR_DIR/PKGBUILD is a hand-written recipe that $(basename -- "$config_file") does not import (it has no package: section); this run would overwrite it. Run '$(aurgen_next_cmd) config import' to adopt the recipe, or commit $AUR_DIR/PKGBUILD and, when present, $AUR_DIR/.SRCINFO to Git and leave both unmodified to let aurgen replace them."
                     exit 1
                 fi
                 ;;
