@@ -17,6 +17,12 @@ on:
       - 'scripts/**'
       - 'lib/**'
       - 'tests/**'
+      - 'doc/**'
+      - '.gitattributes'
+      - 'aur/aurgen.install.yaml'
+      - 'aur/.gitignore'
+      - '.github/CONTRIBUTING.md'
+      - '.github/workflows/shellcheck.yml'
       - '.github/workflows/test.yml'
   pull_request:
     paths:
@@ -24,6 +30,12 @@ on:
       - 'scripts/**'
       - 'lib/**'
       - 'tests/**'
+      - 'doc/**'
+      - '.gitattributes'
+      - 'aur/aurgen.install.yaml'
+      - 'aur/.gitignore'
+      - '.github/CONTRIBUTING.md'
+      - '.github/workflows/shellcheck.yml'
       - '.github/workflows/test.yml'
 
 jobs:

@@ -382,6 +382,110 @@ PY
                     || fail "$guide does not note that bubblewrap rows skip in a default job container"
             fi
         done
+
+        # Both trigger path lists must start the suite for every repository file it
+        # reads outside bin/, scripts/, lib/ and tests/, or a docs- or config-only
+        # change starts no run and its breakage surfaces on the next code push.
+        # VERSION is exempt: the suite cannot fail on it alone.
+        python3 - "$ROOT/.github/workflows/test.yml" "$ROOT" >|"$tmp/ci-paths.out" 2>&1 <<'PY' \
+            || { cat "$tmp/ci-paths.out"; fail "functional CI trigger paths miss files the suite reads"; }
+import glob, os, re, subprocess, sys
+
+workflow_path, root = sys.argv[1], sys.argv[2]
+with open(workflow_path, encoding="utf-8") as fh:
+    lines = fh.read().splitlines()
+
+triggers = {"push": None, "pull_request": None}
+in_on = False
+event = None
+in_paths = False
+for line in lines:
+    stripped = line.split(" #", 1)[0].rstrip()
+    if not stripped.strip() or stripped.lstrip().startswith("#"):
+        continue
+    indent = len(stripped) - len(stripped.lstrip(" "))
+    text = stripped.strip()
+    if indent == 0:
+        in_on = text in ("on:", '"on":', "'on':")
+        event = None
+        in_paths = False
+        continue
+    if not in_on:
+        continue
+    if indent == 2:
+        event = text[:-1] if text.endswith(":") else None
+        in_paths = False
+        if event in triggers:
+            triggers[event] = []
+        continue
+    if indent == 4:
+        in_paths = text == "paths:"
+        continue
+    if in_paths and event in triggers and text.startswith("- "):
+        triggers[event].append(text[2:].strip().strip("'\""))
+
+def to_regex(pattern):
+    out = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z")
+
+def covered(patterns, path):
+    return any(to_regex(p).match(path) for p in patterns)
+
+def probes(path):
+    # A directory the suite reads stands for its tracked files (aur/ also holds
+    # generated, git-ignored output); a glob stands for any file it matches.
+    if "*" not in path and os.path.isdir(os.path.join(root, path)):
+        listed = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", path],
+                                capture_output=True, text=True)
+        tracked = [p for p in listed.stdout.split("\0") if p] if listed.returncode == 0 else []
+        return tracked or [path + "/x"]
+    return [path.replace("*", "x")]
+
+required = {"doc/**", ".gitattributes", "aur/aurgen.install.yaml", ".github/CONTRIBUTING.md"}
+read_paths = set()
+ref = re.compile(r'\$\{?ROOT\}?"?/([A-Za-z0-9_.*/-]+)')
+for script in sorted(glob.glob(os.path.join(root, "tests", "*.sh"))):
+    with open(script, encoding="utf-8") as fh:
+        for match in ref.finditer(fh.read()):
+            path = match.group(1)
+            while path.endswith("/.") or path.endswith("/"):
+                path = path[:-2] if path.endswith("/.") else path[:-1]
+            top = path.split("/", 1)[0]
+            if not path or path == "." or top in ("bin", "scripts", "lib", "tests", "VERSION"):
+                continue
+            read_paths.add(path)
+
+errors = []
+for event, patterns in triggers.items():
+    if patterns is None:
+        errors.append(f"on.{event}.paths is missing")
+        continue
+    for pattern in sorted(required - set(patterns)):
+        errors.append(f"on.{event}.paths omits {pattern}")
+    for path in sorted(read_paths):
+        for probe in probes(path):
+            if not covered(patterns, probe):
+                shown = path if "*" in path else probe
+                errors.append(f"on.{event}.paths does not cover {shown}, which the suite reads")
+    for path in ("VERSION",):
+        if covered(patterns, path):
+            errors.append(f"on.{event}.paths starts the suite for a {path}-only change")
+if not read_paths:
+    errors.append("found no repository file the suite reads outside bin/, scripts/, lib/ and tests/")
+if errors:
+    sys.exit("\n".join(dict.fromkeys(errors)))
+PY
     ) || exit 1
 
     exported="$tmp/exported"
