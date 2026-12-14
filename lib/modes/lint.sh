@@ -16,6 +16,11 @@ fi
 
 init_error_trap
 
+if ! declare -F _clean_find_protected >/dev/null; then
+    # shellcheck source=/dev/null
+    source "${BASH_SOURCE[0]%/*}/clean.sh" || return 1
+fi
+
 # Ensure script is run with Bash
 if [ -z "$BASH_VERSION" ]; then
   echo "[FATAL] This script must be run with bash." >&2
@@ -115,9 +120,27 @@ mode_lint() {
         SHELLCHECK_AVAILABLE=1
     fi
 
-    # Prepare fresh lint output directory
+    # Drop only earlier reports: aur/lint can also be a relative AUR clone or hold user files,
+    # so refuse a tree aurgen clean would keep, and any link a report write could follow.
     LINT_DIR="$PROJECT_ROOT/aur/lint"
-    rm -rf "$LINT_DIR"
+    local lint_kept=""
+    if [[ -L "$LINT_DIR" || ( -e "$LINT_DIR" && ! -d "$LINT_DIR" ) ]]; then
+        err "[lint] Refusing to use $LINT_DIR for reports: it is not a plain directory."
+        exit 1
+    fi
+    if [[ -d "$LINT_DIR" ]]; then
+        lint_kept=$(_clean_find_protected "$LINT_DIR") || exit 1
+        if [[ -n "$lint_kept" ]]; then
+            err "[lint] Refusing to clear $LINT_DIR: it holds a repository or backup ($lint_kept). Move it away, then rerun aurgen lint."
+            exit 1
+        fi
+        lint_kept=$(find "$LINT_DIR" -mindepth 1 -type l -print -quit) || exit 1
+        if [[ -n "$lint_kept" ]]; then
+            err "[lint] Refusing to write reports under $LINT_DIR: it holds a symlink ($lint_kept)."
+            exit 1
+        fi
+        _clean_lint_reports "$LINT_DIR"
+    fi
     mkdir -p "$LINT_DIR"
 
     SHELLCHECK_OK=1

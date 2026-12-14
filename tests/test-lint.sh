@@ -142,6 +142,57 @@ if run_mode_lint "$plain" "$tmp/nosc" >"$tmp/plain-bad.out" 2>"$tmp/plain-bad.er
 fi
 [[ -s "$plain/aur/lint/broken.sh.bashn.txt" ]] || fail "bash -n report was not written for broken.sh"
 
+# 3b. aur/lint may hold user files or a relative AUR clone (a package named lint):
+# a run removes only earlier reports and refuses a tree it must not clear or write through.
+keep="$tmp/keep-lint"
+mkdir -p "$keep/aur/lint/old"
+printf '#!/bin/bash\nprintf ok\n' >| "$keep/good.sh"
+printf 'maintainer notes\n' >| "$keep/aur/lint/notes"
+printf 'stale\n' >| "$keep/aur/lint/old.sh.shellcheck.txt"
+printf 'stale\n' >| "$keep/aur/lint/old/gone.sh.bashn.txt"
+if ! run_mode_lint "$keep" "$tmp/nosc" >"$tmp/keep.out" 2>"$tmp/keep.err"; then
+    fail "mode_lint failed beside a user file in aur/lint" "$tmp/keep.err"
+fi
+cmp -s "$keep/aur/lint/notes" <(printf 'maintainer notes\n') || fail "mode_lint changed or removed aur/lint/notes"
+[[ ! -e "$keep/aur/lint/old.sh.shellcheck.txt" && ! -e "$keep/aur/lint/old" ]] \
+    || fail "mode_lint left a stale report or its emptied directory in aur/lint"
+
+clone="$tmp/clone-lint"
+mkdir -p "$clone/aur/lint"
+printf '#!/bin/bash\nprintf ok\n' >| "$clone/good.sh"
+git -C "$clone/aur/lint" init -q
+printf 'pkgname=lint\n' >| "$clone/aur/lint/PKGBUILD"
+git -C "$clone/aur/lint" add PKGBUILD
+git -C "$clone/aur/lint" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m unpushed
+clone_head=$(git -C "$clone/aur/lint" rev-parse HEAD)
+if run_mode_lint "$clone" "$tmp/nosc" >"$tmp/clone.out" 2>"$tmp/clone.err"; then
+    fail "mode_lint cleared an AUR clone at aur/lint" "$tmp/clone.out"
+fi
+grep -Fq "$clone/aur/lint" "$tmp/clone.err" || fail "mode_lint did not name the refused aur/lint" "$tmp/clone.err"
+[[ "$(git -C "$clone/aur/lint" rev-parse HEAD 2>/dev/null)" == "$clone_head" && -f "$clone/aur/lint/PKGBUILD" ]] \
+    || fail "mode_lint damaged the AUR clone at aur/lint"
+
+for link_case in top nested; do
+    linked="$tmp/link-lint-$link_case"
+    outside="$tmp/outside-$link_case"
+    mkdir -p "$linked/aur" "$outside"
+    printf '#!/bin/bash\nif\n' >| "$linked/broken.sh"
+    if [[ "$link_case" == top ]]; then
+        ln -s "$outside" "$linked/aur/lint"
+    else
+        mkdir -p "$linked/aur/lint"
+        ln -s "$outside" "$linked/aur/lint/sub"
+        mkdir -p "$linked/sub"
+        printf '#!/bin/bash\nif\n' >| "$linked/sub/broken.sh"
+    fi
+    if run_mode_lint "$linked" "$tmp/nosc" >"$tmp/link-$link_case.out" 2>"$tmp/link-$link_case.err"; then
+        fail "mode_lint accepted a symlink in aur/lint ($link_case)" "$tmp/link-$link_case.out"
+    fi
+    grep -Fq "$linked/aur/lint" "$tmp/link-$link_case.err" || fail "mode_lint did not name the linked aur/lint ($link_case)" "$tmp/link-$link_case.err"
+    [[ -z "$(find "$outside" -mindepth 1 -print -quit)" ]] || fail "mode_lint wrote through the aur/lint symlink ($link_case)"
+    [[ -L "${linked}/aur/lint" || -L "$linked/aur/lint/sub" ]] || fail "mode_lint removed the aur/lint symlink ($link_case)"
+done
+
 # 4. aurgen clean (mode_clean) removes generated aur/lint reports while leaving unrelated files in aur/.
 [[ -d "$repo/aur/lint" ]] || fail "expected $repo/aur/lint before clean"
 printf 'keep-me\n' >| "$repo/aur/PKGBUILD.0"

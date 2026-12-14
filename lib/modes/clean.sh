@@ -137,6 +137,20 @@ _clean_is_candidate_dir() {
     [[ -d "$dir" && ! -L "$dir" && "$clone_root" != "$dir" && "$clone_root" != "$dir/"* ]]
 }
 
+# Print the first entry under a directory that marks a repository or backup.
+_clean_find_protected() {
+    # shellcheck disable=SC2016 # The child shell receives the HEAD path as $1.
+    find "$1" \( -name .git -o -name '.aurgen-recovery.*' -o \
+        -name '.aur-init-backup.*' -o -name '.aurgen-upload.*' -o \
+        \( -name HEAD -exec /bin/sh -c 'test -d "${1%/*}/objects" && test -d "${1%/*}/refs"' sh {} \; \) \) \
+        -print -quit
+}
+
+# Remove aurgen lint reports and the directories they leave empty; keep everything else.
+_clean_lint_reports() {
+    find "$1" -depth \( -type f \( -name '*.shellcheck.txt' -o -name '*.bashn.txt' \) -o -type d -empty \) -delete
+}
+
 # A recursive cleanup must leave the entire tree if it holds a repository or backup.
 _clean_remove_dir() {
     local dir="$1" clone_root="$2" recorded="${3:-}" protected id
@@ -145,11 +159,7 @@ _clean_remove_dir() {
         id=$(aurgen_build_dir_id "$dir") || return 1
         [[ "$id" == "$recorded" ]] || return 0
     fi
-    # shellcheck disable=SC2016 # The child shell receives the HEAD path as $1.
-    protected=$(find "$dir" \( -name .git -o -name '.aurgen-recovery.*' -o \
-        -name '.aur-init-backup.*' -o -name '.aurgen-upload.*' -o \
-        \( -name HEAD -exec /bin/sh -c 'test -d "${1%/*}/objects" && test -d "${1%/*}/refs"' sh {} \; \) \) \
-        -print -quit) || return 1
+    protected=$(_clean_find_protected "$dir") || return 1
     [[ -z "$protected" ]] || return 0
     if [[ -n "$recorded" ]]; then
         # The directory may have been replaced during the recursive scan.
@@ -157,7 +167,7 @@ _clean_remove_dir() {
         [[ "$id" == "$recorded" ]] || return 0
         rm -rf -- "$dir"
     else
-        find "$dir" -depth \( -type f \( -name '*.shellcheck.txt' -o -name '*.bashn.txt' \) -o -type d -empty \) -delete
+        _clean_lint_reports "$dir"
     fi
 }
 
