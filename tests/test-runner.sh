@@ -42,10 +42,18 @@ check_suite failing failure '2 test file(s), 1 failed'
 # The scanners below share this awk prelude. open_heredoc sets doc to the delimiter of the
 # here-document a line opens, and dash for <<-. A << inside a single-quoted, double-quoted or
 # $'...' string is text, not a redirection, so the copy it matches masks each < in quoted
-# text; a $( ) inside double quotes is code again.
+# text; a $( ) inside double quotes is code again. The stack of open strings and parentheses
+# (n, ctx) lasts across the lines of a file, so a string spanning lines stays text until it
+# closes, and in_string tells a line starting with # inside it from a comment. An unquoted
+# word-initial # ends the code of a line. Not parsed: a backtick substitution inside double
+# quotes, and a case-pattern ) inside $( ), which closes the substitution early.
 heredoc_awk="$(cat <<'AWK'
-function code_only(s,    out, i, c, t, n, ctx) {
-    n = 0; out = ""
+FNR == 1 { n = 0; split("", ctx) }
+function in_string() {
+    return n && ctx[n] != "("
+}
+function code_only(s,    out, i, c, t) {
+    out = ""
     for (i = 1; i <= length(s); i++) {
         c = substr(s, i, 1); t = n ? ctx[n] : ""
         if (t == "'") {
@@ -55,6 +63,8 @@ function code_only(s,    out, i, c, t, n, ctx) {
         } else if (t == "\"" || t == "$'") {
             if (c == substr(t, length(t), 1)) n--
             else if (t == "\"" && substr(s, i, 2) == "$(") { ctx[++n] = "("; c = "$("; i++ }
+        } else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:];&|()]/)) {
+            break
         } else if (c == "'" || c == "\"") {
             ctx[++n] = c
         } else if (substr(s, i, 2) == "$'") {
@@ -80,6 +90,44 @@ function open_heredoc(s) {
 AWK
 )"
 
+# Each scanner also reads this file, with CMD replaced by its offending command. Every CMD
+# but the last is a here-document body: one opened on the line that closes a multi-line
+# string, after a string line starting with #, after a comment holding a quote, and inside a
+# $( ) that nests a subshell. The last CMD follows a multi-line string that holds <<END and
+# a \<, neither of which opens a here-document, so the report names that line.
+multiline_template="$(cat <<'EOF'
+msg="first
+last" && cat <<END
+CMD
+END
+note="first
+# second" && cat <<END
+CMD
+END
+true # don't
+cat <<END
+CMD
+END
+out="$( (cd "$repo") && cat <<END
+CMD
+END
+)"
+cat <<END
+CMD
+END
+msg="first
+second <<END"
+printf '%s\n' \<<END
+CMD
+EOF
+)"
+# The command comes on stdin, so the line that calls this holds no command the scans match.
+multiline_fixture() {
+    local cmd
+    cmd="$(cat)"
+    printf '%s\n' "${multiline_template//CMD/"$cmd"}"
+}
+
 # Each test file must run alone from a Git hook, whose exported GIT_DIR, GIT_WORK_TREE and
 # GIT_INDEX_FILE take precedence over git -C. Print each file whose first git command comes
 # before it clears them: by sourcing fixture-env.sh, by the --local-env-vars loop, or by an
@@ -100,7 +148,7 @@ doc != "" {
     if (body == doc) doc = ""
     next
 }
-/^[[:space:]]*#/ { next }
+!in_string() && /^[[:space:]]*#/ { next }
 {
     if (buf == "") start = FNR
     if (sub(/\\$/, "")) { buf = buf $0 " "; next }
@@ -160,11 +208,15 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 source "$ROOT/tests/fixture-env.sh" || exit 1
 git -C "$repo" init -q
 EOF
+multiline_fixture > "$tmp/git-env/test-multiline.sh" <<'EOF'
+git -C "$repo" init -q
+EOF
 expected="$tmp/git-env/test-early.sh:3: git runs before the inherited Git variables are cleared
 $tmp/git-env/test-partial.sh:3: git runs before the inherited Git variables are cleared
-$tmp/git-env/test-quoted.sh:2: git runs before the inherited Git variables are cleared"
+$tmp/git-env/test-quoted.sh:2: git runs before the inherited Git variables are cleared
+$tmp/git-env/test-multiline.sh:23: git runs before the inherited Git variables are cleared"
 actual="$(git_before_clearing "$tmp/git-env/test-early.sh" "$tmp/git-env/test-partial.sh" \
-    "$tmp/git-env/test-quoted.sh" "$tmp/git-env/test-cleared.sh")"
+    "$tmp/git-env/test-quoted.sh" "$tmp/git-env/test-cleared.sh" "$tmp/git-env/test-multiline.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The Git-variable check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
@@ -197,7 +249,7 @@ doc != "" {
     if (body == doc) doc = ""
     next
 }
-/^[[:space:]]*#/ { next }
+!in_string() && /^[[:space:]]*#/ { next }
 {
     if (buf == "") start = FNR
     if (sub(/\\$/, "")) { buf = buf $0 " "; next }
@@ -243,11 +295,15 @@ unset GIT_CONFIG RELEASE \
     AURGEN_CONFIG_FILE AURGEN_LIB_DIR
 RELEASE=0 "$ROOT/bin/aurgen" -n git
 EOF
+multiline_fixture > "$tmp/cli-env/test-multiline.sh" <<'EOF'
+"$ROOT/bin/aurgen" --version
+EOF
 expected="$tmp/cli-env/test-late.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
 $tmp/cli-env/test-partial.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
-$tmp/cli-env/test-quoted.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared"
+$tmp/cli-env/test-quoted.sh:2: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared
+$tmp/cli-env/test-multiline.sh:23: bin/aurgen runs before RELEASE and AURGEN_LIB_DIR are cleared"
 actual="$(cli_before_clearing "$tmp/cli-env/test-late.sh" "$tmp/cli-env/test-partial.sh" \
-    "$tmp/cli-env/test-quoted.sh" "$tmp/cli-env/test-cleared.sh")"
+    "$tmp/cli-env/test-quoted.sh" "$tmp/cli-env/test-cleared.sh" "$tmp/cli-env/test-multiline.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The library-variable check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
@@ -273,7 +329,7 @@ doc != "" {
     if (body == doc) doc = ""
     next
 }
-/^[[:space:]]*#/ { next }
+!in_string() && /^[[:space:]]*#/ { next }
 {
     if (buf == "") start = FNR
     if (sub(/\\$/, "")) { buf = buf $0 " "; next }
@@ -341,10 +397,16 @@ true
 "$ROOT/bin/aurgen" -n git
 STUB
 EOF
+multiline_fixture > "$tmp/cd-chain/test-multiline.sh" <<'EOF'
+cd "$repo" &&
+true
+"$ROOT/bin/aurgen" -n git
+EOF
 expected="$tmp/cd-chain/test-unchained.sh:2: bin/aurgen runs after the && chain of this cd ends
-$tmp/cd-chain/test-quoted.sh:3: bin/aurgen runs after the && chain of this cd ends"
+$tmp/cd-chain/test-quoted.sh:3: bin/aurgen runs after the && chain of this cd ends
+$tmp/cd-chain/test-multiline.sh:33: bin/aurgen runs after the && chain of this cd ends"
 actual="$(cli_after_unchained_cd "$tmp/cd-chain/test-unchained.sh" "$tmp/cd-chain/test-quoted.sh" \
-    "$tmp/cd-chain/test-chained.sh")"
+    "$tmp/cd-chain/test-chained.sh" "$tmp/cd-chain/test-multiline.sh")"
 if [[ "$actual" != "$expected" ]]; then
     printf 'The cd-chain check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
     exit 1
