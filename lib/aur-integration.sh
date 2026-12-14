@@ -2234,7 +2234,8 @@ _aur_st_fetch_github() {
     [[ -n "$proj_root" ]] || return 0
 
     local origin_url="" gh_owner="" gh_repo=""
-    origin_url=$(git -C "$proj_root" config --get remote.origin.url 2>/dev/null || true)
+    # The raw origin can carry a token; read it untraced and without userinfo.
+    origin_url=$(_import_origin_url git -C "$proj_root" || true)
     origin_url="${origin_url%/}"
     if [[ "$origin_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
         gh_owner="${GH_USER:-${BASH_REMATCH[1]}}"

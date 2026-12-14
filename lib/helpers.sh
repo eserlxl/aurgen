@@ -350,6 +350,31 @@ aurgen_display_remote_url() {
     printf '%s%s\n' "$helper" "$url"
 }
 
+# Drop the userinfo, which can hold a password or token, from a scheme URL.
+_import_public_url() {
+    local LC_ALL=C url="$1"
+    if [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@(.*)$ ]]; then
+        url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    fi
+    printf '%s\n' "$url"
+}
+
+# Print the credential-free remote.origin.url of the checkout that the Git
+# command "$@" addresses. Tracing stays off while the raw value is in scope,
+# so a DEBUG_LEVEL=2 run never writes the host's token to stderr. Shared by
+# config import and aur-status.
+_import_origin_url() {
+    { local restore=""; [[ "$-" != *x* ]] || restore=1; set +x; } 2>/dev/null
+    local value status=0
+    if value="$("$@" config --get remote.origin.url 2>/dev/null)"; then
+        _import_public_url "$value"
+    else
+        status=1
+    fi
+    [[ -z "$restore" ]] || set -x
+    return "$status"
+}
+
 aurgen_ls_files() {
     local root="$1"
     shift

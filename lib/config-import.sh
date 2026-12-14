@@ -46,30 +46,6 @@ _import_recipe_in_git() {
     done
 }
 
-# Drop the userinfo, which can hold a password or token, from a scheme URL.
-_import_public_url() {
-    local LC_ALL=C url="$1"
-    if [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@(.*)$ ]]; then
-        url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
-    fi
-    printf '%s\n' "$url"
-}
-
-# Print the credential-free remote.origin.url of the checkout that the Git
-# command "$@" addresses. Tracing stays off while the raw value is in scope,
-# so a DEBUG_LEVEL=2 run never writes the host's token to stderr.
-_import_origin_url() {
-    { local restore=""; [[ "$-" != *x* ]] || restore=1; set +x; } 2>/dev/null
-    local value status=0
-    if value="$("$@" config --get remote.origin.url 2>/dev/null)"; then
-        _import_public_url "$value"
-    else
-        status=1
-    fi
-    [[ -z "$restore" ]] || set -x
-    return "$status"
-}
-
 # Print, NUL-delimited, the paths of the NUL-delimited list file $2 that lie
 # outside .git and whose directory is that same directory on disk under $1.
 # A tracked directory replaced by a symlink would otherwise pull whatever tree

@@ -854,6 +854,21 @@ d = json.load(open(sys.argv[1]))
 assert d["github_release"] == {"tag": "v2.0.0", "tarball": "present", "signature": "present"}, d["github_release"]
 PY
 
+# 2b. A credentialed origin gives the same release line, and a DEBUG_LEVEL=2 trace
+# never writes its token to stdout or stderr.
+git -C "$gh_proj" remote set-url origin https://user:status-token-987@github.com/example/ghpkg.git
+gh_trace_rc=0
+(cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-trace.out" 2>|"$tmp/gh-trace.err" || gh_trace_rc=$?
+git -C "$gh_proj" remote set-url origin https://github.com/example/ghpkg.git
+(( gh_trace_rc == 0 )) || { echo "gh-trace exited $gh_trace_rc"; cat "$tmp/gh-trace.out" "$tmp/gh-trace.err"; exit 1; }
+grep -Fq 'GitHub release: v2.0.0 (tarball: present, signature: present)' "$tmp/gh-trace.out" || { echo "gh-trace prose mismatch"; cat "$tmp/gh-trace.out"; exit 1; }
+grep -Fq '+ ' "$tmp/gh-trace.err" || { echo "gh-trace: DEBUG_LEVEL=2 did not trace"; exit 1; }
+if grep -Fq status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"; then
+    echo "gh-trace: aur-status wrote the origin credential"
+    grep -Fn status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"
+    exit 1
+fi
+
 # 3. gh release view lists tarball and .asc (missing for .sig default, present with -a)
 install_gh_stub 'printf "%s\n" "ghpkg-2.0.0.tar.gz" "ghpkg-2.0.0.tar.gz.asc"'
 (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-nosig.out" 2>/dev/null
