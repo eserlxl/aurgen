@@ -299,6 +299,11 @@ _pkg_add() {
         install_messages_post_install) PKG_POST_INSTALL+=("$item") ;;
         install_messages_post_upgrade) PKG_POST_UPGRADE+=("$item") ;;
         install_messages_pre_remove) PKG_PRE_REMOVE+=("$item") ;;
+        *)
+            # Every list item passes through here; a key without list storage must not drop it silently.
+            echo "[config] package.${key} has no list storage; cannot add list item: $item" >&2
+            return 1
+            ;;
     esac
 }
 

@@ -457,6 +457,26 @@ for key in name description url epoch gpg_key install check source; do
     fi
 done
 
+# _pkg_add itself refuses a key it has no list storage for, so a scalar key added later
+# without its own arm above cannot drop a list item silently.
+_reset_package_vars
+if _pkg_add name foo 2>|"$tmp/pkg-add.err"; then
+    fail "_pkg_add should fail for a key without list storage"
+fi
+if ! grep -F -q "[config] package.name has no list storage" "$tmp/pkg-add.err"; then
+    fail "_pkg_add error should name the key" "$tmp/pkg-add.err"
+fi
+pkg_add_arrays="$(declare -p PKG_ARCH PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS \
+    PKG_CONFLICTS PKG_GROUPS PKG_PROVIDES PKG_REPLACES PKG_OPTIONS PKG_BACKUP PKG_INSTALL_VARS \
+    PKG_CMAKE_ARGS PKG_KEEP PKG_EXCLUDE PKG_LICENSE PKG_POST_PACKAGE PKG_PREPARE \
+    PKG_POST_INSTALL PKG_POST_UPGRADE PKG_PRE_REMOVE)"
+if grep -F -q '="' <<<"$pkg_add_arrays"; then
+    printf '%s\n' "$pkg_add_arrays" >|"$tmp/pkg-add.arrays"
+    fail "_pkg_add for a key without list storage should leave every PKG_* array empty" "$tmp/pkg-add.arrays"
+fi
+_pkg_add depends git 2>|"$tmp/pkg-add.err" || fail "_pkg_add depends git failed" "$tmp/pkg-add.err"
+expect_eq "$(csv "${PKG_DEPENDS[@]}")" "git" "_pkg_add depends git stores git"
+
 # The scalar forms around that error keep loading: key: value, a bare key with nothing under it,
 # and a block list under a list key right after a bare scalar key.
 cat >|"$AUR_DIR/aurgen.install.yaml" <<'EOF'
