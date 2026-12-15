@@ -1007,6 +1007,9 @@ aur_integration:
   # git_user_email: "your.email@example.com"
   # SSH key for AUR authentication. When unset, ~/.ssh/config is used.
   # ssh_key: ~/.ssh/aur
+  # AUR search keywords, set with ssh set-keywords after each push. When unset,
+  # the keywords on the AUR are left alone.
+  # keywords: [cli, packaging]
   # Validate AUR repository before pushing
   validate_before_push: true${custom_block}
 EOF

@@ -107,6 +107,9 @@ _config_show_effective() {
         _config_print_scalar ssh_key "$AUR_SSH_KEY"
         _config_print_scalar git_user_name "$AUR_GIT_USER_NAME"
         _config_print_scalar git_user_email "$AUR_GIT_USER_EMAIL"
+        local -a aur_keywords=()
+        read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
+        _config_print_list keywords "${aur_keywords[@]+"${aur_keywords[@]}"}"
     } | sed 's/^/  /'
 }
 
@@ -193,7 +196,10 @@ _config_print_effective_json() {
     printf '"commit_message": %s, ' "$(_aurgen_json_nullable_string "${AUR_COMMIT_MESSAGE:-}")"
     printf '"ssh_key": %s, ' "$(_aurgen_json_nullable_string "${AUR_SSH_KEY:-}")"
     printf '"git_user_name": %s, ' "$(_aurgen_json_nullable_string "${AUR_GIT_USER_NAME:-}")"
-    printf '"git_user_email": %s' "$(_aurgen_json_nullable_string "${AUR_GIT_USER_EMAIL:-}")"
+    printf '"git_user_email": %s, ' "$(_aurgen_json_nullable_string "${AUR_GIT_USER_EMAIL:-}")"
+    local -a aur_keywords=()
+    read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
+    printf '"keywords": '; _config_json_array "${aur_keywords[@]+"${aur_keywords[@]}"}"
     printf '}}\n'
 }
 

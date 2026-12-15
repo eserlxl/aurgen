@@ -160,6 +160,7 @@ aurgen aur-push
 - Exits 0 without pushing when nothing is ahead
 - With `--dry-run`, prints how many commits it would push and pushes nothing
 - Otherwise validates when `validate_before_push` is true, applies the configured SSH key, and pushes with `git push origin HEAD:master`
+- With `aur_integration.keywords` set, runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>` after the push. With nothing to push it does so only when the AUR RPC lists the package with different keywords; `--dry-run` prints `would set AUR keywords: ...` instead. A failed call is a warning and does not change the exit status
 
 **Requirements:**
 - Git must be installed
@@ -596,6 +597,8 @@ aur_integration:
   # git_user_email: "your.email@example.com"
   # When unset, ~/.ssh/config is used.
   # ssh_key: ~/.ssh/aur
+  # AUR search keywords, set after each push. When unset, the AUR keeps its own.
+  # keywords: [cli, packaging]
   validate_before_push: true
 ```
 

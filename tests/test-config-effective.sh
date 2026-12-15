@@ -365,6 +365,7 @@ assert aur["commit_message"] == "Update to version {version}", aur
 assert aur["ssh_key"] is None, aur
 assert aur["git_user_name"] is None, aur
 assert aur["git_user_email"] is None, aur
+assert aur["keywords"] == [], aur
 ' "$tmp/eff-json-show.out" || {
     echo "--json config show effective validation failed"
     cat "$tmp/eff-json-show.out"
@@ -394,6 +395,7 @@ assert len(d["copy_rules"]) == 8, d["copy_rules"]
 assert d["copy_rules"][0] == {"source": "bin", "destination": "usr/bin", "permissions": "755", "excludes": []}
 assert d["aur_integration"]["auto_push"] is True
 assert d["aur_integration"]["validate_before_push"] is True
+assert d["aur_integration"]["keywords"] == []
 ' "$tmp/eff-empty.out" || {
     echo "--json config show effective default validation failed"
     cat "$tmp/eff-empty.out"

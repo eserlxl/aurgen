@@ -25,6 +25,8 @@ AUR_GIT_USER_NAME=""
 AUR_GIT_USER_EMAIL=""
 AUR_SSH_KEY=""
 AUR_VALIDATE_BEFORE_PUSH=""
+# AUR search keywords, space-separated; empty leaves the AUR keywords alone.
+AUR_KEYWORDS=""
 # True only after push_to_aur succeeds; aur-deploy must not claim a push otherwise.
 AUR_PUSH_SUCCEEDED="false"
 # True only after this deploy created a commit; --json reports it as committed.
@@ -71,7 +73,8 @@ load_aur_integration_config() {
     AUR_GIT_USER_EMAIL=""
     AUR_SSH_KEY=""
     AUR_VALIDATE_BEFORE_PUSH="true"
-    
+    AUR_KEYWORDS=""
+
     # Try to load from aur directory
     if [[ -f "$aur_config_file" ]]; then
         if [[ ! -r "$aur_config_file" ]]; then
@@ -93,7 +96,7 @@ parse_aur_integration_config() {
     local key=""
     local value=""
     local LC_ALL=C
-    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push"
+    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push, keywords"
     
     while IFS= read -r line || [[ -n "$line" ]]; do
         # Skip comments and empty lines
@@ -122,7 +125,7 @@ parse_aur_integration_config() {
             key="$(_yaml_trim "${BASH_REMATCH[1]}")"
             value="$(_yaml_trim "$(_yaml_unquote "$(_yaml_trim "${BASH_REMATCH[2]}")")")"
             case "$key" in
-                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|backup_existing) ;;
+                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|keywords|backup_existing) ;;
                 *)
                     err "[aur-integration] Unknown aur_integration key '$key'; known keys: $known_keys"
                     return 1
@@ -159,6 +162,7 @@ parse_aur_integration_config() {
                     AUR_SSH_KEY="$value"
                     ;;
                 validate_before_push) AUR_VALIDATE_BEFORE_PUSH="$value" ;;
+                keywords) _aur_parse_keywords "$value" || return 1 ;;
                 backup_existing) ;;
             esac
         fi
@@ -168,6 +172,39 @@ parse_aur_integration_config() {
     debug "[aur-integration]   AUR_REPO_DIR: $AUR_REPO_DIR"
     debug "[aur-integration]   AUR_AUTO_PUSH: $AUR_AUTO_PUSH"
     debug "[aur-integration]   AUR_COMMIT_MESSAGE: $AUR_COMMIT_MESSAGE"
+}
+
+# Set AUR_KEYWORDS from a flow list [a, b] or a space- or comma-separated scalar.
+# Words are lowercased and de-duplicated. Each word must start with a letter or
+# digit and carry no shell characters, since ssh hands them to a remote command.
+# Usage: _aur_parse_keywords <value>
+_aur_parse_keywords() {
+    local LC_ALL=C
+    local value="$1" item word
+    local -a flow_items=() words=() parts=()
+    local -A seen=()
+    if [[ "$value" == '['*']' ]]; then
+        _yaml_split_commas flow_items "${value:1:${#value}-2}"
+        for item in "${flow_items[@]}"; do
+            parts+=("$(_yaml_unquote "$(_yaml_trim "$item")")")
+        done
+    else
+        parts=("$value")
+    fi
+    for item in "${parts[@]}"; do
+        read -ra flow_items <<< "${item//,/ }"
+        for word in "${flow_items[@]}"; do
+            word="${word,,}"
+            if [[ ! "$word" =~ ^[a-z0-9][a-z0-9._+-]*$ ]]; then
+                err "[aur-integration] Invalid configuration value for keywords: $word (use letters, digits, '.', '_', '+' and '-', starting with a letter or digit)"
+                return 1
+            fi
+            [[ -z "${seen[$word]:-}" ]] || continue
+            seen[$word]=1
+            words+=("$word")
+        done
+    done
+    AUR_KEYWORDS="${words[*]}"
 }
 
 # A hook's repository variables override git -C. Clear them only for commands on the AUR clone.
@@ -301,6 +338,29 @@ _aur_ssh_argv() {
         _ssh_argv+=(-o IdentitiesOnly=yes -i "$key")
     fi
     _ssh_argv+=(aur@aur.archlinux.org "$@")
+}
+
+# Set the AUR search keywords of a package base to AUR_KEYWORDS. Keywords live on
+# the AUR only, outside PKGBUILD and .SRCINFO. A failure is a warning: the push
+# before it has already succeeded. A dry run names the keywords and calls nothing.
+# Usage: aur_set_keywords <pkgname>
+aur_set_keywords() {
+    local pkgname="$1" output="" first_line=""
+    local -a words=() ssh_cmd=()
+    read -ra words <<< "${AUR_KEYWORDS:-}"
+    (( ${#words[@]} )) || return 0
+    if (( ${dry_run:-0} )); then
+        log "[aur-integration] (dry run) would set AUR keywords: ${words[*]}"
+        return 0
+    fi
+    _aur_ssh_argv ssh_cmd set-keywords "$pkgname" "${words[@]}"
+    if output=$("${ssh_cmd[@]}" 2>&1 </dev/null); then
+        log "[aur-integration] Set AUR keywords for $pkgname: ${words[*]}"
+        return 0
+    fi
+    first_line="${output%%$'\n'*}"
+    warn "[aur-integration] Could not set AUR keywords for $pkgname${first_line:+ ($first_line)}; run: ssh aur@aur.archlinux.org set-keywords $pkgname ${words[*]}"
+    return 0
 }
 
 # Print the package bases the AUR account maintains, one per line. The AUR's
@@ -2191,6 +2251,35 @@ aur_rpc_maintainer() {
     # has(): a missing Maintainer is unknown; only JSON null is an orphan.
     maintainer=$(jq -er '.results[0] | if has("Maintainer") then (.Maintainer // "" | strings) else error("no maintainer") end' <<< "$body" 2>/dev/null) || return 1
     printf '%s\n' "$maintainer"
+}
+
+# Print the RPC Keywords of a package, one per line.
+# Returns 2 when the package is not published, 1 when curl, jq or the RPC is
+# unavailable or the reply carries no Keywords array.
+# Usage: aur_rpc_keywords <pkgname>
+aur_rpc_keywords() {
+    local pkgname="$1"
+    local body count keywords
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+    body=$(curl -fsS --max-time 10 "https://aur.archlinux.org/rpc/v5/info/${pkgname}" 2>/dev/null) || return 1
+    count=$(jq -r '.resultcount' <<< "$body" 2>/dev/null) || return 1
+    [[ "$count" =~ ^[0-9]+$ ]] || return 1
+    [[ "$count" != 0 ]] || return 2
+    keywords=$(jq -r '.results[0].Keywords | if type == "array" then .[] | strings else error("no keywords") end' <<< "$body" 2>/dev/null) || return 1
+    [[ -z "$keywords" ]] || printf '%s\n' "$keywords"
+}
+
+# True when the RPC lists the package and its Keywords set differs from
+# AUR_KEYWORDS. An unpublished package or an unavailable RPC is false.
+# Usage: aur_keywords_differ <pkgname>
+aur_keywords_differ() {
+    local remote want have
+    local -a words=()
+    remote=$(aur_rpc_keywords "$1") || return 1
+    read -ra words <<< "${AUR_KEYWORDS:-}"
+    want=$(printf '%s\n' "${words[@]}" | LC_ALL=C sort -u)
+    have=$(LC_ALL=C sort -u <<< "$remote")
+    [[ "$want" != "$have" ]]
 }
 
 # Print the AUR RPC version line. A failed fetch must not fail the caller.

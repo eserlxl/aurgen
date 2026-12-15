@@ -104,6 +104,36 @@ if grep -F -q 'WEB-MARKER' "$tmp/failed-push.out"; then
     cat "$tmp/failed-push.out"
     exit 1
 fi
+
+# With keywords configured, only a successful push sets them.
+printf '%s\n' 'aur_set_keywords() { echo "KEYWORDS-MARKER $1"; }' >> "$LIB_INSTALL_DIR/aur-integration.sh"
+export AUR_KEYWORDS="packaging aur"
+mode_aur_push >|"$tmp/kw-failed-push.out" 2>&1 || true
+if grep -F -q 'KEYWORDS-MARKER' "$tmp/kw-failed-push.out"; then
+    echo "failed aur-push set the AUR keywords"
+    cat "$tmp/kw-failed-push.out"
+    exit 1
+fi
+export STUB_PUSH_RC=0
+mode_aur_push >|"$tmp/kw-push.out" 2>&1 || true
+if ! grep -F -x -q 'KEYWORDS-MARKER demopkg' "$tmp/kw-push.out"; then
+    echo "successful aur-push did not set the AUR keywords"
+    cat "$tmp/kw-push.out"
+    exit 1
+fi
+export STUB_PUSH_RC=23
+for deploy_case in "true true 1" "false false 0" "true false 0"; do
+    read -r AUR_AUTO_PUSH STUB_PUSHED want <<< "$deploy_case"
+    export AUR_AUTO_PUSH STUB_PUSHED
+    mode_aur_deploy >|"$tmp/kw-deploy.out" 2>&1 || true
+    got=$(grep -F -x -c 'KEYWORDS-MARKER demopkg' "$tmp/kw-deploy.out" || true)
+    if [[ "$got" != "$want" ]]; then
+        echo "deploy with auto_push=$AUR_AUTO_PUSH pushed=$STUB_PUSHED set the AUR keywords $got time(s), expected $want"
+        cat "$tmp/kw-deploy.out"
+        exit 1
+    fi
+done
+unset AUR_KEYWORDS
 unset -f git
 
 # shellcheck source=../lib/aur-integration.sh

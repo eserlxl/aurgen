@@ -28,6 +28,9 @@ aur_integration:
   # git_user_email: "your.email@example.com"
   # SSH key for AUR authentication. When unset, ~/.ssh/config is used.
   # ssh_key: ~/.ssh/aur
+  # AUR search keywords, set with ssh set-keywords after each push. When unset,
+  # the keywords on the AUR are left alone.
+  # keywords: [cli, packaging]
   # Validate AUR repository before pushing
   validate_before_push: true
 ```
@@ -43,6 +46,7 @@ aur_integration:
 | `git_user_email` | (empty, commented out) | Git user email for AUR commits. Empty uses the clone's `user.email`, then `GIT_AUTHOR_EMAIL`, then `GIT_COMMITTER_EMAIL`, then `EMAIL` |
 | `ssh_key` | (empty) | Path to an SSH key. When empty, ssh uses ~/.ssh/config. Only `~` and `~/...` are expanded; any other leading `~` is a config error |
 | `validate_before_push` | `true` | Validate repository before pushing to AUR |
+| `keywords` | (empty) | AUR search keywords, as a flow list `[a, b]` or a space- or comma-separated value. Words are lowercased and de-duplicated; each must match `[a-z0-9][a-z0-9._+-]*`. When set, a successful push runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>` (with `ssh_key` applied as for `help`). Empty or absent leaves the AUR keywords alone. See [AUR keywords](#aur-keywords) |
 
 Deploy stops before copying if the name or email is still empty.
 
@@ -119,6 +123,7 @@ This command:
 - Refuses to push when tracked files in the clone have uncommitted modifications
 - A real push validates PKGBUILD and `.SRCINFO` when `validate_before_push` is `true`, then runs `git push origin HEAD:master` (applying `ssh_key` if configured)
 - After a successful push, prints the `AUR web:` status line from the AUR RPC
+- With `keywords` set, sets the AUR keywords after a successful push. With `Nothing to push` it sets them only when the AUR RPC lists the package with a different `Keywords` set, so a keywords-only config change is applied by `aurgen aur-push`. See [AUR keywords](#aur-keywords)
 - With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `commit` (the clone's `HEAD`, or `null`), `pushed` (`false` for `Nothing to push` and for `--dry-run`) and `dry_run`. A failed run prints no document and exits non-zero
 
 **Requirements:**
@@ -286,6 +291,10 @@ ssh aur@aur.archlinux.org help
 You should see AUR help information if your SSH key is properly configured.
 
 `aur-init` runs that command non-interactively after a successful clone (`BatchMode=yes`, `ConnectTimeout=10`, and `-i` when `ssh_key` is set). A working key prints `AUR SSH: ok`. A failure prints a warning and initialization still succeeds. An unknown host key is reported, not accepted. `--dry-run` does not connect.
+
+### AUR keywords
+
+AUR search keywords are not part of PKGBUILD or `.SRCINFO`: the AUR sets them through its web page or `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>`. With `aur_integration.keywords` set, `aur-deploy` (after its push) and `aur-push` run that command with the same ssh options and key as `help`. `aur-push` with `Nothing to push` runs it only when the AUR RPC lists the package and its `Keywords` differ from the configured set; an unpublished package or an unavailable RPC skips it. `--dry-run` prints `would set AUR keywords: ...` and connects to nothing. A failed call prints a warning naming the command to run by hand; the push already succeeded, so the exit status and the `--json` document do not change. Without the key nothing is called.
 
 `aurgen --online doctor` runs the same probe as its `AUR SSH auth` check, then an `AUR package` check that says who owns the package name before anything is uploaded. It compares the AUR RPC `Maintainer` with `ssh aur@aur.archlinux.org list-repos` (the package bases your account maintains, sent with the same ssh options and key as `help`): `[PASS]` when the name is yours, `[INFO]` when it is not published yet (the first push creates it), `[WARN]` with an `ssh aur@aur.archlinux.org adopt <name>` hint when it is orphaned, and `[WARN] maintained by <name>; a push is refused unless you are a co-maintainer` when another account owns it. It reports `[INFO] skipped (...)` when `curl` or `jq` is missing, the RPC fails, or the SSH probe is not `ok`, and never `[FAIL]`. Offline `doctor` makes no such call.
 

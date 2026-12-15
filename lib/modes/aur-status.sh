@@ -73,5 +73,9 @@ mode_aur_status() {
         echo "SSH Key: $AUR_SSH_KEY"
     fi
 
+    if [[ -n "${AUR_KEYWORDS:-}" ]]; then
+        echo "Keywords: $AUR_KEYWORDS"
+    fi
+
     return "$rc"
 } 

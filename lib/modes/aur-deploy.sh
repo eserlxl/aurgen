@@ -199,11 +199,18 @@ _aur_deploy_package() {
     fi
     if (( dry_run )); then
         log "[aur-deploy] Dry run: nothing was copied, committed or pushed"
+        # The library is only asked when keywords are set, so a stubbed library still works.
+        if [[ "$AUR_AUTO_PUSH" == "true" && -n "${AUR_KEYWORDS:-}" ]]; then
+            aur_set_keywords "$deploy_name"
+        fi
     elif [[ "$AUR_AUTO_PUSH" == "true" ]]; then
         if [[ "$AUR_PUSH_SUCCEEDED" == "true" ]]; then
             log "[aur-deploy] Successfully deployed $deploy_name to AUR"
             log "[aur-deploy] Package has been pushed to AUR and should be available shortly"
             aur_web_version "$deploy_name" just-pushed
+            if [[ -n "${AUR_KEYWORDS:-}" ]]; then
+                aur_set_keywords "$deploy_name"
+            fi
         fi
     else
         log "[aur-deploy] Successfully deployed $deploy_name to AUR"
@@ -244,8 +251,15 @@ _aur_push_mode() {
     push_to_aur "$push_name" skip_reason || return $?
     if [[ -n "$skip_reason" ]]; then
         log "$skip_reason"
+        # Nothing to push still applies a keywords-only config change to a published package.
+        if [[ -n "${AUR_KEYWORDS:-}" ]] && { (( ${dry_run:-0} )) || aur_keywords_differ "$push_name"; }; then
+            aur_set_keywords "$push_name"
+        fi
     else
         aur_web_version "$push_name" just-pushed
+        if [[ -n "${AUR_KEYWORDS:-}" ]]; then
+            aur_set_keywords "$push_name"
+        fi
     fi
     if [[ -n "${_aur_json_fd:-}" ]]; then
         # A dry run always sets skip_reason; without one this run pushed HEAD.
