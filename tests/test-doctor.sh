@@ -917,6 +917,35 @@ grep -Eq '\[INFO\][[:space:]]+AUR package:.*skipped \(AUR RPC unavailable\)' "$t
 aurpkg_run "$tmp/aurpkg-denied.out" "$rpc_other" '' DOCTOR_SSH_STATE=denied
 grep -Eq '\[INFO\][[:space:]]+AUR package:.*skipped \(AUR SSH auth denied\); ready-demo is maintained by someone-else' "$tmp/aurpkg-denied.out" || fail "a denied SSH probe did not skip with the maintainer name" "$tmp/aurpkg-denied.out"
 grep -Fq "list-repos" "$DOCTOR_ARGV_LOG" && fail "list-repos ran after a denied SSH probe" "$DOCTOR_ARGV_LOG"
+# An unpublished name an official repository already provides is a WARN: the AUR refuses it.
+pacman_bin="$tmp/pacman-bin"
+mkdir -p "$pacman_bin"
+for tool in "$rpc_bin"/*; do
+    ln -sf "$tool" "$pacman_bin/$(basename "$tool")"
+done
+cat > "$pacman_bin/pacman" <<'EOF'
+#!/bin/bash
+printf 'pacman %s\n' "$*" >> "$DOCTOR_ARGV_LOG"
+case "$*" in
+    "-Sl core") printf 'core ready-demo-core 1.0-1\n' ;;
+    "-Sl extra") printf '%b' "${DOCTOR_PACMAN_EXTRA:-}" ;;
+    *) printf 'error: repository "%s" was not found.\n' "${*: -1}" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$pacman_bin/pacman"
+aurpkg_run "$tmp/aurpkg-official.out" "$rpc_none" '' PATH="$pacman_bin" DOCTOR_PACMAN_EXTRA='extra other 2.0-1\nextra ready-demo 1.0-1 [installed]\n'
+grep -Eq '\[WARN\][[:space:]]+AUR package:.*ready-demo is not on the AUR, but \[extra\] already has a package with that name; the AUR refuses such a push' "$tmp/aurpkg-official.out" || fail "an official repository name was not a WARN naming [extra]" "$tmp/aurpkg-official.out"
+grep -Fq "Set another package.name" "$tmp/aurpkg-official.out" || fail "the official repository WARN had no package.name hint" "$tmp/aurpkg-official.out"
+grep -Fq "not published yet" "$tmp/aurpkg-official.out" && fail "the official repository WARN also printed the unpublished INFO" "$tmp/aurpkg-official.out"
+grep -Fxq "pacman -Sl extra" "$DOCTOR_ARGV_LOG" || fail "pacman -Sl extra was not run" "$DOCTOR_ARGV_LOG"
+# A prefix match, or a name only a disabled repository could hold, keeps the INFO line.
+aurpkg_run "$tmp/aurpkg-prefix.out" "$rpc_none" '' PATH="$pacman_bin" DOCTOR_PACMAN_EXTRA='extra ready-demo-extra 1.0-1\n'
+grep -Eq '\[INFO\][[:space:]]+AUR package:.*ready-demo not published yet; the first push creates it' "$tmp/aurpkg-prefix.out" || fail "a prefix match in [extra] did not keep the unpublished INFO" "$tmp/aurpkg-prefix.out"
+grep -Fxq "pacman -Sl multilib" "$DOCTOR_ARGV_LOG" || fail "an unreadable multilib database stopped the lookup early" "$DOCTOR_ARGV_LOG"
+# A published name never asks pacman.
+aurpkg_run "$tmp/aurpkg-published.out" "$rpc_other" '' PATH="$pacman_bin" DOCTOR_PACMAN_EXTRA='extra ready-demo 1.0-1\n'
+grep -Eq '\[WARN\][[:space:]]+AUR package:.*maintained by someone-else' "$tmp/aurpkg-published.out" || fail "a published name lost its maintainer WARN with pacman on PATH" "$tmp/aurpkg-published.out"
+grep -Fq "pacman" "$DOCTOR_ARGV_LOG" && fail "pacman ran for a published AUR package" "$DOCTOR_ARGV_LOG"
 : > "$DOCTOR_ARGV_LOG"
 (cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 DOCTOR_GH_STATE=ok DOCTOR_RPC_BODY="$rpc_other" DOCTOR_LIST_REPOS='' \
     PATH="$rpc_bin" "$ROOT/bin/aurgen" --json --online doctor) >|"$tmp/aurpkg.json" 2>|"$tmp/aurpkg-json.err" || fail "online --json doctor failed for the AUR package check" "$tmp/aurpkg.json"

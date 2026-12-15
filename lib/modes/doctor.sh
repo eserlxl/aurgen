@@ -365,6 +365,24 @@ _doctor_check_config() {
     fi
 }
 
+# Print the first official repository (core, extra, multilib) whose sync database has a
+# package named exactly <name>; return 1 when none does, pacman is missing, or a database
+# cannot be read. Third-party repositories are not consulted.
+# Usage: _doctor_official_repo_of <name>
+_doctor_official_repo_of() {
+    local name="$1" repo="" list=""
+    command -v pacman >/dev/null 2>&1 || return 1
+    for repo in core extra multilib; do
+        list="$(LC_ALL=C pacman -Sl "$repo" 2>/dev/null)" || continue
+        # Compare the second column as a string (the "" forces it), never as a number or regex.
+        if awk -v n="$name" '$2 "" == n "" { found = 1; exit } END { exit !found }' <<< "$list"; then
+            printf '%s\n' "$repo"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # Online only: is the AUR package name free, ours, orphaned, or another account's?
 # Never FAIL, so the exit code does not depend on the network.
 # Usage: _doctor_check_aur_package <name>  (reads AUR_SSH_PROBE)
@@ -380,6 +398,13 @@ _doctor_check_aur_package() {
     fi
     maintainer="$(aur_rpc_maintainer "$name")" || rpc_rc=$?
     if (( rpc_rc == 2 )); then
+        # The AUR refuses a name an official repository already provides; the local sync
+        # database answers that without network or root.
+        if repo="$(_doctor_official_repo_of "$name")"; then
+            _doctor_emit WARN "AUR package" "$name is not on the AUR, but [$repo] already has a package with that name; the AUR refuses such a push"
+            _doctor_hint "Set another package.name in the aurgen config"
+            return 0
+        fi
         _doctor_emit INFO "AUR package" "$name not published yet; the first push creates it"
         return 0
     elif (( rpc_rc != 0 )); then
