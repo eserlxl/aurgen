@@ -58,6 +58,10 @@ mode_test() {
     namcap_available=0
     if command -v namcap >/dev/null 2>&1; then
         namcap_available=1
+    elif [[ "${AURGEN_STRICT:-0}" == "1" ]]; then
+        # --strict fails closed: a gate that skipped namcap must not pass.
+        err "[test] namcap not found; --strict requires it. Install it with: sudo pacman -S namcap"
+        TEST_ERRORS=$((TEST_ERRORS + 1))
     elif (( ${AURGEN_JSON:-0} )); then
         hint namcap test >&2
     else
@@ -101,6 +105,10 @@ mode_test() {
                     golden_status="matched"
                     log "${GREEN}[test] ✓ $test_mode PKGBUILD matches golden file.${RESET}"
                 fi
+            elif [[ "${AURGEN_STRICT:-0}" == "1" ]]; then
+                # --strict fails closed: a skipped regression comparison must not pass.
+                err "[test] ✗ Golden file \"$GOLDEN_FILE\" not found; --strict requires it for \"$test_mode\". Run aurgen golden to create it."
+                TEST_ERRORS=$((TEST_ERRORS + 1))
             else
                 warn "[test] Golden file \"$GOLDEN_FILE\" not found. Skipping PKGBUILD diff for \"$test_mode\"."
             fi
@@ -185,6 +193,8 @@ mode_test() {
     done
     if (( namcap_available )); then
         log "[test] namcap: ran on each generated PKGBUILD"
+    elif [[ "${AURGEN_STRICT:-0}" == "1" ]]; then
+        log "[test] namcap: missing (not installed; an error under --strict)"
     else
         log "[test] namcap: skipped (not installed)"
     fi

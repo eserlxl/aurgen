@@ -99,25 +99,36 @@ mode_lint() {
             fi
         done
     fi
+    # --strict fails closed when shellcheck is missing, even with nothing to lint.
+    local lint_strict=0
+    [[ "${AURGEN_STRICT:-0}" == "1" ]] && lint_strict=1
     if [[ ${#bash_files[@]} -eq 0 ]]; then
         warn "[lint] No bash files found to lint."
-        if (( ${AURGEN_JSON:-0} )); then
-            local empty_sc_avail="false"
-            if command -v shellcheck > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
-                empty_sc_avail="true"
-            fi
-            _lint_print_json "true" "$empty_sc_avail" "$LINT_DEPTH" "null" 0 0 0
+        local empty_sc_avail="false" empty_ok="true"
+        if command -v shellcheck > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
+            empty_sc_avail="true"
+        elif (( lint_strict )); then
+            err "[lint] shellcheck not found; --strict requires it. Install it with: sudo pacman -S shellcheck"
+            empty_ok="false"
         fi
+        if (( ${AURGEN_JSON:-0} )); then
+            _lint_print_json "$empty_ok" "$empty_sc_avail" "$LINT_DEPTH" "null" 0 0 0
+        fi
+        [[ "$empty_ok" == "true" ]] || exit 1
         exit 0
     fi
 
     # Check for shellcheck availability and warn if missing
-    if ! command -v shellcheck > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
+    if command -v shellcheck > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
+        SHELLCHECK_AVAILABLE=1
+    elif (( lint_strict )); then
+        err "[lint] shellcheck not found; --strict requires it. Install it with: sudo pacman -S shellcheck"
+        warn "[lint] Running bash -n only, so syntax errors are still reported."
+        SHELLCHECK_AVAILABLE=0
+    else
         warn "[lint] shellcheck not found - only bash syntax checking will be performed."
         warn "[lint] Install shellcheck for enhanced linting: sudo pacman -S shellcheck"
         SHELLCHECK_AVAILABLE=0
-    else
-        SHELLCHECK_AVAILABLE=1
     fi
 
     # Drop only earlier reports: aur/lint can also be a relative AUR clone or hold user files,
@@ -144,6 +155,8 @@ mode_lint() {
     mkdir -p "$LINT_DIR"
 
     SHELLCHECK_OK=1
+    # A strict run that could not run shellcheck has not passed it.
+    (( lint_strict && ! SHELLCHECK_AVAILABLE )) && SHELLCHECK_OK=0
     BASHN_OK=1
     PASSED_COUNT=0
     FAILED_COUNT=0
@@ -221,6 +234,8 @@ mode_lint() {
                 log "  $f"
             done
             log "${RED}[lint] ✗ Lint checks failed.${RESET}"
+        else
+            log "${RED}[lint] ✗ Lint checks failed: --strict requires shellcheck.${RESET}"
         fi
         exit 1
     fi

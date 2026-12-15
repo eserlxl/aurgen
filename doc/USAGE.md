@@ -511,6 +511,16 @@ aurgen --json lint
 aurgen --json test
 ```
 
+#### `--strict`
+Only valid with `test` and `lint`; any other mode is refused before `aur/` is created. Without it, both gates skip a check they cannot run and still pass; with it, a skipped check is an error:
+- `test`: each missing `aur/golden/PKGBUILD.<mode>.golden` (the mode keeps `golden_status: skipped_missing` and gets `ok: false`; `aurgen golden` creates the files) and a missing `namcap` count as errors, so the run exits `1` with `"ok": false`.
+- `lint`: a missing `shellcheck` is an error. `bash -n` still runs on every file, so syntax reports stay complete, and the run exits `1` with `"ok": false`, also when no bash files are found.
+
+```bash
+aurgen --strict test
+aurgen --strict --json lint
+```
+
 #### `--non-interactive`
 Disable interactive prompts and editors even when stdin is a terminal (`AURGEN_NON_INTERACTIVE=1`). Interactive prompts take their defaults, multi-key GPG selection fails immediately instead of pausing for 10 seconds, `aurgen config edit` refuses to run without touching configuration files, and `aurgen aur` fails rather than prompting if post-upload CDN retries exhaust.
 
