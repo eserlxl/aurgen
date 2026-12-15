@@ -447,10 +447,25 @@ _apply_expanded_mapping_locked() {
     local skip_re='^[[:space:]]*(#.*)?$'
     local default_re='^[[:space:]]*\*\)'
     local in_case=0 line_no=0
+    # Bash runs the first matching arm, but the rebuilt file is sorted, so a second arm for
+    # one name with another package could end up first: refuse it. An exact repeat collapses.
+    local -A arm_line=() arm_package=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         line_no=$((line_no + 1))
         if [[ "$line" =~ $existing_re ]]; then
-            existing_mappings+=("${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
+            tool="${BASH_REMATCH[1]}"
+            package="${BASH_REMATCH[2]}"
+            if [[ -n "${arm_line[$tool]+set}" ]]; then
+                if [[ "${arm_package[$tool]}" != "$package" ]]; then
+                    echo "[expand-mapping] $target_file:$line_no: duplicate case arm for $tool (first arm at line ${arm_line[$tool]})" >&2
+                    echo "[expand-mapping] Keep one arm per name: remove the arm that is no longer wanted" >&2
+                    return 1
+                fi
+                continue
+            fi
+            arm_line[$tool]=$line_no
+            arm_package[$tool]=$package
+            existing_mappings+=("$tool:$package")
         elif (( in_case )); then
             if [[ "$line" =~ $esac_re ]]; then
                 in_case=0

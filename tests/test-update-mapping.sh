@@ -857,6 +857,84 @@ for pair in kept-tool:kept-pkg py:python py3:python getopt:arm-owner; do
     [[ "$got" == "${pair#*:}" ]] || fail "after the one-line rewrite ${pair%%:*} mapped to [$got], want ${pair#*:}"
 done
 
+# Two arms for one name with different packages stop the update before anything is staged: the
+# rebuilt file is sorted, so the dead arm could come first and silently revert the mapping.
+dup_checkout="$tmp/dup-checkout"
+cp -a "$repo" "$dup_checkout"
+dup_live="$dup_checkout/lib/tool-mapping.sh"
+cat >| "$dup_live" <<'EOF'
+#!/bin/bash
+# Hand-edited mapping
+map_tool_to_package() {
+    case "$1" in
+        kept-tool) echo "kept-pkg" ;;
+        dup-tool) echo "pkg-new" ;;
+        dup-tool) echo "pkg-old" ;;
+        *) echo "$1" ;;
+    esac
+}
+EOF
+cp "$dup_live" "$dup_checkout/dup.want"
+ln "$dup_live" "$dup_checkout/dup.orig"
+for entry in apply expand; do
+    dup_out="$dup_checkout/dup-$entry.out"
+    mkdir -p "$dup_checkout/tmp-dup-$entry"
+    if [[ "$entry" == apply ]]; then
+        (
+            export TMPDIR="$dup_checkout/tmp-dup-$entry"
+            # shellcheck source=/dev/null
+            source "$dup_checkout/lib/expand-mapping.sh" || exit 1
+            printf '%s\n' 'added-tool:added-pkg' >| "$MAPPING_OUTPUT"
+            apply_expanded_mapping
+        ) >| "$dup_out" 2>&1
+    else
+        TMPDIR="$dup_checkout/tmp-dup-$entry" "$dup_checkout/scripts/update-mapping" expand >| "$dup_out" 2>&1
+    fi
+    dup_rc=$?
+    (( dup_rc != 0 )) || fail "$entry accepted a mapping with two arms for dup-tool" "$dup_out"
+    grep -Fq "tool-mapping.sh:7: duplicate case arm for dup-tool (first arm at line 6)" "$dup_out" ||
+        fail "$entry did not name both dup-tool arms" "$dup_out"
+    if grep -Fq 'Updated lib/tool-mapping.sh' "$dup_out"; then
+        fail "$entry reported an update for a duplicate arm" "$dup_out"
+    fi
+    cmp -s "$dup_checkout/dup.want" "$dup_live" || fail "$entry changed the mapping with a duplicate arm"
+    [[ "$dup_live" -ef "$dup_checkout/dup.orig" ]] || fail "$entry replaced the mapping inode for a duplicate arm"
+    if compgen -G "$dup_checkout/lib/.tool-mapping.sh.*" >/dev/null; then
+        fail "$entry left a staged library behind for a duplicate arm"
+    fi
+done
+# An exact repeat changes nothing and collapses to one arm; removing the dead arm then applies.
+for dup_variant in repeat removed; do
+    if [[ "$dup_variant" == repeat ]]; then
+        dup_second='dup-tool) echo "pkg-new" ;;'
+    else
+        dup_second=''
+    fi
+    cat >| "$dup_live" <<EOF
+#!/bin/bash
+map_tool_to_package() {
+    case "\$1" in
+        kept-tool) echo "kept-pkg" ;;
+        dup-tool) echo "pkg-new" ;;
+        $dup_second
+        *) echo "\$1" ;;
+    esac
+}
+EOF
+    mkdir -p "$dup_checkout/tmp-$dup_variant"
+    if ! TMPDIR="$dup_checkout/tmp-$dup_variant" TEST_OWNER="dup-owner" \
+        "$dup_checkout/scripts/update-mapping" expand >| "$dup_checkout/$dup_variant.out" 2>&1; then
+        fail "expand refused the mapping after the dead arm was $dup_variant" "$dup_checkout/$dup_variant.out"
+    fi
+    dup_arms=$(command grep -c '^[[:space:]]*dup-tool)' "$dup_live") || true
+    [[ "$dup_arms" == 1 ]] || fail "after the $dup_variant update dup-tool has $dup_arms arms, want 1"
+    for pair in kept-tool:kept-pkg dup-tool:pkg-new getopt:dup-owner; do
+        got=$(bash -c 'source "$1"; map_tool_to_package "$2"' _ "$dup_live" "${pair%%:*}") ||
+            fail "could not use the library after the $dup_variant update"
+        [[ "$got" == "${pair#*:}" ]] || fail "after the $dup_variant update ${pair%%:*} mapped to [$got], want ${pair#*:}"
+    done
+done
+
 # update-mapping runs under set -euo pipefail and exits non-zero when tool-mapping.sh is missing.
 grep -Fxq 'set -euo pipefail' "$repo/scripts/update-mapping" || fail "scripts/update-mapping is not in set -euo pipefail mode"
 rm -f "$mapping"
