@@ -357,7 +357,7 @@ What a dry run leaves alone:
 What it still writes:
 - Preview files under `aur/dry-run/`. On a first run with an `aur/PKGBUILD` and no config, the import goes to `aur/dry-run/aurgen.install.yaml` instead of `aur/aurgen.install.yaml`.
 - `aur/` and `aur/.gitignore`, created at startup if missing. This is general startup behavior for every mode except `aur-status`, `doctor`, the read-only `config` actions, and a writing `config` action whose `-c` / `AURGEN_CONFIG_FILE` points outside `aur/`; it is not something only a dry run does.
-- By default, each run keeps `aurgen.log` and `aurgen-error.log` in its own `run.*` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/aurgen`. When either log uses a default destination, AURGen prints both paths on stderr at startup. Those paths remain readable after later runs.
+- By default, each run keeps `aurgen.log` and `aurgen-error.log` in its own `run.*` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/aurgen`. When either log uses a default destination, AURGen prints both paths on stderr at startup. Those paths remain readable after later runs for 30 days: a run that allocates a new `run.*` directory removes `run.*` directories there that are older than that. Symlinks and the `*.recovery.*` backups in the same directory are never removed.
 
 `clean`, `golden` and the config actions that write (`generate`, `edit`, `reset`, `import`, `init`) have no dry run: with `--dry-run` or `DRY_RUN=1` they stop with an error and exit 1.
 

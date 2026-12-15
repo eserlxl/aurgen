@@ -46,6 +46,11 @@ init_run_logs() {
     done
     if [[ -z "${AURGEN_LOG:-}" || -z "${AURGEN_ERROR_LOG:-}" ]]; then
         run_log_dir="$(mktemp -d -- "$state_dir/run.XXXXXXXX")" || exit 1
+        # Retention: drop run directories untouched for 30 days (43200 minutes). -type d never
+        # matches a symlink, so a run.* link and its target stay, and so do the *.recovery.* files.
+        # Pruning is best effort and never changes this run's outcome.
+        find "$state_dir" -mindepth 1 -maxdepth 1 -type d -name 'run.????????' -mmin +43200 \
+            ! -path "$run_log_dir" -exec rm -rf -- {} + 2>/dev/null || true
         AURGEN_LOG="${AURGEN_LOG:-$run_log_dir/aurgen.log}"
         AURGEN_ERROR_LOG="${AURGEN_ERROR_LOG:-$run_log_dir/aurgen-error.log}"
     fi

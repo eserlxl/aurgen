@@ -78,6 +78,39 @@ unset RELEASE AURGEN_LIB_DIR AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_PUSH_TAG
     grep -Fxq "[aurgen] Output log at ${found[0]}" "$tmp/default-logs.err" || fail "default log path was not printed on stderr" "$tmp/default-logs.err"
 ) || exit 1
 
+# A default run prunes run.* directories older than the 30-day retention, and nothing else.
+(
+    cd "$tmp" || exit 1
+    export XDG_STATE_HOME="$tmp/prune-state"
+    state="$XDG_STATE_HOME/aurgen"
+    outside="$tmp/prune-outside"
+    mkdir -p "$XDG_STATE_HOME" || exit 1
+    mkdir -m 700 "$state" || exit 1
+    mkdir -p "$state/run.aged0001" "$state/run.recent01" "$outside" || exit 1
+    printf 'old\n' > "$state/run.aged0001/aurgen.log"
+    printf 'recent\n' > "$state/run.recent01/aurgen.log"
+    printf 'keep\n' > "$outside/keep.txt"
+    ln -s "$outside" "$state/run.link0001" || exit 1
+    printf 'backup\n' > "$state/config.recovery.20250101.1"
+    touch -d '40 days ago' "$state/run.aged0001" "$outside" "$state/config.recovery.20250101.1" || exit 1
+    touch -h -d '40 days ago' "$state/run.link0001" || exit 1
+
+    # Explicit logs allocate no run directory, so they prune nothing.
+    AURGEN_LOG="$tmp/prune-explicit.log" AURGEN_ERROR_LOG="$tmp/prune-explicit-error.log" \
+        "$ROOT/bin/aurgen" --version >/dev/null || fail "could not open explicit logs beside aged run directories"
+    [[ -d "$state/run.aged0001" ]] || fail "a run with explicit logs pruned an aged run directory"
+
+    unset AURGEN_LOG AURGEN_ERROR_LOG
+    "$ROOT/bin/aurgen" --version >/dev/null 2>"$tmp/prune.err" || fail "default run failed beside aged run directories" "$tmp/prune.err"
+    [[ ! -e "$state/run.aged0001" ]] || fail "aged run directory was not pruned"
+    [[ -f "$state/run.recent01/aurgen.log" ]] || fail "recent run directory was pruned"
+    [[ -L "$state/run.link0001" && -f "$outside/keep.txt" ]] || fail "pruning followed or removed a run.* symlink"
+    [[ -f "$state/config.recovery.20250101.1" ]] || fail "pruning removed a recovery backup"
+    new_log="$(sed -n 's/^\[aurgen\] Output log at //p' "$tmp/prune.err")"
+    [[ "$new_log" == "$state"/run.*/aurgen.log && -f "$new_log" && -f "${new_log%/*}/aurgen-error.log" ]] \
+        || fail "default run lost its own logs while pruning" "$tmp/prune.err"
+) || exit 1
+
 # Release archives before package.keep listed doc/ export-ignored the guides, so an exported source tree may lack them.
 for guide in doc/AUR.md doc/DEVELOPER_GUIDE.md; do
     if [[ ! -f "$ROOT/$guide" ]]; then

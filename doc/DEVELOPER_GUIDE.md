@@ -132,7 +132,7 @@ AURGen integrates with GitHub CLI (`gh`) to automatically upload release assets:
 - `SOURCE_DATE_EPOCH`: Unix timestamp overriding tarball member modification times for reproducible builds
 - `RELEASE`: Override automatic mode detection (1=release mode, 0=development mode)
 - `AURGEN_LIB_DIR`: Set custom library directory path
-- `AURGEN_LOG`: Set custom log file path (default: `aurgen.log` in a new per-run `run.*` directory under `${XDG_STATE_HOME:-~/.local/state}/aurgen`; when either log uses a default destination, both paths are printed on stderr at startup). Overrides only the output log; AURGen and its children append to it, and a relative path starts in the directory where you invoked AURGen
+- `AURGEN_LOG`: Set custom log file path (default: `aurgen.log` in a new per-run `run.*` directory under `${XDG_STATE_HOME:-~/.local/state}/aurgen`; when either log uses a default destination, both paths are printed on stderr at startup, and `run.*` directories older than 30 days are removed). Overrides only the output log; AURGen and its children append to it, and a relative path starts in the directory where you invoked AURGen
 - `AURGEN_ERROR_LOG`: Set custom error log file path (default: `aurgen-error.log` in the same per-run `run.*` directory). Overrides only the error log; AURGen and its children append to it, and a relative path starts in the directory where you invoked AURGen
 - `MAXDEPTH`: Positive integer search depth for lint and clean (default: 5). `0` and any non-integer are refused
 - `DEBUG_LEVEL`: Set to `1` or higher to enable debug logging (defaults to `1` in development mode and `0` in release mode)
