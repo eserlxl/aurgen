@@ -818,7 +818,7 @@ _write_config_template() {
     local config_file="$1"
     local mode="$2"
     local config_dir title_suffix="" headers_note="" headers_prefix=""
-    local exclusions_block="" custom_block=""
+    local config_note="" config_exclude="[]" custom_block=""
     config_dir=$(dirname "$config_file")
 
     # Create directory if it doesn't exist. Callers test the status, which turns
@@ -837,15 +837,10 @@ _write_config_template() {
         title_suffix=" Example"
         headers_note=" (commented out - won't copy include/)"
         headers_prefix="# "
-        # shellcheck disable=SC2016 # $pkgname is literal YAML text
-        exclusions_block='
-# Configuration files with exclusions (exclude test/ and temp/ subdirectories)
-config_with_exclusions:
-  source: etc
-  destination: etc/$pkgname
-  permissions: read-only
-  exclude: [test, temp]
-'
+        # The exclusion sits on the only etc rule: a second rule with the same
+        # source and destination would copy etc/ again and undo it.
+        config_note=" (exclude test/ and temp/ subdirectories)"
+        config_exclude="[test, temp]"
         # shellcheck disable=SC2016 # $pkgname is literal YAML text
         custom_block='
 
@@ -951,13 +946,13 @@ libraries:
   permissions: read-only
   exclude: []
 
-# Configuration files
+# Configuration files${config_note}
 config:
   source: etc
   destination: etc/\$pkgname
   permissions: read-only
-  exclude: []
-${exclusions_block}
+  exclude: ${config_exclude}
+
 # Shared data files
 shared_data:
   source: share

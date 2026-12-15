@@ -253,12 +253,65 @@ for f in "$tmp/default.yaml" "$tmp/example.yaml"; do
         fail "$f missing commented git_branch"
     fi
 done
-if ! grep -q '^config_with_exclusions:' "$tmp/example.yaml"; then
-    fail "example.yaml missing config_with_exclusions"
+# The example's etc exclusions sit on its only etc rule: a second rule with the same
+# source and destination copies etc/ again and puts the excluded files back.
+if grep -q '^config_with_exclusions:' "$tmp/example.yaml" "$tmp/default.yaml"; then
+    fail "generated configs should not contain a duplicate config_with_exclusions rule"
 fi
-if grep -q '^config_with_exclusions:' "$tmp/default.yaml"; then
-    fail "default.yaml should not contain config_with_exclusions"
+if ! grep -q '^# custom_data:' "$tmp/example.yaml" || ! grep -q '^# headers:' "$tmp/example.yaml"; then
+    fail "example.yaml missing commented custom_data or headers block"
 fi
+if grep -q -e '\[test, temp\]' -e 'custom_data' "$tmp/default.yaml"; then
+    fail "default.yaml should not contain example-only exclusions"
+fi
+AUR_DIR="$tmp/example-rules"
+mkdir -p "$AUR_DIR"
+cp "$tmp/example.yaml" "$AUR_DIR/aurgen.install.yaml" || fail "copy example config failed"
+load_aurgen_config || fail "load example config failed"
+get_copy_directories >| "$tmp/example-rules.out" 2>| "$tmp/example-rules.err" ||
+    fail "get_copy_directories failed for the example config" "$tmp/example-rules.err"
+dup_pairs=$(cut -d: -f1,2 "$tmp/example-rules.out" | sort | uniq -d)
+expect_eq "$dup_pairs" "" "example rules sharing a source:destination pair"
+# shellcheck disable=SC2016 # $pkgname is literal rule text
+expect_eq "$(grep '^etc:' "$tmp/example-rules.out")" 'etc:etc/$pkgname:644:test, temp' "example etc rule"
+
+# Packaging a project with the example config leaves etc/test and etc/temp out.
+repo="$tmp/example-package"
+mkdir -p "$repo/aur" "$repo/etc/test" "$repo/etc/temp" || fail "create example package fixture failed"
+cp "$tmp/example.yaml" "$repo/aur/aurgen.install.yaml" || fail "copy example config to fixture failed"
+printf 'keep\n' >| "$repo/etc/keep"
+printf 'test\n' >| "$repo/etc/test/a.conf"
+printf 'temp\n' >| "$repo/etc/temp/b.conf"
+git -C "$repo" init -q || fail "init example package fixture failed"
+git -C "$repo" remote add origin https://example.com/testuser/testpkg.git || fail "set fixture remote failed"
+git -C "$repo" add etc || fail "track example package fixture failed"
+if ! (
+    export LC_ALL=C
+    export LIB_INSTALL_DIR="$ROOT/lib"
+    export PROJECT_ROOT="$repo"
+    export AUR_DIR="$repo/aur"
+    export PKGNAME=testpkg
+    source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
+    gh() { :; }
+    export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    detect_makedepends() { :; }
+    detect_runtime_deps() { :; }
+    load_aurgen_config || exit 1
+    gen_pkgbuild0 || exit 1
+    cd "$repo" || exit 1
+    # shellcheck disable=SC1091 # generated at test time
+    source "$AUR_DIR/PKGBUILD.0" || exit 1
+    pkgdir="$tmp/example-pkgdir" package
+) >| "$tmp/example-package.out" 2>| "$tmp/example-package.err"; then
+    cat "$tmp/example-package.out"
+    fail "packaging with the example config failed" "$tmp/example-package.err"
+fi
+[[ -f "$tmp/example-pkgdir/etc/testpkg/keep" ]] || fail "example package missing etc/testpkg/keep"
+for excluded in test temp; do
+    if [[ -e "$tmp/example-pkgdir/etc/testpkg/$excluded" ]]; then
+        fail "example package installed excluded etc/testpkg/$excluded"
+    fi
+done
 if generate_default_config "$tmp/default.yaml/sub/default.yaml" >"$tmp/fail-def.out" 2>"$tmp/fail-def.err"; then
     fail "generate_default_config should fail when parent is a file"
 fi

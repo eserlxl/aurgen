@@ -328,14 +328,9 @@ libraries:
   permissions: read-only
   exclude: []
 
+# Exclude specific subdirectories. Keep them on the only rule for etc/:
+# a second rule with the same source and destination copies etc/ again.
 config:
-  source: etc
-  destination: etc/$pkgname
-  permissions: read-only
-  exclude: []
-
-# Exclude specific subdirectories
-config_with_exclusions:
   source: etc
   destination: etc/$pkgname
   permissions: read-only
