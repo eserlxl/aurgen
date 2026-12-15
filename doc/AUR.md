@@ -291,6 +291,8 @@ aur_integration:
   # ssh_key: ~/.ssh/aur
   # AUR search keywords, set after each push. When unset, the AUR keeps its own.
   # keywords: [cli, packaging]
+  # Extra files in aur/ published with PKGBUILD and .SRCINFO (a patch, a changelog).
+  # extra_files: [fix.patch]
   validate_before_push: true
 ```
 
@@ -306,6 +308,7 @@ The configuration file also includes AUR integration settings that control how y
 - **`ssh_key`**: SSH key for AUR authentication
 - **`validate_before_push`**: Whether to validate repository before pushing
 - **`keywords`**: AUR search keywords (`[a, b]` or a space- or comma-separated value), lowercased and de-duplicated. After a push aurgen runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>`; when unset, the AUR keywords are left alone
+- **`extra_files`**: Names of files in `aur/` (a patch or other local `source=` entry, a `changelog=` file) that `aur-deploy` copies into the AUR clone and commits with PKGBUILD and `.SRCINFO`; see [Extra files](AUR-INTEGRATION.md#extra-files)
 
 For complete AUR integration documentation, see [doc/AUR-INTEGRATION.md](AUR-INTEGRATION.md).
 

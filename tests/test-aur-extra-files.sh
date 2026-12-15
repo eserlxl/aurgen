@@ -294,4 +294,38 @@ doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert doc["aur_integration"]["extra_files"] == [], doc["aur_integration"]
 PY
 
+# The guides document the key and the doctor check. A trimmed source tree may lack a guide.
+# Print the lines from the first line equal to $2 up to the first later line matching regex $3.
+_doc_block() {
+    awk -v start="$2" -v stop="$3" '
+        !in_block && $0 == start { in_block = 1; print; next }
+        in_block && $0 ~ stop { exit }
+        in_block { print }
+    ' "$1"
+}
+if [[ -f "$ROOT/doc/AUR.md" ]]; then
+    block="$(_doc_block "$ROOT/doc/AUR.md" 'aur_integration:' '^```')"
+    grep -Eq '^ *# extra_files: ' <<<"$block" \
+        || fail "doc/AUR.md aur_integration example does not show extra_files"
+    block="$(_doc_block "$ROOT/doc/AUR.md" '**Key AUR Integration Settings:**' '^$')"
+    grep -Fq -- '- **`extra_files`**' <<<"$block" \
+        || fail "doc/AUR.md AUR integration key list does not name extra_files"
+else
+    printf 'SKIP: doc/AUR.md absent (trimmed source tree), extra_files doc rows not run\n'
+fi
+if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+    block="$(_doc_block "$ROOT/doc/USAGE.md" '#### `doctor`' '^#### ')"
+    grep -Fq -- '`AUR extra files`' <<<"$block" \
+        || fail "doc/USAGE.md doctor section does not name the AUR extra files check"
+else
+    printf 'SKIP: doc/USAGE.md absent (trimmed source tree), doctor extra files doc row not run\n'
+fi
+if [[ -f "$ROOT/doc/AUR-INTEGRATION.md" ]]; then
+    block="$(_doc_block "$ROOT/doc/AUR-INTEGRATION.md" '### Extra files' '^##')"
+    grep -Fq -- '`aurgen doctor`' <<<"$block" \
+        || fail "doc/AUR-INTEGRATION.md Extra files section does not mention aurgen doctor"
+else
+    printf 'SKIP: doc/AUR-INTEGRATION.md absent (trimmed source tree), Extra files doc row not run\n'
+fi
+
 echo "PASS: aur_integration.extra_files deploy, dry run, status and refusals"
