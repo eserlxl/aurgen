@@ -94,7 +94,7 @@ aurgen git
 
 **Use case:** Create git-based AUR packages
 
-`aurgen local`, `aurgen aur`, and `aurgen git` keep the previous `aur/PKGBUILD` and `aur/.SRCINFO` as `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev`. Outside `--dry-run` (and when `AURGEN_KEEP_PREV` is not `1`), if generation fails before `.SRCINFO` is written, `aurgen` restores the pre-run `aur/PKGBUILD` and `aur/.SRCINFO` (or removes partial generated files when none existed beforehand) and deletes the tarball and signature that run created, never one that existed before; the older `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev` and the earlier release tarballs and signatures that startup cleanup set aside (in `aur/.aurgen-recovery.*`) are put back too; once `.SRCINFO` is written, subsequent build, install, or `--deploy` failures leave the newly generated files in place. `aurgen clean` removes those `.prev` files.
+`aurgen local`, `aurgen aur`, and `aurgen git` keep the previous `aur/PKGBUILD` and `aur/.SRCINFO` as `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev`. Outside `--dry-run` (and when `AURGEN_KEEP_PREV` is not `1`), if generation fails before `.SRCINFO` is written, `aurgen` restores the pre-run `aur/PKGBUILD` and `aur/.SRCINFO` (or removes partial generated files when none existed beforehand) and deletes the tarball and signature that run created, never one that existed before; the older `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev` and the earlier release tarballs and signatures that startup cleanup set aside (in `aur/.aurgen-recovery.*`) are put back too; once `.SRCINFO` is written, subsequent build, install, or `--deploy` failures leave the newly generated files in place. `aurgen clean` removes those `.prev` files. A run killed before that restore could finish (`SIGKILL`, out of memory, power loss) or whose restore failed leaves `aur/.aurgen-recovery.*` behind; [`aurgen recover`](#recover) puts those backups back.
 If a restore fails, AURGen reports the recovery directory containing the remaining backups. A release blocked by a missing GitHub CLI can retain a separate archive and signature for manual upload.
 
 ### AUR Integration Modes
@@ -209,7 +209,7 @@ aurgen --online doctor   # Also probe GitHub and AUR SSH authentication (same as
 - Reports `[PASS]`, `[WARN]`, `[FAIL]`, and `[INFO]` diagnostics with `pacman -S` and workflow remediation hints (or structured JSON with `--json`)
 - Detects unimported or incomplete `aur/PKGBUILD` (missing `aur/.SRCINFO`), missing `VERSION`/`LICENSE`/build manifests, and invalid `-c/--config` or `aur/aurgen.install.yaml` settings
 - Inspects the local AUR clone path for missing initialization, colliding non-git paths, broken `.git` repositories, a leftover `index.lock` and an anonymous `https://` push URL (both `[FAIL]`, since `aur-deploy` and `aur-push` refuse them), a rebase or merge stopped on a conflict (`[WARN] AUR clone operation`, with a `git <op> --abort` or `--continue` hint; the rollback hint stays for a merge, cherry-pick or revert, which its reset clears with the unpushed commits, and is dropped for a rebase or `git am`), dirty working trees, and unpushed commits with `aur-init`, `aur-push`, and `aur-deploy --rollback` recovery hints
-- Reports backups an interrupted run left behind as `[WARN] Leftover backups`: each `aur/.aurgen-recovery.*` directory (the pre-run `PKGBUILD`/`.SRCINFO`, `prev/` copies and earlier release tarballs and signatures under `assets/`) and each `.aur-init-backup.*` directory beside the AUR clones (an old clone moved aside by `aur-init`). `aurgen clean` never removes them; compare or restore the files, then delete the directory. While another run holds `aur/.aurgen.lock`, its recovery directory is reported as `[INFO]` instead. `.aurgen-upload.*` manual-upload directories are not reported
+- Reports backups an interrupted run left behind as `[WARN] Leftover backups`: each `aur/.aurgen-recovery.*` directory (the pre-run `PKGBUILD`/`.SRCINFO`, `prev/` copies and earlier release tarballs and signatures under `assets/`) and each `.aur-init-backup.*` directory beside the AUR clones (an old clone moved aside by `aur-init`). `aurgen clean` never removes them; `aurgen recover` restores a single `aur/.aurgen-recovery.*` directory (or compare and restore the files by hand, then delete the directory). While another run holds `aur/.aurgen.lock`, its recovery directory is reported as `[INFO]` instead. `.aurgen-upload.*` manual-upload directories are not reported
 - With `package.source: archive` or `signed-tag`, checks the local version tag those sources build from: a missing `v<pkgver>` tag is a warning with the `git tag` command to run, and an unsigned tag under `signed-tag` is a failure
 - Fails when `check()` in `PKGBUILD.0` runs a `make` target that the release's Makefile does not define (the same check `aur` applies; a target an included makefile may define is a warning), and fails a `VERSION` or tag that is not a valid `pkgver`
 - Reports `Build system: none (no-build project)` only when `PKGBUILD.0` generation agrees: compiled C, C++, Rust, Go or Vala sources without a build system are `unknown`, since they get placeholder build steps
@@ -243,6 +243,29 @@ aurgen clean
 If a packaging run or dry run holds its output lock, `clean` exits before deleting generated files. Retry after that run finishes.
 
 **Use case:** Clean up after testing or before a fresh build
+
+#### `recover`
+Put back the backups an interrupted `local`, `aur` or `git` run left in `aur/.aurgen-recovery.*`.
+
+```bash
+aurgen --dry-run recover   # List what would be restored; changes nothing
+aurgen recover
+```
+
+**What it does:**
+- Every non-dry `local`, `aur` or `git` run first moves the pre-run `aur/PKGBUILD`, `aur/.SRCINFO`, their `.prev` copies, the earlier release tarballs and signatures, and any replaced `.install` hook into a new `aur/.aurgen-recovery.*` directory. A failed run restores them on exit; a run killed before that (`SIGKILL`, out of memory, power loss), or whose restore failed, leaves the directory behind, and `aurgen doctor` reports it as `[WARN] Leftover backups`
+- Restores `PKGBUILD`, `.SRCINFO`, `prev/PKGBUILD.prev` and `prev/.SRCINFO.prev` into `aur/` (each through a fresh file, so a link at the destination is replaced, not written through), and moves the tarballs, signatures and hooks under `assets/` back into `aur/`. Files the backup does not hold are left as they are
+- Before it replaces a file in `aur/` that differs from the backup (a newer `PKGBUILD` from a later run or a manual repair, or the partial output of the killed run), it copies that file, a link kept as a link, into a new `aur/.aurgen-recover-saved.*` directory and names it at the end. Files equal to the backup are not copied. Compare the saved files with `aur/`, keep the ones you need, then remove the directory
+- When it restores a `*.install` hook and `aur/.PKGBUILD.0.stamp` exists, empties the stamp so the next run regenerates `PKGBUILD.0`
+- Removes the recovery directory once every file is restored. If a restore fails, it keeps the backups it could not put back, exits 1, and a later `aurgen recover` retries only those
+- Takes `aur/.aurgen.lock` and refuses (exit 1) while another run holds it, since that run's recovery directory is still in use
+- Refuses (exit 1) when there is more than one recovery directory, listing each with its files: keep the one to restore and move the others out of `aur/`. Also refuses a symlinked `aur/`, and a backup whose `PKGBUILD`, `.SRCINFO`, `prev/` or `assets/`, or a file in `prev/`, is a symlink, so it never copies a file from outside the backup into `aur/`. A symlinked `aur/.aurgen-recovery.*` itself is skipped with a warning
+- Exits 0 without changing anything when there is no `aur/` or no recovery directory; it never creates `aur/`, `aur/.gitignore` or `PKGBUILD.0`
+- With `--dry-run`, prints each planned restore and each file it would save first, and creates nothing: not the lock file, and no `run.*` log directory under the state directory unless `AURGEN_LOG` or `AURGEN_ERROR_LOG` names one (it prunes none either)
+
+The backup holds the state from before the interrupted run started. If that run had already finished its work when it was killed, recover rolls those files back, keeping the newer ones in `aur/.aurgen-recover-saved.*`; check the `--dry-run` list first.
+
+**Use case:** Restore `aur/` after a packaging run was killed
 
 #### `test`
 Dry-run the local, aur and git modes, then check that invalid arguments are rejected. The bash test suite is a separate command: `bash tests/run.sh`.
@@ -364,7 +387,7 @@ What a dry run leaves alone:
 
 What it still writes:
 - Preview files under `aur/dry-run/`. On a first run with an `aur/PKGBUILD` and no config, the import goes to `aur/dry-run/aurgen.install.yaml` instead of `aur/aurgen.install.yaml`.
-- `aur/` and `aur/.gitignore`, created at startup if missing. This is general startup behavior for every mode except `aur-status`, `doctor`, the read-only `config` actions, and a writing `config` action whose `-c` / `AURGEN_CONFIG_FILE` points outside `aur/`; it is not something only a dry run does.
+- `aur/` and `aur/.gitignore`, created at startup if missing. This is general startup behavior for every mode except `aur-status`, `doctor`, `recover`, the read-only `config` actions, and a writing `config` action whose `-c` / `AURGEN_CONFIG_FILE` points outside `aur/`; it is not something only a dry run does.
 - By default, each run keeps `aurgen.log` and `aurgen-error.log` in its own `run.*` directory under `${XDG_STATE_HOME:-$HOME/.local/state}/aurgen`. When either log uses a default destination, AURGen prints both paths on stderr at startup. Those paths remain readable after later runs for 30 days: a run that allocates a new `run.*` directory removes `run.*` directories there that are older than that. Symlinks and the `*.recovery.*` backups in the same directory are never removed.
 
 `clean`, `golden` and the config actions that write (`generate`, `edit`, `reset`, `import`, `init`) have no dry run: with `--dry-run` or `DRY_RUN=1` they stop with an error and exit 1.

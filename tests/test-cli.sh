@@ -1014,7 +1014,7 @@ grep -Fq 'must be sourced, not executed' "$tmp/vm-direct.err" || fail "lib/valid
 if ! (
     # shellcheck source=../lib/valid-modes.sh
     source "$ROOT/lib/valid-modes.sh"
-    expected_modes=(local aur git aur-init aur-deploy aur-push aur-status doctor clean test lint golden config)
+    expected_modes=(local aur git aur-init aur-deploy aur-push aur-status doctor clean recover test lint golden config)
     [[ "${#VALID_MODES[@]}" -eq "${#expected_modes[@]}" ]] || exit 1
     for m in "${expected_modes[@]}"; do
         is_valid_mode "$m" || exit 2
@@ -1027,6 +1027,7 @@ if ! (
     usage_out="$(usage)"
     [[ "$usage_out" == *"Usage: aurgen <mode> [options]"* ]] || exit 4
     [[ "$usage_out" == *"aur-push"* && "$usage_out" == *"--build-only"* && "$usage_out" == *"--rollback"* ]] || exit 5
+    [[ "$usage_out" == *"  recover   Restore the backups an interrupted run left in aur/"* ]] || exit 7
     [[ "$usage_out" != *"no changes, for testing"* && "$usage_out" == *"--dry-run       Preview"*"aur/dry-run/"* ]] || exit 6
 ); then
     fail "lib/valid-modes.sh unit assertions failed"

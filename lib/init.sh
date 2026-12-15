@@ -46,8 +46,9 @@ fi
 _init_needs_aur_dir() {
     local aur_dir="$1"
     # Read-only modes inspect aur/ but never create it or rewrite aur/.gitignore.
+    # recover only puts back the backups it finds in an existing aur/.
     case "${AURGEN_MODE:-}" in
-        aur-status|doctor) return 1 ;;
+        aur-status|doctor|recover) return 1 ;;
         aur-deploy)
             if (( ${dry_run:-0} && ${AURGEN_ROLLBACK:-0} )); then
                 return 1
@@ -399,7 +400,8 @@ aurgen_init() {
     if (( dry_isolated || import_preview || ${dry_run:-0} == 0 )) &&
         [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
            "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
-           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" ]] &&
+           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" &&
+           "${AURGEN_MODE:-}" != "recover" ]] &&
         _import_recipe_unimported "$config_file" "$AUR_DIR"; then
         local import_status=0
         if (( template_isolated || import_preview )); then
@@ -512,10 +514,10 @@ aurgen_init() {
     declare -gr PKGNAME
 
     # Skip PKGBUILD.0 and GH_USER logic for the modes that never read them: lint, clean,
-    # config, test, aur-status, doctor and the AUR clone modes (aur-init, aur-deploy, aur-push),
-    # so those never write aur/ files or .gitattributes (and for non-isolated dry runs whose
-    # mode reads aur/ directly).
-    if [[ "$config_loaded" -eq 1 && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" && "${AURGEN_MODE:-}" != "aur-init" && "${AURGEN_MODE:-}" != "aur-deploy" && "${AURGEN_MODE:-}" != "aur-push" ]] && (( dry_isolated || ${dry_run:-0} == 0 )); then
+    # config, test, aur-status, doctor, recover and the AUR clone modes (aur-init, aur-deploy,
+    # aur-push), so those never write aur/ files or .gitattributes (and for non-isolated dry runs
+    # whose mode reads aur/ directly).
+    if [[ "$config_loaded" -eq 1 && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" && "${AURGEN_MODE:-}" != "recover" && "${AURGEN_MODE:-}" != "aur-init" && "${AURGEN_MODE:-}" != "aur-deploy" && "${AURGEN_MODE:-}" != "aur-push" ]] && (( dry_isolated || ${dry_run:-0} == 0 )); then
         # Source PKGBUILD.0 checker
         # shellcheck source=../lib/check-pkgbuild0.sh
         . "$LIB_INSTALL_DIR/check-pkgbuild0.sh"

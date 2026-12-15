@@ -195,6 +195,8 @@ source "$LIB_INSTALL_DIR/modes/local.sh"
 # shellcheck source=/dev/null
 source "$LIB_INSTALL_DIR/modes/clean.sh"
 # shellcheck source=/dev/null
+source "$LIB_INSTALL_DIR/modes/recover.sh"
+# shellcheck source=/dev/null
 source "$LIB_INSTALL_DIR/modes/lint.sh"
 # shellcheck source=/dev/null
 source "$LIB_INSTALL_DIR/modes/golden.sh"
@@ -620,6 +622,12 @@ fi
 if [[ "$MODE" == "config" ]]; then
     _config_validate_args "${CONFIG_ARGS[@]}" || exit 1
 fi
+# A recovery preview writes nothing, logs included: it allocates no run directory and prunes
+# none. Destinations the caller set explicitly still receive the output.
+if (( dry_run )) && [[ "$MODE" == "recover" ]]; then
+    AURGEN_LOG="${AURGEN_LOG:-/dev/null}"
+    AURGEN_ERROR_LOG="${AURGEN_ERROR_LOG:-/dev/null}"
+fi
 init_run_logs
 # shellcheck disable=SC2034 # Read by lib/aur-integration.sh and lib/helpers.sh
 export AURGEN_STATUS_DIFF="$status_diff"
@@ -761,6 +769,11 @@ case "$MODE" in
         ;;
     config)
         # No special tools required for config mode
+        ;;
+    recover)
+        # The output lock keeps recover away from a run whose backups are still in use;
+        # cmp tells which files in aur/ differ from the backup and must be saved first.
+        require flock cmp || exit 1
         ;;
     # clean and test modes do not require special tools
 esac
@@ -926,6 +939,11 @@ case "$MODE" in
         fi
         mode_clean
         exit 0
+        ;;
+    recover)
+        status=0
+        mode_recover || status=$?
+        exit "$status"
         ;;
     test)
         mode_test
