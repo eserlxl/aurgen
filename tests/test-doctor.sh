@@ -642,6 +642,39 @@ grep -Fq "aurgen aur-deploy --rollback" "$tmp/dirty.out" || fail "doctor missing
 grep -Eq '\[WARN\][[:space:]]+AUR artifacts:[[:space:]]+aur/PKGBUILD exists without aur/\.SRCINFO' "$tmp/dirty.out" || fail "doctor missing orphaned aur/PKGBUILD warning" "$tmp/dirty.out"
 grep -Fq "# dirty" "$ready_clone/PKGBUILD" || fail "doctor mutated dirty AUR clone"
 rm -f "$ready_repo/aur/PKGBUILD"
+if grep -Fq "AUR clone operation:" "$tmp/dirty.out"; then
+    fail "doctor reported an operation on a clone without one" "$tmp/dirty.out"
+fi
+
+# A conflicted merge is reported with git's own --abort or --continue.
+git -C "$ready_clone" checkout -q -- PKGBUILD
+git -C "$ready_clone" checkout -q -b side
+printf '# side\n' >> "$ready_clone/PKGBUILD"
+git -C "$ready_clone" commit -q -am side
+git -C "$ready_clone" checkout -q master
+printf '# master\n' >> "$ready_clone/PKGBUILD"
+git -C "$ready_clone" commit -q -am master
+if git -C "$ready_clone" merge -q side >/dev/null 2>&1; then fail "test setup: the merge should conflict"; fi
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/merge.out" 2>|"$tmp/merge.err"; then
+    fail "doctor should exit 0 on a clone with a merge in progress" "$tmp/merge.out"
+fi
+grep -Eq "\[WARN\][[:space:]]+AUR clone operation:[[:space:]]+merge in progress at $ready_clone\$" "$tmp/merge.out" || fail "doctor did not report the merge in progress" "$tmp/merge.out"
+grep -Fq "git -C $ready_clone merge --abort" "$tmp/merge.out" || fail "doctor did not hint merge --abort" "$tmp/merge.out"
+# On the branch, the rollback's reset still clears the merge with the unpushed commits.
+grep -Fq "aurgen aur-deploy --rollback" "$tmp/merge.out" || fail "doctor dropped the rollback hint for a merge on the branch" "$tmp/merge.out"
+git -C "$ready_clone" merge --abort
+
+# A stopped rebase detaches HEAD, so the rollback cannot finish it: only git's own hint is shown.
+if git -C "$ready_clone" rebase -q side >/dev/null 2>&1; then fail "test setup: the rebase should stop"; fi
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/rebase.out" 2>|"$tmp/rebase.err"; then
+    fail "doctor should exit 0 on a clone with a rebase in progress" "$tmp/rebase.out"
+fi
+grep -Eq "\[WARN\][[:space:]]+AUR clone operation:[[:space:]]+rebase in progress at $ready_clone\$" "$tmp/rebase.out" || fail "doctor did not report the rebase in progress" "$tmp/rebase.out"
+grep -Fq "git -C $ready_clone rebase --abort" "$tmp/rebase.out" || fail "doctor did not hint rebase --abort" "$tmp/rebase.out"
+if grep -Fq "aurgen aur-deploy --rollback" "$tmp/rebase.out"; then
+    fail "doctor hinted a rollback for a rebase in progress" "$tmp/rebase.out"
+fi
+git -C "$ready_clone" rebase --abort
 
 # A broken .git directory inside another checkout
 rm -rf "$ready_clone"

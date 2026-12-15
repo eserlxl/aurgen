@@ -91,4 +91,60 @@ grep -Fq 'Would push 1 commit(s)' "$tmp/direct.out" || fail "direct push preview
 ( rollback_aur_repo demo ) >"$tmp/rb2.out" 2>"$tmp/rb2.err" || fail "rollback failed on an unlocked clone" "$tmp/rb2.err"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$published" ]] || fail "rollback left the pending commit"
 
+# A conflicted merge or rebase is reported with git's own --abort, without changing the exit code.
+_aur_st_fetch_web() { :; }
+_aur_st_fetch_github() { :; }
+gitc() { git -C "$clone" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false "$@"; }
+# Sets status_rc; text and --json must agree on it.
+status_of() {
+    local json_rc=0
+    status_rc=0
+    ( get_aur_status demo ) >"$tmp/$1.out" 2>"$tmp/$1.err" || status_rc=$?
+    ( AURGEN_JSON=1 get_aur_status demo ) >"$tmp/$1.json" 2>>"$tmp/$1.err" || json_rc=$?
+    (( status_rc == json_rc )) || fail "$1: text and --json exit codes differ: $status_rc vs $json_rc" "$tmp/$1.err"
+}
+# jq is an aurgen dependency; a minimal packaging install may lack python3.
+json_op() {
+    jq -r 'if has("git_operation") then .git_operation // "null" else "missing" end' "$tmp/$1.json"
+}
+if op="$(aur_clone_operation "$clone")"; then
+    fail "a clean clone reported operation $op"
+fi
+status_of clean
+if grep -Fq 'Operation:' "$tmp/clean.out"; then fail "a clean clone printed an Operation line" "$tmp/clean.out"; fi
+[[ "$(json_op clean)" == null ]] || fail "a clean clone's git_operation is not null" "$tmp/clean.json"
+
+gitc checkout -q -b side
+printf 'pkgname=demo\n# side\n' > "$clone/PKGBUILD"
+gitc commit -q -am side
+gitc checkout -q master
+printf 'pkgname=demo\n# master\n' > "$clone/PKGBUILD"
+gitc commit -q -am master
+if gitc merge -q side >/dev/null 2>&1; then fail "test setup: the merge should conflict"; fi
+[[ "$(aur_clone_operation "$clone")" == merge ]] || fail "aur_clone_operation did not report the merge"
+status_of merge
+merge_rc="$status_rc"
+grep -Fq "Operation: merge in progress; run git -C $clone merge --abort" "$tmp/merge.out" || fail "aur-status did not report the merge" "$tmp/merge.out"
+[[ "$(json_op merge)" == merge ]] || fail "--json git_operation is not merge" "$tmp/merge.json"
+# The same clone without the merge state gives the same exit code and output.
+merge_head="$clone/$(git -C "$clone" rev-parse --git-path MERGE_HEAD)"
+mv "$merge_head" "$tmp/MERGE_HEAD"
+status_of hidden
+hidden_rc="$status_rc"
+mv "$tmp/MERGE_HEAD" "$merge_head"
+(( merge_rc == hidden_rc )) || fail "the merge changed the aur-status exit code: $merge_rc vs $hidden_rc"
+diff <(grep -v '^Operation:' "$tmp/merge.out") "$tmp/hidden.out" >/dev/null || fail "the merge changed other aur-status lines" "$tmp/merge.out"
+# git-path resolves per worktree: a linked worktree of the clone has no merge in progress.
+git -C "$clone" worktree add -q --detach "$tmp/linked" side
+if op="$(aur_clone_operation "$tmp/linked")"; then fail "a linked worktree reported the main worktree's $op"; fi
+gitc merge --abort
+
+if gitc rebase -q side >/dev/null 2>&1; then fail "test setup: the rebase should stop"; fi
+[[ "$(aur_clone_operation "$clone")" == rebase ]] || fail "aur_clone_operation did not report the rebase"
+status_of rebase
+grep -Fq "Operation: rebase in progress; run git -C $clone rebase --abort" "$tmp/rebase.out" || fail "aur-status did not report the rebase" "$tmp/rebase.out"
+[[ "$(json_op rebase)" == rebase ]] || fail "--json git_operation is not rebase" "$tmp/rebase.json"
+gitc rebase --abort
+if op="$(aur_clone_operation "$clone")"; then fail "an aborted rebase still reported $op"; fi
+
 echo "PASS test-aur-index-lock.sh"

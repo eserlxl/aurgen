@@ -1118,6 +1118,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["index_lock"] == sys.argv[2], d["index_lock"]
 assert d["https_push_url"] == "https://aur.archlinux.org/relpkg.git", d["https_push_url"]
+assert "git_operation" in d and d["git_operation"] is None, d.get("git_operation", "missing")
 PY
 rm -f "$rel_clone/.git/index.lock"
 git -C "$rel_clone" config --unset remote.origin.pushurl

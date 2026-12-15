@@ -707,7 +707,14 @@ _doctor_check_signing() {
         _doctor_emit FAIL "AUR clone" "broken git repository at $aur_repo_path"
         _doctor_hint "Reinitialize or inspect $aur_repo_path with 'aurgen aur-init'"
     else
-        local aur_dirty="" aur_ahead=""
+        local aur_dirty="" aur_ahead="" aur_op="" aur_rollback_hint=1
+        # An interrupted rebase or merge is finished with git's own --abort or --continue. The
+        # rollback's reset --hard still clears a merge, cherry-pick or revert on the branch, but
+        # cannot end a rebase (HEAD is detached, without @{u}) or a git am.
+        aur_op="$(aur_clone_operation "$aur_repo_path")" || aur_op=""
+        if [[ "$aur_op" == rebase || "$aur_op" == am ]]; then
+            aur_rollback_hint=0
+        fi
         aur_dirty="$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || true)"
         # aur-push publishes origin/master..HEAD whatever the branch tracks; fall back to
         # the upstream when origin's master is not fetched, as aur-status does. A first commit
@@ -722,10 +729,14 @@ _doctor_check_signing() {
                 dirty_msg="$dirty_msg ($aur_ahead unpushed commit(s))"
             fi
             _doctor_emit WARN "AUR clone" "$dirty_msg"
-            _doctor_hint "Inspect or reset unpushed clone state with 'aurgen aur-deploy --rollback'"
+            if (( aur_rollback_hint )); then
+                _doctor_hint "Inspect or reset unpushed clone state with 'aurgen aur-deploy --rollback'"
+            fi
         elif [[ "$aur_ahead" =~ ^[0-9]+$ ]] && (( aur_ahead > 0 )); then
             _doctor_emit INFO "AUR clone" "present at $aur_repo_path ($aur_ahead unpushed commit(s))"
-            _doctor_hint "Run 'aurgen aur-push' to publish or 'aurgen aur-deploy --rollback' to revert"
+            if (( aur_rollback_hint )); then
+                _doctor_hint "Run 'aurgen aur-push' to publish or 'aurgen aur-deploy --rollback' to revert"
+            fi
         else
             _doctor_emit PASS "AUR clone" "present at $aur_repo_path"
         fi
@@ -736,6 +747,12 @@ _doctor_check_signing() {
         if aur_lock="$(aur_index_lock "$aur_repo_path")"; then
             _doctor_emit FAIL "AUR clone lock" "$aur_lock is left over from an interrupted git command"
             _doctor_hint "If no git process is running in $aur_repo_path, remove $aur_lock"
+        fi
+        if [[ -n "$aur_op" ]]; then
+            local aur_op_hint
+            aur_op_hint="$(aur_clone_operation_hint "$aur_repo_path" "$aur_op")"
+            _doctor_emit WARN "AUR clone operation" "$aur_op in progress at $aur_repo_path"
+            _doctor_hint "${aur_op_hint^}"
         fi
         if aur_push_url="$(aur_https_push_url "$aur_repo_path")"; then
             aur_push_url=$(aurgen_display_remote_url "$aur_push_url")

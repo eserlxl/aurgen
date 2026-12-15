@@ -1533,6 +1533,34 @@ aur_index_lock() {
     printf '%s\n' "$lock"
 }
 
+# Print the git operation a conflict or stop left in progress in the clone (rebase, am, merge,
+# cherry-pick or revert); 1 when there is none. --git-path resolves per linked worktree.
+# Usage: aur_clone_operation <aur_repo_path>
+aur_clone_operation() {
+    local aur_repo_path="$1" name="" op="" path=""
+    for name in rebase-merge:rebase rebase-apply:rebase MERGE_HEAD:merge CHERRY_PICK_HEAD:cherry-pick REVERT_HEAD:revert; do
+        path="$(_aur_clone_git "$aur_repo_path" rev-parse --git-path "${name%%:*}" 2>/dev/null)" || return 1
+        [[ -n "$path" ]] || continue
+        [[ "$path" == /* ]] || path="$aur_repo_path/$path"
+        [[ -e "$path" ]] || continue
+        op="${name#*:}"
+        # git am keeps its state in rebase-apply too, marked by an applying file.
+        [[ "${name%%:*}" == rebase-apply && -e "$path/applying" ]] && op=am
+        printf '%s\n' "$op"
+        return 0
+    done
+    return 1
+}
+
+# Print how to finish or abandon an in-progress git operation; aur-deploy --rollback cannot,
+# since a rebase leaves HEAD detached without an upstream.
+# Usage: aur_clone_operation_hint <aur_repo_path> <operation>
+aur_clone_operation_hint() {
+    local git_cmd
+    git_cmd="git -C $(printf '%q' "$1") $2"
+    printf 'run %s --abort to cancel it, or resolve the conflicts and run %s --continue\n' "$git_cmd" "$git_cmd"
+}
+
 aur_clone_unlocked() {
     local aur_repo_path="$1" lock=""
     if lock="$(aur_index_lock "$aur_repo_path")"; then
@@ -2711,6 +2739,7 @@ _aur_inspect_status() {
     AUR_ST_GH_TARBALL=""
     AUR_ST_GH_SIGNATURE=""
     AUR_ST_INDEX_LOCK=""
+    AUR_ST_GIT_OPERATION=""
     AUR_ST_HTTPS_PUSH_URL=""
     AUR_ST_RC=0
 
@@ -2724,6 +2753,7 @@ _aur_inspect_status() {
     AUR_ST_REPO_EXISTS=1
     # aur-deploy and aur-push refuse both; they do not change the exit code here.
     AUR_ST_INDEX_LOCK="$(aur_index_lock "$aur_repo_path")" || AUR_ST_INDEX_LOCK=""
+    AUR_ST_GIT_OPERATION="$(aur_clone_operation "$aur_repo_path")" || AUR_ST_GIT_OPERATION=""
     AUR_ST_HTTPS_PUSH_URL="$(aur_https_push_url "$aur_repo_path")" || AUR_ST_HTTPS_PUSH_URL=""
     AUR_ST_GIT_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || echo "error")
     AUR_ST_REMOTE_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain --branch 2>/dev/null | grep '^##' || echo "error")
@@ -2850,6 +2880,7 @@ _aur_print_status_json() {
     printf '"verdict": %s, ' "$verdict_json"
     printf '"release_pending": %s, ' "$release_pending_json"
     printf '"index_lock": %s, ' "$(_aurgen_json_nullable_string "${AUR_ST_INDEX_LOCK:-}")"
+    printf '"git_operation": %s, ' "$(_aurgen_json_nullable_string "${AUR_ST_GIT_OPERATION:-}")"
     printf '"https_push_url": %s, ' "$(_aurgen_json_nullable_string "${AUR_ST_HTTPS_PUSH_URL:-}")"
     printf '"pending": %s, ' "$pending"
     printf '"aur_web": %s, ' "$aur_web_json"
@@ -2931,6 +2962,9 @@ get_aur_status() {
 
     if [[ -n "${AUR_ST_INDEX_LOCK:-}" ]]; then
         echo "Index lock: $AUR_ST_INDEX_LOCK is left over from an interrupted git command; if no git process is running there, remove it (aur-deploy and aur-push refuse until then)"
+    fi
+    if [[ -n "${AUR_ST_GIT_OPERATION:-}" ]]; then
+        echo "Operation: $AUR_ST_GIT_OPERATION in progress; $(aur_clone_operation_hint "$AUR_ST_REPO_PATH" "$AUR_ST_GIT_OPERATION")"
     fi
     if [[ -n "${AUR_ST_HTTPS_PUSH_URL:-}" ]]; then
         echo "Push URL: $AUR_ST_HTTPS_PUSH_URL does not accept pushes; run: git -C $(printf '%q' "$AUR_ST_REPO_PATH") remote set-url --push origin ssh://aur@aur.archlinux.org/$(basename "$AUR_ST_REPO_PATH").git"
