@@ -559,6 +559,30 @@ _doctor_check_signing() {
         fi
     fi
 
+    # aur-deploy refuses an extra file it cannot resolve, after 'aurgen aur' has already
+    # published the release; check with deploy's own resolver so the two cannot disagree.
+    # An invalid config is reported once, under Configuration.
+    if (( config_ok )) && (( ${#AUR_EXTRA_FILES[@]} )); then
+        local extra_out="" extra_line=""
+        if extra_out="$(
+            declare -a extra_names=()
+            # shellcheck disable=SC2034 # Filled through the resolver's nameref
+            declare -A extra_sources=()
+            RED='' RESET='' _aur_extra_sources extra_names extra_sources 2>&1 >/dev/null || exit 1
+            printf '%s' "${extra_names[*]}"
+        )"; then
+            _doctor_emit PASS "AUR extra files" "$extra_out"
+        else
+            while IFS= read -r extra_line; do
+                [[ -n "$extra_line" ]] || continue
+                extra_line="${extra_line#"[ERROR] "}"
+                extra_line="${extra_line#"[aur-integration] "}"
+                _doctor_emit FAIL "AUR extra files" "$extra_line"
+            done <<< "${extra_out:-cannot resolve aur_integration.extra_files}"
+            _doctor_hint "Add each listed file to aur/ (git add -f), or remove it from aur_integration.extra_files"
+        fi
+    fi
+
     if [[ "${AURGEN_DOCTOR_ONLINE:-0}" == "1" ]]; then
         AUR_SSH_PROBE=""
         aur_probe_ssh >/dev/null 2>&1 || true

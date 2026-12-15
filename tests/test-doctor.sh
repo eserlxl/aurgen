@@ -383,6 +383,53 @@ if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$bad_inst" do
 fi
 grep -Fq "[FAIL] Install scriptlet:" "$tmp/badinst.out" || fail "missing install scriptlet FAIL" "$tmp/badinst.out"
 
+# aur-deploy refuses an extra file it cannot resolve, so doctor must not call the project ready.
+if grep -Fq "AUR extra files" "$tmp/ready.out"; then
+    fail "doctor reported AUR extra files without aur_integration.extra_files" "$tmp/ready.out"
+fi
+extra_cfg="$tmp/extra-cfg.yaml"
+printf 'package:\n  name: ready-demo\n  source: archive\naur_integration:\n  extra_files: [fix.patch, missing.patch]\n' > "$extra_cfg"
+printf 'patch\n' > "$ready_repo/aur/fix.patch"
+extra_rc=0
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$extra_cfg" doctor) >|"$tmp/extra.out" 2>|"$tmp/extra.err" || extra_rc=$?
+(( extra_rc == 1 )) || fail "doctor should exit 1 for a missing extra file (rc=$extra_rc)" "$tmp/extra.out"
+grep -Eq '\[FAIL\][[:space:]]+AUR extra files:.*missing\.patch' "$tmp/extra.out" || fail "missing AUR extra files FAIL naming missing.patch" "$tmp/extra.out"
+[[ ! -e "$ready_repo/aur/missing.patch" ]] || fail "doctor created a missing extra file"
+extra_json_rc=0
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -c "$extra_cfg" --json doctor) >|"$tmp/extra.json" 2>|"$tmp/extra-json.err" || extra_json_rc=$?
+(( extra_json_rc == 1 )) || fail "--json doctor should exit 1 for a missing extra file (rc=$extra_json_rc)" "$tmp/extra.json"
+python3 - "$tmp/extra.json" <<'PY' || fail "--json doctor did not report the missing extra file" "$tmp/extra.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["ready"] is False, d
+assert d["next"] is None, d
+checks = [c for c in d["checks"] if c["label"] == "AUR extra files"]
+assert len(checks) == 1, checks
+assert checks[0]["level"] == "FAIL", checks
+assert "missing.patch" in checks[0]["detail"], checks
+PY
+# An extra file that resolves outside the project is refused by deploy as well.
+printf 'outside\n' > "$tmp/outside.patch"
+ln -s "$tmp/outside.patch" "$ready_repo/aur/missing.patch"
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$extra_cfg" doctor) >|"$tmp/extra-link.out" 2>|"$tmp/extra-link.err" && fail "doctor should exit 1 for an extra file outside the project" "$tmp/extra-link.out"
+grep -Eq '\[FAIL\][[:space:]]+AUR extra files:.*within the project.*missing\.patch' "$tmp/extra-link.out" || fail "missing AUR extra files FAIL for an outside symlink" "$tmp/extra-link.out"
+rm -f "$ready_repo/aur/missing.patch"
+printf 'patch\n' > "$ready_repo/aur/missing.patch"
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$extra_cfg" doctor) >|"$tmp/extra-ok.out" 2>|"$tmp/extra-ok.err"; then
+    fail "doctor should pass once every extra file exists" "$tmp/extra-ok.out"
+fi
+grep -Eq '\[PASS\][[:space:]]+AUR extra files:[[:space:]]+fix\.patch missing\.patch$' "$tmp/extra-ok.out" || fail "missing AUR extra files PASS listing the names" "$tmp/extra-ok.out"
+rm -f "$ready_repo/aur/missing.patch"
+# A config doctor already reports as invalid gets no second failure for its extra files.
+printf 'package:\n  unknown_key: bogus\naur_integration:\n  extra_files: [missing.patch]\n' > "$tmp/extra-badcfg.yaml"
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$tmp/extra-badcfg.yaml" doctor) >|"$tmp/extra-badcfg.out" 2>|"$tmp/extra-badcfg.err" || true
+grep -Fq "[FAIL] Configuration:" "$tmp/extra-badcfg.out" || fail "missing invalid config FAIL" "$tmp/extra-badcfg.out"
+if grep -Fq "AUR extra files" "$tmp/extra-badcfg.out"; then
+    fail "doctor reported extra files for an invalid config" "$tmp/extra-badcfg.out"
+fi
+rm -f "$ready_repo/aur/fix.patch" "$tmp/outside.patch"
+
 bad_gpg="$tmp/bad-gpg.yaml"
 printf 'package:\n  gpg_key: FFFFFFFFFFFFFFFF\n' > "$bad_gpg"
 if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$bad_gpg" doctor) >|"$tmp/badgpg.out" 2>|"$tmp/badgpg.err"; then
