@@ -238,6 +238,42 @@ name_for_fail=notes-redeploy expect_tree PKGBUILD .SRCINFO fix.patch notes.insta
 rm -f "$repo/aur/notes.install"
 write_config 'extra_files: [fix.patch]'
 
+# An extra file that names the active install= scriptlet is staged once, as the scriptlet: one
+# preview, one copy, and status reports a change to it as the scriptlet, not as an extra file.
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.saved"
+printf 'pkgname=demopkg\npkgver=1.0.0\npkgrel=1\narch=(any)\ninstall=demopkg.install\nsource=(fix.patch)\nsha256sums=(SKIP)\npackage() { :; }\n' > "$repo/aur/PKGBUILD"
+printf 'pkgbase = demopkg\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n\tinstall = demopkg.install\n\tsource = fix.patch\n\tsha256sums = SKIP\n\npkgname = demopkg\n' > "$tmp/hook.srcinfo"
+export FAKE_SRCINFO="$tmp/hook.srcinfo"
+printf 'post_install() { echo hook; }\n' > "$repo/aur/demopkg.install"
+write_config 'extra_files: [demopkg.install, fix.patch]'
+
+run hook-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with the scriptlet in extra_files failed" hook-dry
+[[ "$(grep -Fxc 'new file: demopkg.install' "$tmp/hook-dry.out")" == 1 ]] \
+    || fail "--dry-run aur-deploy did not print new file: demopkg.install exactly once" hook-dry
+
+run hook-deploy aur-deploy || fail "aur-deploy with the scriptlet in extra_files failed" hook-deploy
+copied=$(grep -h '^.*Copied PKGBUILD' "$tmp/hook-deploy.out" "$tmp/hook-deploy.err")
+[[ "$(grep -o 'demopkg\.install' <<< "$copied" | wc -l)" == 1 ]] \
+    || fail "aur-deploy did not name demopkg.install exactly once in its copy message: $copied" hook-deploy
+name_for_fail=hook-deploy expect_tree PKGBUILD .SRCINFO demopkg.install fix.patch
+
+status_rc=0
+run hook-status aur-status || status_rc=$?
+[[ "$status_rc" == 0 ]] || fail "aur-status after deploying the scriptlet listed in extra_files exited $status_rc, expected 0" hook-status
+
+printf 'post_install() { echo changed; }\n' > "$repo/aur/demopkg.install"
+status_rc=0
+run hook-edit aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status with an edited scriptlet listed in extra_files exited $status_rc, expected 3" hook-edit
+grep -Fq 'install scriptlet differs or is missing' "$tmp/hook-edit.out" \
+    || fail "aur-status did not report the edited scriptlet as the install scriptlet" hook-edit
+grep -Fq 'extra file demopkg.install' "$tmp/hook-edit.out" \
+    && fail "aur-status reported the scriptlet listed in extra_files as an extra file" hook-edit
+mv "$tmp/PKGBUILD.saved" "$repo/aur/PKGBUILD"
+rm -f "$repo/aur/demopkg.install"
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+write_config 'extra_files: [fix.patch]'
+
 # Effective configuration reports the list in both forms.
 write_config 'extra_files: fix.patch, LICENSE fix.patch'
 run eff-json --json config show effective || fail "--json config show effective failed" eff-json
