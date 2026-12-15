@@ -428,6 +428,33 @@ grep -Fq "[FAIL] Configuration:" "$tmp/extra-badcfg.out" || fail "missing invali
 if grep -Fq "AUR extra files" "$tmp/extra-badcfg.out"; then
     fail "doctor reported extra files for an invalid config" "$tmp/extra-badcfg.out"
 fi
+# Deploy stops at the first unresolvable file; doctor must name every one before the release.
+extra_multi_cfg="$tmp/extra-multi.yaml"
+printf 'package:\n  name: ready-demo\n  source: archive\naur_integration:\n  extra_files: [a.patch, b.patch, fix.patch]\n' > "$extra_multi_cfg"
+extra_multi_rc=0
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$extra_multi_cfg" doctor) >|"$tmp/extra-multi.out" 2>|"$tmp/extra-multi.err" || extra_multi_rc=$?
+(( extra_multi_rc == 1 )) || fail "doctor should exit 1 for two missing extra files (rc=$extra_multi_rc)" "$tmp/extra-multi.out"
+grep -Eq '\[FAIL\][[:space:]]+AUR extra files:.*/a\.patch' "$tmp/extra-multi.out" || fail "missing AUR extra files FAIL naming a.patch" "$tmp/extra-multi.out"
+grep -Eq '\[FAIL\][[:space:]]+AUR extra files:.*/b\.patch' "$tmp/extra-multi.out" || fail "missing AUR extra files FAIL naming b.patch" "$tmp/extra-multi.out"
+extra_multi_fails="$(grep -Ec '\[FAIL\][[:space:]]+AUR extra files:' "$tmp/extra-multi.out")" || true
+[[ "$extra_multi_fails" == 2 ]] || fail "expected two AUR extra files FAIL lines, got $extra_multi_fails" "$tmp/extra-multi.out"
+(cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -c "$extra_multi_cfg" --json doctor) >|"$tmp/extra-multi.json" 2>|"$tmp/extra-multi-json.err" && fail "--json doctor should exit 1 for two missing extra files" "$tmp/extra-multi.json"
+python3 - "$tmp/extra-multi.json" <<'PY' || fail "--json doctor did not report both missing extra files" "$tmp/extra-multi.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["ready"] is False, d
+checks = [c for c in d["checks"] if c["label"] == "AUR extra files"]
+assert [c["level"] for c in checks] == ["FAIL", "FAIL"], checks
+assert "/a.patch" in checks[0]["detail"] and "/b.patch" in checks[1]["detail"], checks
+PY
+printf 'patch\n' > "$ready_repo/aur/a.patch"
+printf 'patch\n' > "$ready_repo/aur/b.patch"
+if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$extra_multi_cfg" doctor) >|"$tmp/extra-multi-ok.out" 2>|"$tmp/extra-multi-ok.err"; then
+    fail "doctor should pass once all three extra files exist" "$tmp/extra-multi-ok.out"
+fi
+grep -Eq '\[PASS\][[:space:]]+AUR extra files:[[:space:]]+a\.patch b\.patch fix\.patch$' "$tmp/extra-multi-ok.out" || fail "missing AUR extra files PASS listing all three names" "$tmp/extra-multi-ok.out"
+rm -f "$ready_repo/aur/a.patch" "$ready_repo/aur/b.patch"
 rm -f "$ready_repo/aur/fix.patch" "$tmp/outside.patch"
 
 bad_gpg="$tmp/bad-gpg.yaml"

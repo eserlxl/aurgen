@@ -561,15 +561,26 @@ _doctor_check_signing() {
 
     # aur-deploy refuses an extra file it cannot resolve, after 'aurgen aur' has already
     # published the release; check with deploy's own resolver so the two cannot disagree.
-    # An invalid config is reported once, under Configuration.
+    # An invalid config is reported once, under Configuration. The resolver stops at the
+    # first failure, so each name is resolved on its own to list every file deploy refuses.
     if (( config_ok )) && (( ${#AUR_EXTRA_FILES[@]} )); then
         local extra_out="" extra_line=""
+        local -A extra_seen=()
         if extra_out="$(
-            declare -a extra_names=()
+            declare -a extra_names=() extra_all=() extra_each=("${AUR_EXTRA_FILES[@]}")
             # shellcheck disable=SC2034 # Filled through the resolver's nameref
             declare -A extra_sources=()
-            RED='' RESET='' _aur_extra_sources extra_names extra_sources 2>&1 >/dev/null || exit 1
-            printf '%s' "${extra_names[*]}"
+            extra_failed=0
+            for extra_name in "${extra_each[@]}"; do
+                AUR_EXTRA_FILES=("$extra_name")
+                if RED='' RESET='' _aur_extra_sources extra_names extra_sources 2>&1 >/dev/null; then
+                    extra_all+=("${extra_names[@]}")
+                else
+                    extra_failed=1
+                fi
+            done
+            (( ! extra_failed )) || exit 1
+            printf '%s' "${extra_all[*]}"
         )"; then
             _doctor_emit PASS "AUR extra files" "$extra_out"
         else
@@ -577,6 +588,9 @@ _doctor_check_signing() {
                 [[ -n "$extra_line" ]] || continue
                 extra_line="${extra_line#"[ERROR] "}"
                 extra_line="${extra_line#"[aur-integration] "}"
+                # A failure shared by every name (no aur/ directory) is reported once.
+                [[ -z "${extra_seen[$extra_line]:-}" ]] || continue
+                extra_seen[$extra_line]=1
                 _doctor_emit FAIL "AUR extra files" "$extra_line"
             done <<< "${extra_out:-cannot resolve aur_integration.extra_files}"
             _doctor_hint "Add each listed file to aur/ (git add -f), or remove it from aur_integration.extra_files"
