@@ -43,7 +43,29 @@ check_suite failing failure '2 test file(s), 1 failed'
 # clears each one it lists, and the list names the settings a real CLI run would follow.
 fixture_list="$(bash -c 'source "$1" >/dev/null && printf "%s\n" "${fixture_aurgen_vars[@]}"' _ "$tests_dir/fixture-env.sh")"
 mapfile -t fixture_vars <<< "$fixture_list"
-for name in RELEASE AURGEN_LIB_DIR DRY_RUN AURGEN_CONFIG_FILE GH_USER GPG_KEY_ID AURGEN_OVERWRITE_ASSETS; do
+# Every variable doc/USAGE.md documents is one, read from the backquoted names that open each
+# bullet of its Environment Variables list. tests/run.sh sets the two log paths itself.
+mapfile -t documented_vars < <(awk '
+/^### Environment Variables[[:space:]]*$/ { in_list = 1; next }
+in_list && /^#/ { exit }
+in_list && /^- `/ {
+    line = substr($0, 3)
+    while (match(line, /^`[A-Za-z_][A-Za-z0-9_]*`/)) {
+        print substr(line, 2, RLENGTH - 2)
+        line = substr(line, RLENGTH + 1)
+        if (!sub(/^ and /, "", line)) break
+    }
+}' "$root/doc/USAGE.md")
+documented_list="$(printf '%s\n' "${documented_vars[@]}")"
+for name in AURGEN_LOG AURGEN_ERROR_LOG AURGEN_COMMIT_MESSAGE GPG_KEY_ID; do
+    if ! grep -Fxq -- "$name" <<< "$documented_list"; then
+        printf 'Could not read %s from the Environment Variables list of doc/USAGE.md.\n' "$name" >&2
+        exit 1
+    fi
+done
+for name in RELEASE AURGEN_LIB_DIR DRY_RUN AURGEN_CONFIG_FILE GH_USER GPG_KEY_ID AURGEN_OVERWRITE_ASSETS \
+    "${documented_vars[@]}"; do
+    [[ "$name" == AURGEN_LOG || "$name" == AURGEN_ERROR_LOG ]] && continue
     if ! grep -Fxq -- "$name" <<< "$fixture_list"; then
         printf 'fixture-env.sh does not clear %s.\n' "$name" >&2
         exit 1
