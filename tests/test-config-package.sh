@@ -353,6 +353,32 @@ printf 'package:\n  build: make -C src\n' >| "$AUR_DIR/aurgen.install.yaml"
 load_aurgen_config || fail "load scalar package.build failed"
 expect_eq "${#PKG_BUILD[@]}" 1 "scalar PKG_BUILD count"
 expect_eq "${PKG_BUILD[0]}" 'make -C src' "scalar PKG_BUILD[0]"
+# A shell line written inline keeps its quotes, as its block-list form does.
+cat >| "$AUR_DIR/aurgen.install.yaml" <<'EOF'
+package:
+  build: "$srcdir/build.sh" "$pkgver"
+  prepare: "$srcdir/fix.sh" "$pkgver"
+  post_package: 'a' 'b'
+EOF
+load_aurgen_config || fail "load inline multi-quoted shell lines failed"
+expect_eq "${#PKG_BUILD[@]}" 1 "inline multi-quoted PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" '"$srcdir/build.sh" "$pkgver"' "inline multi-quoted PKG_BUILD[0]"
+expect_eq "${PKG_PREPARE[0]}" '"$srcdir/fix.sh" "$pkgver"' "inline multi-quoted PKG_PREPARE[0]"
+expect_eq "${PKG_POST_PACKAGE[0]}" "'a' 'b'" "inline multi-quoted PKG_POST_PACKAGE[0]"
+cat >| "$AUR_DIR/aurgen.install.yaml" <<'EOF'
+package:
+  build: ["$srcdir/a.sh" "$pkgver", make]
+  prepare: "make -C src"
+  post_package: ["x, y", 'it''s']
+  license: "MIT"
+EOF
+load_aurgen_config || fail "load inline shell flow lists failed"
+expect_eq "${#PKG_BUILD[@]}" 2 "flow multi-quoted PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" '"$srcdir/a.sh" "$pkgver"' "flow multi-quoted PKG_BUILD[0]"
+expect_eq "${PKG_BUILD[1]}" 'make' "flow PKG_BUILD[1]"
+expect_eq "${PKG_PREPARE[0]}" 'make -C src' "whole quoted scalar PKG_PREPARE[0]"
+expect_eq "${PKG_POST_PACKAGE[*]}" "x, y it's" "quoted flow PKG_POST_PACKAGE items"
+expect_eq "${PKG_LICENSE[*]}" 'MIT' "quoted scalar PKG_LICENSE"
 printf 'package:\n  name: demo\n' >| "$AUR_DIR/aurgen.install.yaml"
 load_aurgen_config || fail "load config without package.build failed"
 expect_eq "${#PKG_BUILD[@]}" 0 "PKG_BUILD reset when the key is absent"

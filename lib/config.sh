@@ -373,12 +373,16 @@ _yaml_split_commas() {
 # A bare scalar is one item.
 _pkg_set_inline() {
     local key="$1"
-    local raw part item
+    local raw part item unquote=_yaml_unquote
     local -a parts=()
+    # Shell-code keys keep the quotes of a line such as "a" "b", as their block lists do.
+    if [[ "$key" == post_package || "$key" == prepare || "$key" == build ]]; then
+        unquote=_yaml_unquote_whole
+    fi
     raw="$(_yaml_trim "$2")"
     if [[ ! "$raw" =~ ^\[(.*)\]$ ]]; then
         # A scalar (license: MIT) is a one-item list; an empty value starts a block list.
-        raw="$(_yaml_trim "$(_yaml_unquote "$raw")")"
+        raw="$(_yaml_trim "$("$unquote" "$raw")")"
         if [[ -n "$raw" ]]; then
             _pkg_add "$key" "$raw" || return 1
         fi
@@ -391,7 +395,7 @@ _pkg_set_inline() {
     _yaml_split_commas parts "$inner"
     for part in "${parts[@]}"; do
         item="$(_yaml_trim "$part")"
-        item="$(_yaml_unquote "$item")"
+        item="$("$unquote" "$item")"
         item="$(_yaml_trim "$item")"
         if [[ -n "$item" ]]; then
             _pkg_add "$key" "$item" || return 1
