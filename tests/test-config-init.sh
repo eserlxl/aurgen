@@ -59,6 +59,21 @@ run_aurgen() {
     ) >|"$out" 2>|"$err"
 }
 
+# expect_next OUT EXPECTED: OUT holds exactly one Next: line, and it is EXPECTED.
+expect_next() {
+    local out="$1" expected="$2" lines
+    lines="$(command grep -c '^Next:' "$out")"
+    [[ "$lines" == 1 ]] || fail_with "expected one Next: line, found $lines" "$out"
+    command grep -Fxq "$expected" "$out" || fail_with "expected '$expected'" "$out"
+}
+
+# expect_no_next OUT ERR: a refused or failed write names no next step.
+expect_no_next() {
+    if command grep -q 'Next:' "$1" "$2"; then
+        fail_with "a refused or failed config write printed a Next: line" "$1" "$2"
+    fi
+}
+
 fail_with() {
     echo "$1" >&2
     shift
@@ -95,6 +110,10 @@ run_aurgen "$copy_repo" "$tmp/copy-init.out" "$tmp/copy-init.err" -n config init
     fail_with "config init failed on copy repo" "$tmp/copy-init.out" "$tmp/copy-init.err"
 cfg="$copy_repo/aur/aurgen.install.yaml"
 [[ -f "$cfg" ]] || fail_with "config init did not create aur/aurgen.install.yaml"
+expect_next "$tmp/copy-init.out" "Next: aurgen -d local"
+if command grep -q 'Next:' "$cfg" "$copy_repo/aur/.gitignore"; then
+    fail_with "the Next: line leaked into a written file" "$cfg" "$copy_repo/aur/.gitignore"
+fi
 grep -Fxq '  # optdepends: []' "$cfg" || fail_with "a project with no optional tools should keep the optdepends placeholder" "$cfg"
 grep -Fq '#   auto_push: true' "$cfg" || fail_with "config init hint does not show the auto_push default (true)" "$cfg"
 grep -Fxq "  name: script-init" "$cfg" || fail_with "missing package.name in generated config" "$cfg"
@@ -115,6 +134,16 @@ if run_aurgen "$copy_repo" "$tmp/copy-dup.out" "$tmp/copy-dup.err" config init; 
 fi
 after_sum="$(cksum "$cfg")"
 [[ "$before_sum" == "$after_sum" ]] || fail_with "existing config modified when config init failed"
+expect_no_next "$tmp/copy-dup.out" "$tmp/copy-dup.err"
+
+# Writing actions refused under --dry-run name no next step either.
+mv "$cfg" "$tmp/copy-cfg.saved"
+if run_aurgen "$copy_repo" "$tmp/copy-dry.out" "$tmp/copy-dry.err" -d config init; then
+    fail_with "config init ran under --dry-run" "$tmp/copy-dry.out" "$tmp/copy-dry.err"
+fi
+expect_no_next "$tmp/copy-dry.out" "$tmp/copy-dry.err"
+[[ ! -e "$cfg" ]] || fail_with "config init under --dry-run wrote the config"
+mv "$tmp/copy-cfg.saved" "$cfg"
 [[ ! -s "$trace" ]] || fail_with "config init invoked network/Arch tool" "$trace"
 
 # 3. Build-system repo (Rust) + custom -c path: comments optional copy sections, leaves default path absent
@@ -139,6 +168,7 @@ run_aurgen "$rust_repo" "$tmp/rust-init.out" "$tmp/rust-init.err" -c custom/init
     fail_with "config init with -c failed on rust repo" "$tmp/rust-init.out" "$tmp/rust-init.err"
 custom_cfg="$rust_repo/custom/init.yaml"
 [[ -f "$custom_cfg" ]] || fail_with "custom -c init file not created"
+expect_next "$tmp/rust-init.out" "Next: aurgen -c $(printf '%q' "$custom_cfg") -d local"
 [[ ! -e "$rust_repo/aur/aurgen.install.yaml" ]] || fail_with "custom -c init unexpectedly wrote default config"
 grep -Fxq "  name: rust-init" "$custom_cfg" || fail_with "custom init missing package.name" "$custom_cfg"
 grep -Fq "Build system 'rust' handles installation" "$custom_cfg" || fail_with "custom init missing build system comment" "$custom_cfg"
@@ -168,6 +198,7 @@ run_aurgen "$import_repo" "$tmp/imp-init.out" "$tmp/imp-init.err" config init ||
 pkg_after="$(cksum "$import_repo/aur/PKGBUILD")"
 [[ "$pkg_before" == "$pkg_after" ]] || fail_with "config init altered existing aur/PKGBUILD"
 [[ -f "$import_repo/aur/aurgen.install.yaml" ]] || fail_with "config init did not create imported config"
+expect_next "$tmp/imp-init.out" "Next: aurgen -d local"
 grep -Eq "^  name: '?linux-cleaner'?\$" "$import_repo/aur/aurgen.install.yaml" || \
     fail_with "imported config missing pkgname from aur/PKGBUILD" "$import_repo/aur/aurgen.install.yaml"
 run_aurgen "$import_repo" "$tmp/imp-val.out" "$tmp/imp-val.err" config validate || \
@@ -191,6 +222,35 @@ run_aurgen "$rel_import_repo" "$tmp/rel-imp.out" "$tmp/rel-imp.err" -c aur/aurge
     fail_with "config init with relative default -c failed to import aur/PKGBUILD" "$tmp/rel-imp.out" "$tmp/rel-imp.err"
 grep -Eq "^  name: '?linux-cleaner'?\$" "$rel_import_repo/aur/aurgen.install.yaml" || \
     fail_with "relative -c config init did not import package.name from aur/PKGBUILD" "$rel_import_repo/aur/aurgen.install.yaml"
+
+# 4c. config import ends with the same Next: line, from aur/PKGBUILD or a given path;
+# a failed import (no PKGBUILD, or a package: section already present) prints none.
+cmd_import_repo="$tmp/cmd-import-repo"
+mkdir -p "$cmd_import_repo"
+cp -a "$ROOT/tests/fixtures/cleaner/." "$cmd_import_repo/"
+rm -f "$cmd_import_repo/aur/aurgen.install.yaml" "$cmd_import_repo/aur/PKGBUILD"
+git -C "$cmd_import_repo" init -q -b main
+git -C "$cmd_import_repo" remote add origin "https://github.com/example/linux-cleaner.git"
+
+if run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-missing.out" "$tmp/cmd-imp-missing.err" config import; then
+    fail_with "config import succeeded without aur/PKGBUILD" "$tmp/cmd-imp-missing.out" "$tmp/cmd-imp-missing.err"
+fi
+expect_no_next "$tmp/cmd-imp-missing.out" "$tmp/cmd-imp-missing.err"
+
+run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err" config import hand/PKGBUILD || \
+    fail_with "config import of a given PKGBUILD path failed" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err"
+expect_next "$tmp/cmd-imp-path.out" "Next: aurgen -d local"
+
+if run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err" config import hand/PKGBUILD; then
+    fail_with "config import over an existing package: section succeeded" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
+fi
+expect_no_next "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
+
+rm -f "$cmd_import_repo/aur/aurgen.install.yaml"
+cp "$cmd_import_repo/hand/PKGBUILD" "$cmd_import_repo/aur/PKGBUILD"
+run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err" config import || \
+    fail_with "config import of aur/PKGBUILD failed" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err"
+expect_next "$tmp/cmd-imp-default.out" "Next: aurgen -d local"
 
 # 5. Extra positional arg and read-only parent directory fail cleanly
 if run_aurgen "$rust_repo" "$tmp/extra.out" "$tmp/extra.err" config init unexpected; then

@@ -818,6 +818,16 @@ _config_refresh_aur_gitignore() {
 }
 
 # Config mode implementation
+# After config init or config import writes the configuration, name the next
+# step of the first run: a dry-run local build. Same format and stream as the
+# Next: line install_pkg prints, and silent under --json like it.
+_config_print_next_command() {
+    if (( ${AURGEN_JSON:-0} )); then
+        return 0
+    fi
+    printf 'Next: %s -d local\n' "$(aurgen_next_cmd)"
+}
+
 mode_config() {
     _config_validate_args "$@" || return 1
     local action="$1" config_file
@@ -915,6 +925,7 @@ mode_config() {
                 return 1
             fi
             _config_refresh_aur_gitignore "$config_file"
+            _config_print_next_command
             ;;
         detect)
             if (( ${AURGEN_JSON:-0} )); then
@@ -939,6 +950,7 @@ mode_config() {
                     return 1
                 fi
                 _config_refresh_aur_gitignore "$config_file"
+                _config_print_next_command
                 return 0
             fi
             _config_collect_detected 1 || return 1
@@ -959,6 +971,7 @@ mode_config() {
             validate_config || return 1
             _config_refresh_aur_gitignore "$config_file"
             echo -e "${GREEN}[config] Tailored configuration initialized at $config_file.${RESET}" >&2
+            _config_print_next_command
             ;;
         help|h|--help|-h)
             echo -e "${CYAN}AURGen Install Configuration Management${RESET}" >&2

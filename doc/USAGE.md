@@ -307,6 +307,7 @@ Actions (short forms in parentheses):
 - `reset` (`r`): write the default again only when the existing file is tracked and clean in a Git work tree; otherwise, commit the file or delete it by hand first. Generates it when missing. No `.bak` copy is created; restore the committed version with `git checkout -- aur/aurgen.install.yaml`.
 - `import` (`i`) `[PKGBUILD]`: derive it from an existing PKGBUILD (default `aur/PKGBUILD`)
 - `help` (`h`): print the action list
+- After `init` or `import` writes the configuration, it ends with a `Next: aurgen -d local` line on stdout naming the next first-run step (preserving `-c <file>` when set; omitted with `--json`). A refused or failed write prints no `Next:` line
 
 `aurgen config` with no action prints an error.
 
