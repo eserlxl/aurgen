@@ -454,6 +454,33 @@ grep -Fq -- '--package needs a package name' "$tmp/pkg-empty.err" || fail "an em
 check_message_refused message-rollback-package '--message cannot be combined with --rollback' --message x --package demopkg aur-deploy --rollback
 grep -F -q -- '--package NAME' "$ROOT/lib/valid-modes.sh" || fail "usage text does not list --package"
 
+# Every long option bin/aurgen parses needs a bullet in the doc/AUR.md Options list and a heading
+# in the doc/USAGE.md option reference. An exported source tree may lack the guides.
+getopt_line="$(grep -E -m1 'getopt --shell bash .* --long ' "$ROOT/bin/aurgen")" || fail "bin/aurgen getopt --long list not found"
+getopt_long="${getopt_line#* --long }"
+getopt_long="${getopt_long%% *}"
+IFS=',' read -r -a getopt_long_names <<<"${getopt_long//:/}"
+[[ " ${getopt_long_names[*]} " == *" dry-run "* && " ${getopt_long_names[*]} " == *" version "* ]] \
+    || fail "bin/aurgen getopt --long list misread: ${getopt_long_names[*]}"
+if [[ ! -f "$ROOT/doc/AUR.md" ]]; then
+    printf 'SKIP: doc/AUR.md absent (exported source tree), Options list row not run\n'
+else
+    aur_options="$(awk '/^### Options$/ { f = 1; next } f && /^#/ { exit } f' "$ROOT/doc/AUR.md")"
+    [[ -n "$aur_options" ]] || fail "doc/AUR.md has no Options list"
+    for long_name in "${getopt_long_names[@]}"; do
+        grep -E -q -- "^- \*\*\`--${long_name}[\` ]" <<<"$aur_options" \
+            || fail "doc/AUR.md Options list has no bullet for --$long_name"
+    done
+fi
+if [[ ! -f "$ROOT/doc/USAGE.md" ]]; then
+    printf 'SKIP: doc/USAGE.md absent (exported source tree), option reference row not run\n'
+else
+    for long_name in "${getopt_long_names[@]}"; do
+        grep -E -q -- "^#### \`(-[A-Za-z], )?--${long_name}[\` ]" "$ROOT/doc/USAGE.md" \
+            || fail "doc/USAGE.md option reference has no heading for --$long_name"
+    done
+fi
+
 run_in_repo aur-flag env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=0 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --no-wait aur
 if ! grep -F -q 'Skipping post-upload wait' "$tmp/aur-flag.err"; then
     fail "--no-wait did not override NO_WAIT=0" "$tmp/aur-flag.err"
