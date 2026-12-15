@@ -68,6 +68,7 @@ _aur_init_package() {
                 return 1
             fi
             log "[aur-init] Skipping initialization - repository already exists"
+            _aur_init_print_next
             return 0
         fi
         if (( dry_run )); then
@@ -79,6 +80,7 @@ _aur_init_package() {
 
     if (( dry_run )); then
         log "[aur-init] Dry run: would clone https://aur.archlinux.org/${aur_name}.git into $aur_repo_path and set the push URL to ssh://aur@aur.archlinux.org/${aur_name}.git"
+        _aur_init_print_next
         return 0
     fi
 
@@ -86,10 +88,23 @@ _aur_init_package() {
     if init_aur_repo "${init_args[@]}"; then
         log "[aur-init] Successfully initialized AUR repository for $aur_name"
         log "[aur-init] Repository location: $AUR_REPO_DIR/$aur_name"
-        log "[aur-init] You can now use 'aurgen aur-deploy' to deploy your package"
         aur_probe_ssh
+        _aur_init_print_next
     else
         err "[aur-init] Failed to initialize AUR repository for $aur_name"
         return 1
     fi
+}
+
+# Name the next step once aur-init ends without error, in the format of the
+# Next: line other modes print: the real run after a dry run, aur-deploy when
+# the files it deploys exist, else aur to generate them first.
+_aur_init_print_next() {
+    local next_mode=aur
+    if (( ${dry_run:-0} )); then
+        next_mode=aur-init
+    elif [[ -f "${PKGBUILD:-}" && -f "${SRCINFO:-}" ]]; then
+        next_mode=aur-deploy
+    fi
+    printf 'Next: %s %s\n' "$(aurgen_next_cmd)" "$next_mode"
 }

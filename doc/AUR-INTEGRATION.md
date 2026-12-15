@@ -72,6 +72,7 @@ This command:
 - Clones the AUR repository from `https://aur.archlinux.org/<name>.git` and sets the push URL to `ssh://aur@aur.archlinux.org/<name>.git`
 - After a successful clone, probes `ssh -o BatchMode=yes -o ConnectTimeout=10 aur@aur.archlinux.org help`, adding `-i` when `ssh_key` resolves to a key file. Prints `AUR SSH: ok`, or one warning: `AUR SSH: permission denied: add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)`, `AUR SSH: host key verification failed: connect once with ssh aur@aur.archlinux.org to verify the key`, or `AUR SSH: unreachable:` plus the first line of ssh output. The probe does not fail initialization and does not accept an unknown host key
 - `--dry-run` prints that clone and does not clone or connect. Confirming reinitialize does not delete the existing directory in a dry run; outside one, it moves the existing clone to a backup under `<aur_repo_dir>/.aur-init-backup.XXXXXX/`, clones again, restores the backup if `git clone` fails, and deletes the backup only after the fresh clone succeeds
+- Ends with a `Next:` line naming the next command, keeping `-c <file>` when set: `aurgen aur-deploy` when `aur/PKGBUILD` and `aur/.SRCINFO` both exist, otherwise `aurgen aur` (or run `aurgen git` for a `-git` package), and `aurgen aur-init` after `--dry-run`. Declining to reinitialize an existing clone ends with the same line; a refused collision or a failed clone prints none
 
 **Requirements:**
 - Git must be installed

@@ -112,6 +112,7 @@ aurgen aur-init
 - Clones `https://aur.archlinux.org/<name>.git` into the configured AUR directory and sets the push URL to `ssh://aur@aur.archlinux.org/<name>.git`
 - Detects existing clones and colliding non-git paths at the destination; when confirmed outside `--dry-run`, temporarily stages the existing path aside and restores it if `git clone` fails (removing the backup only after the fresh clone succeeds)
 - `--dry-run` prints the clone it would make and does not clone. A yes answer to reinitialize or replace does not move or delete the existing path in a dry run
+- Ends with a `Next:` line on stdout naming the next command (preserving `-c <file>` when set): `aurgen aur-deploy` when both `aur/PKGBUILD` and `aur/.SRCINFO` exist, else `aurgen aur` to generate them first, also after skipping an existing clone; `aurgen aur-init` after `--dry-run`. A refused collision or a failed clone prints no `Next:` line
 
 **Requirements:**
 - Git must be installed
