@@ -236,6 +236,9 @@ deploy=0
 unset AURGEN_ROLLBACK
 export AURGEN_ROLLBACK=0
 rollback=0
+# Only --package selects the sibling clone; an inherited value must not.
+unset AURGEN_AUR_PACKAGE
+package_given=0
 export AURGEN_STATUS_DIFF=0
 status_diff=0
 doctor_online=0
@@ -272,7 +275,7 @@ fi
 trap - ERR
 set +e
 # Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
-getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,message:,json,non-interactive,maxdepth:,version -- "$@")
+getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR
@@ -321,6 +324,8 @@ while (( $# > 0 )); do
             notes_file_given=1; AURGEN_RELEASE_NOTES_FILE="$2"; shift 2 ;;
         --message)
             message_given=1; AURGEN_COMMIT_MESSAGE="$2"; shift 2 ;;
+        --package)
+            package_given=1; AURGEN_AUR_PACKAGE="$2"; shift 2 ;;
         --json)
             status_json=1; shift ;;
         --non-interactive)
@@ -509,6 +514,19 @@ if (( rollback )) && [[ "$MODE" != "aur-deploy" ]]; then
 fi
 # shellcheck disable=SC2034 # Read by lib/modes/aur-deploy.sh and lib/aur-integration.sh
 export AURGEN_ROLLBACK="$rollback"
+if (( package_given )); then
+    # aur-status and a plain aur-deploy compare or copy the generated files of one package.
+    if [[ "$MODE" != "aur-push" ]] && ! { [[ "$MODE" == "aur-deploy" ]] && (( rollback )); }; then
+        printf '%b--package is only valid with aur-push, or aur-deploy with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    if [[ -z "${AURGEN_AUR_PACKAGE:-}" ]]; then
+        printf '%b--package needs a package name%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2034 # Read by lib/modes/aur-deploy.sh
+    export AURGEN_AUR_PACKAGE
+fi
 if (( status_diff && status_json )); then
     printf '%b--diff cannot be combined with --json%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1

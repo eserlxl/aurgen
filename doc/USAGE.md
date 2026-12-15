@@ -154,7 +154,7 @@ aurgen aur-push
 
 **What it does:**
 - Loads the AUR integration configuration the same way `aur-deploy` does
-- Uses the package in `aur/.SRCINFO` (`pkgbase`, else `pkgname`)
+- Uses the package in `aur/.SRCINFO` (`pkgbase`, else `pkgname`), or the sibling clone `--package` names
 - Exits non-zero when that clone does not exist
 - Counts commits ahead of the upstream (`@{u}`, or `origin/master` when no upstream is set)
 - Exits 0 without pushing when nothing is ahead
@@ -418,6 +418,14 @@ Inspect and revert unpushed local commits and uncommitted/untracked working tree
 ```bash
 aurgen --dry-run aur-deploy --rollback
 aurgen aur-deploy --rollback
+```
+
+#### `--package NAME`
+The AUR clone `aur-push` pushes or `aur-deploy --rollback` rolls back, instead of the one `aur/.SRCINFO` names. A maintainer who publishes both `<name>` and `<name>-git` can push or roll back either clone without running `aur` or `git` again first. Only the configured package name and its `-git` sibling are accepted; any other name stops the run. Every other mode, a plain `aur-deploy` and an empty name are refused before anything runs, since `aur-status` and a deploy compare or copy the generated files of one package.
+
+```bash
+aurgen --package demopkg aur-push
+aurgen --dry-run --package demopkg-git aur-deploy --rollback
 ```
 
 #### `--diff`

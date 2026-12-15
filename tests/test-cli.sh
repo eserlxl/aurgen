@@ -428,6 +428,32 @@ check_message_refused message-rollback '--message cannot be combined with --roll
 check_message_refused message-empty '--message needs a non-empty text' --message '' aur-deploy
 grep -F -q -- '--message TEXT' "$ROOT/lib/valid-modes.sh" || fail "usage text does not list --message"
 
+# --package only selects the clone aur-push or aur-deploy --rollback reads; every other mode,
+# and an empty name, is refused before aur/ is created.
+for bad_package_args in aur-status aur-deploy aur-init aur git local; do
+    pkg_bad_repo="$tmp/package-$bad_package_args"
+    mkdir -p "$pkg_bad_repo"
+    git -C "$pkg_bad_repo" init -q -b main
+    git -C "$pkg_bad_repo" remote add origin "https://github.com/example/demopkg.git"
+    if (cd "$pkg_bad_repo" && env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --package demopkg "$bad_package_args") >|"$tmp/pkg-$bad_package_args.out" 2>|"$tmp/pkg-$bad_package_args.err"; then
+        fail "--package unexpectedly accepted with $bad_package_args"
+    fi
+    grep -Fq -- "--package is only valid with aur-push, or aur-deploy with --rollback" "$tmp/pkg-$bad_package_args.err" \
+        || fail "--package refusal missing for $bad_package_args" "$tmp/pkg-$bad_package_args.err"
+    [[ ! -e "$pkg_bad_repo/aur" ]] || fail "--package preflight refusal created aur/ for $bad_package_args"
+done
+pkg_empty_repo="$tmp/package-empty"
+mkdir -p "$pkg_empty_repo"
+git -C "$pkg_empty_repo" init -q -b main
+git -C "$pkg_empty_repo" remote add origin "https://github.com/example/demopkg.git"
+if (cd "$pkg_empty_repo" && env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --package '' aur-push) >|"$tmp/pkg-empty.out" 2>|"$tmp/pkg-empty.err"; then
+    fail "an empty --package was accepted"
+fi
+grep -Fq -- '--package needs a package name' "$tmp/pkg-empty.err" || fail "an empty --package was not refused clearly" "$tmp/pkg-empty.err"
+[[ ! -e "$pkg_empty_repo/aur" ]] || fail "an empty --package created aur/ before refusing"
+check_message_refused message-rollback-package '--message cannot be combined with --rollback' --message x --package demopkg aur-deploy --rollback
+grep -F -q -- '--package NAME' "$ROOT/lib/valid-modes.sh" || fail "usage text does not list --package"
+
 run_in_repo aur-flag env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=0 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --no-wait aur
 if ! grep -F -q 'Skipping post-upload wait' "$tmp/aur-flag.err"; then
     fail "--no-wait did not override NO_WAIT=0" "$tmp/aur-flag.err"

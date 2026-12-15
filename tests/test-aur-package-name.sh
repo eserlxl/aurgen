@@ -352,6 +352,120 @@ STUB
         cat "$tmp/cli-rb-real-ok.out" "$tmp/cli-rb-real-ok.err"
         exit 1
     fi
+
+    # --package reaches the rollback, an inherited AURGEN_AUR_PACKAGE does not.
+    if (cd "$cli_repo" && "$ROOT/bin/aurgen" -n --dry-run --package otherpkg aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-pkg.out" 2>|"$tmp/cli-rb-pkg.err" \
+        || ! grep -Fq -- '--package must name demopkg or demopkg-git, not otherpkg' "$tmp/cli-rb-pkg.err"; then
+        echo "CLI rollback did not check --package against the sibling names"
+        cat "$tmp/cli-rb-pkg.out" "$tmp/cli-rb-pkg.err"
+        exit 1
+    fi
+    if ! (cd "$cli_repo" && AURGEN_AUR_PACKAGE=otherpkg "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback </dev/null) >|"$tmp/cli-rb-env.out" 2>|"$tmp/cli-rb-env.err"; then
+        echo "An inherited AURGEN_AUR_PACKAGE selected the rollback clone"
+        cat "$tmp/cli-rb-env.out" "$tmp/cli-rb-env.err"
+        exit 1
+    fi
+) || exit 1
+
+# --package (AURGEN_AUR_PACKAGE) points aur-push and aur-deploy --rollback at the sibling
+# clone that aur/.SRCINFO does not name, without regenerating it.
+(
+    export PATH="$saved_path" LIB_INSTALL_DIR="$ROOT/lib" PKGNAME=demopkg dry_run=0
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+    unset OUT_DIR PKGBUILD _AURGEN_LOCK_FD AURGEN_ROLLBACK AURGEN_AUR_PACKAGE GIT_SSH_COMMAND
+    mapfile -t git_local_vars < <(git rev-parse --local-env-vars)
+    wait "$!" || exit 1
+    unset -v "${git_local_vars[@]}" || exit 1
+    # A real push must not query the AUR website.
+    curl() { return 1; }
+
+    sib="$tmp/sibling"
+    export AUR_DIR="$sib/aur" SRCINFO="$sib/aur/.SRCINFO"
+    mkdir -p "$AUR_DIR" "$sib/clones" "$sib/bin" || exit 1
+    printf '%s\n' 'aur_integration:' "  aur_repo_dir: $sib/clones" '  validate_before_push: false' >|"$AUR_DIR/aurgen.install.yaml"
+    printf 'pkgbase = demopkg-git\n\tpkgname = demopkg-git\n' >|"$SRCINFO"
+
+    # The AUR SSH URL of each package is served from its own local bare repository.
+    cat >|"$sib/bin/aur-ssh" <<EOF
+#!/bin/bash
+cmd="\${*: -1}"
+case "\$cmd" in
+    "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "\${cmd%% *}" "$sib/demopkg.git" ;;
+    "git-receive-pack '/demopkg-git.git'"|"git-upload-pack '/demopkg-git.git'") exec "\${cmd%% *}" "$sib/demopkg-git.git" ;;
+esac
+exit 1
+EOF
+    chmod +x "$sib/bin/aur-ssh" || exit 1
+    export GIT_SSH="$sib/bin/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh
+
+    for name in demopkg demopkg-git; do
+        git init -q --bare -b master "$sib/$name.git" || exit 1
+        git clone -q "$sib/$name.git" "$sib/clones/$name" 2>/dev/null || exit 1
+        git -C "$sib/clones/$name" remote set-url origin "ssh://aur@aur.archlinux.org/$name.git" || exit 1
+        printf 'pkgname=%s\n' "$name" >|"$sib/clones/$name/PKGBUILD"
+        git -C "$sib/clones/$name" add PKGBUILD || exit 1
+        git -C "$sib/clones/$name" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init || exit 1
+        git -C "$sib/clones/$name" push -q -u origin master 2>/dev/null || exit 1
+    done
+    printf '# pending\n' >> "$sib/clones/demopkg/PKGBUILD"
+    git -C "$sib/clones/demopkg" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -am pending || exit 1
+    release_head=$(git -C "$sib/clones/demopkg" rev-parse HEAD) || exit 1
+    release_published=$(git -C "$sib/demopkg.git" rev-parse master) || exit 1
+    sibling_state() {
+        git -C "$sib/clones/demopkg-git" show-ref
+        git -C "$sib/clones/demopkg-git" status --porcelain
+        git -C "$sib/demopkg-git.git" show-ref
+    }
+    git_state=$(sibling_state)
+
+    # Without --package the clone .SRCINFO names is used: demopkg-git has nothing to push.
+    if ! mode_aur_push >|"$tmp/sib-default.out" 2>|"$tmp/sib-default.err" \
+        || ! grep -Fq '[aur-push] Nothing to push' "$tmp/sib-default.out" \
+        || [[ "$(git -C "$sib/demopkg.git" rev-parse master)" != "$release_published" ]]; then
+        echo "aur-push without --package did not use the demopkg-git clone from .SRCINFO"
+        cat "$tmp/sib-default.out" "$tmp/sib-default.err"
+        exit 1
+    fi
+    for bad in otherpkg demopkg-git-git; do
+        if AURGEN_AUR_PACKAGE="$bad" mode_aur_push >|"$tmp/sib-bad.out" 2>|"$tmp/sib-bad.err" \
+            || ! grep -Fq -- "[aur-push] --package must name demopkg or demopkg-git, not $bad" "$tmp/sib-bad.err" \
+            || [[ "$(git -C "$sib/demopkg.git" rev-parse master)" != "$release_published" ]]; then
+            echo "aur-push accepted --package $bad or pushed"
+            cat "$tmp/sib-bad.out" "$tmp/sib-bad.err"
+            exit 1
+        fi
+        if AURGEN_ROLLBACK=1 AURGEN_AUR_PACKAGE="$bad" mode_aur_deploy >|"$tmp/sib-bad-rb.out" 2>|"$tmp/sib-bad-rb.err" \
+            || ! grep -Fq -- "[aur-deploy] --package must name demopkg or demopkg-git, not $bad" "$tmp/sib-bad-rb.err" \
+            || [[ "$(git -C "$sib/clones/demopkg" rev-parse HEAD)" != "$release_head" ]]; then
+            echo "aur-deploy --rollback accepted --package $bad or rolled back"
+            cat "$tmp/sib-bad-rb.out" "$tmp/sib-bad-rb.err"
+            exit 1
+        fi
+    done
+    # PKGNAME may carry the -git suffix; the sibling names stay the same.
+    if ! PKGNAME=demopkg-git AURGEN_AUR_PACKAGE=demopkg dry_run=1 mode_aur_push >|"$tmp/sib-dry.out" 2>|"$tmp/sib-dry.err" \
+        || ! grep -Fq "Would push 1 commit(s) from $sib/clones/demopkg to AUR" "$tmp/sib-dry.out"; then
+        echo "aur-push --dry-run --package demopkg did not preview the release clone"
+        cat "$tmp/sib-dry.out" "$tmp/sib-dry.err"
+        exit 1
+    fi
+    if ! AURGEN_ROLLBACK=1 AURGEN_AUR_PACKAGE=demopkg dry_run=1 mode_aur_deploy >|"$tmp/sib-rb.out" 2>|"$tmp/sib-rb.err" \
+        || ! grep -Fq 'Would reset 1 unpushed commit(s) to origin/master' "$tmp/sib-rb.out" \
+        || [[ "$(git -C "$sib/clones/demopkg" rev-parse HEAD)" != "$release_head" ]]; then
+        echo "aur-deploy --dry-run --rollback --package demopkg did not preview the release clone"
+        cat "$tmp/sib-rb.out" "$tmp/sib-rb.err"
+        exit 1
+    fi
+    if ! AURGEN_AUR_PACKAGE=demopkg mode_aur_push >|"$tmp/sib-push.out" 2>|"$tmp/sib-push.err" \
+        || [[ "$(git -C "$sib/demopkg.git" rev-parse master)" != "$release_head" ]]; then
+        echo "aur-push --package demopkg did not push the release clone"
+        cat "$tmp/sib-push.out" "$tmp/sib-push.err"
+        exit 1
+    fi
+    if [[ "$(sibling_state)" != "$git_state" || "$(<"$SRCINFO")" != $'pkgbase = demopkg-git\n\tpkgname = demopkg-git' ]]; then
+        echo "--package changed the demopkg-git clone or aur/.SRCINFO"
+        exit 1
+    fi
 ) || exit 1
 
 cat >>"$stub_lib/aur-integration.sh" <<'STUB'

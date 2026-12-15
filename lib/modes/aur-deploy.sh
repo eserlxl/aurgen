@@ -52,6 +52,29 @@ mode_aur_deploy() {
     return "$status"
 }
 
+# The clone aur-push and aur-deploy --rollback act on. --package (AURGEN_AUR_PACKAGE) names
+# either sibling of the configured package, so neither needs a regeneration to switch clones.
+# Without it the clone comes from aur/.SRCINFO, as for a deploy.
+# Usage: _aur_selected_package_name <mode>
+_aur_selected_package_name() {
+    local requested="${AURGEN_AUR_PACKAGE:-}" base="${PKGNAME:-}"
+    if [[ -z "$requested" ]]; then
+        aur_package_name
+        return
+    fi
+    base="${base%-git}"
+    if [[ -z "$base" ]]; then
+        err "[$1] --package needs the configured package name to check $requested against"
+        return 1
+    fi
+    if [[ "$requested" != "$base" && "$requested" != "$base-git" ]]; then
+        err "[$1] --package must name $base or $base-git, not $requested"
+        return 1
+    fi
+    _aur_validate_package_name "$requested" || return 1
+    printf '%s\n' "$requested"
+}
+
 _aur_write_deploy_srcinfo() (
     local target="$1"
     if (( dry_run )); then
@@ -76,7 +99,7 @@ _aur_deploy_package() {
         log "${SILVER}[aur-deploy] Rolling back unpushed local AUR clone state.${RESET}"
         load_aur_integration_config || return 1
         local rollback_name
-        rollback_name=$(aur_package_name) || return 1
+        rollback_name=$(_aur_selected_package_name aur-deploy) || return 1
         rollback_aur_repo "$rollback_name"
         return $?
     fi
@@ -169,7 +192,7 @@ mode_aur_push() {
     load_aur_integration_config || return 1
 
     local push_name
-    push_name=$(aur_package_name) || return 1
+    push_name=$(_aur_selected_package_name aur-push) || return 1
 
     local skip_reason=""
     push_to_aur "$push_name" skip_reason || return $?

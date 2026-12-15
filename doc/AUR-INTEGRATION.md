@@ -57,7 +57,7 @@ aurgen aur-init
 ```
 
 This command:
-- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two
+- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
 - Refuses a name that is empty, contains `/`, or starts with `.` (the name is one directory under `aur_repo_dir`)
 - Creates the AUR repository directory if it doesn't exist
 - Clones the AUR repository from `https://aur.archlinux.org/<name>.git` and sets the push URL to `ssh://aur@aur.archlinux.org/<name>.git`
@@ -77,12 +77,13 @@ aurgen aur-deploy
 aurgen --dry-run aur-deploy
 aurgen --dry-run aur-deploy --rollback
 aurgen aur-deploy --rollback
+aurgen --package demopkg-git aur-deploy --rollback
 aurgen --message 'Rebuild for libfoo 3 ({version})' aur-deploy
 ```
 
 `aurgen --dry-run aur-deploy` prints a per-file diff, each root `*.install` file that would be removed, and the commit message. Nothing is copied, committed, or pushed.
 
-`aurgen aur-deploy --rollback` cleans dirty/untracked files and rewinds only unpushed local commits in the local AUR clone back to its upstream tracking branch (`@{u}`), leaving pushed upstream commits intact. It refuses to rewrite commits when no valid `@{u}` tracking branch exists, and `--dry-run` previews planned resets without mutating the clone.
+`aurgen aur-deploy --rollback` cleans dirty/untracked files and rewinds only unpushed local commits in the local AUR clone back to its upstream tracking branch (`@{u}`), leaving pushed upstream commits intact. It refuses to rewrite commits when no valid `@{u}` tracking branch exists, and `--dry-run` previews planned resets without mutating the clone. It rolls back the clone `aur/.SRCINFO` names; `--package <name>` or `--package <name>-git` rolls back that sibling clone instead, and any other name is refused.
 
 This command:
 - Ensures PKGBUILD and .SRCINFO exist (run `aurgen aur` first if needed)
@@ -137,7 +138,7 @@ This command displays:
 - Git working directory status
 - Remote branch status (and a `Behind: <N> commit(s) behind upstream; run git -C ... pull --ff-only` line, or `Behind: <N> commit(s) behind upstream and <M> unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C <path> pull --ff-only` when unpushed commits exist, plus `"behind_count"` alongside `"ahead_count"` in `--json`)
 - Current AUR integration configuration
-- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two
+- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
 - A Version line when both the generated `.SRCINFO` and the AUR checkout's `.SRCINFO` have `pkgver` and `pkgrel`: `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)`. When both versions match, it also compares the two `.SRCINFO` files, the `install=` scriptlet and the `PKGBUILD`, and reports `(deploy pending; only metadata differs)`, `(deploy pending; install scriptlet differs or is missing)` or `(deploy pending; PKGBUILD differs)` when one of them differs
 - An `AUR web:` line from the AUR RPC (`https://aur.archlinux.org/rpc/v5/info/<pkgname>`), shown even when there is no local AUR clone. It needs `curl` and `jq`. Without them the line is omitted. When the package is not on the AUR it prints `AUR web: not published`; when the request fails it prints `AUR web: unavailable`. A package flagged out of date gets ` (flagged out of date since <YYYY-MM-DD>)` and an orphaned one ` (orphaned)`. `--json` reports the same facts as `"aur_out_of_date"` (the flag date, or `null`) and `"aur_orphaned"` (`true`, `false`, or `null` when unknown)
 - A `GitHub release: <tag> (tarball: <state>, signature: <state>)` line when `package.source` is `release` (the default), `aur/.SRCINFO` has `pkgver`, and `remote.origin.url` is a GitHub repository. Takes `<tag>` from the `/releases/download/<tag>/` URL in the `.SRCINFO` source (falling back to the local `v<pkgver>` or `<pkgver>` tag when no such URL exists) and checks `<pkgname>-<pkgver>.tar.gz` and its `.sig`/`.asc` detached signature with `asset_exists` (`gh release view`, falling back to `curl -I`), reporting each as `present`, `missing`, or `unknown` (offline or failed probe) without failing `aur-status` or changing its exit codes. `--json` includes `"github_release": {"tag": "<tag>", "tarball": "<state>", "signature": "<state>"}` (or `null` when not applicable, such as `package.source` `archive` or `signed-tag`)
@@ -327,7 +328,7 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 **Failed to push to AUR**
 - Error: `[aur-integration] Failed to push to AUR`
 - The commit is already in the local clone, but pushing to the AUR failed (e.g., connection drops, SSH authentication issues, or remote errors)
-- Retry with `aurgen aur-push` without recommitting (works for both release and `-git` packages based on `aur/.SRCINFO`)
+- Retry with `aurgen aur-push` without recommitting (works for both release and `-git` packages based on `aur/.SRCINFO`). If you have since generated the other package, retry with `aurgen --package <name> aur-push` (or `<name>-git`) instead of regenerating
 - If you need to revert unpushed commits instead, run `aurgen aur-deploy --rollback` (preview with `aurgen --dry-run aur-deploy --rollback`). Note that `--rollback` cannot rewind when there is no upstream yet (refuses with `[aur-integration] No valid upstream tracking branch (@{u}) in <path>; refusing history rollback to protect pushed commits`)
 
 **AUR clone has uncommitted changes**
