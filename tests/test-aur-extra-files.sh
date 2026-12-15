@@ -202,6 +202,42 @@ grep -Fq 'extra file fix.patch differs or is missing' "$tmp/status-missing.out" 
     || fail "aur-status did not name the missing extra file" status-missing
 mv "$tmp/fix.patch.saved" "$repo/aur/fix.patch"
 
+# An extra file named *.install that .SRCINFO does not name as install= is published, not a
+# stale scriptlet: status keeps it, a second deploy neither previews nor stages its deletion.
+printf 'post_install() { :; }\n' > "$repo/aur/notes.install"
+write_config 'extra_files: [fix.patch, notes.install]'
+run notes-deploy aur-deploy || fail "aur-deploy with extra file notes.install failed" notes-deploy
+name_for_fail=notes-deploy expect_tree PKGBUILD .SRCINFO fix.patch notes.install
+
+status_rc=0
+run notes-status aur-status || status_rc=$?
+[[ "$status_rc" == 0 ]] || fail "aur-status with a published notes.install exited $status_rc, expected 0" notes-status
+grep -Fq 'notes.install' "$tmp/notes-status.out" && fail "aur-status reported the published notes.install" notes-status
+
+# An unlisted tracked old.install in the same clone is still stale.
+printf 'post_upgrade() { :; }\n' > "$clone/old.install"
+if ! { git -C "$clone" add old.install && git -C "$clone" commit -q -m 'Add old.install' \
+    && git -C "$clone" push -q origin master; } 2>"$tmp/old-push.err"; then
+    fail "could not publish old.install to the AUR remote" old-push
+fi
+status_rc=0
+run notes-stale aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status with a stale old.install exited $status_rc, expected 3" notes-stale
+grep -Fq 'stale install scriptlet old.install will be deleted' "$tmp/notes-stale.out" \
+    || fail "aur-status did not report the stale old.install" notes-stale
+grep -Fq 'notes.install' "$tmp/notes-stale.out" && fail "aur-status reported the published notes.install beside old.install" notes-stale
+
+run notes-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with a stale old.install failed" notes-dry
+[[ "$(grep '^deleted file: ' "$tmp/notes-dry.out")" == 'deleted file: old.install' ]] \
+    || fail "--dry-run aur-deploy did not list only old.install for deletion" notes-dry
+
+run notes-redeploy aur-deploy || fail "a second aur-deploy with extra file notes.install failed" notes-redeploy
+git -C "$clone" cat-file -e HEAD:notes.install 2>/dev/null || fail "a second aur-deploy removed notes.install from the clone" notes-redeploy
+git -C "$clone" cat-file -e HEAD:old.install 2>/dev/null && fail "a second aur-deploy kept the stale old.install" notes-redeploy
+name_for_fail=notes-redeploy expect_tree PKGBUILD .SRCINFO fix.patch notes.install
+rm -f "$repo/aur/notes.install"
+write_config 'extra_files: [fix.patch]'
+
 # Effective configuration reports the list in both forms.
 write_config 'extra_files: fix.patch, LICENSE fix.patch'
 run eff-json --json config show effective || fail "--json config show effective failed" eff-json
