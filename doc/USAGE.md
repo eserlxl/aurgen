@@ -434,6 +434,13 @@ Release notes for a GitHub release that `aur` creates (`aur` mode only, same as 
 aurgen --notes-file CHANGELOG-latest.md aur
 ```
 
+#### `--message TEXT`
+Commit message for this AUR deploy instead of the configured `aur_integration.commit_message` (`aur-deploy`, or `aur`/`git` with `--deploy`; same as `AURGEN_COMMIT_MESSAGE`). It takes the same `{version}`, `{pkgname}`, `{pkgver}`, `{pkgrel}` and `{epoch}` placeholders, `--dry-run aur-deploy` prints it as the message it would use, and the config file is not changed. Any other mode, `--rollback` and an empty text are refused before anything runs.
+
+```bash
+AURGEN_BUMP_PKGREL=1 aurgen --deploy --message 'Rebuild for libfoo 3 ({version})' aur
+```
+
 #### `--online`
 Also check GitHub login and AUR SSH authentication (`doctor` mode only, same as `AURGEN_DOCTOR_ONLINE=1`). Any other mode refuses it.
 
@@ -619,6 +626,7 @@ The value is a 40-hex fingerprint or a hex suffix of one (16 characters or more)
 - `AURGEN_CONFIG_FILE`: Path to an alternate YAML configuration file to use instead of `aur/aurgen.install.yaml` (overridden by `-c, --config FILE`)
 - `AURGEN_CHROOT_DIR`: An existing makechrootpkg chroot. `local`, and `aur` or `git` with `--build-only`, build there with `makechrootpkg -c -r` and install nothing; see [`local`](#local). A relative path is resolved from the directory aurgen was started in.
 - `AURGEN_RELEASE_NOTES_FILE`: File with release notes for `aur` mode (or `--notes-file FILE`). Passed to `gh release create --notes-file` instead of `--generate-notes`. A relative path is resolved against the start directory; an unreadable path stops `aur` mode before any upload. Without it, the `CHANGELOG.md` section under the first Markdown heading (outside ```` ``` ```` or `~~~` fences) whose first whitespace-separated token is `<version>`, `v<version>`, `[<version>]`, `[v<version>]`, or a `[<version>](...)` / `[v<version>](...)` link becomes the notes; without such a section the notes are generated.
+- `AURGEN_COMMIT_MESSAGE`: Commit message for an AUR deploy instead of `aur_integration.commit_message` (or `--message TEXT`), with the same placeholders. Only the deploy commit reads it; unset or empty uses the configured template
 - `AURGEN_MAKEPKG_FLAGS`: Space-separated extra flags (each matching `^-[A-Za-z0-9-]+$`, such as `--cleanbuild --noconfirm`) forwarded to `makepkg` (and after `--` to `makechrootpkg`) during `local` and `--build-only` builds. `--noconfirm` is also forwarded to the post-namcap `makepkg -i` step; invalid tokens fail before any package command runs
 - `ASCII_ARMOR_DEFAULT`: Set to `1` to sign with `.asc` signatures by default, the same as `--ascii-armor`
 - `SOURCE_DATE_EPOCH`: Unix timestamp used for reproducible release and local tarball member modification times when set

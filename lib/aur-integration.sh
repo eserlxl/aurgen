@@ -1643,7 +1643,9 @@ _aur_deploy_to_repo() {
     else
         version="${src_epoch:+${src_epoch}:}${src_pkgver}-${src_pkgrel}"
     fi
-    local commit_msg="${AUR_COMMIT_MESSAGE//\{version\}/$version}"
+    # --message (AURGEN_COMMIT_MESSAGE) replaces the configured template for this deploy only.
+    local commit_msg="${AURGEN_COMMIT_MESSAGE:-$AUR_COMMIT_MESSAGE}"
+    commit_msg="${commit_msg//\{version\}/$version}"
     # Quoted replacements: bash 5.2 patsub_replacement would expand a bare &.
     commit_msg="${commit_msg//\{pkgname\}/"$pkgname"}"
     commit_msg="${commit_msg//\{pkgver\}/"${src_pkgver:-$version}"}"

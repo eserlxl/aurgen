@@ -467,6 +467,40 @@ if ! grep -F -q "commit -m demopkg 1.2.3-4 e2 (2:1.2.3-4) {other}" "$GIT_ARGV_LO
     cat "$GIT_ARGV_LOG" "$tmp/mode.err"
     exit 1
 fi
+
+# AURGEN_COMMIT_MESSAGE (--message) replaces the template for one deploy, with the same placeholders.
+printf 'pkgbase = %s\n\tpkgver = 1.0.0\n\tpkgrel = 1\n' "$PKGNAME" >| "$SRCINFO"
+cat >| "$AUR_DIR/aurgen.install.yaml" << EOF
+aur_integration:
+  aur_repo_dir: $tmp/aur
+  auto_push: false
+  commit_message: "Update to version {version}"
+  validate_before_push: false
+EOF
+cp -- "$AUR_DIR/aurgen.install.yaml" "$tmp/message-config.before"
+: > "$GIT_ARGV_LOG"
+AURGEN_COMMIT_MESSAGE='Rebuild for libfoo 3 ({version})' mode_aur_deploy >"$tmp/out" 2>"$tmp/mode.err" || true
+if ! grep -F -q "commit -m Rebuild for libfoo 3 (1.0.0-1)" "$GIT_ARGV_LOG"; then
+    echo "AURGEN_COMMIT_MESSAGE was not used as the commit message"
+    cat "$GIT_ARGV_LOG" "$tmp/mode.err"
+    exit 1
+fi
+if grep -F -q "Update to version" "$GIT_ARGV_LOG"; then
+    echo "AURGEN_COMMIT_MESSAGE still committed the configured template"
+    cat "$GIT_ARGV_LOG"
+    exit 1
+fi
+if ! cmp -s -- "$tmp/message-config.before" "$AUR_DIR/aurgen.install.yaml"; then
+    echo "AURGEN_COMMIT_MESSAGE changed the config file"
+    exit 1
+fi
+: > "$GIT_ARGV_LOG"
+mode_aur_deploy >"$tmp/out" 2>"$tmp/mode.err" || true
+if ! grep -F -q "commit -m Update to version 1.0.0-1" "$GIT_ARGV_LOG"; then
+    echo "without AURGEN_COMMIT_MESSAGE the configured template was not committed"
+    cat "$GIT_ARGV_LOG" "$tmp/mode.err"
+    exit 1
+fi
 printf 'pkgbase=%s\n' "$PKGNAME" >| "$SRCINFO"
 
 clone="$tmp/aur/$PKGNAME"

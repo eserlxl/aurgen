@@ -240,6 +240,7 @@ export AURGEN_STATUS_DIFF=0
 status_diff=0
 doctor_online=0
 notes_file_given=0
+message_given=0
 status_json=0
 non_interactive=${AURGEN_NON_INTERACTIVE:-0}
 overwrite_assets=${AURGEN_OVERWRITE_ASSETS:-0}
@@ -271,7 +272,7 @@ fi
 trap - ERR
 set +e
 # Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
-getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,json,non-interactive,maxdepth:,version -- "$@")
+getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,diff,online,notes-file:,message:,json,non-interactive,maxdepth:,version -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR
@@ -318,6 +319,8 @@ while (( $# > 0 )); do
             doctor_online=1; shift ;;
         --notes-file)
             notes_file_given=1; AURGEN_RELEASE_NOTES_FILE="$2"; shift 2 ;;
+        --message)
+            message_given=1; AURGEN_COMMIT_MESSAGE="$2"; shift 2 ;;
         --json)
             status_json=1; shift ;;
         --non-interactive)
@@ -539,6 +542,22 @@ if (( notes_file_given )); then
         printf '%b--notes-file needs a file%b\n' "${RED:-}" "${RESET:-}" >&2
         exit 1
     fi
+fi
+if (( message_given )); then
+    if [[ "$MODE" != "aur-deploy" ]] && ! { [[ "$MODE" == "aur" || "$MODE" == "git" ]] && (( deploy )); }; then
+        printf '%b--message is only valid with aur-deploy, or aur/git with --deploy%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    if (( rollback )); then
+        printf '%b--message cannot be combined with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    # An empty value would silently fall back to the configured template.
+    if [[ -z "${AURGEN_COMMIT_MESSAGE:-}" ]]; then
+        printf '%b--message needs a non-empty text%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    export AURGEN_COMMIT_MESSAGE
 fi
 # Check the notes file before aurgen_init and cleanup change anything in the project.
 if [[ "$MODE" == "aur" && -n "${AURGEN_RELEASE_NOTES_FILE:-}" ]] && \

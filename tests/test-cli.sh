@@ -406,6 +406,28 @@ grep -F -q "AURGEN_RELEASE_NOTES_FILE is not a readable file: $(realpath -m "$re
 [[ -f "$repo/aur/demo-0.9.0.tar.gz" ]] || fail "a missing --notes-file let cleanup delete aur/ artifacts before stopping"
 rm -f "$repo/aur/demo-0.9.0.tar.gz"
 
+# --message only feeds a deploy commit; anything else is refused before aur/, a clone or the config changes.
+message_state() {
+    find "$repo/aur" "$XDG_DATA_HOME" "$HOME" -printf '%p %s %T@\n' 2>/dev/null | LC_ALL=C sort
+}
+message_state >"$tmp/message-state.before"
+check_message_refused() {
+    local name="$1" expect="$2"
+    shift 2
+    if (cd "$repo" && env PATH="$stub:$PATH" "$ROOT/bin/aurgen" "$@") >"$tmp/$name.out" 2>"$tmp/$name.err"; then
+        fail "aurgen $* was accepted" "$tmp/$name.err"
+    fi
+    grep -F -q -- "$expect" "$tmp/$name.err" || fail "aurgen $* did not name --message" "$tmp/$name.err"
+    message_state >"$tmp/message-state.after"
+    cmp -s "$tmp/message-state.before" "$tmp/message-state.after" || fail "aurgen $* changed state before refusing" "$tmp/message-state.after"
+}
+check_message_refused message-status '--message is only valid with aur-deploy' --message x aur-status
+check_message_refused message-push '--message is only valid with aur-deploy' --message x aur-push
+check_message_refused message-aur '--message is only valid with aur-deploy' --message x aur
+check_message_refused message-rollback '--message cannot be combined with --rollback' --message x aur-deploy --rollback
+check_message_refused message-empty '--message needs a non-empty text' --message '' aur-deploy
+grep -F -q -- '--message TEXT' "$ROOT/lib/valid-modes.sh" || fail "usage text does not list --message"
+
 run_in_repo aur-flag env PATH="$stub:$PATH" DRY_RUN=0 NO_WAIT=0 GPG_KEY_ID="$signing_key" "$ROOT/bin/aurgen" --no-wait aur
 if ! grep -F -q 'Skipping post-upload wait' "$tmp/aur-flag.err"; then
     fail "--no-wait did not override NO_WAIT=0" "$tmp/aur-flag.err"
