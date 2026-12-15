@@ -55,7 +55,7 @@ assert_copy_rules() {
 assert_package_empty() {
     local bad="" name
     # Every variable _reset_package_vars clears; PKG_INSTALL_MESSAGES resets to 0.
-    for name in PKG_NAME PKG_INSTALL PKG_CHECK PKG_GPG_KEY PKG_DESCRIPTION PKG_URL PKG_EPOCH PKG_SOURCE; do
+    for name in PKG_NAME PKG_INSTALL PKG_CHECK PKG_GPG_KEY PKG_DESCRIPTION PKG_URL PKG_EPOCH PKG_SOURCE PKG_GIT_BRANCH; do
         [[ -n "${!name:-}" ]] && bad+=" $name=[${!name}]"
     done
     for name in PKG_ARCH PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS PKG_CONFLICTS \
@@ -545,6 +545,7 @@ package:
   install: demo.install
   check: false
   source: archive
+  git_branch: release/next-2.x
   install_messages:
     post_install:
       - installed
@@ -581,6 +582,7 @@ expect_eq "$PKG_GPG_KEY" "89abcdef01234567" "all PKG_GPG_KEY"
 expect_eq "$PKG_INSTALL" "demo.install" "all PKG_INSTALL"
 expect_eq "$PKG_CHECK" "false" "all PKG_CHECK"
 expect_eq "$PKG_SOURCE" "archive" "all PKG_SOURCE"
+expect_eq "$PKG_GIT_BRANCH" "release/next-2.x" "all PKG_GIT_BRANCH"
 expect_eq "$PKG_INSTALL_MESSAGES" "1" "all PKG_INSTALL_MESSAGES"
 expect_eq "$(csv "${PKG_POST_INSTALL[@]}")" "installed" "all PKG_POST_INSTALL"
 expect_eq "$(csv "${PKG_POST_UPGRADE[@]}")" "upgraded" "all PKG_POST_UPGRADE"
@@ -640,6 +642,21 @@ for invalid_spec in \
     fi
     grep -Fq "$bad_msg" "$tmp/bad-meta.err" || fail "missing '$bad_msg' for $bad_line" "$tmp/bad-meta.err"
 done
+
+# git mode writes package.git_branch into source=(); refuse what is not a plain branch name.
+for bad_branch in "HEAD" "'x\$(id)'" "-dev" "a//b" "a/" "/a" "'a b'" "a;b" "a\`id\`"; do
+    printf 'package:\n  git_branch: %s\n' "$bad_branch" >| "$AUR_DIR/aurgen.install.yaml"
+    if load_aurgen_config 2>"$tmp/bad-branch.err"; then
+        fail "load accepted package.git_branch $bad_branch"
+    fi
+    grep -Fq "package.git_branch" "$tmp/bad-branch.err" || fail "missing package.git_branch error for $bad_branch" "$tmp/bad-branch.err"
+done
+printf 'package:\n  git_branch: "develop"\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config || fail "load refused package.git_branch develop"
+expect_eq "$PKG_GIT_BRANCH" "develop" "quoted PKG_GIT_BRANCH"
+printf 'package:\n  name: demo-pkg\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config || fail "load without package.git_branch failed"
+expect_eq "$PKG_GIT_BRANCH" "" "reset PKG_GIT_BRANCH"
 
 # Version constraints, sonames and !name drops are valid dependency entries.
 printf 'package:\n  depends: [bash, "python>=3.10", "!git"]\n  makedepends: ["cmake>=3.20", "!gcc"]\n  provides: ["libdemo.so=1-64", "demo=1.0"]\n  conflicts: [demo-git]\n  checkdepends: [python-pytest]\n' >| "$AUR_DIR/aurgen.install.yaml"

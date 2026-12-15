@@ -168,6 +168,25 @@ if ! run_git; then
 fi
 check_pkg "release/1"
 
+# package.git_branch replaces the origin/HEAD branch in both outputs; without it origin/HEAD stays.
+prepare_repo "$tmp/git-branch" main origin
+PKG_GIT_BRANCH=develop run_git || fail "mode_git failed with package.git_branch develop"
+for out_file in "$PKGBUILD" "$AUR_DIR/PKGBUILD.git"; do
+    grep -qxF 'source=("git+https://github.com/example/demo.git#branch=develop")' "$out_file" ||
+        fail "package.git_branch develop missing from source in $out_file"
+done
+# warn writes to stdout outside --json.
+[[ "$(cat "$tmp/git.out" "$tmp/git.err" | grep -c "package.git_branch 'develop' is not a known origin branch")" == 1 ]] ||
+    fail "unknown origin branch should warn once: $(cat "$tmp/git.out" "$tmp/git.err")"
+git -C "$tmp/git-branch" update-ref refs/remotes/origin/develop HEAD
+PKG_GIT_BRANCH=develop run_git || fail "mode_git failed with a known package.git_branch"
+grep -q 'is not a known origin branch' "$tmp/git.out" "$tmp/git.err" && fail "known origin branch should not warn"
+check_pkg develop
+run_git || fail "mode_git failed without package.git_branch"
+check_pkg main
+grep -qxF 'source=("git+https://github.com/example/demo.git#branch=main")' "$AUR_DIR/PKGBUILD.git" ||
+    fail "without package.git_branch PKGBUILD.git should keep #branch=main"
+
 srcdir="$tmp/src"
 mkdir -p "$srcdir/demo"
 git -C "$srcdir/demo" init -q -b master

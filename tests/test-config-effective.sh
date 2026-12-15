@@ -28,7 +28,7 @@ unset AURGEN_LOG AURGEN_ERROR_LOG \
       ALLOW_DIRTY DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT SOURCE_DATE_EPOCH nocheck build_only \
       OUT_DIR AUR_DIR PROJECT_ROOT PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO \
       PKG_NAME PKG_DESCRIPTION PKG_URL PKG_EPOCH PKG_GPG_KEY PKG_INSTALL PKG_CHECK \
-      PKG_SOURCE PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS PKG_CONFLICTS \
+      PKG_SOURCE PKG_GIT_BRANCH PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS PKG_CONFLICTS \
       PKG_PROVIDES PKG_REPLACES PKG_OPTIONS PKG_BACKUP PKG_ARCH PKG_LICENSE \
       PKG_INSTALL_VARS PKG_POST_PACKAGE PKG_KEEP COLOR NO_COLOR CI DEBUG_LEVEL
 
@@ -54,6 +54,7 @@ package:
   install: demo.install
   check: "makepkg -e"
   source: archive
+  git_branch: develop
   gpg_key: 0123456789ABCDEF
   arch: [x86_64, any]
   depends: ["bash", "git"]
@@ -119,6 +120,7 @@ description: A demo: package
 install: demo.install
 check: makepkg -e
 source: archive
+git_branch: develop
 gpg_key: 0123456789ABCDEF
 arch:
   - x86_64
@@ -259,6 +261,7 @@ package:
   install: demo.install
   check: "makepkg -e"
   source: archive
+  git_branch: develop
   gpg_key: 0123456789ABCDEF
   arch: [x86_64, any]
   depends: ["bash", "git"]
@@ -322,6 +325,7 @@ assert pkg["epoch"] is None, pkg
 assert pkg["install"] == "demo.install", pkg
 assert pkg["check"] == "makepkg -e", pkg
 assert pkg["source"] == "archive", pkg
+assert pkg["git_branch"] == "develop", pkg
 assert pkg["gpg_key"] == "0123456789ABCDEF", pkg
 assert pkg["arch"] == ["x86_64", "any"], pkg
 assert pkg["depends"] == ["bash", "git"], pkg
@@ -383,7 +387,7 @@ import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     d = json.load(fh)
 pkg = d["package"]
-for key in ("name", "description", "url", "epoch", "install", "check", "source", "gpg_key"):
+for key in ("name", "description", "url", "epoch", "install", "check", "source", "git_branch", "gpg_key"):
     assert pkg[key] is None, (key, pkg[key])
 assert pkg["build"] == [], pkg["build"]
 assert len(d["copy_rules"]) == 8, d["copy_rules"]

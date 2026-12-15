@@ -648,7 +648,13 @@ mode_git() {
     pkgname_short="${PKGNAME%-git}"
     # Clone directory follows the remote repo, which may differ from pkgname.
     repo_name="${REPO_NAME:-$pkgname_short}"
-    if default_branch=$(git -C "$PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null); then
+    if [[ -n "${PKG_GIT_BRANCH:-}" ]]; then
+        # package.git_branch overrides origin/HEAD; the remote is never contacted here.
+        default_branch="$PKG_GIT_BRANCH"
+        if ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/remotes/origin/$default_branch"; then
+            warn "[git] package.git_branch '$default_branch' is not a known origin branch locally (refs/remotes/origin/$default_branch); writing it anyway."
+        fi
+    elif default_branch=$(git -C "$PROJECT_ROOT" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null); then
         default_branch="${default_branch#refs/remotes/origin/}"
     else
         default_branch=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD)

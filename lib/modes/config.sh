@@ -64,6 +64,7 @@ _config_show_effective() {
     _config_print_scalar install "$PKG_INSTALL"
     _config_print_scalar check "$PKG_CHECK"
     _config_print_scalar source "$PKG_SOURCE"
+    _config_print_scalar git_branch "${PKG_GIT_BRANCH:-}"
     _config_print_scalar gpg_key "$PKG_GPG_KEY"
     _config_print_list arch "${PKG_ARCH[@]}"
     _config_print_list depends "${PKG_DEPENDS[@]}"
@@ -131,6 +132,7 @@ _config_print_effective_json() {
     printf '"install": %s, ' "$(_aurgen_json_nullable_string "$PKG_INSTALL")"
     printf '"check": %s, ' "$(_aurgen_json_nullable_string "$PKG_CHECK")"
     printf '"source": %s, ' "$(_aurgen_json_nullable_string "$PKG_SOURCE")"
+    printf '"git_branch": %s, ' "$(_aurgen_json_nullable_string "${PKG_GIT_BRANCH:-}")"
     printf '"gpg_key": %s, ' "$(_aurgen_json_nullable_string "$PKG_GPG_KEY")"
     printf '"arch": '; _config_json_array "${PKG_ARCH[@]+"${PKG_ARCH[@]}"}"; printf ', '
     printf '"depends": '; _config_json_array "${PKG_DEPENDS[@]+"${PKG_DEPENDS[@]}"}"; printf ', '

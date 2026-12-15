@@ -76,6 +76,8 @@ PKG_URL=""
 PKG_EPOCH=""
 # release (default), archive, or signed-tag. Empty means release.
 PKG_SOURCE=""
+# git_branch names the branch the -git package tracks. Empty means origin/HEAD.
+PKG_GIT_BRANCH=""
 # description replaces the detected pkgdesc. license replaces the detected license.
 PKG_DESCRIPTION=""
 # gpg_key names the signing key: a full fingerprint or a 16+ hex suffix of one.
@@ -225,6 +227,7 @@ _reset_package_vars() {
     PKG_KEEP=()
     PKG_EXCLUDE=()
     PKG_SOURCE=""
+    PKG_GIT_BRANCH=""
     PKG_DESCRIPTION=""
     PKG_GPG_KEY=""
     PKG_LICENSE=()
@@ -552,7 +555,7 @@ parse_yaml_config() {
     local messages_indent=-1 indent
     local prev_line="" cur_line=""
     local key value item line_no=0 in_exclude_list=0
-    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build"
+    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, git_branch, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build"
     local copy_known_keys="source, destination, permissions, exclude"
 
     _reset_package_vars
@@ -774,6 +777,15 @@ parse_yaml_config() {
                             return 1
                             ;;
                     esac
+                    ;;
+                git_branch)
+                    PKG_GIT_BRANCH="$(_yaml_trim "$(_yaml_unquote "$(_yaml_trim "$value")")")"
+                    # git mode writes it into source=() in a file makepkg sources.
+                    if [[ ! "$PKG_GIT_BRANCH" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ||
+                        "$PKG_GIT_BRANCH" == -* || "$PKG_GIT_BRANCH" == HEAD ]]; then
+                        echo "[config] package.git_branch must be a branch name of letters, digits and ._+- separated by /, not starting with - and not HEAD (got '$PKG_GIT_BRANCH')" >&2
+                        return 1
+                    fi
                     ;;
                 arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build)
                     _pkg_set_inline "$key" "$value" || return 1

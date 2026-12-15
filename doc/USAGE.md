@@ -85,7 +85,7 @@ aurgen git
 
 **What it does:**
 - Creates a PKGBUILD whose `pkgname` is `<name>-git` and whose `.SRCINFO` `pkgbase` is that name
-- Uses the git source (`origin/HEAD`, or the local branch when that ref is missing) instead of a release tarball
+- Uses the git source (`package.git_branch` when set, else `origin/HEAD`, or the local branch when that ref is missing) instead of a release tarball. A `package.git_branch` that has no local `refs/remotes/origin/<branch>` gets one warning and is still written; nothing is fetched
 - Keeps `build()`, `check()`, and `package()`, including when `source=` is one line
 - Merges configured `provides` and `conflicts` with `<name>` instead of replacing them. `git` is added to `makedepends` unless `depends` or `makedepends` already has a `git` entry (`libgit2` and `git-lfs` do not count)
 - Refuses a branch, owner, or repository name that is not safe to write into the source URL (every packaging mode refuses a GitHub owner that is not letters, digits and inner hyphens)
@@ -300,7 +300,7 @@ Actions (short forms in parentheses):
 - `show` (`s`, `list`, `l`): print it; `show effective` prints the settings after defaults are applied (supports `--json` for structured output)
 - `detect`: print detected package metadata, dependencies, systemd units, copy rules, and `aur/PKGBUILD` import state without creating `aur/` (supports `--json` for structured output)
 - With `--dry-run`, only `show`, `validate` and `detect` run; `generate`, `edit`, `reset`, `import` and `init` write `aur/aurgen.install.yaml` and stop with an error instead (use `config detect` to preview)
-- `validate` (`v`): check syntax, copy rules, `package` metadata (`name`, `source`, `keep`, `install`, `install_vars`, `build_vars`, `gpg_key`, package names with an optional version constraint in `depends`, `makedepends`, `checkdepends`, `provides` and `conflicts` (plus `!name` drops in `depends` and `makedepends`), `cmake_args`, `meson_args`), and `aur_integration` settings
+- `validate` (`v`): check syntax, copy rules, `package` metadata (`name`, `source`, `git_branch`, `keep`, `install`, `install_vars`, `build_vars`, `gpg_key`, package names with an optional version constraint in `depends`, `makedepends`, `checkdepends`, `provides` and `conflicts` (plus `!name` drops in `depends` and `makedepends`), `cmake_args`, `meson_args`), and `aur_integration` settings
 - `reset` (`r`): write the default again only when the existing file is tracked and clean in a Git work tree; otherwise, commit the file or delete it by hand first. Generates it when missing. No `.bak` copy is created; restore the committed version with `git checkout -- aur/aurgen.install.yaml`.
 - `import` (`i`) `[PKGBUILD]`: derive it from an existing PKGBUILD (default `aur/PKGBUILD`)
 - `help` (`h`): print the action list
@@ -588,7 +588,7 @@ aur_integration:
 
 ### Package keys
 
-The `package:` mapping holds package metadata. A key the parser does not recognize stops loading. The message names that key, the config file, and the line, then lists the accepted keys: `name`, `description`, `url`, `epoch`, `gpg_key`, `install`, `check`, `source`, `install_messages`, `arch`, `depends`, `optdepends`, `makedepends`, `checkdepends`, `conflicts`, `groups`, `provides`, `replaces`, `options`, `backup`, `install_vars`, `build_vars`, `cmake_args`, `meson_args`, `keep`, `exclude`, `license`, `post_package`, `prepare`, and `build`. `install_messages` is a block mapping of `post_install`, `post_upgrade`, and `pre_remove`. The check applies inside `package:` only.
+The `package:` mapping holds package metadata. A key the parser does not recognize stops loading. The message names that key, the config file, and the line, then lists the accepted keys: `name`, `description`, `url`, `epoch`, `gpg_key`, `install`, `check`, `source`, `git_branch`, `install_messages`, `arch`, `depends`, `optdepends`, `makedepends`, `checkdepends`, `conflicts`, `groups`, `provides`, `replaces`, `options`, `backup`, `install_vars`, `build_vars`, `cmake_args`, `meson_args`, `keep`, `exclude`, `license`, `post_package`, `prepare`, and `build`. `install_messages` is a block mapping of `post_install`, `post_upgrade`, and `pre_remove`. The check applies inside `package:` only.
 
 ### Test Dependencies
 
