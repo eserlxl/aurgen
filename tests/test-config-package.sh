@@ -249,6 +249,9 @@ for f in "$tmp/default.yaml" "$tmp/example.yaml"; do
     if ! grep -q '^#   exclude:' "$f"; then
         fail "$f missing commented exclude"
     fi
+    if ! grep -q '^#   git_branch: develop$' "$f"; then
+        fail "$f missing commented git_branch"
+    fi
 done
 if ! grep -q '^config_with_exclusions:' "$tmp/example.yaml"; then
     fail "example.yaml missing config_with_exclusions"
@@ -510,7 +513,7 @@ done
 # A block list under a scalar key fails loudly instead of dropping the configured value.
 AUR_DIR="$tmp/scalar-list"
 mkdir -p "$AUR_DIR"
-for key in name description url epoch gpg_key install check source; do
+for key in name description url epoch gpg_key install check source git_branch; do
     printf 'package:\n  depends: [git]\n  %s:\n    - make test\n' "$key" >|"$AUR_DIR/aurgen.install.yaml"
     if load_aurgen_config >|"$tmp/scalar-list.out" 2>|"$tmp/scalar-list.err"; then
         fail "block list under scalar key $key should fail"
@@ -683,6 +686,10 @@ expect_eq "$PKG_GIT_BRANCH" "develop" "quoted PKG_GIT_BRANCH"
 printf 'package:\n  name: demo-pkg\n' >| "$AUR_DIR/aurgen.install.yaml"
 load_aurgen_config || fail "load without package.git_branch failed"
 expect_eq "$PKG_GIT_BRANCH" "" "reset PKG_GIT_BRANCH"
+# An empty git_branch: is unset like any other empty scalar key.
+printf 'package:\n  git_branch:\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config 2>"$tmp/empty-branch.err" || fail "load refused an empty package.git_branch" "$tmp/empty-branch.err"
+expect_eq "$PKG_GIT_BRANCH" "" "empty PKG_GIT_BRANCH"
 
 # Version constraints, sonames and !name drops are valid dependency entries.
 printf 'package:\n  depends: [bash, "python>=3.10", "!git"]\n  makedepends: ["cmake>=3.20", "!gcc"]\n  provides: ["libdemo.so=1-64", "demo=1.0"]\n  conflicts: [demo-git]\n  checkdepends: [python-pytest]\n' >| "$AUR_DIR/aurgen.install.yaml"

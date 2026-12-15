@@ -618,7 +618,7 @@ parse_yaml_config() {
                 return 1
             fi
             case "$pkg_list_key" in
-                name|description|url|epoch|gpg_key|install|check|source)
+                name|description|url|epoch|gpg_key|install|check|source|git_branch)
                     # A scalar key takes no list; dropping the items would lose the value silently.
                     echo "[config] package.${pkg_list_key} takes a single value, not a list, in ${config_file}:${line_no}; write it on the key's own line (${pkg_list_key}: value)" >&2
                     return 1
@@ -676,7 +676,7 @@ parse_yaml_config() {
                 esac
             else
                 case "$pkg_list_key" in
-                    name|description|url|epoch|gpg_key|install|check|source|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build) ;;
+                    name|description|url|epoch|gpg_key|install|check|source|git_branch|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build) ;;
                     *)
                         echo "[config] Unknown package key '$pkg_list_key' in ${config_file}:${line_no}; known keys: ${pkg_known_keys}" >&2
                         return 1
@@ -888,6 +888,7 @@ config_with_exclusions:
 # url overrides the generated url= (defaults to the GitHub repository URL).
 # epoch sets PKGBUILD epoch= (positive integer, omitted when unset).
 # gpg_key is the signing key fingerprint (or a 16+ hex suffix); GPG_KEY_ID wins.
+# git_branch names the branch the -git package tracks (defaults to origin/HEAD).
 # post_package lines are shell code appended to the end of package().
 # prepare lines are shell code for a prepare() run in the source tree before build().
 # build lines replace the generated build() body (build_vars, cmake_args and meson_args
@@ -904,6 +905,7 @@ config_with_exclusions:
 #       - "Disable the timer before removing the package."
 #   check: true
 #   source: release
+#   git_branch: develop
 #   arch: [any]
 #   depends:
 #     - systemd>=249
