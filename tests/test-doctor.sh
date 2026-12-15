@@ -1448,6 +1448,7 @@ if ! (cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789AB
     fail "doctor from subdir failed when relative ssh_key exists at project root" "$tmp/ssh-rel-root.out"
 fi
 grep -Eq "\\[PASS\\][[:space:]]+AUR SSH key:[[:space:]]+${ssh_rel_repo}/keys/aur key$" "$tmp/ssh-rel-root.out" || fail "doctor from subdir did not pass project-root relative ssh_key" "$tmp/ssh-rel-root.out"
+! grep -Fq 'ssh-keygen' "$tmp/ssh-rel-root.out" || fail "doctor hinted ssh-keygen although the configured ssh_key exists" "$tmp/ssh-rel-root.out"
 
 # Move the key so it exists only under the invocation directory; doctor must warn like push/probe.
 mv -- "$ssh_rel_repo/keys/aur key" "$ssh_rel_repo/sub/keys/aur key"
@@ -1455,8 +1456,12 @@ if ! (cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789AB
     fail "doctor from subdir should exit 0 with warning for missing project-root ssh_key" "$tmp/ssh-rel-cwd.out"
 fi
 grep -Eq "\\[WARN\\][[:space:]]+AUR SSH key:[[:space:]]+configured file not found: ${ssh_rel_repo}/keys/aur key \\(will fall back to ~/.ssh/config\\)$" "$tmp/ssh-rel-cwd.out" || fail "doctor from subdir did not warn for key present only under invocation directory" "$tmp/ssh-rel-cwd.out"
+# The warning names the command that creates the key, with the path shell-quoted so it pastes as is.
+printf -v ssh_rel_quoted '%q' "$ssh_rel_repo/keys/aur key"
+ssh_rel_hint="Create it with: ssh-keygen -t ed25519 -f $ssh_rel_quoted, then add $ssh_rel_quoted.pub at https://aur.archlinux.org/account (or remove aur_integration.ssh_key)"
+grep -Fxq -- "         -> $ssh_rel_hint" "$tmp/ssh-rel-cwd.out" || fail "doctor did not hint how to create the missing ssh_key" "$tmp/ssh-rel-cwd.out"
 (cd "$ssh_rel_repo/sub" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" --json doctor) >|"$tmp/ssh-rel-cwd.json" 2>|"$tmp/ssh-rel-cwd-json.err" || fail "--json doctor from subdir failed on warning" "$tmp/ssh-rel-cwd-json.err"
-python3 - "$tmp/ssh-rel-cwd.json" "$ssh_rel_repo/keys/aur key" <<'PY' || fail "--json doctor subdir ssh_key warning invalid" "$tmp/ssh-rel-cwd.json"
+python3 - "$tmp/ssh-rel-cwd.json" "$ssh_rel_repo/keys/aur key" "$ssh_rel_hint" <<'PY' || fail "--json doctor subdir ssh_key warning invalid" "$tmp/ssh-rel-cwd.json"
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     report = json.load(fh)
@@ -1464,6 +1469,7 @@ checks = {check["label"]: check for check in report["checks"]}
 assert report["ready"] is True, report
 assert checks["AUR SSH key"]["level"] == "WARN", checks["AUR SSH key"]
 assert sys.argv[2] in checks["AUR SSH key"]["detail"], checks["AUR SSH key"]
+assert checks["AUR SSH key"]["hints"] == [sys.argv[3]], checks["AUR SSH key"]
 PY
 
 

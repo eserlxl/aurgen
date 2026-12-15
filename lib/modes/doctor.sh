@@ -556,6 +556,10 @@ _doctor_check_signing() {
             _doctor_emit PASS "AUR SSH key" "$resolved_ssh"
         else
             _doctor_emit WARN "AUR SSH key" "configured file not found: $expected_ssh (will fall back to ~/.ssh/config)"
+            # Quote the path so a key name with spaces can be pasted as is.
+            local quoted_ssh=""
+            printf -v quoted_ssh '%q' "$expected_ssh"
+            _doctor_hint "Create it with: ssh-keygen -t ed25519 -f $quoted_ssh, then add $quoted_ssh.pub at https://aur.archlinux.org/account (or remove aur_integration.ssh_key)"
         fi
     fi
 
