@@ -27,6 +27,8 @@ AUR_SSH_KEY=""
 AUR_VALIDATE_BEFORE_PUSH=""
 # AUR search keywords, space-separated; empty leaves the AUR keywords alone.
 AUR_KEYWORDS=""
+# Flat file names in AUR_DIR that each deploy commits beside PKGBUILD and .SRCINFO.
+AUR_EXTRA_FILES=()
 # True only after push_to_aur succeeds; aur-deploy must not claim a push otherwise.
 AUR_PUSH_SUCCEEDED="false"
 # True only after this deploy created a commit; --json reports it as committed.
@@ -74,6 +76,7 @@ load_aur_integration_config() {
     AUR_SSH_KEY=""
     AUR_VALIDATE_BEFORE_PUSH="true"
     AUR_KEYWORDS=""
+    AUR_EXTRA_FILES=()
 
     # Try to load from aur directory
     if [[ -f "$aur_config_file" ]]; then
@@ -96,7 +99,7 @@ parse_aur_integration_config() {
     local key=""
     local value=""
     local LC_ALL=C
-    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push, keywords"
+    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push, keywords, extra_files"
     
     while IFS= read -r line || [[ -n "$line" ]]; do
         # Skip comments and empty lines
@@ -125,7 +128,7 @@ parse_aur_integration_config() {
             key="$(_yaml_trim "${BASH_REMATCH[1]}")"
             value="$(_yaml_trim "$(_yaml_unquote "$(_yaml_trim "${BASH_REMATCH[2]}")")")"
             case "$key" in
-                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|keywords|backup_existing) ;;
+                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|keywords|extra_files|backup_existing) ;;
                 *)
                     err "[aur-integration] Unknown aur_integration key '$key'; known keys: $known_keys"
                     return 1
@@ -163,6 +166,7 @@ parse_aur_integration_config() {
                     ;;
                 validate_before_push) AUR_VALIDATE_BEFORE_PUSH="$value" ;;
                 keywords) _aur_parse_keywords "$value" || return 1 ;;
+                extra_files) _aur_parse_extra_files "$value" || return 1 ;;
                 backup_existing) ;;
             esac
         fi
@@ -174,15 +178,13 @@ parse_aur_integration_config() {
     debug "[aur-integration]   AUR_COMMIT_MESSAGE: $AUR_COMMIT_MESSAGE"
 }
 
-# Set AUR_KEYWORDS from a flow list [a, b] or a space- or comma-separated scalar.
-# Words are lowercased and de-duplicated. Each word must start with a letter or
-# digit and carry no shell characters, since ssh hands them to a remote command.
-# Usage: _aur_parse_keywords <value>
-_aur_parse_keywords() {
-    local LC_ALL=C
-    local value="$1" item word
-    local -a flow_items=() words=() parts=()
-    local -A seen=()
+# Split a flow list [a, b] or a space- or comma-separated scalar into words.
+# Usage: _aur_split_config_words <array-var> <value>
+_aur_split_config_words() {
+    local -n _config_words="$1"
+    local value="$2" item
+    local -a flow_items=() parts=()
+    _config_words=()
     if [[ "$value" == '['*']' ]]; then
         _yaml_split_commas flow_items "${value:1:${#value}-2}"
         for item in "${flow_items[@]}"; do
@@ -193,18 +195,53 @@ _aur_parse_keywords() {
     fi
     for item in "${parts[@]}"; do
         read -ra flow_items <<< "${item//,/ }"
-        for word in "${flow_items[@]}"; do
-            word="${word,,}"
-            if [[ ! "$word" =~ ^[a-z0-9][a-z0-9._+-]*$ ]]; then
-                err "[aur-integration] Invalid configuration value for keywords: $word (use letters, digits, '.', '_', '+' and '-', starting with a letter or digit)"
-                return 1
-            fi
-            [[ -z "${seen[$word]:-}" ]] || continue
-            seen[$word]=1
-            words+=("$word")
-        done
+        _config_words+=("${flow_items[@]}")
+    done
+}
+
+# Set AUR_KEYWORDS from a flow list [a, b] or a space- or comma-separated scalar.
+# Words are lowercased and de-duplicated. Each word must start with a letter or
+# digit and carry no shell characters, since ssh hands them to a remote command.
+# Usage: _aur_parse_keywords <value>
+_aur_parse_keywords() {
+    local LC_ALL=C
+    local word
+    local -a config_words=() words=()
+    local -A seen=()
+    _aur_split_config_words config_words "$1"
+    for word in "${config_words[@]}"; do
+        word="${word,,}"
+        if [[ ! "$word" =~ ^[a-z0-9][a-z0-9._+-]*$ ]]; then
+            err "[aur-integration] Invalid configuration value for keywords: $word (use letters, digits, '.', '_', '+' and '-', starting with a letter or digit)"
+            return 1
+        fi
+        [[ -z "${seen[$word]:-}" ]] || continue
+        seen[$word]=1
+        words+=("$word")
     done
     AUR_KEYWORDS="${words[*]}"
+}
+
+# Set AUR_EXTRA_FILES from a flow list [a, b] or a space- or comma-separated scalar.
+# Each entry is a flat file name in AUR_DIR: no directory, no leading dot, and not
+# PKGBUILD, which deploy always stages from the generated recipe.
+# Usage: _aur_parse_extra_files <value>
+_aur_parse_extra_files() {
+    local LC_ALL=C
+    local name
+    local -a config_words=() names=()
+    local -A seen=()
+    _aur_split_config_words config_words "$1"
+    for name in "${config_words[@]}"; do
+        if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$name" == PKGBUILD ]]; then
+            err "[aur-integration] Invalid configuration value for extra_files: $name (use a file name in aur/ made of letters, digits, '.', '_', '+' and '-', starting with a letter or digit, other than PKGBUILD)"
+            return 1
+        fi
+        [[ -z "${seen[$name]:-}" ]] || continue
+        seen[$name]=1
+        names+=("$name")
+    done
+    AUR_EXTRA_FILES=("${names[@]}")
 }
 
 # A hook's repository variables override git -C. Clear them only for commands on the AUR clone.
@@ -660,14 +697,14 @@ _aur_srcinfo_install_files() {
 }
 
 _aur_resolve_install_source() {
-    local path="$1" project="$2" preview_file="${4:-}" target
+    local path="$1" project="$2" preview_file="${4:-}" label="${5:-install file}" target
     local -n _resolved_source="$3"
     if IFS= read -r -d '' target < <(realpath -eqz -- "$path") && [[ -f "$target" ]] \
         && [[ "$target" == "${project%/}/"* || ( "$target" == "$preview_file" && ! -L "$path" ) ]]; then
         _resolved_source="$target"
         return 0
     fi
-    err "[aur-integration] install file must resolve to a regular file within the project: $path"
+    err "[aur-integration] $label must resolve to a regular file within the project: $path"
     return 1
 }
 
@@ -709,6 +746,56 @@ _aur_install_sources() {
         _aur_resolve_install_source "$path" "$project" resolved "$preview_file" || return 1
         _sources["$name"]="$resolved"
     done
+}
+
+# aur_integration.extra_files live in AUR_DIR and must resolve to regular files within the
+# project. A name already in the sources map (an install scriptlet) is staged once, as the
+# scriptlet. A missing file stops the caller unless allow-missing maps it to an empty source.
+# Usage: _aur_extra_sources <names-var> <sources-var> [allow-missing]
+_aur_extra_sources() {
+    local name path project resolved
+    local -a configured=("${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}")
+    local -n _extra_names="$1" _extra_sources="$2"
+    _extra_names=()
+    (( ${#configured[@]} )) || return 0
+    if [[ -z "${AUR_DIR:-}" ]]; then
+        err "[aur-integration] aur_integration.extra_files needs the aur/ directory, but AUR_DIR is not set"
+        return 1
+    fi
+    IFS= read -r -d '' project < <(realpath -ez -- "${PROJECT_ROOT:-$AUR_DIR}") || return 1
+    for name in "${configured[@]}"; do
+        [[ -z "${_extra_sources[$name]+set}" ]] || continue
+        path="$AUR_DIR/$name"
+        if [[ ! -e "$path" && ! -L "$path" ]]; then
+            if [[ "${3:-}" != allow-missing ]]; then
+                err "[aur-integration] extra file not found: $path (listed in aur_integration.extra_files)"
+                return 1
+            fi
+            _extra_sources["$name"]=""
+        else
+            _aur_resolve_install_source "$path" "$project" resolved "" "extra file" || return 1
+            _extra_sources["$name"]="$resolved"
+        fi
+        _extra_names+=("$name")
+    done
+}
+
+# Deploy stages the extra files, so a tracked *.install among them is not stale.
+# Usage: _aur_keep_staged_files <stale-array-var> [staged-name ...]
+_aur_keep_staged_files() {
+    local -n _stale_list="$1"
+    shift
+    (( $# && ${#_stale_list[@]} )) || return 0
+    local name
+    local -a kept=()
+    local -A staged=()
+    for name in "$@"; do
+        staged["$name"]=1
+    done
+    for name in "${_stale_list[@]}"; do
+        [[ -n "${staged[$name]:-}" ]] || kept+=("$name")
+    done
+    _stale_list=("${kept[@]+"${kept[@]}"}")
 }
 
 # A missing clone artifact is a new file on deploy. Existing entries must be regular files.
@@ -1709,10 +1796,12 @@ _aur_deploy_to_repo() {
     fi
 
     local install_file source_mode=deploy
-    local -a install_files=()
+    local -a install_files=() extra_files=()
     local -A install_sources=()
     (( dry_run )) && source_mode=preview
     _aur_install_sources "$srcinfo_src" "$PKGBUILD" install_files install_sources "$source_mode" || return 1
+    # Resolved before anything is copied: a missing extra file stops a dry run too.
+    _aur_extra_sources extra_files install_sources || return 1
 
     # aur-deploy does not set PKGVER; the commit message version is
     # pkgver-pkgrel from .SRCINFO. A caller that already exported PKGVER (the
@@ -1747,7 +1836,7 @@ _aur_deploy_to_repo() {
 
     local -a stage_files=(PKGBUILD .SRCINFO)
     local -a stage_sources=("$PKGBUILD" "$srcinfo_src")
-    for install_file in "${install_files[@]}"; do
+    for install_file in "${install_files[@]}" "${extra_files[@]}"; do
         stage_files+=("$install_file")
         stage_sources+=("${install_sources[$install_file]}")
     done
@@ -1802,6 +1891,7 @@ _aur_deploy_to_repo() {
     local -a stale_files=()
     mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "${install_files[0]:-}" "$srcinfo_src" -z)
     wait "$!" || return 1  # mapfile only reports whether it read the list.
+    _aur_keep_staged_files stale_files "${extra_files[@]}"
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
     # Check the whole set before diffing or copying. An ignored file can hold local work too.
@@ -1896,8 +1986,8 @@ _aur_deploy_to_repo() {
         fi
     done
     
-    if (( ${#install_files[@]} )); then
-        log "[aur-integration] Copied PKGBUILD, .SRCINFO and ${install_files[*]} to AUR repository"
+    if (( ${#stage_files[@]} > 2 )); then
+        log "[aur-integration] Copied PKGBUILD, .SRCINFO and ${stage_files[*]:2} to AUR repository"
     else
         log "[aur-integration] Copied PKGBUILD and .SRCINFO to AUR repository"
     fi
@@ -2472,7 +2562,8 @@ _aur_st_version() {
 _aur_st_inspect_deployment() {
     local repo="$1" name src dest details="" changed=""
     local missing_hook=0 hook_difference="install scriptlet differs or is missing"
-    local -a install_files=()
+    local -a install_files=() extra_files=()
+    local -A extra_names=()
     [[ -n "${PKGBUILD:-}" || -n "${SRCINFO:-}" ]] || return 0
     local pkgbuild_src="${PKGBUILD:-$(dirname -- "$SRCINFO")/PKGBUILD}"
     local srcinfo="${SRCINFO:-$(dirname -- "$pkgbuild_src")/.SRCINFO}"
@@ -2492,6 +2583,16 @@ _aur_st_inspect_deployment() {
     else
         details="cannot determine expected install scriptlets"
     fi
+    # Deploy commits the configured extra files too; a missing one is reported per name below.
+    if _aur_extra_sources extra_files AUR_ST_SOURCES allow-missing; then
+        AUR_ST_FILES+=("${extra_files[@]}")
+        for name in "${extra_files[@]}"; do
+            extra_names["$name"]=1
+        done
+        _aur_keep_staged_files AUR_ST_STALE_FILES "${extra_files[@]}"
+    else
+        details+="${details:+, }cannot resolve aur_integration.extra_files"
+    fi
 
     for name in "${AUR_ST_FILES[@]}"; do
         src="${AUR_ST_SOURCES[$name]}"
@@ -2502,6 +2603,12 @@ _aur_st_inspect_deployment() {
         fi
         if [[ "$name" == .SRCINFO ]]; then
             AUR_ST_AUR_VER=$(_aur_st_version "$dest") || AUR_ST_AUR_VER=""
+        fi
+        if [[ -n "${extra_names[$name]:-}" ]]; then
+            # A version bump does not imply an extra file change, so name it even then.
+            [[ -f "$src" && -f "$dest" ]] && cmp -s -- "$src" "$dest" && continue
+            details+="${details:+, }extra file $(printf '%q' "$name") differs or is missing"
+            continue
         fi
         if [[ -f "$src" && -f "$dest" ]]; then
             cmp -s -- "$src" "$dest" && continue

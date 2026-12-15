@@ -1010,6 +1010,10 @@ aur_integration:
   # AUR search keywords, set with ssh set-keywords after each push. When unset,
   # the keywords on the AUR are left alone.
   # keywords: [cli, packaging]
+  # Files in aur/ that each deploy commits beside PKGBUILD and .SRCINFO, such as a patch
+  # named in source=. Plain file names only; track them with git add -f, since the
+  # generated aur/.gitignore ignores the rest of aur/.
+  # extra_files: [fix.patch]
   # Validate AUR repository before pushing
   validate_before_push: true${custom_block}
 EOF

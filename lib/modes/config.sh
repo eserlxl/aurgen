@@ -110,6 +110,7 @@ _config_show_effective() {
         local -a aur_keywords=()
         read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
         _config_print_list keywords "${aur_keywords[@]+"${aur_keywords[@]}"}"
+        _config_print_list extra_files "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"
     } | sed 's/^/  /'
 }
 
@@ -200,6 +201,7 @@ _config_print_effective_json() {
     local -a aur_keywords=()
     read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
     printf '"keywords": '; _config_json_array "${aur_keywords[@]+"${aur_keywords[@]}"}"
+    printf ', "extra_files": '; _config_json_array "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"
     printf '}}\n'
 }
 

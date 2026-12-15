@@ -31,6 +31,10 @@ aur_integration:
   # AUR search keywords, set with ssh set-keywords after each push. When unset,
   # the keywords on the AUR are left alone.
   # keywords: [cli, packaging]
+  # Files in aur/ that each deploy commits beside PKGBUILD and .SRCINFO, such as a patch
+  # named in source=. Plain file names only; track them with git add -f, since the
+  # generated aur/.gitignore ignores the rest of aur/.
+  # extra_files: [fix.patch]
   # Validate AUR repository before pushing
   validate_before_push: true
 ```
@@ -47,6 +51,7 @@ aur_integration:
 | `ssh_key` | (empty) | Path to an SSH key. When empty, ssh uses ~/.ssh/config. Only `~` and `~/...` are expanded; any other leading `~` is a config error |
 | `validate_before_push` | `true` | Validate repository before pushing to AUR |
 | `keywords` | (empty) | AUR search keywords, as a flow list `[a, b]` or a space- or comma-separated value. Words are lowercased and de-duplicated; each must match `[a-z0-9][a-z0-9._+-]*`. When set, a successful push runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>` (with `ssh_key` applied as for `help`). Empty or absent leaves the AUR keywords alone. See [AUR keywords](#aur-keywords) |
+| `extra_files` | (empty) | Files in `aur/` that `aur-deploy` commits beside PKGBUILD, `.SRCINFO` and the install scriptlet, as a flow list `[a, b]` or a space- or comma-separated value. Each must be a plain file name matching `[A-Za-z0-9][A-Za-z0-9._+-]*` other than `PKGBUILD`. See [Extra files](#extra-files) |
 
 Deploy stops before copying if the name or email is still empty.
 
@@ -146,7 +151,7 @@ This command displays:
 - Remote branch status (and a `Behind: <N> commit(s) behind upstream; run git -C ... pull --ff-only` line, or `Behind: <N> commit(s) behind upstream and <M> unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C <path> pull --ff-only` when unpushed commits exist, plus `"behind_count"` alongside `"ahead_count"` in `--json`)
 - Current AUR integration configuration
 - Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
-- A Version line when both the generated `.SRCINFO` and the AUR checkout's `.SRCINFO` have `pkgver` and `pkgrel`: `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)`. When both versions match, it also compares the two `.SRCINFO` files, the `install=` scriptlet and the `PKGBUILD`, and reports `(deploy pending; only metadata differs)`, `(deploy pending; install scriptlet differs or is missing)` or `(deploy pending; PKGBUILD differs)` when one of them differs
+- A Version line when both the generated `.SRCINFO` and the AUR checkout's `.SRCINFO` have `pkgver` and `pkgrel`: `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)`. When both versions match, it also compares the two `.SRCINFO` files, the `install=` scriptlet and the `PKGBUILD`, and reports `(deploy pending; only metadata differs)`, `(deploy pending; install scriptlet differs or is missing)` or `(deploy pending; PKGBUILD differs)` when one of them differs. A file listed in `extra_files` that differs from the clone or is missing adds `extra file <name> differs or is missing`, whatever the versions
 - An `AUR web:` line from the AUR RPC (`https://aur.archlinux.org/rpc/v5/info/<pkgname>`), shown even when there is no local AUR clone. It needs `curl` and `jq`. Without them the line is omitted. When the package is not on the AUR it prints `AUR web: not published`; when the request fails it prints `AUR web: unavailable`. A package flagged out of date gets ` (flagged out of date since <YYYY-MM-DD>)` and an orphaned one ` (orphaned)`. `--json` reports the same facts as `"aur_out_of_date"` (the flag date, or `null`) and `"aur_orphaned"` (`true`, `false`, or `null` when unknown)
 - A `GitHub release: <tag> (tarball: <state>, signature: <state>)` line when `package.source` is `release` (the default), `aur/.SRCINFO` has `pkgver`, and `remote.origin.url` is a GitHub repository. Takes `<tag>` from the `/releases/download/<tag>/` URL in the `.SRCINFO` source (falling back to the local `v<pkgver>` or `<pkgver>` tag when no such URL exists) and checks `<pkgname>-<pkgver>.tar.gz` and its `.sig`/`.asc` detached signature with `asset_exists` (`gh release view`, falling back to `curl -I`), reporting each as `present`, `missing`, or `unknown` (offline or failed probe) without failing `aur-status` or changing its exit codes. `--json` includes `"github_release": {"tag": "<tag>", "tarball": "<state>", "signature": "<state>"}` (or `null` when not applicable, such as `package.source` `archive` or `signed-tag`)
 - A `Release: <version> is not packaged yet; run aurgen aur` line (and `"release_pending": "<version>"` in `--json`, otherwise `null`) when the project's version (its latest version tag, or `VERSION` in a project without tags) is newer than the generated `pkgver` (checked with `vercmp`; never for a `-git` package)
@@ -291,6 +296,19 @@ ssh aur@aur.archlinux.org help
 You should see AUR help information if your SSH key is properly configured.
 
 `aur-init` runs that command non-interactively after a successful clone (`BatchMode=yes`, `ConnectTimeout=10`, and `-i` when `ssh_key` is set). A working key prints `AUR SSH: ok`. A failure prints a warning and initialization still succeeds. An unknown host key is reported, not accepted. `--dry-run` does not connect.
+
+### Extra files
+
+An AUR repository can need files beyond PKGBUILD, `.SRCINFO` and the install scriptlet: a patch or other local `source=` entry, a `changelog=` file, or a LICENSE for the packaging sources. List their names in `aur_integration.extra_files` and keep the files in `aur/`:
+
+```yaml
+aur_integration:
+  extra_files: [fix.patch, LICENSE]
+```
+
+`aur-deploy` copies each one into the clone and commits it with PKGBUILD and `.SRCINFO`, so a `.SRCINFO` that names `source = fix.patch` passes the local-source check. Each name must resolve to a regular file inside the project; a missing file stops the deploy before anything is copied, in a `--dry-run` too. A name that `install=` already stages is staged once. The same refusals as for PKGBUILD apply in the clone: a symlink, an untracked file at the same path, or an assume-unchanged or skip-worktree flag stops the deploy. `--dry-run` prints `new file: <name>` or the file's diff, and `aur-status` reports `deploy pending; extra file <name> differs or is missing` (exit 3) until the clone matches `aur/`.
+
+A name dropped from the list is not deleted from the clone: remove it there with `git rm` and commit. The generated `aur/.gitignore` ignores everything in `aur/` except the config, so track the files in the project with `git add -f aur/<name>`.
 
 ### AUR keywords
 

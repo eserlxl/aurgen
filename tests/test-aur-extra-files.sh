@@ -1,0 +1,225 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of AURGen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# aur_integration.extra_files: aur-deploy commits each listed file in aur/ beside PKGBUILD and
+# .SRCINFO, so a local source= entry passes; --dry-run previews it, aur-status reports a changed
+# one, and bad names or a missing file are refused. Without the key the committed set is unchanged.
+
+set -uo pipefail
+
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-extra-files.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+unset GIT_SSH_COMMAND GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG PKGVER PKGREL
+
+fail() {
+    echo "FAIL: $1"
+    local name
+    for name in "${@:2}"; do
+        [[ -f "$tmp/$name.out" ]] && { echo "--- $name stdout ---"; cat "$tmp/$name.out"; }
+        [[ -f "$tmp/$name.err" ]] && { echo "--- $name stderr ---"; cat "$tmp/$name.err"; }
+    done
+    exit 1
+}
+
+stub="$tmp/bin"
+mkdir -p "$stub"
+# ssh: resolve -G for the push-destination check and serve the AUR URL from the bare remote.
+cat > "$stub/ssh" <<'EOF'
+#!/bin/bash
+if [[ "$1" == -G ]]; then
+    host="${*: -1}"
+    printf 'user %s\nhostname %s\n' "${host%@*}" "${host#*@}"
+    exit 0
+fi
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+cp "$stub/ssh" "$stub/aur-ssh"
+# makepkg --printsrcinfo prints the fixture .SRCINFO the test selects.
+cat > "$stub/makepkg" <<'EOF'
+#!/bin/bash
+[[ "$*" == --printsrcinfo ]] || exit 1
+cat -- "$FAKE_SRCINFO"
+EOF
+printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+printf '#!/bin/bash\nexit 1\n' > "$stub/gh"
+chmod +x "$stub/ssh" "$stub/aur-ssh" "$stub/makepkg" "$stub/curl" "$stub/gh"
+export PATH="$stub:$PATH"
+
+repo="$tmp/repo"
+upstream="$tmp/upstream.git"
+clone="$XDG_DATA_HOME/aurgen/aur/demopkg"
+mkdir -p "$repo/aur" "$(dirname "$clone")"
+git init -q -b main "$repo"
+git -C "$repo" remote add origin "https://github.com/example/demopkg.git"
+printf 'pkgname=demopkg\npkgver=1.0.0\npkgrel=1\narch=(any)\nsource=()\npackage() { :; }\n' > "$repo/aur/PKGBUILD"
+printf 'pkgbase = demopkg\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n\npkgname = demopkg\n' > "$tmp/plain.srcinfo"
+printf 'pkgbase = demopkg\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n\tsource = fix.patch\n\tsha256sums = SKIP\n\npkgname = demopkg\n' > "$tmp/patch.srcinfo"
+cp "$tmp/plain.srcinfo" "$repo/aur/.SRCINFO"
+printf -- '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n' > "$repo/aur/fix.patch"
+git init -q --bare -b master "$upstream"
+git init -q -b master "$clone"
+git -C "$clone" config user.email "t@example.com"
+git -C "$clone" config user.name "t"
+git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/demopkg.git"
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple AUR_FAKE_REMOTE="$upstream"
+export GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0
+
+# Usage: write_config [aur_integration line]
+write_config() {
+    printf 'package:\n  name: demopkg\naur_integration:\n  validate_before_push: false\n' > "$repo/aur/aurgen.install.yaml"
+    [[ -z "${1:-}" ]] || printf '  %s\n' "$1" >> "$repo/aur/aurgen.install.yaml"
+}
+
+# Usage: run <name> <aurgen args...>; stdout and stderr go to $tmp/<name>.out and .err.
+run() {
+    local name="$1"
+    shift
+    (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >|"$tmp/$name.out" 2>|"$tmp/$name.err"
+}
+
+head_of() {
+    git -C "$1" rev-parse -q --verify "${2:-HEAD}" 2>/dev/null || printf 'none\n'
+}
+
+# Usage: expect_tree <names...>; the pushed AUR tree holds exactly these files.
+expect_tree() {
+    local actual expected
+    actual=$(git -C "$upstream" ls-tree --name-only master | sort)
+    expected=$(printf '%s\n' "$@" | sort)
+    [[ "$actual" == "$expected" ]] || fail "pushed tree is [$(tr '\n' ' ' <<< "$actual")], expected [$(tr '\n' ' ' <<< "$expected")]" "${name_for_fail:-}"
+}
+
+# Without the key a local source= entry is refused, as before.
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+write_config
+if run nokey-patch aur-deploy; then
+    fail "aur-deploy without extra_files accepted source = fix.patch" nokey-patch
+fi
+grep -Fq '.SRCINFO names fix.patch, a local file the AUR build cannot fetch' "$tmp/nokey-patch.err" "$tmp/nokey-patch.out" \
+    || fail "aur-deploy without extra_files did not name the unfetchable local source" nokey-patch
+[[ "$(head_of "$clone")" == none ]] || fail "a refused deploy committed to the clone" nokey-patch
+
+# Without the key the committed tree holds only PKGBUILD and .SRCINFO.
+export FAKE_SRCINFO="$tmp/plain.srcinfo"
+run nokey aur-deploy || fail "aur-deploy without extra_files failed" nokey
+name_for_fail=nokey expect_tree PKGBUILD .SRCINFO
+grep -Fq 'Copied PKGBUILD and .SRCINFO to AUR repository' "$tmp/nokey.out" "$tmp/nokey.err" \
+    || fail "aur-deploy without extra_files changed its copy message" nokey
+first_head=$(head_of "$clone")
+
+# Bad names stop the run before the clone is touched.
+for entry in 'extra_files: [sub/fix.patch]|sub/fix.patch' 'extra_files: PKGBUILD|PKGBUILD' \
+    'extra_files: [.hidden]|.hidden' 'extra_files: ../fix.patch|../fix.patch'; do
+    write_config "${entry%%|*}"
+    if run bad-name aur-deploy; then
+        fail "aur-deploy accepted ${entry%%|*}" bad-name
+    fi
+    grep -Fq "Invalid configuration value for extra_files: ${entry#*|} " "$tmp/bad-name.out" "$tmp/bad-name.err" \
+        || fail "aur-deploy did not name the bad extra_files entry ${entry#*|}" bad-name
+    [[ "$(head_of "$clone")" == "$first_head" ]] || fail "a bad extra_files name changed the clone" bad-name
+done
+
+# A missing file stops a dry run and a real deploy before anything is copied.
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+write_config 'extra_files: [fix.patch, missing.patch]'
+for mode in dry real; do
+    args=(aur-deploy)
+    [[ "$mode" == dry ]] && args=(--dry-run aur-deploy)
+    if run "missing-$mode" "${args[@]}"; then
+        fail "aur-deploy ($mode) accepted a missing extra file" "missing-$mode"
+    fi
+    grep -Fq "extra file not found: $repo/aur/missing.patch" "$tmp/missing-$mode.out" "$tmp/missing-$mode.err" \
+        || fail "aur-deploy ($mode) did not name the missing extra file" "missing-$mode"
+    [[ ! -e "$clone/fix.patch" ]] || fail "aur-deploy ($mode) copied an extra file before refusing" "missing-$mode"
+    [[ "$(head_of "$clone")" == "$first_head" ]] || fail "aur-deploy ($mode) with a missing extra file changed the clone" "missing-$mode"
+    git -C "$clone" diff --quiet HEAD || fail "aur-deploy ($mode) with a missing extra file left the clone dirty" "missing-$mode"
+done
+
+# A symlink leaving the project is refused like an install file.
+printf 'outside\n' > "$tmp/outside.patch"
+ln -s "$tmp/outside.patch" "$repo/aur/link.patch"
+write_config 'extra_files: [link.patch]'
+if run link aur-deploy; then
+    fail "aur-deploy accepted an extra file outside the project" link
+fi
+grep -Fq "extra file must resolve to a regular file within the project: $repo/aur/link.patch" "$tmp/link.out" "$tmp/link.err" \
+    || fail "aur-deploy did not refuse the extra file outside the project" link
+rm -f "$repo/aur/link.patch"
+
+# --dry-run shows the new file and changes nothing.
+write_config 'extra_files: [fix.patch]'
+run dry --dry-run aur-deploy || fail "--dry-run aur-deploy with extra_files failed" dry
+grep -Fxq 'new file: fix.patch' "$tmp/dry.out" || fail "--dry-run aur-deploy did not print new file: fix.patch" dry
+grep -Fxq '++new' "$tmp/dry.out" || fail "--dry-run aur-deploy did not diff fix.patch" dry
+[[ ! -e "$clone/fix.patch" ]] || fail "--dry-run aur-deploy copied fix.patch" dry
+[[ "$(head_of "$clone")" == "$first_head" ]] || fail "--dry-run aur-deploy committed" dry
+
+# The deploy commits and pushes fix.patch, so source = fix.patch passes.
+run deploy aur-deploy || fail "aur-deploy with extra_files failed" deploy
+grep -Fq 'a local file the AUR build cannot fetch' "$tmp/deploy.out" "$tmp/deploy.err" && fail "aur-deploy still refused source = fix.patch" deploy
+name_for_fail=deploy expect_tree PKGBUILD .SRCINFO fix.patch
+[[ "$(git -C "$upstream" show master:fix.patch)" == "$(cat "$repo/aur/fix.patch")" ]] || fail "the pushed fix.patch differs from aur/fix.patch" deploy
+grep -Fq 'Copied PKGBUILD, .SRCINFO and fix.patch to AUR repository' "$tmp/deploy.out" "$tmp/deploy.err" \
+    || fail "aur-deploy did not name fix.patch in its copy message" deploy
+
+run status-clean aur-status || fail "aur-status after the deploy is not clean (exit $?)" status-clean
+grep -Fq 'extra file' "$tmp/status-clean.out" && fail "aur-status reported a deployed extra file" status-clean
+
+# An edited extra file is a pending deploy, in text and in --diff.
+printf -- '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+newer\n' > "$repo/aur/fix.patch"
+status_rc=0
+run status-edit aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status with an edited extra file exited $status_rc, expected 3" status-edit
+grep -Fq 'deploy pending; extra file fix.patch differs or is missing' "$tmp/status-edit.out" \
+    || fail "aur-status did not name the edited extra file" status-edit
+status_rc=0
+run status-diff aur-status --diff || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status --diff with an edited extra file exited $status_rc, expected 3" status-diff
+grep -Fxq '++newer' "$tmp/status-diff.out" || fail "aur-status --diff did not show the extra file change" status-diff
+
+# A missing extra file is pending as well.
+mv "$repo/aur/fix.patch" "$tmp/fix.patch.saved"
+status_rc=0
+run status-missing aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status with a missing extra file exited $status_rc, expected 3" status-missing
+grep -Fq 'extra file fix.patch differs or is missing' "$tmp/status-missing.out" \
+    || fail "aur-status did not name the missing extra file" status-missing
+mv "$tmp/fix.patch.saved" "$repo/aur/fix.patch"
+
+# Effective configuration reports the list in both forms.
+write_config 'extra_files: fix.patch, LICENSE fix.patch'
+run eff-json --json config show effective || fail "--json config show effective failed" eff-json
+python3 - "$tmp/eff-json.out" <<'PY' || fail "--json config show effective did not report extra_files" eff-json
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["aur_integration"]["extra_files"] == ["fix.patch", "LICENSE"], doc["aur_integration"]
+PY
+run eff-text config show effective || fail "config show effective failed" eff-text
+if ! grep -Fxq '  extra_files:' "$tmp/eff-text.out" || ! grep -Fxq '    - LICENSE' "$tmp/eff-text.out"; then
+    fail "config show effective did not list extra_files" eff-text
+fi
+write_config
+run eff-none --json config show effective || fail "--json config show effective without extra_files failed" eff-none
+python3 - "$tmp/eff-none.out" <<'PY' || fail "--json config show effective without the key is not an empty list" eff-none
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["aur_integration"]["extra_files"] == [], doc["aur_integration"]
+PY
+
+echo "PASS: aur_integration.extra_files deploy, dry run, status and refusals"
