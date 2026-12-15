@@ -59,7 +59,7 @@ assert_package_empty() {
         [[ -n "${!name:-}" ]] && bad+=" $name=[${!name}]"
     done
     for name in PKG_ARCH PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS PKG_CONFLICTS \
-        PKG_PROVIDES PKG_BACKUP PKG_INSTALL_VARS PKG_KEEP PKG_EXCLUDE PKG_LICENSE PKG_GROUPS \
+        PKG_PROVIDES PKG_BACKUP PKG_INSTALL_VARS PKG_BUILD_VARS PKG_KEEP PKG_EXCLUDE PKG_LICENSE PKG_GROUPS \
         PKG_REPLACES PKG_OPTIONS PKG_CMAKE_ARGS PKG_POST_PACKAGE PKG_PREPARE PKG_POST_INSTALL \
         PKG_POST_UPGRADE PKG_PRE_REMOVE; do
         local -n arr="$name"
@@ -150,6 +150,9 @@ package:
   install_vars:
     - pkgname
     - pkgver
+  build_vars:
+    - PREFIX=/usr
+    - WITH_X=1
   keep:
     - VERSION
     - share/help/
@@ -172,6 +175,7 @@ package:
   provides: [demo]
   backup: ["etc/demo/config", "etc/demo/other"]
   install_vars: [pkgname, pkgver]
+  build_vars: [PREFIX=/usr, WITH_X=1]
   keep: [VERSION, share/help/]
   exclude: [examples/, tests/fixtures/run.sh]
 $copy_rules
@@ -190,6 +194,7 @@ expect_eq "$PKG_CHECK" "false" "block PKG_CHECK"
 expect_eq "$(csv "${PKG_CHECKDEPENDS[@]}")" "bats,python-pytest>=8" "block PKG_CHECKDEPENDS"
 expect_eq "$(csv "${PKG_KEEP[@]}")" "VERSION,share/help/" "block PKG_KEEP"
 expect_eq "$(csv "${PKG_EXCLUDE[@]}")" "examples/,tests/fixtures/run.sh" "block PKG_EXCLUDE"
+expect_eq "$(csv "${PKG_BUILD_VARS[@]}")" "PREFIX=/usr,WITH_X=1" "block PKG_BUILD_VARS"
 assert_lists \
     "x86_64,any" \
     "bash,git" \
@@ -209,6 +214,7 @@ expect_eq "$PKG_CHECK" "makepkg -e" "inline PKG_CHECK"
 expect_eq "$(csv "${PKG_CHECKDEPENDS[@]}")" "bats,python-pytest>=8" "inline PKG_CHECKDEPENDS"
 expect_eq "$(csv "${PKG_KEEP[@]}")" "VERSION,share/help/" "inline PKG_KEEP"
 expect_eq "$(csv "${PKG_EXCLUDE[@]}")" "examples/,tests/fixtures/run.sh" "inline PKG_EXCLUDE"
+expect_eq "$(csv "${PKG_BUILD_VARS[@]}")" "PREFIX=/usr,WITH_X=1" "inline PKG_BUILD_VARS"
 assert_lists \
     "x86_64,any" \
     "bash,git" \
@@ -468,7 +474,7 @@ if ! grep -F -q "[config] package.name has no list storage" "$tmp/pkg-add.err"; 
 fi
 pkg_add_arrays="$(declare -p PKG_ARCH PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CHECKDEPENDS \
     PKG_CONFLICTS PKG_GROUPS PKG_PROVIDES PKG_REPLACES PKG_OPTIONS PKG_BACKUP PKG_INSTALL_VARS \
-    PKG_CMAKE_ARGS PKG_KEEP PKG_EXCLUDE PKG_LICENSE PKG_POST_PACKAGE PKG_PREPARE \
+    PKG_BUILD_VARS PKG_CMAKE_ARGS PKG_KEEP PKG_EXCLUDE PKG_LICENSE PKG_POST_PACKAGE PKG_PREPARE \
     PKG_POST_INSTALL PKG_POST_UPGRADE PKG_PRE_REMOVE)"
 if grep -F -q '="' <<<"$pkg_add_arrays"; then
     printf '%s\n' "$pkg_add_arrays" >|"$tmp/pkg-add.arrays"
@@ -528,6 +534,7 @@ package:
   options: ["!lto", "!debug"]
   backup: [etc/demo/config]
   install_vars: [pkgname]
+  build_vars: [WITH_X=1]
   keep: [VERSION, share/help/]
   exclude: [examples/, bench/]
   license: [MIT]
@@ -559,6 +566,7 @@ expect_eq "$(csv "${PKG_REPLACES[@]}")" "demo-legacy" "all PKG_REPLACES"
 expect_eq "$(csv "${PKG_OPTIONS[@]}")" "!lto,!debug" "all PKG_OPTIONS"
 expect_eq "$(csv "${PKG_BACKUP[@]}")" "etc/demo/config" "all PKG_BACKUP"
 expect_eq "$(csv "${PKG_INSTALL_VARS[@]}")" "pkgname" "all PKG_INSTALL_VARS"
+expect_eq "$(csv "${PKG_BUILD_VARS[@]}")" "WITH_X=1" "all PKG_BUILD_VARS"
 expect_eq "$(csv "${PKG_KEEP[@]}")" "VERSION,share/help/" "all PKG_KEEP"
 expect_eq "$(csv "${PKG_EXCLUDE[@]}")" "examples/,bench/" "all PKG_EXCLUDE"
 expect_eq "$(csv "${PKG_LICENSE[@]}")" "MIT" "all PKG_LICENSE"

@@ -376,7 +376,7 @@ for action in generate edit; do
 done
 chmod 0755 "$ro/aur"
 
-# config validate must check package.install, package.install_vars, and package.gpg_key while keeping edit/reset usable.
+# config validate must check package.install, package.install_vars, package.build_vars, and package.gpg_key while keeping edit/reset usable.
 valrepo="$tmp/valrepo"
 mkdir -p "$valrepo/aur"
 git -C "$valrepo" init -q -b main
@@ -390,12 +390,13 @@ package:
   name: demo
   install: demo.install
   install_vars: [UNITDIR=/usr/lib/systemd/system, BINDIR=/usr/bin]
+  build_vars: [PREFIX=/usr, WITH_X=1]
   gpg_key: 0123456789ABCDEF
 EOF
 git -C "$valrepo" add aur/aurgen.install.yaml || exit 1
 git -C "$valrepo" commit -q -m 'Valid package fields' || exit 1
 if ! (cd "$valrepo" && "$ROOT/bin/aurgen" -n config validate) >|"$tmp/val-ok.out" 2>|"$tmp/val-ok.err"; then
-    echo "config validate rejected valid package.install, install_vars, and gpg_key"
+    echo "config validate rejected valid package.install, install_vars, build_vars, and gpg_key"
     cat "$tmp/val-ok.err"
     exit 1
 fi
@@ -405,6 +406,7 @@ for bad_case in \
     "install: .hidden.install|Invalid package.install" \
     "install_vars: [UNITDIR=/usr/lib;touch]|Unsafe install variable" \
     "install_vars: [1BAD=/usr/lib]|Unsafe install variable" \
+    "build_vars: [PREFIX=\$(id)]|Unsafe build variable in package.build_vars: 'PREFIX=\$(id)'" \
     "gpg_key: not-a-hex-key|Invalid package.gpg_key" \
     "gpg_key: 12345678|Invalid package.gpg_key"; do
     field="${bad_case%%|*}"

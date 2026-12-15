@@ -1564,6 +1564,69 @@ if [[ -e "$cmake_repo/aur/PKGBUILD.0" ]]; then
     exit 1
 fi
 
+# package.build_vars appends validated NAME=value words to the Make build() line;
+# without the key the line stays a bare make, and an unsafe entry is refused.
+make_vars_repo="$tmp/make-vars-repo"
+mkdir -p "$make_vars_repo/aur"
+printf 'all:\n\ttrue\n' > "$make_vars_repo/Makefile"
+printf '1.0.0\n' > "$make_vars_repo/VERSION"
+git -C "$make_vars_repo" init -q
+git -C "$make_vars_repo" config user.email "t@example.com"
+git -C "$make_vars_repo" config user.name "t"
+git -C "$make_vars_repo" remote add origin "https://github.com/testuser/makevars.git"
+git -C "$make_vars_repo" add Makefile VERSION
+git -C "$make_vars_repo" commit -q -m init
+# Usage: gen_make_vars <label> <yaml or empty>; output goes to $tmp/make-vars-<label>.{out,err}
+gen_make_vars() {
+    local label="$1" yaml="$2"
+    rm -f "$make_vars_repo/aur/PKGBUILD.0" "$make_vars_repo/aur/.PKGBUILD.0.stamp" "$make_vars_repo/aur/aurgen.install.yaml"
+    [[ -z "$yaml" ]] || printf '%s\n' "$yaml" > "$make_vars_repo/aur/aurgen.install.yaml"
+    (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$make_vars_repo" AUR_DIR="$make_vars_repo/aur"
+        export PKGNAME=makevars AURGEN_ERROR_LOG="$tmp/err-make-vars-$label.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export AURGEN_TEST_DESC="make project" color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config && gen_pkgbuild0
+    ) >"$tmp/make-vars-$label.out" 2>"$tmp/make-vars-$label.err"
+}
+if ! gen_make_vars set $'package:\n  build_vars: [PREFIX=/usr, WITH_X=1]' ||
+    ! grep -Fxq '    make PREFIX=/usr WITH_X=1' "$make_vars_repo/aur/PKGBUILD.0" ||
+    ! bash -n "$make_vars_repo/aur/PKGBUILD.0"; then
+    echo "package.build_vars did not yield '    make PREFIX=/usr WITH_X=1'"
+    cat "$tmp/make-vars-set.err" "$make_vars_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+if ! gen_make_vars none '' || ! grep -Fxq '    make' "$make_vars_repo/aur/PKGBUILD.0"; then
+    echo "a Make build() without package.build_vars is not a bare make"
+    cat "$tmp/make-vars-none.err" "$make_vars_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+for make_vars_bad in 'PREFIX=$(id)' 'DESTDIR=/x'; do
+    if gen_make_vars bad $'package:\n  build_vars: ['"$make_vars_bad"']'; then
+        echo "unsafe package.build_vars entry $make_vars_bad was accepted"
+        exit 1
+    fi
+    if ! grep -Fq -- "$make_vars_bad" "$tmp/make-vars-bad.err"; then
+        echo "refusal of package.build_vars entry $make_vars_bad did not name it"
+        cat "$tmp/make-vars-bad.err"
+        exit 1
+    fi
+    if [[ -e "$make_vars_repo/aur/PKGBUILD.0" ]]; then
+        echo "refused package.build_vars entry $make_vars_bad left a PKGBUILD.0"
+        exit 1
+    fi
+done
+# A default goal that builds nothing keeps the no-build body and ignores build_vars.
+printf 'install:\n\ttrue\n' > "$make_vars_repo/Makefile"
+if ! gen_make_vars install-goal $'package:\n  build_vars: [PREFIX=/usr]' ||
+    ! grep -Fxq '    # No build steps required' "$make_vars_repo/aur/PKGBUILD.0" ||
+    grep -q '^    make PREFIX' "$make_vars_repo/aur/PKGBUILD.0"; then
+    echo "an install default goal did not keep the no-build body under package.build_vars"
+    cat "$tmp/make-vars-install-goal.err" "$make_vars_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+
 # A Makefile repo whose only C file has a non-ASCII name (src/çevir.c) gets a compiled arch (not 'any').
 nonascii_repo="$tmp/nonascii-repo"
 mkdir -p "$nonascii_repo/src" "$nonascii_repo/aur"

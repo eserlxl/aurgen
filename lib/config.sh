@@ -67,6 +67,7 @@ PKG_REPLACES=()
 PKG_BACKUP=()
 PKG_OPTIONS=()
 PKG_INSTALL_VARS=()
+PKG_BUILD_VARS=()
 PKG_CMAKE_ARGS=()
 PKG_KEEP=()
 PKG_EXCLUDE=()
@@ -215,6 +216,7 @@ _reset_package_vars() {
     PKG_OPTIONS=()
     PKG_BACKUP=()
     PKG_INSTALL_VARS=()
+    PKG_BUILD_VARS=()
     PKG_CMAKE_ARGS=()
     PKG_KEEP=()
     PKG_EXCLUDE=()
@@ -227,13 +229,19 @@ _reset_package_vars() {
 }
 
 _check_install_var_keys() {
-    local install_var
+    local install_var key="${AURGEN_MAKE_VARS_KEY:-install_vars}"
     for install_var in "$@"; do
         if [[ "$install_var" == DESTDIR=* ]]; then
-            echo "[config] package.install_vars cannot set DESTDIR because it is reserved for package staging." >&2
+            echo "[config] package.$key entry '$install_var' cannot set DESTDIR because it is reserved for package staging." >&2
             return 1
         fi
     done
+}
+
+# One make command-line assignment: NAME=value with a safe value, no quoting needed.
+_valid_make_var() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._/+-]+$ ]]
 }
 
 _pkg_add() {
@@ -267,6 +275,10 @@ _pkg_add() {
         install_vars)
             _check_install_var_keys "$item" || return 1
             PKG_INSTALL_VARS+=("$item")
+            ;;
+        build_vars)
+            AURGEN_MAKE_VARS_KEY=build_vars _check_install_var_keys "$item" || return 1
+            PKG_BUILD_VARS+=("$item")
             ;;
         cmake_args)
             if [[ ! "$item" =~ ^-D[A-Za-z0-9_]+(:[A-Z]+)?=[A-Za-z0-9_./+=,-]*$ ]]; then
@@ -521,7 +533,7 @@ parse_yaml_config() {
     local messages_indent=-1 indent
     local prev_line="" cur_line=""
     local key value item line_no=0 in_exclude_list=0
-    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, cmake_args, keep, exclude, license, post_package, prepare"
+    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, keep, exclude, license, post_package, prepare"
     local copy_known_keys="source, destination, permissions, exclude"
 
     _reset_package_vars
@@ -638,7 +650,7 @@ parse_yaml_config() {
                 esac
             else
                 case "$pkg_list_key" in
-                    name|description|url|epoch|gpg_key|install|check|source|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|cmake_args|keep|exclude|license|post_package|prepare) ;;
+                    name|description|url|epoch|gpg_key|install|check|source|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|keep|exclude|license|post_package|prepare) ;;
                     *)
                         echo "[config] Unknown package key '$pkg_list_key' in ${config_file}:${line_no}; known keys: ${pkg_known_keys}" >&2
                         return 1
@@ -744,7 +756,7 @@ parse_yaml_config() {
                             ;;
                     esac
                     ;;
-                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|cmake_args|keep|exclude|license|post_package|prepare)
+                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|keep|exclude|license|post_package|prepare)
                     _pkg_set_inline "$key" "$value" || return 1
                     ;;
                 *)
@@ -834,7 +846,9 @@ config_with_exclusions:
 # name defaults to the repository name, lowercased; install names a file
 # next to this config in aur/; check is true, false, or a test command;
 # arch defaults to any unless the project compiles; install_vars are extra
-# variables passed to make install. source is release (default), archive, or signed-tag.
+# variables passed to make install; build_vars are extra variables passed to
+# the make call in build() (list a variable that also changes what make
+# install installs under install_vars too). source is release (default), archive, or signed-tag.
 # description replaces the detected pkgdesc. license replaces the detected license.
 # url overrides the generated url= (defaults to the GitHub repository URL).
 # epoch sets PKGBUILD epoch= (positive integer, omitted when unset).
@@ -870,6 +884,7 @@ config_with_exclusions:
 #     - etc/mytool/mytool.conf
 #   install_vars:
 #     - UNITDIR=/usr/lib/systemd/system
+#   build_vars: [PREFIX=/usr]   # Make build() variables
 #   cmake_args: [-DCMAKE_BUILD_TYPE=Release]   # CMake configure arguments
 #   keep: [VERSION, share/help/]
 #   exclude: [examples/, tests/fixtures/]
@@ -1216,6 +1231,15 @@ validate_config() {
     for install_var in "${PKG_INSTALL_VARS[@]}"; do
         if [[ ! "$install_var" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._/+-]+$ ]]; then
             err "[config] Unsafe install variable in package.install_vars: '$install_var' (expected VAR=value with safe path characters)."
+            valid=0
+        fi
+    done
+
+    AURGEN_MAKE_VARS_KEY=build_vars _check_install_var_keys "${PKG_BUILD_VARS[@]}" || valid=0
+    local build_var
+    for build_var in "${PKG_BUILD_VARS[@]}"; do
+        if ! _valid_make_var "$build_var"; then
+            err "[config] Unsafe build variable in package.build_vars: '$build_var' (expected VAR=value with safe path characters)."
             valid=0
         fi
     done

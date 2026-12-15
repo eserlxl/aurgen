@@ -778,7 +778,17 @@ EOF
                         printf '    # No build steps required\n    :\n' >> "$PKGBUILD0"
                         ;;
                     *)
-                        printf '    make\n' >> "$PKGBUILD0"
+                        # package.build_vars: validated NAME=value words appended to make.
+                        local make_build='make' build_var
+                        for build_var in "${PKG_BUILD_VARS[@]+"${PKG_BUILD_VARS[@]}"}"; do
+                            if [[ "$build_var" == DESTDIR=* ]] || ! _valid_make_var "$build_var"; then
+                                err "[gen-pkgbuild0] Unsafe build variable in package.build_vars: '$build_var'"
+                                rm -f "$PKGBUILD0"
+                                return 1
+                            fi
+                            make_build+=" $build_var"
+                        done
+                        printf '    %s\n' "$make_build" >> "$PKGBUILD0"
                         ;;
                 esac
                 ;;

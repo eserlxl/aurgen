@@ -64,6 +64,7 @@ package:
   provides: [demo]
   backup: ["etc/demo/config"]
   install_vars: ["UNITDIR=/usr/lib/systemd/system"]
+  build_vars: [PREFIX=/usr, WITH_X=1]
   cmake_args: [-DCMAKE_BUILD_TYPE=Release]
   keep: [VERSION, share/help/]
   license: ["GPL-3.0-or-later", MIT]
@@ -136,6 +137,9 @@ backup:
   - etc/demo/config
 install_vars:
   - UNITDIR=/usr/lib/systemd/system
+build_vars:
+  - PREFIX=/usr
+  - WITH_X=1
 cmake_args:
   - -DCMAKE_BUILD_TYPE=Release
 keep:
@@ -261,6 +265,7 @@ package:
   provides: [demo]
   backup: ["etc/demo/config"]
   install_vars: ["UNITDIR=/usr/lib/systemd/system"]
+  build_vars: [PREFIX=/usr, WITH_X=1]
   cmake_args: [-DCMAKE_BUILD_TYPE=Release]
   keep: [VERSION, share/help/]
   license: ["GPL-3.0-or-later", MIT]
@@ -325,6 +330,7 @@ assert pkg["replaces"] == [], pkg
 assert pkg["options"] == [], pkg
 assert pkg["backup"] == ["etc/demo/config"], pkg
 assert pkg["install_vars"] == ["UNITDIR=/usr/lib/systemd/system"], pkg
+assert pkg["build_vars"] == ["PREFIX=/usr", "WITH_X=1"], pkg
 assert pkg["cmake_args"] == ["-DCMAKE_BUILD_TYPE=Release"], pkg
 assert pkg["keep"] == ["VERSION", "share/help/"], pkg
 assert pkg["exclude"] == [], pkg
