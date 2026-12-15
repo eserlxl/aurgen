@@ -502,7 +502,7 @@ aurgen --maxdepth 10 lint
 ```
 
 #### `-h, --help`
-Print the usage text (as `--usage`) plus two notes, on missing-tool hints and on lint mode, and exit.
+Print the usage text (as `--usage`) plus three notes, on missing-tool hints, on lint mode, and a `First run:` walkthrough (start with `aurgen doctor`, then follow each step's `Next:` line: `config init` or `config import`, `-d local`, `local`, `aur`, `aur-init`, `aur-deploy`), and exit.
 
 ```bash
 aurgen --help

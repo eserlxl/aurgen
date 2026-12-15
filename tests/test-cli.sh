@@ -937,6 +937,16 @@ fi
 if grep -F -q '(local only)' "$tmp/help.out" || ! grep -E -q '^  --build-only .*local, aur, git' "$tmp/help.out"; then
     fail "--help does not advertise --build-only for local, aur, git" "$tmp/help.out"
 fi
+# --help ends with a first-run walkthrough naming the Next: chain in order; --usage stays minimal.
+"$ROOT/bin/aurgen" --help >"$tmp/help-stdout.out" 2>/dev/null || fail "--help failed" "$tmp/help-stdout.out"
+first_run="$(sed -n '/^First run:/,$p' "$tmp/help-stdout.out" | tr '\n' ' ')"
+if ! grep -E -q '^First run: [^ ].*aurgen doctor.* config init .* -d local .* aur-deploy' <<< "$first_run"; then
+    fail "--help does not end with a First run: walkthrough from aurgen doctor through config init, -d local and aur-deploy" "$tmp/help-stdout.out"
+fi
+first_run_usage="$("$ROOT/bin/aurgen" --usage 2>/dev/null)" || fail "--usage failed"
+if grep -F -q 'First run:' <<< "$first_run_usage"; then
+    fail "--usage prints the First run: walkthrough"
+fi
 # A dry run writes preview files and logs, so --help must not promise "no changes".
 if grep -F -q 'no changes, for testing' "$tmp/help.out" || ! grep -E -q '^  -d, --dry-run .*aur/dry-run/' "$tmp/help.out"; then
     fail "--help still says --dry-run makes no changes, or does not name aur/dry-run/" "$tmp/help.out"

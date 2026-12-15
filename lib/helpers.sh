@@ -262,6 +262,9 @@ help() {
     printf 'If a required tool is missing, a hint will be printed with an installation suggestion (e.g., pacman -S pacman-contrib for updpkgsums).\n'
     printf '\n'
     printf 'The lint mode runs shellcheck and bash -n on the project'\''s bash files (aur/ is skipped).\n'
+    printf '\n'
+    printf 'First run: start with aurgen doctor, then follow the Next: line each step prints:\n'
+    printf '  config init (or config import beside an existing aur/PKGBUILD) -> -d local -> local -> aur -> aur-init -> aur-deploy\n'
 }
 
 # --- PKGBUILD and Install Helpers ---
