@@ -458,8 +458,10 @@ aurgen --online doctor
 ```
 
 #### `--json`
-Emit a single JSON document to stdout and send informational/debug messages to stderr. Cannot be combined with `--diff` or `--deploy`.
+Emit a single JSON document to stdout and send informational/debug messages to stderr. Cannot be combined with `--diff`, `--deploy` or `--rollback`.
 - `aur`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` as written), `release_tag`, `tarball_url`, `release` (`"created"`, `"existing"`, or `"none"` when no release was created or reused), `uploaded` (array of asset filenames uploaded this run), and `dry_run` (bool).
+- `aur-deploy`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` from the deployed `.SRCINFO`), `committed` (bool: this run created a commit), `commit` (the clone's `HEAD`, or `null` when it has none, as on a dry run without a clone), `pushed` (bool: this run pushed) and `dry_run` (bool). Pushing an earlier unpushed commit reports `committed: false, pushed: true`; `auto_push: false` reports `pushed: false`. Git output, the dry-run diff and the `AUR web:` line go to stderr; a failed run prints no document.
+- `aur-push`: emits `package`, `commit` (the clone's `HEAD`, or `null`), `pushed` (bool; `false` for `Nothing to push` and for `--dry-run`) and `dry_run` (bool). A failed run prints no document.
 - `aur-status`: preserves `0`/`3` exit codes for up-to-date/missing clone vs deploy/push pending.
 - `doctor`: emits `ready`, `next` (the next command, or `null` when a check fails), `result`, `summary`, and `checks` (with `hints`) while preserving `0`/`1` exit codes.
 - `config detect`: emits detected metadata, dependencies, `systemd_units`, `copy_rules`, and `next` without creating `aur/`.
@@ -469,6 +471,8 @@ Emit a single JSON document to stdout and send informational/debug messages to s
 
 ```bash
 aurgen --json aur
+aurgen --json aur-deploy
+aurgen --json aur-push
 aurgen --json aur-status
 aurgen --json doctor
 aurgen --json config detect

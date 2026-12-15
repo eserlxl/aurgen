@@ -95,6 +95,7 @@ This command:
 - When `auto_push` is true, pushes with `git push origin HEAD:master` (the local branch name does not matter)
 - When the files match the checkout, so the new commit is empty, and an earlier commit is still unpushed, pushes that commit instead
 - After a successful push, prints the version the AUR website reports (`AUR web: ...`). A package the index has not listed yet says the index can lag a few minutes
+- With `--json`, prints one JSON line on stdout after a successful run and sends everything else (git output, the dry-run diff, the `AUR web:` line) to stderr: `package`, `version` (`[epoch:]pkgver-pkgrel` from the deployed `.SRCINFO`), `committed` (whether this run created a commit), `commit` (the clone's `HEAD`, or `null` when it has none), `pushed` (whether this run pushed) and `dry_run`. A run that only pushes an earlier unpushed commit reports `committed: false, pushed: true`; `auto_push: false` reports `pushed: false`. A failed run prints no document and exits non-zero. `--json` cannot be combined with `--rollback`
 
 **Requirements:**
 - PKGBUILD and .SRCINFO must exist (run `aurgen aur` first)
@@ -118,6 +119,7 @@ This command:
 - Refuses to push when tracked files in the clone have uncommitted modifications
 - A real push validates PKGBUILD and `.SRCINFO` when `validate_before_push` is `true`, then runs `git push origin HEAD:master` (applying `ssh_key` if configured)
 - After a successful push, prints the `AUR web:` status line from the AUR RPC
+- With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `commit` (the clone's `HEAD`, or `null`), `pushed` (`false` for `Nothing to push` and for `--dry-run`) and `dry_run`. A failed run prints no document and exits non-zero
 
 **Requirements:**
 - Existing local AUR clone with committed changes (for example after `aurgen aur-deploy` with `auto_push: false`)
@@ -251,7 +253,9 @@ aurgen --non-interactive aur-push    # pushes deployed commits; with nothing to 
 Any failing step (a diverged clone, validation, signing) ends the script non-zero, so the timer or
 CI job reports it. `aurgen --json aur` prints `package`, `version`, `release_tag`, `tarball_url`,
 `release` and `uploaded` (see [USAGE.md](USAGE.md#--json)); `--json` cannot be combined with
-`--deploy`, so the deploy is its own step.
+`--deploy`, so the deploy is its own step. `aurgen --json aur-deploy` and `aurgen --json aur-push`
+report `committed`, `commit` and `pushed`, so a wrapper can tell a new commit from "nothing to
+commit" and a pushed commit from one `auto_push: false` left in the clone.
 
 ## AUR Setup Requirements
 

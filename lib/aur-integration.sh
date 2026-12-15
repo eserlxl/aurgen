@@ -27,6 +27,10 @@ AUR_SSH_KEY=""
 AUR_VALIDATE_BEFORE_PUSH=""
 # True only after push_to_aur succeeds; aur-deploy must not claim a push otherwise.
 AUR_PUSH_SUCCEEDED="false"
+# True only after this deploy created a commit; --json reports it as committed.
+AUR_COMMIT_CREATED="false"
+# The [epoch:]pkgver-pkgrel the last deploy committed or previewed.
+AUR_DEPLOY_VERSION=""
 # Verdict of the last aur_probe_ssh call: ok, denied, hostkey, or unreachable.
 AUR_SSH_PROBE=""
 
@@ -1624,7 +1628,7 @@ _aur_commit() {
 # Usage: deploy_to_aur <pkgname> [srcinfo]
 deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
-    AUR_PUSH_SUCCEEDED="false"
+    AUR_PUSH_SUCCEEDED="false" AUR_COMMIT_CREATED="false" AUR_DEPLOY_VERSION=""
     if (( ${dry_run:-0} )); then
         _aur_validate_clone_target "$1" || return 1
         _aur_deploy_to_repo "$1" "${2:-${AUR_PREVIEW_SRCINFO:-$SRCINFO}}"
@@ -1670,6 +1674,8 @@ _aur_deploy_to_repo() {
     else
         version="${src_epoch:+${src_epoch}:}${src_pkgver}-${src_pkgrel}"
     fi
+    # shellcheck disable=SC2034 # read by aur-deploy.sh
+    AUR_DEPLOY_VERSION="$version"
     # --message (AURGEN_COMMIT_MESSAGE) replaces the configured template for this deploy only.
     local commit_msg="${AURGEN_COMMIT_MESSAGE:-$AUR_COMMIT_MESSAGE}"
     commit_msg="${commit_msg//\{version\}/$version}"
@@ -1881,6 +1887,8 @@ _aur_deploy_to_repo() {
         return 1
     fi
     
+    # shellcheck disable=SC2034 # read by aur-deploy.sh
+    AUR_COMMIT_CREATED="true"
     log "[aur-integration] Committed changes to AUR repository"
     
     # Push to AUR if auto-push is enabled

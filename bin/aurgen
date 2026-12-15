@@ -535,6 +535,11 @@ if (( status_json && deploy )); then
     printf '%b--json cannot be combined with --deploy%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
 fi
+# A rollback reports what it reverted as text; it has no result document.
+if (( status_json && rollback )); then
+    printf '%b--json cannot be combined with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
+    exit 1
+fi
 if (( status_diff )) && [[ "$MODE" != "aur-status" ]]; then
     printf '%b--diff is only valid with aur-status%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
@@ -590,24 +595,24 @@ else
 fi
 if (( status_json )); then
     case "$MODE" in
-        aur|aur-status|doctor|lint|test) ;;
+        aur|aur-deploy|aur-push|aur-status|doctor|lint|test) ;;
         config)
             case "${AURGEN_CONFIG_ACTION:-}" in
                 detect) ;;
                 show|s|list|l)
                     if [[ "${CONFIG_ARGS[1]:-}" != "effective" ]]; then
-                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test%b\n' "${RED:-}" "${RESET:-}" >&2
+                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
                         exit 1
                     fi
                     ;;
                 *)
-                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test%b\n' "${RED:-}" "${RESET:-}" >&2
+                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
                     exit 1
                     ;;
             esac
             ;;
         *)
-            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test%b\n' "${RED:-}" "${RESET:-}" >&2
+            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
             exit 1
             ;;
     esac
@@ -618,7 +623,7 @@ fi
 init_run_logs
 # shellcheck disable=SC2034 # Read by lib/aur-integration.sh and lib/helpers.sh
 export AURGEN_STATUS_DIFF="$status_diff"
-# shellcheck disable=SC2034 # Read by lib/modes/aur.sh, lib/modes/aur-status.sh, lib/modes/doctor.sh, lib/modes/config.sh, lib/modes/lint.sh, lib/modes/test.sh and lib/helpers.sh
+# shellcheck disable=SC2034 # Read by lib/modes/aur.sh, lib/modes/aur-deploy.sh, lib/modes/aur-status.sh, lib/modes/doctor.sh, lib/modes/config.sh, lib/modes/lint.sh, lib/modes/test.sh and lib/helpers.sh
 export AURGEN_JSON="$status_json"
 # shellcheck disable=SC2034 # Read by lib/helpers.sh and lib/modes/config.sh
 export AURGEN_NON_INTERACTIVE="$non_interactive"

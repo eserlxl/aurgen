@@ -16,11 +16,43 @@ fi
 
 init_error_trap
 
+# Under --json, run a mode with stdout on stderr: git output, the dry-run preview and the
+# AUR web line stay off the result. The mode prints its document to _aur_json_fd on success.
+# Usage: _aur_with_json_stdout <function>
+_aur_with_json_stdout() {
+    local _aur_json_fd status=0
+    exec {_aur_json_fd}>&1 1>&2 || return 1
+    "$1" || status=$?
+    exec 1>&"$_aur_json_fd" {_aur_json_fd}>&-
+    return "$status"
+}
+
+# HEAD of an AUR clone, or nothing when it has no clone or no commit.
+# Usage: _aur_json_clone_head <pkgname>
+_aur_json_clone_head() {
+    local repo="$AUR_REPO_DIR/$1"
+    # Without its own .git, git -C would report a repository above the clone directory.
+    [[ ! -L "$repo" && -e "$repo/.git" ]] || return 0
+    _aur_clone_git "$repo" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true
+}
+
+_aur_json_bool() {
+    if [[ "$1" == true || "$1" == 1 ]]; then printf 'true'; else printf 'false'; fi
+}
+
 mode_aur_deploy() {
     # Source AUR integration library
     # shellcheck disable=SC1091
     . "$LIB_INSTALL_DIR/aur-integration.sh"
 
+    if (( ${AURGEN_JSON:-0} && ! ${AURGEN_ROLLBACK:-0} )); then
+        _aur_with_json_stdout _aur_deploy_locked
+        return $?
+    fi
+    _aur_deploy_locked
+}
+
+_aur_deploy_locked() {
     if [[ -n "${_AURGEN_LOCK_FD:-}" ]] || (( ${dry_run:-0} && ! ${AURGEN_ROLLBACK:-0} )); then
         _aur_deploy_package
         return $?
@@ -161,29 +193,43 @@ _aur_deploy_package() {
     if (( dry_run )); then
         rm -f -- "$deploy_srcinfo"
     fi
-    if (( deploy_status == 0 )); then
-        if (( dry_run )); then
-            log "[aur-deploy] Dry run: nothing was copied, committed or pushed"
-            return 0
-        fi
-        if [[ "$AUR_AUTO_PUSH" == "true" ]]; then
-            if [[ "$AUR_PUSH_SUCCEEDED" == "true" ]]; then
-                log "[aur-deploy] Successfully deployed $deploy_name to AUR"
-                log "[aur-deploy] Package has been pushed to AUR and should be available shortly"
-                aur_web_version "$deploy_name" just-pushed
-            fi
-        else
-            log "[aur-deploy] Successfully deployed $deploy_name to AUR"
-            log "[aur-deploy] Package has been committed to local AUR repository"
-            log "[aur-deploy] Run 'aurgen aur-push' to push to AUR"
-        fi
-    else
+    if (( deploy_status != 0 )); then
         err "[aur-deploy] Failed to deploy $deploy_name to AUR"
         return 1
     fi
+    if (( dry_run )); then
+        log "[aur-deploy] Dry run: nothing was copied, committed or pushed"
+    elif [[ "$AUR_AUTO_PUSH" == "true" ]]; then
+        if [[ "$AUR_PUSH_SUCCEEDED" == "true" ]]; then
+            log "[aur-deploy] Successfully deployed $deploy_name to AUR"
+            log "[aur-deploy] Package has been pushed to AUR and should be available shortly"
+            aur_web_version "$deploy_name" just-pushed
+        fi
+    else
+        log "[aur-deploy] Successfully deployed $deploy_name to AUR"
+        log "[aur-deploy] Package has been committed to local AUR repository"
+        log "[aur-deploy] Run 'aurgen aur-push' to push to AUR"
+    fi
+    if [[ -n "${_aur_json_fd:-}" ]]; then
+        local commit
+        commit=$(_aur_json_clone_head "$deploy_name")
+        printf '{"package":"%s","version":%s,"committed":%s,"commit":%s,"pushed":%s,"dry_run":%s}\n' \
+            "$(_aurgen_json_escape "$deploy_name")" "$(_aurgen_json_nullable_string "$AUR_DEPLOY_VERSION")" \
+            "$(_aur_json_bool "$AUR_COMMIT_CREATED")" "$(_aurgen_json_nullable_string "$commit")" \
+            "$(_aur_json_bool "$AUR_PUSH_SUCCEEDED")" "$(_aur_json_bool "$dry_run")" >&"$_aur_json_fd" || return 1
+    fi
+    return 0
 }
 
 mode_aur_push() {
+    if (( ${AURGEN_JSON:-0} )); then
+        _aur_with_json_stdout _aur_push_mode
+        return $?
+    fi
+    _aur_push_mode
+}
+
+_aur_push_mode() {
     log "${SILVER}[aur-push] Push the deployed AUR clone.${RESET}"
 
     # shellcheck disable=SC1091
@@ -200,6 +246,15 @@ mode_aur_push() {
         log "$skip_reason"
     else
         aur_web_version "$push_name" just-pushed
+    fi
+    if [[ -n "${_aur_json_fd:-}" ]]; then
+        # A dry run always sets skip_reason; without one this run pushed HEAD.
+        local commit pushed=false
+        [[ -n "$skip_reason" ]] || pushed=true
+        commit=$(_aur_json_clone_head "$push_name")
+        printf '{"package":"%s","commit":%s,"pushed":%s,"dry_run":%s}\n' \
+            "$(_aurgen_json_escape "$push_name")" "$(_aurgen_json_nullable_string "$commit")" \
+            "$pushed" "$(_aur_json_bool "${dry_run:-0}")" >&"$_aur_json_fd" || return 1
     fi
     return 0
 }

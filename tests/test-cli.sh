@@ -925,6 +925,7 @@ color_count="$(color_run COLOR=1 -n)" || exit 1
 # aur and git only write packaging files; the AUR push is aur-deploy (or --deploy).
 "$ROOT/bin/aurgen" --help >"$tmp/help.out" 2>&1 || fail "--help failed" "$tmp/help.out"
 grep -F -q -- 'on stdout (aur, aur-status, doctor' "$tmp/help.out" || fail "--help does not list aur among the --json modes" "$tmp/help.out"
+grep -F -q -- 'lint, test, aur-deploy, aur-push)' "$tmp/help.out" || fail "--help does not list aur-deploy and aur-push among the --json modes" "$tmp/help.out"
 # The doc/ paths exist only in a checkout; an installed aurgen must name where the package puts them.
 grep -F -q -- '/usr/share/doc/aurgen/' "$tmp/help.out" || fail "--help does not name the installed guides under /usr/share/doc/aurgen/" "$tmp/help.out"
 if grep -E -q '^  (aur|git) .*upload to AUR' "$tmp/help.out"; then
@@ -1258,10 +1259,11 @@ grep -F -q -- "--diff" <<< "$help_out" || fail "--help missing --diff" "$help_ou
 grep -F -q -- "--json" <<< "$help_out" || fail "--help missing --json" "$help_out"
 grep -F -q -- "--non-interactive" <<< "$help_out" || fail "--help missing --non-interactive" "$help_out"
 
-json_modes_refusal="--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test"
+json_modes_refusal="--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push"
 expect_refused_in_scratch diff-badmode "--diff is only valid with aur-status" --diff local
 expect_refused_in_scratch json-badmode "$json_modes_refusal" --json clean
 expect_refused_in_scratch json-deploy "--json cannot be combined with --deploy" --json --deploy aur
+expect_refused_in_scratch json-rollback "--json cannot be combined with --rollback" --json aur-deploy --rollback
 expect_refused_in_scratch json-badcfg "$json_modes_refusal" --json config edit
 
 lint_json_repo="$tmp/lint-json-repo"
