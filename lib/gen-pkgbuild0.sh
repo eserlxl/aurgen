@@ -448,7 +448,11 @@ _pkgbuild0_resolve_metadata() {
     if [[ "$BUILDSYS" == "none" ]]; then
         log "[gen-pkgbuild0] Detected no-build project (scripts/configs/data)"
     elif [[ "$BUILDSYS" == "unknown" ]]; then
-        echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: Could not detect build system. Using placeholder build steps.${RESET:-}" >&2
+        if (( ${#PKG_BUILD[@]} )); then
+            echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: Could not detect build system. Using package.build for build(); package() keeps placeholder install steps.${RESET:-}" >&2
+        else
+            echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: Could not detect build system. Using placeholder build steps.${RESET:-}" >&2
+        fi
     else
         log "[gen-pkgbuild0] Detected build system: $BUILDSYS"
     fi
@@ -730,8 +734,31 @@ _pkgbuild0_emit_build_and_check() {
             printf '}\n\n'
         } >> "$PKGBUILD0"
     fi
+    # package.build: configured lines replace the generated build() body.
+    # The generated package() and check() still expect the detected system's output.
+    if (( ${#PKG_BUILD[@]} )); then
+        if [[ "$BUILDSYS" == "rust" ]]; then
+            # package() reads a marker that only the generated cargo build() writes.
+            err "[gen-pkgbuild0] package.build is not supported for Cargo projects: the generated package() needs the binary path the generated build() records"
+            rm -f "$PKGBUILD0"
+            return 1
+        fi
+        local build_line
+        {
+            printf 'build() {\n'
+            write_source_cd "$source_kind" "$archive_repo"
+            for build_line in "${PKG_BUILD[@]}"; do
+                printf '    %s\n' "$build_line"
+            done
+            # Keep the spacing of the generated body this replaces.
+            if [[ "$BUILDSYS" == "none" ]]; then
+                printf '}\n\n'
+            else
+                printf '}\n'
+            fi
+        } >> "$PKGBUILD0"
     # Handle build function based on build system
-    if [[ "$BUILDSYS" == "none" ]]; then
+    elif [[ "$BUILDSYS" == "none" ]]; then
         # For no-build projects, create a build function with a no-op command
         {
             printf 'build() {\n'

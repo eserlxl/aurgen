@@ -84,6 +84,8 @@ PKG_LICENSE=()
 # post_package lines are shell code appended to package(), not package metadata.
 PKG_POST_PACKAGE=()
 PKG_PREPARE=()
+# build lines replace the generated build() body.
+PKG_BUILD=()
 
 # Same quote stripping as copy-rule values: one leading and one trailing quote.
 # Strip one matching pair of outer quotes only. A shell line such as
@@ -117,7 +119,7 @@ _yaml_unquote() {
     printf '%s' "$value"
 }
 
-# For shell-code list items (prepare, post_package): only one whole quoted scalar
+# For shell-code list items (prepare, build, post_package): only one whole quoted scalar
 # is unquoted, since "a" "b" is two quoted words and stripping its ends joins them.
 _yaml_unquote_whole() {
     local value="$1" inner rest
@@ -228,6 +230,7 @@ _reset_package_vars() {
     PKG_LICENSE=()
     PKG_POST_PACKAGE=()
     PKG_PREPARE=()
+    PKG_BUILD=()
 }
 
 _check_install_var_keys() {
@@ -323,6 +326,7 @@ _pkg_add() {
         license) PKG_LICENSE+=("$item") ;;
         post_package) PKG_POST_PACKAGE+=("$item") ;;
         prepare) PKG_PREPARE+=("$item") ;;
+        build) PKG_BUILD+=("$item") ;;
         install_messages_post_install) PKG_POST_INSTALL+=("$item") ;;
         install_messages_post_upgrade) PKG_POST_UPGRADE+=("$item") ;;
         install_messages_pre_remove) PKG_PRE_REMOVE+=("$item") ;;
@@ -548,7 +552,7 @@ parse_yaml_config() {
     local messages_indent=-1 indent
     local prev_line="" cur_line=""
     local key value item line_no=0 in_exclude_list=0
-    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare"
+    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build"
     local copy_known_keys="source, destination, permissions, exclude"
 
     _reset_package_vars
@@ -614,7 +618,7 @@ parse_yaml_config() {
                     ;;
             esac
             item="$(_yaml_trim "${BASH_REMATCH[1]}")"
-            if [[ "$pkg_list_key" == post_package || "$pkg_list_key" == prepare ]]; then
+            if [[ "$pkg_list_key" == post_package || "$pkg_list_key" == prepare || "$pkg_list_key" == build ]]; then
                 item="$(_yaml_unquote_whole "$item")"
             else
                 item="$(_yaml_unquote "$item")"
@@ -624,7 +628,7 @@ parse_yaml_config() {
                 continue
             fi
             item="$(_yaml_trim "$item")"
-            if [[ -n "$item" && ( "$pkg_list_key" == post_package || "$pkg_list_key" == prepare ) ]]; then
+            if [[ -n "$item" && ( "$pkg_list_key" == post_package || "$pkg_list_key" == prepare || "$pkg_list_key" == build ) ]]; then
                 # Shell code keeps the indentation after the one space that follows "-",
                 # so nested loops stay readable in the generated package().
                 local post_raw="${line#*-}" post_indent
@@ -665,7 +669,7 @@ parse_yaml_config() {
                 esac
             else
                 case "$pkg_list_key" in
-                    name|description|url|epoch|gpg_key|install|check|source|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare) ;;
+                    name|description|url|epoch|gpg_key|install|check|source|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build) ;;
                     *)
                         echo "[config] Unknown package key '$pkg_list_key' in ${config_file}:${line_no}; known keys: ${pkg_known_keys}" >&2
                         return 1
@@ -771,7 +775,7 @@ parse_yaml_config() {
                             ;;
                     esac
                     ;;
-                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare)
+                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build)
                     _pkg_set_inline "$key" "$value" || return 1
                     ;;
                 *)
@@ -870,6 +874,8 @@ config_with_exclusions:
 # gpg_key is the signing key fingerprint (or a 16+ hex suffix); GPG_KEY_ID wins.
 # post_package lines are shell code appended to the end of package().
 # prepare lines are shell code for a prepare() run in the source tree before build().
+# build lines replace the generated build() body (build_vars, cmake_args and meson_args
+# then have no effect); package() still expects the detected build system's output.
 # keep preserves exact repo-relative paths or directory prefixes ending in /.
 # exclude drops exact repo-relative paths or directory prefixes ending in / from package sources.
 # package:
@@ -911,6 +917,7 @@ config_with_exclusions:
 #   license: [GPL-3.0-or-later]
 #   post_package: []
 #   prepare: []
+#   build: []
 
 # Executable files
 executables:

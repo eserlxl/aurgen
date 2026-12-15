@@ -299,10 +299,11 @@ Lists may be inline (`[a, b]`; a comma inside a quoted item, escaped quotes incl
 - `exclude` — exact repo-relative file paths or directory prefixes ending in `/` to drop from the filtered package sources, the `.gitattributes` `export-ignore` block, and dependency detection (for example `exclude: [examples/, tests/fixtures/, bench/]`). Entries containing `..`, a leading `/`, or glob characters (`*`, `?`, `[`, `]`) are config errors. Evaluated after `keep`, so an exact `keep` entry still wins; root-level license files remain included. An absent or empty list leaves filtering unchanged.
 - `post_package` — shell lines appended at the end of `package()`.
 - `prepare` — shell lines for a `prepare()` written before `build()`. It enters the source tree the same way `build()` does, then runs the lines (for example `patch -Np1 -i ../fix.patch`). Without the key no `prepare()` is written. `aurgen config import` reads a hand-written `prepare()` into this key so that every line runs where makepkg ran it: the `cd` into the source root is dropped, and one deeper or plain relative `cd` after it is kept. For an archive or signed-tag source, a command before that `cd` stops the import, because the generated `prepare()` enters the tree first. A second directory change, any other `cd`, or a heredoc also stops the import.
+- `build` — shell lines that replace the generated `build()` body, for a build that is not one of the detected shapes (a Makefile in a subdirectory, `autoreconf && ./configure`, a build script, extra flags on a detected system). `build()` still enters the source tree first, then runs the lines as written; a line's indentation after the one space that follows `-` is kept, so nested blocks stay readable. Without the key `build()` is generated as before. `prepare()`, `check()`, `package()`, `makedepends` and `arch` are still generated from the detected build system, so the lines must leave behind what `package()` installs from: `build/` for CMake (`cmake --install build`) and Meson (`meson install -C build`), `dist/*.whl` for a PEP 517 project, and a binary named `${pkgname%-git}` in the source root for Go. `build_vars`, `cmake_args` and `meson_args` have no effect when `build` is set. A Cargo project refuses the key: generation stops with a message naming `package.build` and no `PKGBUILD.0` is left, because the generated `package()` reads the binary path only the generated `build()` records. For an undetected build system the key replaces the placeholder `build()`; `package()` keeps its placeholder install steps. `aurgen config import` does not read a hand-written `build()` into this key; it still refuses a `build()` that differs from the generated one.
 
 Any other `package:` key stops loading. The error names the key, file, line, and accepted keys.
 
-`post_package` and `prepare` lines and a custom `check` command are written into the PKGBUILD as shell code, and makepkg runs them. Put only commands you would put in a hand-written PKGBUILD.
+`post_package`, `prepare` and `build` lines and a custom `check` command are written into the PKGBUILD as shell code, and makepkg runs them. Put only commands you would put in a hand-written PKGBUILD.
 
 ### Example
 
@@ -336,6 +337,7 @@ package:
   license: [GPL-3.0-or-later]
   post_package: []
   prepare: []
+  build: []
 ```
 
 ### Install messages
@@ -420,7 +422,7 @@ When `package.install` names a scriptlet, AURGen writes a `!/<file>` line for it
 
 - `PKGBUILD.0` is the canonical template for your package's build instructions
 - All automated PKGBUILD generation and updates are based on this file
-- Put build customizations into the [`package:` section](#package-section) of `aurgen.install.yaml` (`prepare`, `post_package`, `check`, `install_vars`, `cmake_args`, `meson_args`, and the dependency lists), which every regeneration reads
+- Put build customizations into the [`package:` section](#package-section) of `aurgen.install.yaml` (`prepare`, `build`, `post_package`, `check`, `install_vars`, `cmake_args`, `meson_args`, and the dependency lists), which every regeneration reads
 - An edit to a generated `PKGBUILD.0` (one with `aur/.PKGBUILD.0.stamp`) lasts only until the next regeneration: the stamp does not cover the template's own content, and every new version tag regenerates it. `PKGBUILD.0.bak` holds only the previous generation, so the edit is gone after a second one. To own the template, delete `aur/.PKGBUILD.0.stamp`; AURGen then keeps a valid `PKGBUILD.0` as hand-written. A stamp-less template is used as written: no part of it, `pkgver=` included, is refreshed from tags, `VERSION` or the configuration any more, so update `pkgver=` by hand before each `aurgen aur`; an `aur-status` line `Release: <version> is not packaged yet` that running `aurgen aur` does not clear means it was missed. The `.gitattributes` export-ignore block is still maintained: every non-dry `local`, `aur` or `git` run rewrites it (see [AUR.md](AUR.md#tarball-creation))
 - If the file is missing or invalid, AURGen will regenerate it. An invalid generated (stamped) template is backed up as `PKGBUILD.0.bak`; an invalid hand-written one (no `.PKGBUILD.0.stamp`) is kept as `PKGBUILD.0.handwritten` (or `PKGBUILD.0.handwritten.1`, `.2`, ... when that name is taken), which AURGen never overwrites. See [AUR.md](AUR.md) for details
 - A generated (stamped) `PKGBUILD.0` is also backed up and regenerated when one of its stamp inputs changes: `aurgen.install.yaml`, `PKGBUILD.HEADER`, `VERSION`, the `Makefile`, `README.md`, the presence of the configured `package.install` file, scanned source files, the latest tag, the `origin` remote URL, or the aurgen version. A hand-written `PKGBUILD.0` with no `.PKGBUILD.0.stamp` is kept

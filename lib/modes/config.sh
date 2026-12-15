@@ -85,6 +85,7 @@ _config_show_effective() {
     _config_print_list license "${PKG_LICENSE[@]}"
     _config_print_list post_package "${PKG_POST_PACKAGE[@]}"
     _config_print_list prepare "${PKG_PREPARE[@]}"
+    _config_print_list build "${PKG_BUILD[@]}"
     if (( ${#PKG_POST_INSTALL[@]} + ${#PKG_POST_UPGRADE[@]} + ${#PKG_PRE_REMOVE[@]} )); then
         printf 'install_messages:\n'
         _config_print_list post_install "${PKG_POST_INSTALL[@]}" | sed 's/^/  /'
@@ -151,6 +152,7 @@ _config_print_effective_json() {
     printf '"license": '; _config_json_array "${PKG_LICENSE[@]+"${PKG_LICENSE[@]}"}"; printf ', '
     printf '"post_package": '; _config_json_array "${PKG_POST_PACKAGE[@]+"${PKG_POST_PACKAGE[@]}"}"; printf ', '
     printf '"prepare": '; _config_json_array "${PKG_PREPARE[@]+"${PKG_PREPARE[@]}"}"; printf ', '
+    printf '"build": '; _config_json_array "${PKG_BUILD[@]+"${PKG_BUILD[@]}"}"; printf ', '
     printf '"install_messages": {'
     printf '"post_install": '; _config_json_array "${PKG_POST_INSTALL[@]+"${PKG_POST_INSTALL[@]}"}"; printf ', '
     printf '"post_upgrade": '; _config_json_array "${PKG_POST_UPGRADE[@]+"${PKG_POST_UPGRADE[@]}"}"; printf ', '

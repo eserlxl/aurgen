@@ -328,6 +328,34 @@ load_aurgen_config || fail "load double-quoted escapes failed"
 expect_eq "$PKG_CHECK" 'pytest -k "not slow"' "decoded PKG_CHECK"
 expect_eq "${PKG_PREPARE[0]}" 'install -Dm644 "a b" "$srcdir/x"' "decoded PKG_PREPARE[0]"
 expect_eq "${PKG_PREPARE[1]}" "printf '%s\n' done" "decoded PKG_PREPARE[1]"
+
+# package.build parses like prepare: whole quoted scalars unquoted, nested indent kept,
+# inline lists and a single scalar accepted.
+cat >| "$AUR_DIR/aurgen.install.yaml" <<'EOF'
+package:
+  build:
+    - "$srcdir/build.sh" "$pkgver"
+    - "if true; then"
+    -     make -C src
+    - fi
+EOF
+load_aurgen_config || fail "load block package.build failed"
+expect_eq "${#PKG_BUILD[@]}" 4 "block PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" '"$srcdir/build.sh" "$pkgver"' "multi-quoted PKG_BUILD[0]"
+expect_eq "${PKG_BUILD[1]}" 'if true; then' "quoted scalar PKG_BUILD[1]"
+expect_eq "${PKG_BUILD[2]}" '    make -C src' "nested PKG_BUILD[2]"
+expect_eq "${PKG_BUILD[3]}" 'fi' "PKG_BUILD[3]"
+printf 'package:\n  build: [autoreconf -fi, ./configure --prefix=/usr, make]\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config || fail "load inline package.build failed"
+expect_eq "${PKG_BUILD[*]}" 'autoreconf -fi ./configure --prefix=/usr make' "inline PKG_BUILD"
+expect_eq "${#PKG_PREPARE[@]}" 0 "package.build does not fill PKG_PREPARE"
+printf 'package:\n  build: make -C src\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config || fail "load scalar package.build failed"
+expect_eq "${#PKG_BUILD[@]}" 1 "scalar PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" 'make -C src' "scalar PKG_BUILD[0]"
+printf 'package:\n  name: demo\n' >| "$AUR_DIR/aurgen.install.yaml"
+load_aurgen_config || fail "load config without package.build failed"
+expect_eq "${#PKG_BUILD[@]}" 0 "PKG_BUILD reset when the key is absent"
 printf 'package:\n  description: "a\001b \\\\ c"\n' >| "$AUR_DIR/aurgen.install.yaml"
 load_aurgen_config || fail "load a description with a 0x01 byte failed"
 expect_eq "$PKG_DESCRIPTION" $'a\001b \\ c' "description keeps a 0x01 byte"
@@ -414,6 +442,9 @@ if load_aurgen_config >"$tmp/bad-inline.out" 2>"$tmp/bad-inline.err"; then
 fi
 if ! grep -F -q "Unknown package key 'depend' in $AUR_DIR/aurgen.install.yaml:3; known keys:" "$tmp/bad-inline.err"; then
     fail "inline unknown key should name the key and line: $(cat "$tmp/bad-inline.err")"
+fi
+if ! grep -F -q "post_package, prepare, build" "$tmp/bad-inline.err"; then
+    fail "unknown key error should list build among the accepted keys: $(cat "$tmp/bad-inline.err")"
 fi
 
 AUR_DIR="$tmp/bad-block"

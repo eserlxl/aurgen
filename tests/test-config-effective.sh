@@ -343,6 +343,7 @@ assert pkg["exclude"] == [], pkg
 assert pkg["license"] == ["GPL-3.0-or-later", "MIT"], pkg
 assert pkg["post_package"] == ["echo done"], pkg
 assert pkg["prepare"] == [], pkg
+assert pkg["build"] == [], pkg
 assert pkg["install_messages"] == {
     "post_install": ["Run demo --setup", "", "See demo --help"],
     "post_upgrade": [],
@@ -384,6 +385,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 pkg = d["package"]
 for key in ("name", "description", "url", "epoch", "install", "check", "source", "gpg_key"):
     assert pkg[key] is None, (key, pkg[key])
+assert pkg["build"] == [], pkg["build"]
 assert len(d["copy_rules"]) == 8, d["copy_rules"]
 assert d["copy_rules"][0] == {"source": "bin", "destination": "usr/bin", "permissions": "755", "excludes": []}
 assert d["aur_integration"]["auto_push"] is True
@@ -391,6 +393,36 @@ assert d["aur_integration"]["validate_before_push"] is True
 ' "$tmp/eff-empty.out" || {
     echo "--json config show effective default validation failed"
     cat "$tmp/eff-empty.out"
+    exit 1
+}
+
+# package.build reports the configured lines in order, nested indent kept.
+build_repo="$tmp/build-repo"
+mkdir -p "$build_repo/aur"
+git -C "$build_repo" init -q -b main
+git -C "$build_repo" remote add origin "https://github.com/example/build-demo.git"
+cat > "$build_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  build:
+    - ./configure --prefix=/usr
+    - "if true; then"
+    -     make -C src
+    - fi
+EOF
+if ! (cd "$build_repo" && "$ROOT/bin/aurgen" --json config show effective) >|"$tmp/eff-build.out" 2>|"$tmp/eff-build.err"; then
+    echo "--json config show effective failed with package.build"
+    cat "$tmp/eff-build.err"
+    exit 1
+fi
+python3 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+build = d["package"]["build"]
+assert build == ["./configure --prefix=/usr", "if true; then", "    make -C src", "fi"], build
+' "$tmp/eff-build.out" || {
+    echo "--json config show effective did not report package.build"
+    cat "$tmp/eff-build.out"
     exit 1
 }
 

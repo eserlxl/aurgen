@@ -1496,6 +1496,117 @@ if ! (
     exit 1
 fi
 
+# package.build replaces the generated build() body: the source cd, then exactly the
+# configured lines with their nested indent. package() still installs from build/.
+cat > "$cmake_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  source: archive
+  cmake_args: [-DBUILD_TESTING=OFF]
+  build:
+    - ./configure --prefix=/usr
+    - "if true; then"
+    -     make -C src
+    - fi
+YAML
+if ! (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$cmake_repo" AUR_DIR="$cmake_repo/aur"
+    export PKGNAME=cmakepkg AURGEN_ERROR_LOG="$tmp/err-custom-build.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="cmake project" color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    rm -f "$AUR_DIR/PKGBUILD.0" "$AUR_DIR/.PKGBUILD.0.stamp"
+    gen_pkgbuild0 || exit 1
+    bash -n "$AUR_DIR/PKGBUILD.0" || exit 1
+    build_body="$(sed -n '/^build() {$/,/^}$/p' "$AUR_DIR/PKGBUILD.0")"
+    # shellcheck disable=SC2016 # makepkg variables in the expected text
+    expected_body="$(printf '%s\n' 'build() {' '    cd "$srcdir/cmakepkg-$pkgver"' \
+        '    ./configure --prefix=/usr' '    if true; then' '        make -C src' '    fi' '}')"
+    [[ "$build_body" == "$expected_body" ]] || { printf 'build() body:\n%s\n' "$build_body"; exit 1; }
+    ! grep -q 'cmake -B build' "$AUR_DIR/PKGBUILD.0" || { echo "generated cmake configure line kept"; exit 1; }
+    grep -Fxq '    DESTDIR="$pkgdir" cmake --install build' "$AUR_DIR/PKGBUILD.0" || { echo "package() lost cmake --install"; exit 1; }
+) >"$tmp/custom-build.out" 2>"$tmp/custom-build.err"; then
+    echo "package.build did not replace the generated build() body"
+    cat "$tmp/custom-build.out" "$tmp/custom-build.err" "$cmake_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+# config import compares against the default build(): a loaded package.build must not leak in.
+if ! (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$cmake_repo" AUR_DIR="$cmake_repo/aur"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    # shellcheck source=../lib/config-import.sh
+    source "$ROOT/lib/config-import.sh"
+    load_aurgen_config || exit 1
+    (( ${#PKG_BUILD[@]} == 4 )) || { echo "fixture config did not load package.build"; exit 1; }
+    # _import_generated_build reads the source kind its caller (config import) sets.
+    source_kind=release archive_repo=cmakepkg
+    import_build="$(_import_generated_build "$cmake_repo/aur/PKGBUILD")" || exit 1
+    printf '%s\n' "$import_build"
+    grep -Fxq '    cmake -B build -S . -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr' <<< "$import_build" || exit 1
+    ! grep -Fq 'configure --prefix' <<< "$import_build"
+) >"$tmp/import-build.out" 2>"$tmp/import-build.err"; then
+    echo "_import_generated_build used the loaded package.build instead of the default build()"
+    cat "$tmp/import-build.out" "$tmp/import-build.err"
+    exit 1
+fi
+printf 'package:\n  source: archive\n' > "$cmake_repo/aur/aurgen.install.yaml"
+if ! (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$cmake_repo" AUR_DIR="$cmake_repo/aur"
+    export PKGNAME=cmakepkg AURGEN_ERROR_LOG="$tmp/err-nocustom-build.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="cmake project" color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    rm -f "$AUR_DIR/PKGBUILD.0" "$AUR_DIR/.PKGBUILD.0.stamp"
+    gen_pkgbuild0 || exit 1
+    grep -Fxq '    cmake -B build -S . -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr' "$AUR_DIR/PKGBUILD.0"
+) >"$tmp/nocustom-build.out" 2>"$tmp/nocustom-build.err"; then
+    echo "without package.build the cmake configure line is missing"
+    cat "$tmp/nocustom-build.err" "$cmake_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+rm -f "$cmake_repo/aur/aurgen.install.yaml"
+
+# package.build is refused for Cargo: package() reads a marker only the generated build() writes.
+rust_build_repo="$tmp/rust-build-repo"
+mkdir -p "$rust_build_repo/aur" "$rust_build_repo/src"
+printf '[package]\nname = "rustpkg"\nversion = "1.0.0"\nedition = "2021"\n' > "$rust_build_repo/Cargo.toml"
+printf 'fn main() {}\n' > "$rust_build_repo/src/main.rs"
+printf '1.0.0\n' > "$rust_build_repo/VERSION"
+printf 'package:\n  build: [cargo build --release]\n' > "$rust_build_repo/aur/aurgen.install.yaml"
+git -C "$rust_build_repo" init -q
+git -C "$rust_build_repo" config user.email "t@example.com"
+git -C "$rust_build_repo" config user.name "t"
+git -C "$rust_build_repo" config commit.gpgsign false
+git -C "$rust_build_repo" remote add origin "https://github.com/testuser/rustpkg.git"
+git -C "$rust_build_repo" add Cargo.toml src/main.rs VERSION
+git -C "$rust_build_repo" commit -q -m init
+if (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$rust_build_repo" AUR_DIR="$rust_build_repo/aur"
+    export PKGNAME=rustpkg AURGEN_ERROR_LOG="$tmp/err-rust-build.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="rust project" color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    gen_pkgbuild0
+) >"$tmp/rust-build.out" 2>"$tmp/rust-build.err"; then
+    echo "package.build was accepted for a Cargo project"
+    exit 1
+fi
+grep -Fq 'Detected build system: rust' "$tmp/rust-build.out" "$tmp/rust-build.err" || {
+    echo "rust fixture did not reach generation as a Cargo project"
+    cat "$tmp/rust-build.out" "$tmp/rust-build.err"
+    exit 1
+}
+grep -Fq 'package.build' "$tmp/rust-build.err" || {
+    echo "Cargo package.build refusal does not name package.build"
+    cat "$tmp/rust-build.err"
+    exit 1
+}
+[[ ! -e "$rust_build_repo/aur/PKGBUILD.0" ]] || { echo "Cargo package.build refusal left a PKGBUILD.0"; exit 1; }
+
 # With two valid package.cmake_args, each is single-quoted and appended to cmake -B build -S .
 cat > "$cmake_repo/aur/aurgen.install.yaml" <<'YAML'
 package:
@@ -2541,6 +2652,19 @@ fi
     echo "default etc copy rule did not stage app.conf"
     exit 1
 }
+# On a no-build project package.build replaces the no-op build() body.
+cat >| "$cfg_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  build: [sed -i s/true/false/ app.conf]
+YAML
+gen_payload_case "$cfg_repo" cfgpkg nonscript-config-build
+nobuild_body="$(sed -n '/^build() {$/,/^}$/p' "$cfg_repo/aur/PKGBUILD.0")"
+[[ "$nobuild_body" == $'build() {\n    sed -i s/true/false/ app.conf\n}' ]] || {
+    echo "package.build did not replace the no-build build() body"
+    printf '%s\n' "$nobuild_body"
+    exit 1
+}
+rm -f "$cfg_repo/aur/aurgen.install.yaml"
 
 # BUILDSYS=none: data payload
 data_repo="$tmp/nonscript-data-repo"
