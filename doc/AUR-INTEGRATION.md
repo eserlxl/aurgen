@@ -283,6 +283,8 @@ You should see AUR help information if your SSH key is properly configured.
 
 `aur-init` runs that command non-interactively after a successful clone (`BatchMode=yes`, `ConnectTimeout=10`, and `-i` when `ssh_key` is set). A working key prints `AUR SSH: ok`. A failure prints a warning and initialization still succeeds. An unknown host key is reported, not accepted. `--dry-run` does not connect.
 
+`aurgen --online doctor` runs the same probe as its `AUR SSH auth` check, then an `AUR package` check that says who owns the package name before anything is uploaded. It compares the AUR RPC `Maintainer` with `ssh aur@aur.archlinux.org list-repos` (the package bases your account maintains, sent with the same ssh options and key as `help`): `[PASS]` when the name is yours, `[INFO]` when it is not published yet (the first push creates it), `[WARN]` with an `ssh aur@aur.archlinux.org adopt <name>` hint when it is orphaned, and `[WARN] maintained by <name>; a push is refused unless you are a co-maintainer` when another account owns it. It reports `[INFO] skipped (...)` when `curl` or `jq` is missing, the RPC fails, or the SSH probe is not `ok`, and never `[FAIL]`. Offline `doctor` makes no such call.
+
 ## Safety Features
 
 ### Validation
@@ -317,7 +319,7 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 
 **Repository Not Found**
 - A package that is not on the AUR yet still clones as an empty repository
-- Maintainer access is required before a push
+- Maintainer access is required before a push; `aurgen --online doctor` names the current maintainer in its `AUR package` check
 - The package name comes from the PKGBUILD
 
 **AUR clone is behind origin**

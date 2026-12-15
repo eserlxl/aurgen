@@ -284,20 +284,47 @@ aur_apply_ssh_key() {
     debug "[aur-integration] Using SSH key: $AUR_SSH_KEY"
 }
 
+# Build a non-interactive ssh argv for an AUR SSH interface command.
+# Usage: _aur_ssh_argv <array-name> <command> [args...]
+_aur_ssh_argv() {
+    local -n _ssh_argv="$1"
+    shift
+    local key=""
+    aur_resolve_ssh_key key
+    # StrictHostKeyChecking=yes: an ssh_config accept-new must not record the key here.
+    _ssh_argv=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes)
+    if [[ -n "$key" ]]; then
+        _ssh_argv+=(-o IdentitiesOnly=yes -i "$key")
+    fi
+    _ssh_argv+=(aur@aur.archlinux.org "$@")
+}
+
+# Print the package bases the AUR account maintains, one per line. The AUR's
+# list-repos prefixes each name with a blank, or with '*' while its
+# repository is still empty. Fails when ssh fails.
+# Usage: aur_list_repos
+aur_list_repos() {
+    local -a ssh_cmd=()
+    _aur_ssh_argv ssh_cmd list-repos
+    local output="" line=""
+    output=$("${ssh_cmd[@]}" 2>/dev/null) || return 1
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:blank:]]*}"}"
+        line="${line#\*}"
+        line="${line%$'\r'}"
+        [[ -n "$line" ]] && printf '%s\n' "$line"
+    done <<< "$output"
+    return 0
+}
+
 # Non-interactive check of the AUR account. Returns 0 either way: a failed
 # check must not abort aur-init. An unknown host key is reported, not accepted.
 # Also sets AUR_SSH_PROBE to ok, denied, hostkey, or unreachable.
 # Usage: aur_probe_ssh
 aur_probe_ssh() {
     AUR_SSH_PROBE=""
-    local key=""
-    aur_resolve_ssh_key key
-    # StrictHostKeyChecking=yes: an ssh_config accept-new must not record the key here.
-    local -a ssh_cmd=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes)
-    if [[ -n "$key" ]]; then
-        ssh_cmd+=(-o IdentitiesOnly=yes -i "$key")
-    fi
-    ssh_cmd+=(aur@aur.archlinux.org help)
+    local -a ssh_cmd=()
+    _aur_ssh_argv ssh_cmd help
 
     local output=""
     local status=0
@@ -2139,6 +2166,23 @@ aur_rpc_version() {
     version=$(jq -er '.results[0].Version | select(type == "string")' <<< "$body" 2>/dev/null) || return 1
     [[ "$version" =~ ^.+-[0-9]+(\.[0-9]+)?$ ]] || return 1
     printf '%s\n' "$version"
+}
+
+# Print the RPC Maintainer of a package: empty for JSON null (orphaned).
+# Returns 2 when the package is not published, 1 when curl, jq or the RPC is
+# unavailable or the reply carries no Maintainer field.
+# Usage: aur_rpc_maintainer <pkgname>
+aur_rpc_maintainer() {
+    local pkgname="$1"
+    local body count maintainer
+    command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
+    body=$(curl -fsS --max-time 10 "https://aur.archlinux.org/rpc/v5/info/${pkgname}" 2>/dev/null) || return 1
+    count=$(jq -r '.resultcount' <<< "$body" 2>/dev/null) || return 1
+    [[ "$count" =~ ^[0-9]+$ ]] || return 1
+    [[ "$count" != 0 ]] || return 2
+    # has(): a missing Maintainer is unknown; only JSON null is an orphan.
+    maintainer=$(jq -er '.results[0] | if has("Maintainer") then (.Maintainer // "" | strings) else error("no maintainer") end' <<< "$body" 2>/dev/null) || return 1
+    printf '%s\n' "$maintainer"
 }
 
 # Print the AUR RPC version line. A failed fetch must not fail the caller.

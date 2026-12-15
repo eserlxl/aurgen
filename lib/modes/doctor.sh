@@ -365,6 +365,54 @@ _doctor_check_config() {
     fi
 }
 
+# Online only: is the AUR package name free, ours, orphaned, or another account's?
+# Never FAIL, so the exit code does not depend on the network.
+# Usage: _doctor_check_aur_package <name>  (reads AUR_SSH_PROBE)
+_doctor_check_aur_package() {
+    local name="$1" maintainer="" rpc_rc=0 repos="" repo="" listed=0
+    if ! _aur_validate_package_name "$name" 2>/dev/null; then
+        _doctor_emit INFO "AUR package" "skipped (invalid package name)"
+        return 0
+    fi
+    if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+        _doctor_emit INFO "AUR package" "skipped (curl or jq not installed)"
+        return 0
+    fi
+    maintainer="$(aur_rpc_maintainer "$name")" || rpc_rc=$?
+    if (( rpc_rc == 2 )); then
+        _doctor_emit INFO "AUR package" "$name not published yet; the first push creates it"
+        return 0
+    elif (( rpc_rc != 0 )); then
+        _doctor_emit INFO "AUR package" "skipped (AUR RPC unavailable)"
+        return 0
+    fi
+    if [[ -z "$maintainer" ]]; then
+        _doctor_emit WARN "AUR package" "$name is orphaned"
+        _doctor_hint "Adopt it before pushing: ssh aur@aur.archlinux.org adopt $name"
+        return 0
+    fi
+    if [[ "${AUR_SSH_PROBE:-}" != ok ]]; then
+        _doctor_emit INFO "AUR package" "skipped (AUR SSH auth ${AUR_SSH_PROBE:-not run}); $name is maintained by $maintainer"
+        return 0
+    fi
+    if ! repos="$(aur_list_repos)"; then
+        _doctor_emit INFO "AUR package" "skipped (ssh list-repos failed); $name is maintained by $maintainer"
+        return 0
+    fi
+    while IFS= read -r repo; do
+        if [[ "$repo" == "$name" ]]; then
+            listed=1
+            break
+        fi
+    done <<< "$repos"
+    if (( listed )); then
+        _doctor_emit PASS "AUR package" "$name is maintained by your account"
+    else
+        _doctor_emit WARN "AUR package" "$name is maintained by $maintainer; a push is refused unless you are a co-maintainer"
+        _doctor_hint "Ask $maintainer to add your account as a co-maintainer, or choose another package name"
+    fi
+}
+
 _doctor_check_signing() {
     if [[ -z "$git_root" ]]; then
         return 0
@@ -518,6 +566,9 @@ _doctor_check_signing() {
         fi
     fi
     local aur_repo_path="${AUR_REPO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur}/$aur_pkg_name"
+    if [[ "${AURGEN_DOCTOR_ONLINE:-0}" == "1" ]]; then
+        _doctor_check_aur_package "$aur_pkg_name"
+    fi
     if ! _aur_validate_package_name "$aur_pkg_name" 2>/dev/null; then
         _doctor_emit INFO "AUR clone" "skipped (invalid package name)"
     elif [[ -L "$aur_repo_path" ]]; then

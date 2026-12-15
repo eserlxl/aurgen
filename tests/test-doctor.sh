@@ -857,6 +857,84 @@ grep -Fq -- "--online is only valid with doctor" "$tmp/online-lint.err" || fail 
 (cd "$ready_repo" && AURGEN_DOCTOR_ONLINE=true DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 DOCTOR_GH_STATE=ok DOCTOR_SSH_STATE=ok PATH="$base_bin" "$ROOT/bin/aurgen" -n --online doctor) >|"$tmp/online-wins.out" 2>|"$tmp/online-wins.err" || fail "--online did not win over a bad AURGEN_DOCTOR_ONLINE" "$tmp/online-wins.err"
 grep -Eq '\[PASS\][[:space:]]+GitHub auth:' "$tmp/online-wins.out" || fail "--online over a bad AURGEN_DOCTOR_ONLINE skipped the online checks" "$tmp/online-wins.out"
 
+# 7i. --online reports who owns the AUR package name (RPC Maintainer vs ssh list-repos).
+command -v jq >/dev/null 2>&1 || fail "jq is required for the AUR package checks"
+rpc_bin="$tmp/rpc-bin"
+mkdir -p "$rpc_bin"
+for tool in "$base_bin"/*; do
+    case "$(basename "$tool")" in
+        curl|jq|ssh) ;;
+        *) ln -sf "$tool" "$rpc_bin/$(basename "$tool")" ;;
+    esac
+done
+ln -sf "$(command -v jq)" "$rpc_bin/jq"
+cat > "$rpc_bin/curl" <<'EOF'
+#!/bin/bash
+printf 'curl %s\n' "$*" >> "$DOCTOR_ARGV_LOG"
+[[ "${DOCTOR_RPC_FAIL:-0}" == 1 ]] && exit 22
+printf '%s\n' "$DOCTOR_RPC_BODY"
+EOF
+cat > "$rpc_bin/ssh" <<'EOF'
+#!/bin/bash
+printf 'ssh %s\n' "$*" >> "$DOCTOR_ARGV_LOG"
+[[ "${DOCTOR_SSH_STATE:-ok}" == ok ]] || { printf 'aur@aur.archlinux.org: Permission denied (publickey).\n' >&2; exit 255; }
+case "${*: -1}" in
+    help) printf 'Commands:\n  help\n  list-repos\n' ;;
+    list-repos) printf '%b' "${DOCTOR_LIST_REPOS:-}" ;;
+esac
+exit 0
+EOF
+chmod +x "$rpc_bin/curl" "$rpc_bin/ssh"
+export DOCTOR_ARGV_LOG="$tmp/doctor-aurpkg-argv.log"
+rpc_ours='{"resultcount":1,"results":[{"Name":"ready-demo","Maintainer":"me"}]}'
+rpc_other='{"resultcount":1,"results":[{"Name":"ready-demo","Maintainer":"someone-else"}]}'
+rpc_orphan='{"resultcount":1,"results":[{"Name":"ready-demo","Maintainer":null}]}'
+rpc_none='{"resultcount":0,"results":[]}'
+aurpkg_run() { # <out> <rpc body> <list-repos> [extra env...]
+    local out="$1" body="$2" repos="$3"
+    shift 3
+    : > "$DOCTOR_ARGV_LOG"
+    (cd "$ready_repo" && env DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 DOCTOR_GH_STATE=ok \
+        DOCTOR_RPC_BODY="$body" DOCTOR_LIST_REPOS="$repos" PATH="$rpc_bin" "$@" "$ROOT/bin/aurgen" -n --online doctor) >|"$out" 2>|"$out.err" \
+        || fail "online doctor exited non-zero for the AUR package check" "$out"
+}
+aurpkg_run "$tmp/aurpkg-ours.out" "$rpc_ours" ' other-pkg\n ready-demo\n'
+grep -Eq '\[PASS\][[:space:]]+AUR package:.*ready-demo is maintained by your account' "$tmp/aurpkg-ours.out" || fail "a listed package was not a PASS" "$tmp/aurpkg-ours.out"
+grep -Fxq "ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes aur@aur.archlinux.org list-repos" "$DOCTOR_ARGV_LOG" || fail "list-repos was not sent with the probe's ssh options" "$DOCTOR_ARGV_LOG"
+grep -Fq "https://aur.archlinux.org/rpc/v5/info/ready-demo" "$DOCTOR_ARGV_LOG" || fail "the AUR RPC was not asked for ready-demo" "$DOCTOR_ARGV_LOG"
+# An empty repository is listed with a '*' prefix and is still ours.
+aurpkg_run "$tmp/aurpkg-star.out" "$rpc_ours" '*ready-demo\n'
+grep -Eq '\[PASS\][[:space:]]+AUR package:' "$tmp/aurpkg-star.out" || fail "a '*'-prefixed list-repos entry was not read" "$tmp/aurpkg-star.out"
+aurpkg_run "$tmp/aurpkg-other.out" "$rpc_other" ' ready-demo-git\n ready-demo-extra\n'
+grep -Eq '\[WARN\][[:space:]]+AUR package:.*maintained by someone-else; a push is refused unless you are a co-maintainer' "$tmp/aurpkg-other.out" || fail "another maintainer was not a WARN" "$tmp/aurpkg-other.out"
+aurpkg_run "$tmp/aurpkg-orphan.out" "$rpc_orphan" ''
+grep -Eq '\[WARN\][[:space:]]+AUR package:.*orphaned' "$tmp/aurpkg-orphan.out" || fail "an orphan was not a WARN" "$tmp/aurpkg-orphan.out"
+grep -Fq "ssh aur@aur.archlinux.org adopt ready-demo" "$tmp/aurpkg-orphan.out" || fail "the orphan WARN had no adopt hint" "$tmp/aurpkg-orphan.out"
+aurpkg_run "$tmp/aurpkg-none.out" "$rpc_none" ''
+grep -Eq '\[INFO\][[:space:]]+AUR package:.*not published yet; the first push creates it' "$tmp/aurpkg-none.out" || fail "an unpublished name was not an INFO" "$tmp/aurpkg-none.out"
+aurpkg_run "$tmp/aurpkg-rpcfail.out" "" '' DOCTOR_RPC_FAIL=1
+grep -Eq '\[INFO\][[:space:]]+AUR package:.*skipped \(AUR RPC unavailable\)' "$tmp/aurpkg-rpcfail.out" || fail "a failed RPC was not a skipped INFO" "$tmp/aurpkg-rpcfail.out"
+aurpkg_run "$tmp/aurpkg-denied.out" "$rpc_other" '' DOCTOR_SSH_STATE=denied
+grep -Eq '\[INFO\][[:space:]]+AUR package:.*skipped \(AUR SSH auth denied\); ready-demo is maintained by someone-else' "$tmp/aurpkg-denied.out" || fail "a denied SSH probe did not skip with the maintainer name" "$tmp/aurpkg-denied.out"
+grep -Fq "list-repos" "$DOCTOR_ARGV_LOG" && fail "list-repos ran after a denied SSH probe" "$DOCTOR_ARGV_LOG"
+: > "$DOCTOR_ARGV_LOG"
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 DOCTOR_GH_STATE=ok DOCTOR_RPC_BODY="$rpc_other" DOCTOR_LIST_REPOS='' \
+    PATH="$rpc_bin" "$ROOT/bin/aurgen" --json --online doctor) >|"$tmp/aurpkg.json" 2>|"$tmp/aurpkg-json.err" || fail "online --json doctor failed for the AUR package check" "$tmp/aurpkg.json"
+python3 - "$tmp/aurpkg.json" <<'PY' || fail "online --json doctor lacks the AUR package check" "$tmp/aurpkg.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+c = {c["label"]: c for c in d["checks"]}["AUR package"]
+assert c["level"] == "WARN", c
+assert "someone-else" in c["detail"], c
+assert any("co-maintainer" in h for h in c["hints"]), c
+PY
+: > "$DOCTOR_ARGV_LOG"
+(cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 DOCTOR_RPC_BODY="$rpc_other" PATH="$rpc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/aurpkg-offline.out" 2>|"$tmp/aurpkg-offline.err" || fail "offline doctor failed with the RPC stubs" "$tmp/aurpkg-offline.out"
+[[ ! -s "$DOCTOR_ARGV_LOG" ]] || fail "offline doctor called ssh or curl" "$DOCTOR_ARGV_LOG"
+grep -Fq "AUR package:" "$tmp/aurpkg-offline.out" && fail "offline doctor printed an AUR package line" "$tmp/aurpkg-offline.out"
+unset DOCTOR_ARGV_LOG
+
 # 8. archive and signed-tag build from the version tag: doctor says when it is missing or unsigned.
 tag_repo="$tmp/tag-repo"
 mkdir -p "$tag_repo/aur"
