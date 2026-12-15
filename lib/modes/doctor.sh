@@ -610,7 +610,7 @@ _doctor_check_signing() {
                 ;;
             denied)
                 _doctor_emit WARN "AUR SSH auth" "permission denied"
-                _doctor_hint "add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)"
+                _doctor_hint "$(aur_ssh_denied_hint)"
                 ;;
             hostkey)
                 _doctor_emit WARN "AUR SSH auth" "host key verification failed"

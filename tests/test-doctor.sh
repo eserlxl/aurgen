@@ -1472,6 +1472,24 @@ assert sys.argv[2] in checks["AUR SSH key"]["detail"], checks["AUR SSH key"]
 assert checks["AUR SSH key"]["hints"] == [sys.argv[3]], checks["AUR SSH key"]
 PY
 
+# An online SSH denial names the configured key and its .pub when both exist.
+mv -- "$ssh_rel_repo/sub/keys/aur key" "$ssh_rel_repo/keys/aur key"
+: >| "$ssh_rel_repo/keys/aur key.pub"
+if ! (cd "$ssh_rel_repo/sub" && AURGEN_DOCTOR_ONLINE=1 DOCTOR_GH_STATE=ok DOCTOR_SSH_STATE=denied DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ssh-denied-key.out" 2>|"$tmp/ssh-denied-key.err"; then
+    fail "online doctor with a denied configured key should exit 0 with warnings" "$tmp/ssh-denied-key.out"
+fi
+printf -v ssh_denied_quoted '%q' "$ssh_rel_repo/keys/aur key"
+ssh_denied_hint="add the public key in $ssh_denied_quoted.pub at https://aur.archlinux.org/account, or load $ssh_denied_quoted into ssh-agent (ssh-add $ssh_denied_quoted)"
+ssh_denied_block="$(grep -A1 -E '\[WARN\][[:space:]]+AUR SSH auth:[[:space:]]+permission denied$' "$tmp/ssh-denied-key.out")"
+grep -Fxq -- "         -> $ssh_denied_hint" <<< "$ssh_denied_block" || fail "online doctor did not name the configured public key under AUR SSH auth" "$tmp/ssh-denied-key.out"
+# Without the .pub file the hint keeps the generic text.
+rm -f -- "$ssh_rel_repo/keys/aur key.pub"
+if ! (cd "$ssh_rel_repo/sub" && AURGEN_DOCTOR_ONLINE=1 DOCTOR_GH_STATE=ok DOCTOR_SSH_STATE=denied DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ssh-denied-nopub.out" 2>|"$tmp/ssh-denied-nopub.err"; then
+    fail "online doctor with a denied key without .pub should exit 0 with warnings" "$tmp/ssh-denied-nopub.out"
+fi
+ssh_denied_block="$(grep -A1 -E '\[WARN\][[:space:]]+AUR SSH auth:[[:space:]]+permission denied$' "$tmp/ssh-denied-nopub.out")"
+grep -Fxq -- "         -> add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)" <<< "$ssh_denied_block" || fail "online doctor changed the generic denied hint without a .pub file" "$tmp/ssh-denied-nopub.out"
+
 
 # Compiled sources without a build system get placeholder steps from gen_pkgbuild0, so doctor
 # must not call the project no-build because a README.md is present.

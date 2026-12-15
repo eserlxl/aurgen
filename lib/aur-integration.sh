@@ -418,6 +418,20 @@ aur_list_repos() {
     return 0
 }
 
+# Print the remediation for an AUR SSH permission denial. When ssh_key resolves
+# and <key>.pub sits beside it, name both files (shell-quoted) so the right public
+# key gets added; otherwise print the generic text.
+# Usage: aur_ssh_denied_hint
+aur_ssh_denied_hint() {
+    local key="" quoted=""
+    if aur_resolve_ssh_key --quiet key && [[ -n "$key" && -f "$key.pub" ]]; then
+        printf -v quoted '%q' "$key"
+        printf '%s\n' "add the public key in $quoted.pub at https://aur.archlinux.org/account, or load $quoted into ssh-agent (ssh-add $quoted)"
+        return 0
+    fi
+    printf '%s\n' "add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)"
+}
+
 # Non-interactive check of the AUR account. Returns 0 either way: a failed
 # check must not abort aur-init. An unknown host key is reported, not accepted.
 # Also sets AUR_SSH_PROBE to ok, denied, hostkey, or unreachable.
@@ -437,7 +451,9 @@ aur_probe_ssh() {
     fi
     if [[ "$output" == *"Permission denied"* ]]; then
         AUR_SSH_PROBE="denied"
-        warn "AUR SSH: permission denied: add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)"
+        local denied_hint=""
+        denied_hint="$(aur_ssh_denied_hint)"
+        warn "AUR SSH: permission denied: $denied_hint"
     elif [[ "$output" == *"Host key verification failed"* ]]; then
         AUR_SSH_PROBE="hostkey"
         warn "AUR SSH: host key verification failed: connect once with ssh aur@aur.archlinux.org to verify the key"

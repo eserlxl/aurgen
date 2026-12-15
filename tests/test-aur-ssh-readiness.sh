@@ -161,6 +161,19 @@ run_probe
 expect_line "$tmp/probe.out" "AUR SSH: ok"
 expect_argv $'-o\nBatchMode=yes\n-o\nConnectTimeout=10\n-o\nStrictHostKeyChecking=yes\n-o\nIdentitiesOnly=yes\n-i\n'"$key"$'\naur@aur.archlinux.org\nhelp'
 
+# A denial names the configured key and the .pub beside it, shell-quoted.
+export SSH_STUB_MODE="denied"
+: >| "$key.pub"
+printf -v quoted_key '%q' "$key"
+run_probe
+expect_line "$tmp/probe.out" "AUR SSH: permission denied: add the public key in $quoted_key.pub at https://aur.archlinux.org/account, or load $quoted_key into ssh-agent (ssh-add $quoted_key)"
+expect_argv $'-o\nBatchMode=yes\n-o\nConnectTimeout=10\n-o\nStrictHostKeyChecking=yes\n-o\nIdentitiesOnly=yes\n-i\n'"$key"$'\naur@aur.archlinux.org\nhelp'
+# Without a .pub beside the key, the generic text is kept.
+rm -f -- "$key.pub"
+run_probe
+expect_line "$tmp/probe.out" "AUR SSH: permission denied: add your public key at https://aur.archlinux.org/account, or load the key into ssh-agent (ssh-add)"
+export SSH_STUB_MODE="ok"
+
 # A key found only in the caller's directory must still use the SSH configuration.
 mv -- "$key" "$AUR_DIR/"
 resolved_key="stale"
