@@ -948,7 +948,7 @@ _import_build_steps() {
 # shellcheck disable=SC2034 # _pkgbuild0_emit_build_and_check reads these locals
 _import_generated_build() {
     local BUILDSYS PKGBUILD0=/dev/stdout PKG_CHECK=false
-    local -a PKG_PREPARE=() PKG_CMAKE_ARGS=() PKG_BUILD_VARS=()
+    local -a PKG_PREPARE=() PKG_CMAKE_ARGS=() PKG_MESON_ARGS=() PKG_BUILD_VARS=()
     : "${PROJECT_ROOT:=$(dirname -- "$1")}"
     BUILDSYS="$(detect_buildsys "$PROJECT_ROOT")" || return 1
     _pkgbuild0_emit_build_and_check

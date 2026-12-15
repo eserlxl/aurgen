@@ -454,6 +454,13 @@ check_pkgbuild go
 generate meson.build
 check_pkgbuild meson 'meson setup --prefix=/usr build'
 check_pkgbuild meson 'DESTDIR="$pkgdir" meson install -C build'
+# Without package.meson_args, build() runs exactly these two lines.
+meson_build_lines="$(grep -A1 -Fx '    meson setup --prefix=/usr build' "$repo/aur/PKGBUILD.0")"
+if [[ "$meson_build_lines" != $'    meson setup --prefix=/usr build\n    meson compile -C build' ]]; then
+    echo "Meson build() lines changed without package.meson_args"
+    cat "$repo/aur/PKGBUILD.0"
+    exit 1
+fi
 generate README.md
 check_pkgbuild none
 

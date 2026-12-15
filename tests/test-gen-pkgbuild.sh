@@ -1564,6 +1564,125 @@ if [[ -e "$cmake_repo/aur/PKGBUILD.0" ]]; then
     exit 1
 fi
 
+# package.meson_args is ignored for a non-Meson build system.
+printf 'package:\n  meson_args: [-Dtests=false]\n' > "$cmake_repo/aur/aurgen.install.yaml"
+if ! (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$cmake_repo" AUR_DIR="$cmake_repo/aur"
+    export PKGNAME=cmakepkg AURGEN_ERROR_LOG="$tmp/err-cmake-meson-args.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="cmake project" color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    rm -f "$AUR_DIR/PKGBUILD.0" "$AUR_DIR/.PKGBUILD.0.stamp"
+    gen_pkgbuild0 || exit 1
+    grep -Fxq '    cmake -B build -S . -DCMAKE_BUILD_TYPE=None -DCMAKE_INSTALL_PREFIX=/usr' "$AUR_DIR/PKGBUILD.0" || exit 1
+    ! grep -Fq 'tests=false' "$AUR_DIR/PKGBUILD.0"
+) >"$tmp/cmake-meson-args.out" 2>"$tmp/cmake-meson-args.err"; then
+    echo "package.meson_args changed a CMake PKGBUILD.0"
+    cat "$tmp/cmake-meson-args.err" "$cmake_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+rm -f "$cmake_repo/aur/aurgen.install.yaml"
+
+# Meson build() appends single-quoted package.meson_args tokens to meson setup,
+# a --prefix= token replaces the default prefix, and unsafe tokens are refused.
+meson_repo="$tmp/meson-repo"
+mkdir -p "$meson_repo/aur"
+printf "project('mesonpkg', 'c')\nexecutable('mesonpkg', 'main.c', install: true)\n" > "$meson_repo/meson.build"
+printf 'int main(void) { return 0; }\n' > "$meson_repo/main.c"
+printf '1.0.0\n' > "$meson_repo/VERSION"
+git -C "$meson_repo" init -q
+git -C "$meson_repo" config user.email "t@example.com"
+git -C "$meson_repo" config user.name "t"
+git -C "$meson_repo" remote add origin "https://github.com/testuser/mesonpkg.git"
+git -C "$meson_repo" add meson.build main.c VERSION
+git -C "$meson_repo" commit -q -m init
+
+# Generate PKGBUILD.0 for the meson repo with the given config ('' = none); $1 names the logs.
+gen_meson_pkgbuild() {
+    local name="$1" config="$2"
+    if [[ -n "$config" ]]; then
+        printf '%s\n' "$config" > "$meson_repo/aur/aurgen.install.yaml"
+    else
+        rm -f "$meson_repo/aur/aurgen.install.yaml"
+    fi
+    rm -f "$meson_repo/aur/PKGBUILD.0" "$meson_repo/aur/.PKGBUILD.0.stamp"
+    (
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$meson_repo" AUR_DIR="$meson_repo/aur"
+        export PKGNAME=mesonpkg AURGEN_ERROR_LOG="$tmp/err-$name.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        export AURGEN_TEST_DESC="meson project" color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config && gen_pkgbuild0
+    ) >"$tmp/$name.out" 2>"$tmp/$name.err"
+}
+
+# Without package.meson_args the build() lines are exactly today's.
+gen_meson_pkgbuild meson-default '' || { echo "default Meson build() generation failed"; cat "$tmp/meson-default.err"; exit 1; }
+meson_build_lines="$(grep -A1 -Fx '    meson setup --prefix=/usr build' "$meson_repo/aur/PKGBUILD.0")"
+if [[ "$meson_build_lines" != $'    meson setup --prefix=/usr build\n    meson compile -C build' ]] ||
+    ! grep -Fxq '    meson test -C build' "$meson_repo/aur/PKGBUILD.0" ||
+    ! grep -Fxq '    DESTDIR="$pkgdir" meson install -C build' "$meson_repo/aur/PKGBUILD.0"; then
+    echo "default Meson PKGBUILD.0 lines changed"
+    cat "$meson_repo/aur/PKGBUILD.0"
+    exit 1
+fi
+
+gen_meson_pkgbuild meson-args $'package:\n  meson_args: [-Dtests=false, --buildtype=plain]' ||
+    { echo "Meson build() with package.meson_args failed"; cat "$tmp/meson-args.err"; exit 1; }
+meson_setup_line="    meson setup --prefix=/usr build '-Dtests=false' '--buildtype=plain'"
+meson_build_lines="$(grep -A1 -Fx "$meson_setup_line" "$meson_repo/aur/PKGBUILD.0")"
+if [[ "$meson_build_lines" != "$meson_setup_line"$'\n    meson compile -C build' ]] ||
+    ! bash -n "$meson_repo/aur/PKGBUILD.0"; then
+    echo "package.meson_args were not appended to meson setup"
+    cat "$meson_repo/aur/PKGBUILD.0"
+    exit 1
+fi
+
+gen_meson_pkgbuild meson-prefix $'package:\n  meson_args: [--prefix=/opt/x]' ||
+    { echo "Meson build() with a --prefix= token failed"; cat "$tmp/meson-prefix.err"; exit 1; }
+if ! grep -Fxq "    meson setup build '--prefix=/opt/x'" "$meson_repo/aur/PKGBUILD.0"; then
+    echo "a --prefix= token in package.meson_args did not replace --prefix=/usr"
+    cat "$meson_repo/aur/PKGBUILD.0"
+    exit 1
+fi
+
+# shellcheck disable=SC2016 # the literal $(id) is the unsafe token under test
+unsafe_meson_token='-Dx=$(id)'
+for unsafe_token in "$unsafe_meson_token" '--buildtype=plain;id'; do
+    if gen_meson_pkgbuild meson-unsafe "package:"$'\n'"  meson_args: [-Dtests=false, '${unsafe_token}']"; then
+        echo "unsafe package.meson_args token was accepted: $unsafe_token"
+        exit 1
+    fi
+    if [[ -e "$meson_repo/aur/PKGBUILD.0" ]] || ! grep -Fq -- "$unsafe_token" "$tmp/meson-unsafe.err"; then
+        echo "refused package.meson_args left a PKGBUILD.0 or did not name the token: $unsafe_token"
+        cat "$tmp/meson-unsafe.err"
+        exit 1
+    fi
+done
+
+# A token set after config parsing is still refused before emission (validate_config
+# and the meson emitter guard each refuse it on their own).
+if (
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$meson_repo" AUR_DIR="$meson_repo/aur"
+    export PKGNAME=mesonpkg AURGEN_ERROR_LOG="$tmp/err-meson-emit-unsafe.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="meson project" color_enabled=0
+    rm -f "$AUR_DIR/aurgen.install.yaml" "$AUR_DIR/PKGBUILD.0" "$AUR_DIR/.PKGBUILD.0.stamp"
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config || exit 1
+    PKG_MESON_ARGS=("$unsafe_meson_token")
+    gen_pkgbuild0
+) >"$tmp/meson-emit-unsafe.out" 2>"$tmp/meson-emit-unsafe.err"; then
+    echo "gen_pkgbuild0 accepted an unsafe package.meson_args token"
+    exit 1
+fi
+if [[ -e "$meson_repo/aur/PKGBUILD.0" ]] || ! grep -Fq -- "$unsafe_meson_token" "$tmp/meson-emit-unsafe.err"; then
+    echo "gen_pkgbuild0 left a PKGBUILD.0 or did not name the unsafe package.meson_args token"
+    cat "$tmp/meson-emit-unsafe.err"
+    exit 1
+fi
+
 # package.build_vars appends validated NAME=value words to the Make build() line;
 # without the key the line stays a bare make, and an unsafe entry is refused.
 make_vars_repo="$tmp/make-vars-repo"

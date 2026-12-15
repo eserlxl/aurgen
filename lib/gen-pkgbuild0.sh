@@ -877,10 +877,23 @@ EOB
 EOB
                 ;;
             meson)
-                cat >> "$PKGBUILD0" <<'EOB'
-    meson setup --prefix=/usr build
-    meson compile -C build
-EOB
+                # package.meson_args: validated tokens, single-quoted, appended to
+                # meson setup. A --prefix= token replaces the default /usr prefix.
+                local meson_setup='meson setup' meson_arg meson_has_prefix=0
+                for meson_arg in "${PKG_MESON_ARGS[@]+"${PKG_MESON_ARGS[@]}"}"; do
+                    [[ "$meson_arg" == --prefix=* ]] && meson_has_prefix=1
+                done
+                (( meson_has_prefix )) || meson_setup+=' --prefix=/usr'
+                meson_setup+=' build'
+                for meson_arg in "${PKG_MESON_ARGS[@]+"${PKG_MESON_ARGS[@]}"}"; do
+                    if ! _valid_meson_arg "$meson_arg"; then
+                        err "[gen-pkgbuild0] Unsafe meson argument in package.meson_args: '$meson_arg'"
+                        rm -f "$PKGBUILD0"
+                        return 1
+                    fi
+                    meson_setup+=" $(pkgbuild_squote "$meson_arg")"
+                done
+                printf '    %s\n    meson compile -C build\n' "$meson_setup" >> "$PKGBUILD0"
                 ;;
             *)
                 cat >> "$PKGBUILD0" <<'EOB'

@@ -79,6 +79,7 @@ _config_show_effective() {
     _config_print_list install_vars "${PKG_INSTALL_VARS[@]}"
     _config_print_list build_vars "${PKG_BUILD_VARS[@]}"
     _config_print_list cmake_args "${PKG_CMAKE_ARGS[@]}"
+    _config_print_list meson_args "${PKG_MESON_ARGS[@]}"
     _config_print_list keep "${PKG_KEEP[@]}"
     _config_print_list exclude "${PKG_EXCLUDE[@]}"
     _config_print_list license "${PKG_LICENSE[@]}"
@@ -144,6 +145,7 @@ _config_print_effective_json() {
     printf '"install_vars": '; _config_json_array "${PKG_INSTALL_VARS[@]+"${PKG_INSTALL_VARS[@]}"}"; printf ', '
     printf '"build_vars": '; _config_json_array "${PKG_BUILD_VARS[@]+"${PKG_BUILD_VARS[@]}"}"; printf ', '
     printf '"cmake_args": '; _config_json_array "${PKG_CMAKE_ARGS[@]+"${PKG_CMAKE_ARGS[@]}"}"; printf ', '
+    printf '"meson_args": '; _config_json_array "${PKG_MESON_ARGS[@]+"${PKG_MESON_ARGS[@]}"}"; printf ', '
     printf '"keep": '; _config_json_array "${PKG_KEEP[@]+"${PKG_KEEP[@]}"}"; printf ', '
     printf '"exclude": '; _config_json_array "${PKG_EXCLUDE[@]+"${PKG_EXCLUDE[@]}"}"; printf ', '
     printf '"license": '; _config_json_array "${PKG_LICENSE[@]+"${PKG_LICENSE[@]}"}"; printf ', '
