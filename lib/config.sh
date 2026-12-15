@@ -343,9 +343,13 @@ _pkg_add() {
 
 # Split on commas that sit outside single or double quotes.
 # A quote toggles until its match, so a comma inside an item stays put.
+# Like _yaml_strip_comment, a quote opens only at the start of an item, so the
+# apostrophe in "the user's browser" stays a character and the next comma splits.
+# With a third argument "shell", any quote opens, as shell code quotes mid-word
+# (make LDFLAGS="-Wl,-O1" is one line).
 _yaml_split_commas() {
     local -n _split_out="$1"
-    local s="$2" cur="" c q="" i
+    local s="$2" mode="${3:-}" cur="" c q="" i
     _split_out=()
     for (( i = 0; i < ${#s}; i++ )); do
         c="${s:i:1}"
@@ -353,10 +357,14 @@ _yaml_split_commas() {
             # \" and \\ stay inside a double-quoted item; _yaml_dq_decode undoes them later.
             cur+="${s:i:2}"
             i=$((i + 1))
+        elif [[ "$q" == "'" && "$c" == "'" && "${s:i+1:1}" == "'" ]]; then
+            # '' is a quote inside a single-quoted item.
+            cur+="''"
+            i=$((i + 1))
         elif [[ -n "$q" ]]; then
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
-        elif [[ "$c" == '"' || "$c" == "'" ]]; then
+        elif [[ ( "$c" == '"' || "$c" == "'" ) && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ]]; then
             q="$c"
             cur+="$c"
         elif [[ "$c" == ',' ]]; then
@@ -373,11 +381,12 @@ _yaml_split_commas() {
 # A bare scalar is one item.
 _pkg_set_inline() {
     local key="$1"
-    local raw part item unquote=_yaml_unquote
+    local raw part item unquote=_yaml_unquote split_mode=""
     local -a parts=()
     # Shell-code keys keep the quotes of a line such as "a" "b", as their block lists do.
     if [[ "$key" == post_package || "$key" == prepare || "$key" == build ]]; then
         unquote=_yaml_unquote_whole
+        split_mode=shell
     fi
     raw="$(_yaml_trim "$2")"
     if [[ ! "$raw" =~ ^\[(.*)\]$ ]]; then
@@ -392,7 +401,7 @@ _pkg_set_inline() {
     if [[ -z "${inner//[[:space:]]}" ]]; then
         return 0
     fi
-    _yaml_split_commas parts "$inner"
+    _yaml_split_commas parts "$inner" "$split_mode"
     for part in "${parts[@]}"; do
         item="$(_yaml_trim "$part")"
         item="$("$unquote" "$item")"

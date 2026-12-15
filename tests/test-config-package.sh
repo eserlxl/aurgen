@@ -806,3 +806,39 @@ YAML
 load_aurgen_config || fail "load escaped-quote flow list failed"
 expect_eq "${#PKG_OPTDEPENDS[@]}" "2" "escaped-quote flow list item count"
 expect_eq "${PKG_OPTDEPENDS[0]}" 'tool: says "a, b"' "escaped-quote flow list item"
+
+# An apostrophe inside an unquoted flow-list item is a character, not a quote,
+# so the comma after it still splits; quoted items keep their commas.
+mkdir -p "$tmp/apos"
+AUR_DIR="$tmp/apos"
+cat > "$tmp/apos/aurgen.install.yaml" <<'YAML'
+package:
+  name: demo
+  optdepends: [libnotify: notifications, xdg-utils: open the user's browser, jq]
+  checkdepends: ["a, b", 'It''s, here', c]
+YAML
+load_aurgen_config || fail "load apostrophe flow list failed"
+expect_eq "${#PKG_OPTDEPENDS[@]}" "3" "apostrophe flow list item count"
+expect_eq "${PKG_OPTDEPENDS[1]}" "xdg-utils: open the user's browser" "apostrophe flow list item"
+expect_eq "${PKG_OPTDEPENDS[2]}" "jq" "item after apostrophe item"
+expect_eq "${#PKG_CHECKDEPENDS[@]}" "3" "quoted comma flow list item count"
+expect_eq "${PKG_CHECKDEPENDS[0]}" "a, b" "double-quoted comma item"
+expect_eq "${PKG_CHECKDEPENDS[1]}" "It's, here" "single-quoted doubled-quote comma item"
+
+# Shell-code flow lists still open a quote mid-word, so a quoted comma after
+# "=" stays inside its line instead of splitting it.
+cat > "$tmp/apos/aurgen.install.yaml" <<'YAML'
+package:
+  name: demo
+  prepare: [sed -i 's/a,b/c/' x, ./autogen.sh]
+  build: [make LDFLAGS="-Wl,-O1", make check]
+  post_package: [echo "a,b" >"$pkgdir/x", rm -f y]
+YAML
+load_aurgen_config || fail "load shell-code mid-word quote flow lists failed"
+expect_eq "${#PKG_BUILD[@]}" "2" "mid-word quote PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" 'make LDFLAGS="-Wl,-O1"' "mid-word quote PKG_BUILD[0]"
+expect_eq "${PKG_BUILD[1]}" 'make check' "mid-word quote PKG_BUILD[1]"
+expect_eq "${#PKG_PREPARE[@]}" "2" "mid-word quote PKG_PREPARE count"
+expect_eq "${PKG_PREPARE[0]}" "sed -i 's/a,b/c/' x" "mid-word quote PKG_PREPARE[0]"
+expect_eq "${#PKG_POST_PACKAGE[@]}" "2" "mid-word quote PKG_POST_PACKAGE count"
+expect_eq "${PKG_POST_PACKAGE[0]}" 'echo "a,b" >"$pkgdir/x"' "mid-word quote PKG_POST_PACKAGE[0]"
