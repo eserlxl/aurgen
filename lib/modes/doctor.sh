@@ -438,6 +438,62 @@ _doctor_check_aur_package() {
     fi
 }
 
+# A run killed before its EXIT recovery (or whose restore failed) leaves its backups in
+# aur/.aurgen-recovery.*, and an interrupted aur-init reinitialize leaves the old clone in
+# <aur_repo_dir>/.aur-init-backup.*; clean skips both, so report them here.
+# Usage: _doctor_check_leftover_backups <aur_repo_dir>
+_doctor_check_leftover_backups() {
+    local aur_repo_root="$1" backup_dir="" entry="" lock_fd="" run_active=0
+    local -a parts=() names=()
+    # A live local/aur/git run holds aur/.aurgen.lock; its recovery directory is in use.
+    # Open the lock read-only so doctor never creates it.
+    if [[ -f "$AUR_DIR/.aurgen.lock" ]] && command -v flock >/dev/null 2>&1 &&
+        { exec {lock_fd}<"$AUR_DIR/.aurgen.lock"; } 2>/dev/null; then
+        flock -n "$lock_fd" || run_active=1
+        exec {lock_fd}<&-
+    fi
+    for backup_dir in "$AUR_DIR"/.aurgen-recovery.*; do
+        [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || continue
+        parts=()
+        [[ ! -f "$backup_dir/PKGBUILD" ]] || parts+=("PKGBUILD")
+        [[ ! -f "$backup_dir/.SRCINFO" ]] || parts+=(".SRCINFO")
+        names=()
+        for entry in "$backup_dir/prev/"*.prev "$backup_dir/prev/".*.prev; do
+            [[ -f "$entry" ]] && names+=("${entry##*/}")
+        done
+        (( ! ${#names[@]} )) || parts+=("prev/ (${names[*]})")
+        names=()
+        for entry in "$backup_dir/assets/"* "$backup_dir/assets/".[!.]*; do
+            [[ -f "$entry" || -L "$entry" ]] && names+=("${entry##*/}")
+        done
+        (( ! ${#names[@]} )) || parts+=("assets/ (${names[*]})")
+        local holds="nothing"
+        if (( ${#parts[@]} )); then
+            printf -v holds '%s, ' "${parts[@]}"
+            holds="${holds%, }"
+        fi
+        if (( run_active )); then
+            _doctor_emit INFO "Leftover backups" "$backup_dir is in use by a running aurgen run (holds $holds)"
+        else
+            _doctor_emit WARN "Leftover backups" "$backup_dir holds $holds from an interrupted run"
+            _doctor_hint "Compare these files with aur/ and restore any you still need (such as a signed release tarball), then remove $backup_dir"
+        fi
+    done
+    for backup_dir in "$aur_repo_root"/.aur-init-backup.*; do
+        [[ -d "$backup_dir" && ! -L "$backup_dir" ]] || continue
+        names=()
+        for entry in "$backup_dir/"* "$backup_dir/".[!.]*; do
+            [[ -e "$entry" || -L "$entry" ]] && names+=("${entry##*/}")
+        done
+        if (( ${#names[@]} )); then
+            _doctor_emit WARN "Leftover backups" "$backup_dir holds the old AUR clone ${names[*]} from an interrupted aur-init"
+        else
+            _doctor_emit WARN "Leftover backups" "$backup_dir is empty, left by an interrupted aur-init"
+        fi
+        _doctor_hint "Compare it with the clone in $aur_repo_root and keep any unpushed commits you still need, then remove $backup_dir"
+    done
+}
+
 _doctor_check_signing() {
     if [[ -z "$git_root" ]]; then
         return 0
@@ -632,7 +688,8 @@ _doctor_check_signing() {
             _doctor_emit WARN "AUR artifacts" "aur/.SRCINFO is missing valid pkgbase/pkgname. Falling back to '$pkgname_val'."
         fi
     fi
-    local aur_repo_path="${AUR_REPO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur}/$aur_pkg_name"
+    local aur_repo_root="${AUR_REPO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur}"
+    local aur_repo_path="$aur_repo_root/$aur_pkg_name"
     if [[ "${AURGEN_DOCTOR_ONLINE:-0}" == "1" ]]; then
         _doctor_check_aur_package "$aur_pkg_name"
     fi
@@ -695,6 +752,8 @@ _doctor_check_signing() {
             _doctor_hint "$aur_set_url_hint"
         fi
     fi
+
+    _doctor_check_leftover_backups "$aur_repo_root"
 
     if (( config_ok )) && [[ -f "$AUR_DIR/PKGBUILD" && ! -f "$AUR_DIR/.SRCINFO" ]]; then
         _doctor_emit WARN "AUR artifacts" "aur/PKGBUILD exists without aur/.SRCINFO"
