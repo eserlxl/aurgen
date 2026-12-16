@@ -28,6 +28,21 @@ jobs:
     steps:
       - name: Install dependencies
         run: pacman -Syu --needed --noconfirm git curl jq gnupg util-linux pacman-contrib python shellcheck bubblewrap
+      - name: Generate tr_TR.UTF-8 locale
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Arch image's pacman.conf NoExtract rules drop most locale sources under
+          # /usr/share/i18n; lift them and reinstall glibc so locale-gen can build tr_TR.
+          sed -i -E '/^[[:space:]]*NoExtract[[:space:]]*=/d' /etc/pacman.conf
+          pacman -S --noconfirm glibc
+          sed -i -E 's/^#[[:space:]]*(tr_TR\.UTF-8 UTF-8)/\1/' /etc/locale.gen
+          locale-gen
+          locales="$(LC_ALL=C locale -a)"
+          LC_ALL=C grep -qx 'tr_TR\.utf8' <<<"$locales" || {
+            echo "Functional CI could not generate tr_TR.UTF-8; Turkish-locale regression rows would not run" >&2
+            exit 1
+          }
       - uses: actions/checkout@v4
       - name: Verify packaging environment
         shell: bash
@@ -55,4 +70,5 @@ jobs:
           useradd --create-home --user-group tester
           chown -R tester:tester "$GITHUB_WORKSPACE"
       - name: Run functional tests
-        run: runuser -u tester -- bash tests/run.sh
+        # The locale step above generated tr_TR.UTF-8; make its Turkish-locale rows mandatory.
+        run: runuser -u tester -- env AURGEN_TEST_REQUIRE_TR_LOCALE=1 bash tests/run.sh

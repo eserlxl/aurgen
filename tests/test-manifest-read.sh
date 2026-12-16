@@ -286,11 +286,55 @@ pep508_tr() {
     local -x LC_ALL=tr_TR.UTF-8
     _pyproject_pep508_name "$@"
 }
+# Usage: tr_locale_gate <locale -a output>; prints "run" when tr_TR.UTF-8 is listed and
+# "skip" when it is not. The functional workflow generates the locale and sets
+# AURGEN_TEST_REQUIRE_TR_LOCALE=1, so a missing one there fails instead of skipping. Every
+# other run skips, including a GitHub Actions job that does not set the flag.
+tr_locale_gate() {
+    if command grep -qiE '^tr_TR\.utf-?8$' <<<"$1"; then
+        printf 'run\n'
+    elif [[ "${AURGEN_TEST_REQUIRE_TR_LOCALE:-}" == 1 ]]; then
+        printf 'tr_TR.UTF-8 is missing in functional CI; generate it before tests/run.sh\n' >&2
+        return 1
+    else
+        printf 'skip\n'
+    fi
+}
+gate_local() (
+    unset -v AURGEN_TEST_REQUIRE_TR_LOCALE GITHUB_ACTIONS
+    tr_locale_gate "$@"
+)
+# A GitHub Actions job that does not ask for the locale (GITHUB_ACTIONS is set in every job).
+gate_gha() (
+    unset -v AURGEN_TEST_REQUIRE_TR_LOCALE
+    export GITHUB_ACTIONS=true
+    tr_locale_gate "$@"
+)
+gate_ci() {
+    local -x AURGEN_TEST_REQUIRE_TR_LOCALE=1
+    tr_locale_gate "$@"
+}
+expect "tr gate: listed locale runs locally" 0 run gate_local $'C\nC.utf8\ntr_TR.utf8\nPOSIX'
+expect "tr gate: listed locale runs in CI" 0 run gate_ci $'C\ntr_TR.UTF-8'
+expect "tr gate: missing locale skips locally" 0 skip gate_local $'C\nC.utf8\nPOSIX'
+expect "tr gate: tr_TR without UTF-8 skips locally" 0 skip gate_local $'C\ntr_TR\ntr_TR.iso88599'
+expect "tr gate: missing locale skips in a GitHub Actions job without the flag" 0 skip gate_gha $'C\nC.utf8\nPOSIX'
+expect "tr gate: listed locale runs in a GitHub Actions job without the flag" 0 run gate_gha $'C\ntr_TR.utf8'
+rc=0
+out="$(gate_ci $'C\nC.utf8\nPOSIX' 2>"$tmp/tr-gate.err")" || rc=$?
+(( rc == 1 )) || fail "tr gate: missing locale in CI returned rc=$rc, want 1 (stdout: $out)"
+[[ -z "$out" ]] || fail "tr gate: missing locale in CI printed '$out' on stdout"
+grep -q 'tr_TR.UTF-8 is missing in functional CI' "$tmp/tr-gate.err" \
+    || fail "tr gate: missing locale in CI gave no reason" "$tmp/tr-gate.err"
+
 tr_locales="$(LC_ALL=C locale -a 2>/dev/null)"
-if command grep -qiE '^tr_TR\.utf-?8$' <<<"$tr_locales"; then
+tr_gate="$(tr_locale_gate "$tr_locales" 2>"$tmp/tr-gate.err")" || fail "Turkish-locale gate failed" "$tmp/tr-gate.err"
+if [[ "$tr_gate" == run ]]; then
     for marker in "PLATFORM_SYSTEM == 'DARWIN'" "SYS_PLATFORM == 'WIN32'"; do
         expect "pep508: marker excludes Linux under a Turkish outer locale: $marker" 0 "" pep508_tr "demo>=1; $marker"
     done
+else
+    printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale PEP 508 marker rows not run\n'
 fi
 for marker in "sys_platform == 'win32'" 'sys_platform=="darwin"' "sys_platform == 'cygwin'" \
     "'win32' == sys_platform" 'platform_system == "Windows"' "PLATFORM_SYSTEM == 'DARWIN'" "os_name == 'nt'" \
