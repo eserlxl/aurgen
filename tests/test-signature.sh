@@ -873,6 +873,8 @@ verify_published() {
     mkdir -p "$pub" "$tmp/vassets"
     cp -- "$3" "$pub/demo-1.0.0.tar.gz"
     cp -- "$3" "$tmp/vassets/demo-1.0.0.tar.gz"
+    # The local signature was made again this run: its bytes differ from the published one.
+    printf 'local signature made this run\n' > "$tmp/vassets/demo-1.0.0.tar.gz$ext"
     cp -- "$4" "$pub/demo-1.0.0.tar.gz$ext"
     (
         set +u

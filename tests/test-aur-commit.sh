@@ -2092,8 +2092,11 @@ EOF
     fi
     [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "unfetched rollback left working tree dirty"; exit 1; }
 
-    # 4e. An unreadable origin with HEAD at origin/master still discards uncommitted changes only.
-    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$co_sha" ]] || { echo "offline cleanup setup: origin/master is not HEAD"; exit 1; }
+    # 4e. An unreadable origin with HEAD behind the cached origin/master still discards uncommitted
+    # changes only: HEAD stays put instead of moving to the cached ref.
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$co_sha" ]] || { echo "offline cleanup setup: origin/master is not the co-maintainer commit"; exit 1; }
+    "$real_git" -C "$rbt_clone" reset -q --hard "$published_sha" || exit 1
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$published_sha" && "$published_sha" != "$co_sha" ]] || { echo "offline cleanup setup: HEAD is not behind origin/master"; exit 1; }
     printf 'offline-dirty\n' >> "$rbt_clone/PKGBUILD"
     printf 'offline\n' > "$rbt_clone/offline-stray.txt"
     offline_pkgbuild="$(<"$rbt_clone/PKGBUILD")"
@@ -2110,7 +2113,7 @@ EOF
         cat "$rbt_dir/offline-dirty-dry.out"
         exit 1
     fi
-    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "offline preview moved HEAD"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$published_sha" ]] || { echo "offline preview moved HEAD"; exit 1; }
     [[ "$(<"$rbt_clone/PKGBUILD")" == "$offline_pkgbuild" ]] || { echo "offline preview reverted PKGBUILD"; exit 1; }
     [[ -f "$rbt_clone/offline-stray.txt" ]] || { echo "offline preview removed the untracked file"; exit 1; }
     if ! (cd "$rbt_proj" && GIT_ALLOW_PROTOCOL=none PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/offline-dirty.out" 2>"$rbt_dir/offline-dirty.err"; then
@@ -2119,7 +2122,8 @@ EOF
         exit 1
     fi
     grep -Fq "only uncommitted changes can be rolled back" "$rbt_dir/offline-dirty.out" "$rbt_dir/offline-dirty.err" || { echo "offline rollback did not warn about the unreadable origin"; cat "$rbt_dir/offline-dirty.err"; exit 1; }
-    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "offline rollback moved HEAD"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$published_sha" ]] || { echo "offline rollback moved HEAD"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$co_sha" ]] || { echo "offline rollback changed origin/master"; exit 1; }
     [[ "$("$real_git" -C "$rbt_clone" show HEAD:PKGBUILD)" == "$(<"$rbt_clone/PKGBUILD")" ]] || { echo "offline rollback did not restore PKGBUILD"; exit 1; }
     [[ ! -e "$rbt_clone/offline-stray.txt" ]] || { echo "offline rollback left the untracked file"; exit 1; }
     [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "offline rollback left working tree dirty"; exit 1; }

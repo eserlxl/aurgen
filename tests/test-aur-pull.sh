@@ -146,7 +146,7 @@ grep -Fq "(dry run) Would fetch origin's master ${remote_tip:0:12}" "$tmp/unfetc
 [[ "$(clone_state)" == "$state" ]] || fail "preview changed refs, FETCH_HEAD or the index"
 ( AURGEN_JSON=1 dry_run=1 mode_aur_pull ) >"$tmp/unfetched.json" 2>"$tmp/unfetched-json.err" || fail "JSON preview failed" "$tmp/unfetched-json.err"
 [[ "$(wc -l < "$tmp/unfetched.json")" == 1 ]] || fail "JSON preview did not print one line" "$tmp/unfetched.json"
-jq -e --arg h "$local_before" '.package == "demo" and .previous_commit == $h and .commit == $h and .updated == false and .pulled_commits == null and .dry_run == true and .before == $h and .after == $h and (has("commits") and .commits == null)' \
+jq -e --arg h "$local_before" '.package == "demo" and .previous_commit == $h and .commit == $h and .updated == false and (has("pulled_commits") and .pulled_commits == null) and .dry_run == true and .before == $h and .after == $h and (has("commits") and .commits == null)' \
     "$tmp/unfetched.json" >/dev/null || fail "JSON preview document is wrong" "$tmp/unfetched.json"
 grep -Fq 'Would fetch' "$tmp/unfetched-json.err" || fail "JSON preview diagnostics did not go to stderr" "$tmp/unfetched-json.err"
 [[ "$(clone_state)" == "$state" ]] || fail "JSON preview changed the clone"
@@ -227,7 +227,16 @@ mv "$tmp/aside" "$clone"
 write_config "$tmp/aur key"
 : > "$SSH_LOG"
 ( mode_aur_pull ) >"$tmp/key.out" 2>"$tmp/key.err" || fail "aur-pull failed with ssh_key" "$tmp/key.err"
+# Both the ls-remote and the fetch connect over SSH, and each must carry the key.
 grep -Fq -- "-o IdentitiesOnly=yes -i $tmp/aur key " "$SSH_LOG" || fail "aur-pull did not use the configured ssh_key" "$SSH_LOG"
+connections=0
+mapfile -t ssh_lines < "$SSH_LOG"
+for line in "${ssh_lines[@]}"; do
+    [[ "$line" == *"git-upload-pack '/demo.git'" ]] || continue
+    connections=$((connections + 1))
+    [[ "$line" == *"-o IdentitiesOnly=yes -i $tmp/aur key "* ]] || fail "an aur-pull SSH connection dropped the configured ssh_key" "$SSH_LOG"
+done
+(( connections >= 2 )) || fail "aur-pull did not connect for both ls-remote and fetch" "$SSH_LOG"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull with ssh_key did not fast-forward" "$tmp/key.err"
 write_config
 
@@ -322,7 +331,7 @@ fi
 ( AURGEN_AUR_PACKAGE=demo-git AURGEN_JSON=1 mode_aur_pull ) >"$tmp/unborn.json" 2>"$tmp/unborn.err" || fail "aur-pull failed on an unborn clone" "$tmp/unborn.err"
 [[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "aur-pull did not fast-forward the unborn branch" "$tmp/unborn.err"
 grep -Fq 'pkgname=demo-git' "$clone_git/PKGBUILD" || fail "the unborn branch's worktree was not checked out"
-jq -e --arg a "$git_tip" '.package == "demo-git" and .previous_commit == null and .commit == $a and .updated == true and .pulled_commits == 1 and (has("before") and .before == null) and .after == $a and .commits == 1' \
+jq -e --arg a "$git_tip" '.package == "demo-git" and (has("previous_commit") and .previous_commit == null) and .commit == $a and .updated == true and .pulled_commits == 1 and (has("before") and .before == null) and .after == $a and .commits == 1' \
     "$tmp/unborn.json" >/dev/null || fail "the unborn JSON document is wrong" "$tmp/unborn.json"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "--package demo-git changed the demo clone"
 if ( AURGEN_AUR_PACKAGE=other mode_aur_pull ) >"$tmp/badpkg.out" 2>"$tmp/badpkg.err"; then

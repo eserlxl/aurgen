@@ -280,15 +280,16 @@ marker_c() {
     local -x LC_ALL=C
     _pyproject_marker_excludes_linux "$@"
 }
-# Regression: the uppercase rows must hold whatever locale the suite starts under.
-marker_tr() {
+# Regression: the uppercase rows must hold whatever locale the suite starts under. Call the
+# production caller directly, so only its own LC_ALL=C guard protects the fold.
+pep508_tr() {
     local -x LC_ALL=tr_TR.UTF-8
-    marker_c "$@"
+    _pyproject_pep508_name "$@"
 }
 tr_locales="$(LC_ALL=C locale -a 2>/dev/null)"
 if command grep -qiE '^tr_TR\.utf-?8$' <<<"$tr_locales"; then
     for marker in "PLATFORM_SYSTEM == 'DARWIN'" "SYS_PLATFORM == 'WIN32'"; do
-        expect "marker excludes Linux under a Turkish outer locale: $marker" 0 "" marker_tr "$marker"
+        expect "pep508: marker excludes Linux under a Turkish outer locale: $marker" 0 "" pep508_tr "demo>=1; $marker"
     done
 fi
 for marker in "sys_platform == 'win32'" 'sys_platform=="darwin"' "sys_platform == 'cygwin'" \
