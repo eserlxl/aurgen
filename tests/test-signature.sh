@@ -11,7 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d)"
+tmp="$(mktemp -d)" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 # The key tests start a gpg-agent for $tmp/gnupg; stop it on every exit, failures included.
 trap 'gpgconf --homedir "$tmp/gnupg" --kill gpg-agent >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
@@ -950,4 +950,15 @@ PY
     fail "AURGEN_NON_INTERACTIVE=1 did not override attached PTY in helpers.sh" "$tmp/pty-nonint.err"
 fi
 grep -F -q 'No interactive terminal: please set GPG_KEY_ID in headless mode.' "$tmp/pty-nonint.err" || fail "PTY select_gpg_key error message absent" "$tmp/pty-nonint.err"
+
+# A failing mktemp stops this file before it builds a fixture path from an empty tmp:
+# the mkdir probe logs any call, which would otherwise write tool stubs into /bin. The
+# probes are functions, so they also run when the temp mount is noexec.
+if ! fixture_mktemp_probe_child; then
+    if fixture_probe_failing_mktemp "$ROOT/tests/test-signature.sh" "$tmp/probe.log" >"$tmp/probe.out" 2>&1; then
+        fail "test-signature.sh succeeded although mktemp failed" "$tmp/probe.out"
+    fi
+    grep -q '^mktemp ' "$tmp/probe.log" || fail "the failing mktemp probe never ran" "$tmp/probe.out"
+    ! grep -q '^mkdir ' "$tmp/probe.log" || fail "test-signature.sh created directories after mktemp failed" "$tmp/probe.log"
+fi
 
