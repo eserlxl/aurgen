@@ -2047,12 +2047,34 @@ EOF
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$side_head" ]] || { echo "unfetched preview moved HEAD"; exit 1; }
     [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$published_sha" ]] || { echo "unfetched preview wrote origin/master"; exit 1; }
     # The real rollback refreshes origin's master and resets to it, keeping the co-maintainer commit.
+    # Its fetch ignores the clone's refmaps, tag fetching and pruning settings: it fetches no remote
+    # tag, writes no other mapped ref and prunes no ref or tag the clone already had.
+    "$real_git" -C "$rbt_seed" tag remote-tag "$co_sha" || exit 1
+    "$real_git" -C "$rbt_seed" push -q origin remote-tag || exit 1
+    "$real_git" -C "$rbt_clone" tag local-tag "$pushed_sha" || exit 1
+    "$real_git" -C "$rbt_clone" update-ref refs/remotes/origin/gone "$pushed_sha" || exit 1
+    "$real_git" -C "$rbt_clone" config fetch.prune true || exit 1
+    "$real_git" -C "$rbt_clone" config fetch.pruneTags true || exit 1
+    "$real_git" -C "$rbt_clone" config remote.origin.tagOpt --tags || exit 1
+    "$real_git" -C "$rbt_clone" config --add remote.origin.fetch "+refs/heads/master:refs/extra/master" || exit 1
+    rbt_other_refs() {
+        "$real_git" -C "$rbt_clone" for-each-ref --format='%(refname) %(if)%(symref)%(then)-> %(symref)%(else)%(objectname)%(end)' \
+            | grep -Ev '^refs/(heads/master|heads/side|remotes/origin/master) '
+    }
+    rbt_refs_before="$(rbt_other_refs)"
     if ! (cd "$rbt_proj" && PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/unfetched.out" 2>"$rbt_dir/unfetched.err"; then
         echo "rollback failed when origin had unfetched commits"
         cat "$rbt_dir/unfetched.err"
         exit 1
     fi
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "rollback did not reset to origin's refreshed master"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$co_sha" ]] || { echo "rollback did not refresh origin/master"; exit 1; }
+    rbt_refs_after="$(rbt_other_refs)"
+    if [[ "$rbt_refs_after" != "$rbt_refs_before" ]]; then
+        echo "rollback fetched, wrote or pruned refs besides origin/master"
+        printf 'before:\n%s\nafter:\n%s\n' "$rbt_refs_before" "$rbt_refs_after"
+        exit 1
+    fi
     [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "unfetched rollback left working tree dirty"; exit 1; }
 
     # 4e. An unreadable origin with HEAD at origin/master still discards uncommitted changes only.

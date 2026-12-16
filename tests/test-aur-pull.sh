@@ -472,4 +472,31 @@ for url in "aur-alias:demo.git" "aur@aur.archlinux.org:demo.git"; do
 done
 git -C "$clone" remote set-url origin "$aur_url"
 
+# 13. The master fetch ignores the clone's refmaps, tag fetching and pruning settings: it writes
+# origin/master and HEAD only, fetches no remote tag, and prunes no ref or tag it already had.
+git -C "$other" tag remote-tag && git -C "$other" push -q origin remote-tag
+git -C "$clone" tag local-tag
+git -C "$clone" update-ref refs/remotes/origin/gone "$(git -C "$clone" rev-parse HEAD)"
+git -C "$clone" config fetch.prune true
+git -C "$clone" config fetch.pruneTags true
+git -C "$clone" config remote.origin.tagOpt --tags
+git -C "$clone" config --add remote.origin.fetch "+refs/heads/master:refs/extra/master"
+# Symbolic refs such as origin/HEAD are compared by target, not by the commit they resolve to.
+other_refs() {
+    git -C "$clone" for-each-ref --format='%(refname) %(if)%(symref)%(then)-> %(symref)%(else)%(objectname)%(end)' \
+        | grep -Ev '^refs/(heads/master|remotes/origin/master) '
+}
+refs_before=$(other_refs)
+[[ "$refs_before" == *"refs/tags/local-tag "* && "$refs_before" == *"refs/remotes/origin/gone "* ]] \
+    || fail "the local tag or the stale remote-tracking ref is missing before the pull"
+( mode_aur_pull ) >"$tmp/isolated.out" 2>"$tmp/isolated.err" || fail "aur-pull failed with fetch refmaps, tagOpt and pruning configured" "$tmp/isolated.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward with fetch settings configured" "$tmp/isolated.err"
+[[ "$(git -C "$clone" rev-parse refs/remotes/origin/master)" == "$remote_tip" ]] || fail "aur-pull did not refresh origin/master with fetch settings configured"
+refs_after=$(other_refs)
+[[ "$refs_after" == "$refs_before" ]] \
+    || fail "aur-pull fetched, wrote or pruned refs besides origin/master; before:
+$refs_before
+after:
+$refs_after"
+
 echo "PASS test-aur-pull.sh"

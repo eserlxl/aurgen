@@ -1682,6 +1682,15 @@ _aur_preview_unfetched_pull() {
     log "[aur-pull] (dry run) Would fetch origin's master ${tip:0:12} and fast-forward $repo to it (its commits are not fetched yet)"
 }
 
+# Fetch origin's master into $AUR_PUBLISH_REF and nothing else. The clone's remote.origin.fetch
+# rules, tagOpt and fetch.prune/pruneTags settings would otherwise update other mapped refs,
+# fetch remote tags, or prune unrelated remote-tracking refs and local tags.
+# Usage: _aur_fetch_publish_ref <git command words...>
+_aur_fetch_publish_ref() {
+    "$@" fetch -q --refmap= --no-tags --no-prune --no-prune-tags origin "+refs/heads/master:$AUR_PUBLISH_REF" \
+        2>>"${AURGEN_ERROR_LOG:-/dev/null}"
+}
+
 # A pull queries origin with the AUR SSH key and fast-forwards to what it serves, so every
 # effective fetch URL of origin, after insteadOf rewrites, must be the AUR repository of
 # <pkgname>. The anonymous https URL counts: the AUR serves fetches over it.
@@ -1746,7 +1755,7 @@ _aur_pull_repo() {
         return 0
     fi
     if (( ! ${dry_run:-0} )); then
-        if ! "${git_cmd[@]}" fetch -q origin "+refs/heads/master:$AUR_PUBLISH_REF" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        if ! _aur_fetch_publish_ref "${git_cmd[@]}"; then
             err "[aur-pull] Cannot fetch master from origin into $aur_repo_path"
             return 1
         fi
@@ -1943,7 +1952,7 @@ _aur_rollback_repo() (
                 fi
                 upstream_commit="$tip"
             fi
-        elif "${git_cmd[@]}" fetch -q origin "+refs/heads/master:$AUR_PUBLISH_REF" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        elif _aur_fetch_publish_ref "${git_cmd[@]}"; then
             tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${AUR_PUBLISH_REF}^{commit}" 2>/dev/null) || tip=""
         fi
         if [[ -n "$tip" && -z "$upstream_commit" ]]; then
