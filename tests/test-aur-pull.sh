@@ -196,7 +196,13 @@ mv "$clone" "$tmp/aside"
 if ( mode_aur_pull ) >"$tmp/missing.out" 2>"$tmp/missing.err"; then
     fail "aur-pull accepted a missing clone"
 fi
-grep -Fq "AUR clone does not exist: $clone" "$tmp/missing.err" || fail "a missing clone was not reported" "$tmp/missing.err"
+grep -Fq "AUR clone does not exist: $clone; run aurgen aur-init first" "$tmp/missing.err" || fail "a missing clone was not reported" "$tmp/missing.err"
+missing_config="$tmp/missing config.yaml"
+cp "$AUR_DIR/aurgen.install.yaml" "$missing_config"
+if ( AURGEN_CONFIG_FILE="$missing_config" mode_aur_pull ) >"$tmp/missing-c.out" 2>"$tmp/missing-c.err"; then
+    fail "aur-pull -c accepted a missing clone"
+fi
+grep -Fq "run aurgen -c $(printf '%q' "$missing_config") aur-init first" "$tmp/missing-c.err" || fail "the missing-clone error dropped -c" "$tmp/missing-c.err"
 [[ ! -e "$clone" ]] || fail "aur-pull created the missing clone"
 ln -s "$tmp/aside" "$clone"
 if ( mode_aur_pull ) >"$tmp/symlink.out" 2>"$tmp/symlink.err"; then
@@ -238,9 +244,47 @@ if ( mode_aur_pull ) >"$tmp/diverged.out" 2>"$tmp/diverged.err"; then
     fail "aur-pull accepted a diverged clone"
 fi
 grep -Fq "has diverged from origin (it has 1 unpushed commit(s) and origin has 1 commit(s) it lacks)" "$tmp/diverged.err" || fail "a diverged clone was not reported" "$tmp/diverged.err"
-grep -Fq "aurgen aur-deploy --rollback" "$tmp/diverged.err" || fail "the diverged refusal does not name the rollback" "$tmp/diverged.err"
+grep -Fq "preview the reset with aurgen aur-deploy --rollback --dry-run, then run aurgen aur-deploy --rollback to drop the local commits, then re-run aurgen aur-pull" "$tmp/diverged.err" \
+    || fail "the diverged refusal does not name the rollback preview, the rollback and the pull in order" "$tmp/diverged.err"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull moved a diverged clone"
 [[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "aur-pull changed origin"
+# A -c config and --package reach every command the refusal names, so the rollback resets
+# the clone this run inspected, not the default configuration's.
+alt_config="$tmp/alt config/aurgen.install.yaml"
+mkdir -p "${alt_config%/*}"
+cp "$AUR_DIR/aurgen.install.yaml" "$alt_config"
+alt_cmd="aurgen -c $(printf '%q' "$alt_config")"
+if ( AURGEN_CONFIG_FILE="$alt_config" AURGEN_AUR_PACKAGE=demo mode_aur_pull ) >"$tmp/diverged-c.out" 2>"$tmp/diverged-c.err"; then
+    fail "aur-pull -c accepted a diverged clone"
+fi
+grep -Fq "preview the reset with $alt_cmd aur-deploy --rollback --dry-run --package demo, then run $alt_cmd aur-deploy --rollback --package demo to drop the local commits, then re-run $alt_cmd aur-pull --package demo" "$tmp/diverged-c.err" \
+    || fail "the diverged refusal dropped -c or --package" "$tmp/diverged-c.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull -c moved a diverged clone"
+# A dry run before aur/aurgen.install.yaml exists reads the first-run import it staged. The
+# rollback preview stages none, so it names the staged file with -c to inspect this clone; the
+# real rollback and pull import the recipe themselves and stay plain.
+mv "$AUR_DIR/aurgen.install.yaml" "$tmp/config.aside"
+staged_config="$AUR_DIR/dry-run/aurgen.install.yaml"
+mkdir -p "${staged_config%/*}"
+cp "$tmp/config.aside" "$staged_config"
+staged_cmd="aurgen -c $(printf '%q' "$staged_config")"
+if ( AURGEN_IMPORT_PREVIEW_CONFIG="$staged_config" dry_run=1 mode_aur_pull ) >"$tmp/diverged-staged.out" 2>"$tmp/diverged-staged.err"; then
+    fail "aur-pull accepted a diverged clone through a staged import"
+fi
+grep -Fq "preview the reset with $staged_cmd aur-deploy --rollback --dry-run, then run aurgen aur-deploy --rollback to drop the local commits, then re-run aurgen aur-pull" "$tmp/diverged-staged.err" \
+    || fail "the rollback preview did not name the staged import with -c" "$tmp/diverged-staged.err"
+mv "$tmp/config.aside" "$AUR_DIR/aurgen.install.yaml"
+rm -rf "${staged_config%/*}"
+# A saved config wins over a leftover staged import, so the preview stays plain.
+mkdir -p "${staged_config%/*}"
+cp "$AUR_DIR/aurgen.install.yaml" "$staged_config"
+if ( AURGEN_IMPORT_PREVIEW_CONFIG="$staged_config" dry_run=1 mode_aur_pull ) >"$tmp/diverged-saved.out" 2>"$tmp/diverged-saved.err"; then
+    fail "aur-pull accepted a diverged clone with a saved config"
+fi
+grep -Fq "preview the reset with aurgen aur-deploy --rollback --dry-run, then" "$tmp/diverged-saved.err" \
+    || fail "the rollback preview named a staged import over the saved config" "$tmp/diverged-saved.err"
+rm -rf "${staged_config%/*}"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "a dry run moved a diverged clone"
 freeze_index
 expect_refused diverged-known "has diverged from origin" env_dry_run_pull
 if ( AURGEN_JSON=1 mode_aur_pull ) >"$tmp/div-real-json.out" 2>"$tmp/div-real-json.err"; then

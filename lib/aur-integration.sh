@@ -1643,15 +1643,29 @@ _aur_with_pull_lock() {
     return "$rc"
 }
 
-# The commands a pull message names keep the sibling clone --package selected.
+# The commands a pull message names keep the -c config and the sibling clone --package
+# selected, so the printed command acts on the clone this run inspected.
 # Usage: _aur_pull_command <pkgname> <mode words...>
 _aur_pull_command() {
     local pkgname="$1"
     shift
     if [[ -n "${AURGEN_AUR_PACKAGE:-}" ]]; then
-        printf 'aurgen %s --package %s\n' "$*" "$pkgname"
+        printf '%s %s --package %q\n' "$(aurgen_next_cmd)" "$*" "$pkgname"
     else
-        printf 'aurgen %s\n' "$*"
+        printf '%s %s\n' "$(aurgen_next_cmd)" "$*"
+    fi
+}
+
+# A rollback preview stages no first-run import. When this dry run read its settings from
+# the import it staged (no -c and no aur/aurgen.install.yaml yet), the preview names that
+# file with -c so it inspects the clone this run did; the real rollback imports the recipe.
+# Usage: _aur_pull_preview_command <pkgname> <mode words...>
+_aur_pull_preview_command() {
+    if [[ -z "${AURGEN_CONFIG_FILE:-}" && -n "${AURGEN_IMPORT_PREVIEW_CONFIG:-}" &&
+          -f "$AURGEN_IMPORT_PREVIEW_CONFIG" && ! -f "${AUR_DIR:-}/aurgen.install.yaml" ]]; then
+        AURGEN_CONFIG_FILE="$AURGEN_IMPORT_PREVIEW_CONFIG" _aur_pull_command "$@"
+    else
+        _aur_pull_command "$@"
     fi
 }
 
@@ -1674,7 +1688,7 @@ _aur_pull_repo() {
     local op="" repo_status="" head_status=0 before="" refs="" tip="" counts="" behind="" ahead=0
     (( ${dry_run:-0} )) && label="[aur-pull] (dry run)"
     if ! check_aur_repo_exists "$pkgname"; then
-        err "[aur-pull] AUR clone does not exist: $aur_repo_path; run aurgen aur-init first"
+        err "[aur-pull] AUR clone does not exist: $aur_repo_path; run $(aurgen_next_cmd) aur-init first"
         return 1
     fi
     aur_clone_unlocked "$aur_repo_path" || return 1
@@ -1749,7 +1763,7 @@ _aur_pull_repo() {
             err "$label Cannot verify ancestry of origin's master with the history in $aur_repo_path. Fetch the missing history from origin and retry."
             return 1
         fi
-        err "$label AUR clone $aur_repo_path has diverged from origin (it has $ahead unpushed commit(s) and origin has $behind commit(s) it lacks); run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then re-run $(_aur_pull_command "$pkgname" aur-pull)"
+        err "$label AUR clone $aur_repo_path has diverged from origin (it has $ahead unpushed commit(s) and origin has $behind commit(s) it lacks); preview the reset with $(_aur_pull_preview_command "$pkgname" aur-deploy --rollback --dry-run), then run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then re-run $(_aur_pull_command "$pkgname" aur-pull)"
         return 1
     fi
     # shellcheck disable=SC2034 # result variable read by mode_aur_pull
