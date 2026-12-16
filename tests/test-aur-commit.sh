@@ -2055,6 +2055,38 @@ EOF
     [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "rollback did not reset to origin's refreshed master"; exit 1; }
     [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "unfetched rollback left working tree dirty"; exit 1; }
 
+    # 4e. An unreadable origin with HEAD at origin/master still discards uncommitted changes only.
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse origin/master)" == "$co_sha" ]] || { echo "offline cleanup setup: origin/master is not HEAD"; exit 1; }
+    printf 'offline-dirty\n' >> "$rbt_clone/PKGBUILD"
+    printf 'offline\n' > "$rbt_clone/offline-stray.txt"
+    offline_pkgbuild="$(<"$rbt_clone/PKGBUILD")"
+    if ! (cd "$rbt_proj" && GIT_ALLOW_PROTOCOL=none PATH="$clean_path" "$ROOT/bin/aurgen" -n --dry-run aur-deploy --rollback) >"$rbt_dir/offline-dirty-dry.out" 2>"$rbt_dir/offline-dirty-dry.err"; then
+        echo "offline rollback preview of uncommitted changes failed"
+        cat "$rbt_dir/offline-dirty-dry.err"
+        exit 1
+    fi
+    grep -Fq "only uncommitted changes can be rolled back" "$rbt_dir/offline-dirty-dry.out" "$rbt_dir/offline-dirty-dry.err" || { echo "offline preview did not warn about the unreadable origin"; cat "$rbt_dir/offline-dirty-dry.err"; exit 1; }
+    grep -Fq "Would discard uncommitted changes and untracked files" "$rbt_dir/offline-dirty-dry.out" || { echo "offline preview missing dirty summary"; cat "$rbt_dir/offline-dirty-dry.out"; exit 1; }
+    grep -Fq "offline-stray.txt" "$rbt_dir/offline-dirty-dry.out" || { echo "offline preview did not list the untracked file"; cat "$rbt_dir/offline-dirty-dry.out"; exit 1; }
+    if grep -Fq "unpushed commit(s)" "$rbt_dir/offline-dirty-dry.out"; then
+        echo "offline preview planned a history reset"
+        cat "$rbt_dir/offline-dirty-dry.out"
+        exit 1
+    fi
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "offline preview moved HEAD"; exit 1; }
+    [[ "$(<"$rbt_clone/PKGBUILD")" == "$offline_pkgbuild" ]] || { echo "offline preview reverted PKGBUILD"; exit 1; }
+    [[ -f "$rbt_clone/offline-stray.txt" ]] || { echo "offline preview removed the untracked file"; exit 1; }
+    if ! (cd "$rbt_proj" && GIT_ALLOW_PROTOCOL=none PATH="$clean_path" "$ROOT/bin/aurgen" -n aur-deploy --rollback) >"$rbt_dir/offline-dirty.out" 2>"$rbt_dir/offline-dirty.err"; then
+        echo "offline rollback of uncommitted changes failed"
+        cat "$rbt_dir/offline-dirty.err"
+        exit 1
+    fi
+    grep -Fq "only uncommitted changes can be rolled back" "$rbt_dir/offline-dirty.out" "$rbt_dir/offline-dirty.err" || { echo "offline rollback did not warn about the unreadable origin"; cat "$rbt_dir/offline-dirty.err"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" rev-parse HEAD)" == "$co_sha" ]] || { echo "offline rollback moved HEAD"; exit 1; }
+    [[ "$("$real_git" -C "$rbt_clone" show HEAD:PKGBUILD)" == "$(<"$rbt_clone/PKGBUILD")" ]] || { echo "offline rollback did not restore PKGBUILD"; exit 1; }
+    [[ ! -e "$rbt_clone/offline-stray.txt" ]] || { echo "offline rollback left the untracked file"; exit 1; }
+    [[ -z "$("$real_git" -C "$rbt_clone" status --porcelain)" ]] || { echo "offline rollback left working tree dirty"; exit 1; }
+
     # 5. Missing upstream tracking branch (@{u}) refuses history rollback clearly and keeps commits/files untouched.
     "$real_git" -C "$rbt_clone" branch --unset-upstream || exit 1
     printf 'pkgver=1.2.0\n' > "$rbt_clone/PKGBUILD"
