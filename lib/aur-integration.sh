@@ -1590,7 +1590,7 @@ _aur_push_to_repo() {
 pull_from_aur() {
     AUR_PULL_BEFORE="" AUR_PULL_AFTER="" AUR_PULL_COMMITS=0 AUR_PULL_UPDATED=false
     if (( ${dry_run:-0} )); then
-        GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_pull_repo "$1"
+        GIT_NO_LAZY_FETCH=1 _aur_with_pull_lock --read-only _aur_pull_repo "$1"
     else
         _aur_with_pull_lock _aur_pull_repo "$1"
     fi
@@ -1599,14 +1599,25 @@ pull_from_aur() {
 # A pull also runs in a writable clone whose parent is read-only, as git pull --ff-only did.
 # It takes the shared per-package lock whenever it can create or open it. Otherwise no other
 # aurgen mode can lock, and so change, the clone either, and concurrent pulls exclude each
-# other through a lock in the clone's own Git directory.
-# Usage: _aur_with_pull_lock <command> <pkgname> [args...]
+# other through a lock in the clone's own Git directory. With --read-only (a preview) it
+# honors whichever of those locks exists and creates none.
+# Usage: _aur_with_pull_lock [--read-only] <command> <pkgname> [args...]
 _aur_with_pull_lock() {
+    local read_only=0
+    if [[ "$1" == --read-only ]]; then
+        read_only=1
+        shift
+    fi
     local pkgname="$2"
     _aur_validate_clone_target "$pkgname" || return 1
     local lock_dir="$AUR_REPO_DIR/.aurgen-locks"
     local lock_path="$lock_dir/$pkgname" git_dir=""
-    if [[ -w "$lock_path" ]] || { [[ ! -e "$lock_path" ]] && mkdir -p -- "$lock_dir" 2>/dev/null && [[ -w "$lock_dir" ]]; }; then
+    if (( read_only )); then
+        if [[ -e "$lock_path" ]]; then
+            _aur_with_clone_lock --read-only "$@"
+            return $?
+        fi
+    elif [[ -w "$lock_path" ]] || { [[ ! -e "$lock_path" ]] && mkdir -p -- "$lock_dir" 2>/dev/null && [[ -w "$lock_dir" ]]; }; then
         _aur_with_clone_lock "$@"
         return $?
     fi
@@ -1617,15 +1628,28 @@ _aur_with_pull_lock() {
             return $?
         fi
         if ! git_dir=$(_aur_clone_git "$AUR_REPO_DIR/$pkgname" rev-parse --absolute-git-dir 2>/dev/null) || [[ -z "$git_dir" ]]; then
+            # A preview leaves the diagnosis of a broken clone to the command.
+            if (( read_only )); then
+                "$@"
+                return $?
+            fi
             err "[aur-integration] Cannot find the Git directory of $AUR_REPO_DIR/$pkgname"
             return 1
         fi
         lock_path="$git_dir/aurgen-pull.lock"
-        debug "[aur-integration] $lock_dir is not writable; locking the pull with $lock_path"
+        if (( read_only )); then
+            # No pull has locked this clone through its Git directory.
+            if [[ ! -e "$lock_path" ]]; then
+                "$@"
+                return $?
+            fi
+        else
+            debug "[aur-integration] $lock_dir is not writable; locking the pull with $lock_path"
+        fi
     fi
     local lock_fd rc=0
     # flock takes an exclusive lock through a read-only descriptor too.
-    if [[ -e "$lock_path" && ! -w "$lock_path" ]]; then
+    if (( read_only )) || [[ -e "$lock_path" && ! -w "$lock_path" ]]; then
         exec {lock_fd}<"$lock_path" || { err "[aur-integration] Cannot open AUR clone lock $lock_path"; return 1; }
     elif ! exec {lock_fd}>>"$lock_path"; then
         err "[aur-integration] Cannot open AUR clone lock $lock_path"

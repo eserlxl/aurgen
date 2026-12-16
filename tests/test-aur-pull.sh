@@ -365,6 +365,9 @@ if [[ -w "$ro_parent" ]]; then
 else
     other_commit "$other" "# co-maintainer 5"
     remote_tip=$(git -C "$upstream" rev-parse master)
+    # A preview with no lock to honor creates none.
+    ( env_dry_run_pull ) >"$tmp/ro-preview.out" 2>"$tmp/ro-preview.err" || fail "aur-pull --dry-run failed under a read-only clone parent" "$tmp/ro-preview.err"
+    [[ ! -e "$clone/.git/aurgen-pull.lock" ]] || fail "aur-pull --dry-run created a lock file in the clone"
     ( mode_aur_pull ) >"$tmp/ro.out" 2>"$tmp/ro.err" || fail "aur-pull failed under a read-only clone parent" "$tmp/ro.err"
     [[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward under a read-only parent" "$tmp/ro.err"
     [[ ! -e "$ro_parent/.aurgen-locks" ]] || fail "aur-pull created a lock directory in a read-only parent"
@@ -376,7 +379,10 @@ else
         exec {held_fd}>>"$clone/.git/aurgen-pull.lock" || exit 1
         flock -n "$held_fd" || exit 1
         expect_refused ro-locked "is locked by another operation" mode_aur_pull
+        # A preview does not inspect a clone that a pull is updating.
+        expect_refused ro-locked-preview "is locked by another operation" env_dry_run_pull
     ) || exit 1
+    ( env_dry_run_pull ) >"$tmp/ro-released.out" 2>"$tmp/ro-released.err" || fail "aur-pull --dry-run failed once the pull lock was released" "$tmp/ro-released.err"
 
     # An existing shared lock the parent cannot replace is still honored.
     chmod 0755 "$ro_parent"
@@ -388,6 +394,7 @@ else
         exec {held_fd}<"$ro_parent/.aurgen-locks/demo" || exit 1
         flock -n "$held_fd" || exit 1
         expect_refused ro-shared-locked "is locked by another operation" mode_aur_pull
+        expect_refused ro-shared-locked-preview "is locked by another operation" env_dry_run_pull
     ) || exit 1
     remote_tip=$(git -C "$upstream" rev-parse master)
     ( mode_aur_pull ) >"$tmp/ro-shared.out" 2>"$tmp/ro-shared.err" || fail "aur-pull failed with a read-only shared lock" "$tmp/ro-shared.err"
