@@ -244,6 +244,8 @@ rollback=0
 # Only --strict turns the test and lint gates fail-closed; an inherited value must not.
 export AURGEN_STRICT=0
 strict=0
+# Only --pull fast-forwards the AUR clone before aur or git; an inherited value must not.
+pull=0
 # Only --package selects the sibling clone; an inherited value must not.
 unset AURGEN_AUR_PACKAGE
 package_given=0
@@ -283,7 +285,7 @@ fi
 trap - ERR
 set +e
 # Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
-getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,verify-build,help,usage,no-wait,overwrite-assets,deploy,rollback,strict,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version -- "$@")
+getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,verify-build,help,usage,no-wait,overwrite-assets,deploy,rollback,strict,pull,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR
@@ -328,6 +330,8 @@ while (( $# > 0 )); do
             rollback=1; shift ;;
         --strict)
             strict=1; shift ;;
+        --pull)
+            pull=1; shift ;;
         --diff)
             status_diff=1; shift ;;
         --online)
@@ -528,6 +532,12 @@ fi
 unset is_build_mode
 if (( deploy )) && [[ "$MODE" != "aur" && "$MODE" != "git" ]]; then
     printf '%b--deploy is only valid with aur or git%b\n' "${RED:-}" "${RESET:-}" >&2
+    exit 1
+fi
+# A pull without regenerating (aur-deploy) would deploy aur/ files built from a stale pkgrel
+# over a co-maintainer's newer one, so only the modes that read the clone's pkgrel take it.
+if (( pull )) && [[ "$MODE" != "aur" && "$MODE" != "git" ]]; then
+    printf '%b--pull is only valid with aur or git%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
 fi
 if (( overwrite_assets_cli )) && [[ "$MODE" != "aur" ]]; then
@@ -934,6 +944,25 @@ if (( status_json )); then
     aurgen_init _aurgen_on_output_locked "$REPO_URL" >&2
 else
     aurgen_init _aurgen_on_output_locked "$REPO_URL"
+fi
+
+# --pull fast-forwards the AUR clone before cleanup and before the strict preflight, so a refused
+# pull leaves aur/ as it was, the preflight finds the clone current, and aur reads the pulled pkgrel.
+if (( pull )); then
+    if [[ ! -f "$LIB_INSTALL_DIR/aur-integration.sh" ]]; then
+        err "[aurgen] --pull: the AUR integration library is missing; cannot pull the AUR clone"
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    . "$LIB_INSTALL_DIR/aur-integration.sh" || exit 1
+    _aurgen_pull_name="$PKGNAME"
+    [[ "$MODE" != "git" ]] || _aurgen_pull_name="${PKGNAME%-git}-git"
+    if (( status_json )); then
+        aur_pull_if_present "$_aurgen_pull_name" >&2 || exit 1
+    else
+        aur_pull_if_present "$_aurgen_pull_name" || exit 1
+    fi
+    unset _aurgen_pull_name
 fi
 
 # --strict aur refuses before cleanup deletes earlier release files and built packages.

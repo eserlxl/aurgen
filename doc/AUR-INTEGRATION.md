@@ -158,6 +158,8 @@ This command:
 - `--dry-run` queries `origin` with `git ls-remote` under a read-only lock and leaves the clone's refs, `FETCH_HEAD` and index intact. A tip already in the clone is counted (`Would fast-forward <path> by N commit(s)`) or reported as diverged; a tip not fetched yet is previewed as a fast-forward when the last fetched `origin/master` contains `HEAD` (the AUR refuses non-fast-forward pushes), and otherwise the preview exits non-zero and leaves the decision to the real run
 - With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `previous_commit` and `commit` (the clone's `HEAD` before and after the run, `null` on an unborn branch), `updated`, `pulled_commits` (`null` when a preview cannot count unfetched commits) and `dry_run`, plus `before`, `after` and `commits` as aliases of the first three for older scripts. A failed run prints no document and exits non-zero
 
+To pull, regenerate and deploy in one command, pass `--pull` to `aur` or `git`: `aurgen --pull --deploy aur` (or `aurgen --pull --deploy git` for the `<name>-git` clone) runs this pull before `aur/` is cleaned, skips a clone that does not exist yet, and stops before `aur/` is touched when the pull is refused. `aur-deploy` takes no `--pull`, since it would deploy `aur/` files generated from the older `pkgrel`. See [USAGE.md](USAGE.md#--pull).
+
 **Requirements:**
 - Existing local AUR clone (from `aurgen aur-init` or `aurgen aur-deploy`)
 - Git and SSH access to AUR
@@ -387,6 +389,7 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 - Error: `[aur-integration] AUR clone <path> is behind origin; run git -C <path> pull --ff-only, then re-run aurgen aur --deploy` (or `aurgen git --deploy` for `-git` packages); when unpushed commits also exist, it fails with `[aur-integration] AUR clone <path> has diverged from origin ...; run aurgen aur-deploy --rollback, then git -C <path> pull --ff-only and re-run aurgen <aur|git> --deploy`
 - Another machine or a co-maintainer pushed since your last pull
 - Run `git -C <aur_repo_dir>/<package> pull --ff-only` (or `aurgen aur-deploy --rollback` first if diverged), then `aurgen --deploy aur` or `aurgen --deploy git` to match the refused package (aur reads the pkgrel from the updated clone)
+- Or pull and deploy in one command: `aurgen --pull --deploy aur` or `aurgen --pull --deploy git`; a diverged clone still needs `aurgen aur-deploy --rollback` first
 
 **Failed to push to AUR**
 - Error: `[aur-integration] Failed to push to AUR`, followed by `[aur-integration] The commit stays in <path>; run 'aurgen aur-push --package <name>' to retry` (with `aurgen -c <file>` when the run used `-c`)

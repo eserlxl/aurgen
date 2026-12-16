@@ -1290,6 +1290,15 @@ expect_refused_in_scratch verify-build-push "$verify_build_refusal" --verify-bui
 expect_refused_in_scratch verify-build-rollback "--verify-build cannot be combined with --rollback" --verify-build aur-deploy --rollback
 expect_refused_in_scratch verify-build-build-only "--verify-build cannot be combined with --build-only" --verify-build --build-only aur
 
+# --pull only precedes a run that regenerates from the pulled clone; tests/test-aur-pull-before-gen.sh
+# runs the pull itself. A standalone aur-deploy after a pull could downgrade a newer pkgrel.
+grep -F -q -- "--pull" <<< "$usage_out" || fail "--usage missing --pull" "$usage_out"
+grep -F -q -- "--pull" <<< "$help_out" || fail "--help missing --pull" "$help_out"
+for pull_mode in local aur-init aur-deploy aur-push aur-pull aur-status doctor clean recover test lint golden; do
+    expect_refused_in_scratch "pull-$pull_mode" "--pull is only valid with aur or git" --pull "$pull_mode"
+done
+expect_refused_in_scratch pull-package "--pull is only valid with aur or git" --pull --package demo aur-pull
+
 lint_json_repo="$tmp/lint-json-repo"
 mkdir -p "$lint_json_repo"
 printf '#!/bin/bash\nprintf "ok\\n"\n' >| "$lint_json_repo/ok.sh"

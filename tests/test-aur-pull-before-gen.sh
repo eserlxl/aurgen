@@ -1,0 +1,319 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of AURGen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# aurgen --pull aur and --pull git fast-forward a behind AUR clone before aur/ is cleaned, so aur
+# reads the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command. A
+# diverged or dirty clone stops the run before aur/ or any release is touched, a missing clone is
+# skipped, --dry-run changes neither the clone nor aur/, and --json keeps one document on stdout.
+
+set -uo pipefail
+
+for tool in makepkg jq; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "test-aur-pull-before-gen requires $tool" >&2
+        exit 1
+    fi
+done
+
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+# An empty tmp would point every fixture path at the root.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pull-before-gen.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache" GNUPGHOME="$tmp/gnupg" TMPDIR="$tmp"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+mkdir -m 700 "$GNUPGHOME"
+unset RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG AURGEN_AUR_PACKAGE AURGEN_CONFIG_FILE AURGEN_JSON \
+    GIT_SSH GIT_SSH_COMMAND GIT_SSH_VARIANT DRY_RUN
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0
+export GPG_KEY_ID='0123456789ABCDEF0123456789ABCDEF01234567' AURGEN_NON_INTERACTIVE=1
+
+fail() {
+    echo "FAIL: $1"
+    local name
+    for name in "${@:2}"; do
+        [[ -f "$tmp/$name.out" ]] && { echo "--- $name stdout ---"; cat "$tmp/$name.out"; }
+        [[ -f "$tmp/$name.err" ]] && { echo "--- $name stderr ---"; cat "$tmp/$name.err"; }
+    done
+    exit 1
+}
+
+# gh and gpg record every call; gh answers like a repository without releases. ssh serves the
+# AUR URLs of testpkg and testpkg-git from local bare repositories.
+stub="$tmp/bin"
+mkdir -p "$stub"
+export GH_LOG="$tmp/gh.log" GPG_LOG="$tmp/gpg.log"
+cat > "$stub/gh" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$GH_LOG"
+case "$1 $2" in
+    "auth status"|"release upload"|"release create") exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$stub/gpg" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$GPG_LOG"
+[[ "$*" != *--list-secret-keys* ]] || exit 1
+args=("$@")
+for (( i = 0; i < ${#args[@]}; i++ )); do
+    [[ "${args[i]}" == --output ]] && printf 'sig\n' > "${args[i + 1]}"
+done
+exit 0
+EOF
+cat > "$stub/updpkgsums" <<'EOF'
+#!/bin/bash
+sed -i "s/^b2sums=.*/b2sums=('deadbeef' 'SKIP')/" PKGBUILD
+EOF
+# The real makepkg writes .SRCINFO; the stub signature cannot pass --verifysource.
+real_makepkg="$(command -v makepkg)"
+cat > "$stub/makepkg" <<EOF
+#!/bin/bash
+[[ " \$* " != *" --verifysource "* ]] || exit 0
+exec $(printf '%q' "$real_makepkg") "\$@"
+EOF
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$stub/curl"
+cat > "$stub/ssh" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == -G ]]; then
+    host="${*: -1}"
+    printf 'hostname %s\n' "${host#*@}"
+    exit 0
+fi
+cmd="${*: -1}"
+case "$cmd" in
+    "git-upload-pack '/testpkg.git'"|"git-receive-pack '/testpkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+    "git-upload-pack '/testpkg-git.git'"|"git-receive-pack '/testpkg-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub"/*
+export PATH="$stub:$PATH" AUR_FAKE_REMOTE="$tmp/aur-testpkg.git" AUR_FAKE_REMOTE_GIT="$tmp/aur-testpkg-git.git"
+
+# A tagged project whose GitHub URL is served by a local bare repository. aur/ stays untracked,
+# so --strict finds a clean worktree.
+repo="$tmp/project"
+git init -q --bare "$tmp/github.git" || exit 1
+git -C "$tmp" init -q -b master project || exit 1
+git -C "$repo" config user.email "t@example.com"
+git -C "$repo" config user.name "t"
+git -C "$repo" remote add origin "https://github.com/testuser/testpkg.git"
+git -C "$repo" config "url.$tmp/github.git.insteadOf" "https://github.com/testuser/testpkg.git"
+printf 'all:\n\t@true\ncheck:\n\t@true\n' > "$repo/Makefile"
+printf 'demo package\n' > "$repo/README.md"
+printf '1.0.0\n' > "$repo/VERSION"
+git -C "$repo" add Makefile README.md VERSION
+git -C "$repo" commit -q -m init
+git -C "$repo" tag -a v1.0.0 -m v1.0.0
+git -C "$repo" push -q origin master refs/tags/v1.0.0 || exit 1
+mkdir -p "$repo/aur"
+clones="$tmp/aurclones"
+cat > "$repo/aur/aurgen.install.yaml" <<EOF
+package:
+  name: testpkg
+  description: demo package
+aur_integration:
+  aur_repo_dir: $clones
+  auto_push: true
+  validate_before_push: false
+  git_user_name: AURGen Test
+  git_user_email: test@example.com
+EOF
+
+# Usage: run <name> <aurgen args...>
+run() {
+    local name="$1"
+    shift
+    : >| "$GH_LOG"
+    : >| "$GPG_LOG"
+    (cd "$repo" && "$ROOT/bin/aurgen" -n --no-wait "$@" </dev/null) >|"$tmp/$name.out" 2>|"$tmp/$name.err"
+}
+
+# A refused run neither signed nor touched a GitHub release.
+no_release_calls() {
+    if grep -q -- '--detach-sign' "$GPG_LOG"; then
+        fail "$1 signed a tarball" "$1"
+    fi
+    if grep -Eq '^release (create|upload|edit|delete)' "$GH_LOG"; then
+        fail "$1 created or uploaded a GitHub release" "$1"
+    fi
+}
+
+# Everything under aur/ but the lock and the dry-run scratch directory, by name, size, mode, time and content.
+aur_snapshot() {
+    (
+        cd "$repo" || exit 1
+        find aur -mindepth 1 \( -path aur/.aurgen.lock -o -path aur/dry-run \) -prune -o -printf '%p %s %m %T@\n' | sort
+        find aur \( -path aur/.aurgen.lock -o -path aur/dry-run \) -prune -o -type f -exec sha256sum {} + | sort
+    )
+}
+
+# The refs, HEAD, index and FETCH_HEAD of a clone.
+clone_state() {
+    local git_dir
+    git_dir=$(git -C "$1" rev-parse --absolute-git-dir) || return 1
+    git -C "$1" for-each-ref --format='%(refname) %(objectname)'
+    git -C "$1" rev-parse HEAD
+    cat "$git_dir/FETCH_HEAD" 2>/dev/null
+    sha256sum < "$git_dir/index"
+}
+
+srcinfo_pkgrel() {
+    awk -F ' = ' '/^[[:space:]]*pkgrel[[:space:]]*=/ { print $2; exit }' "$1"
+}
+
+# A co-maintainer's checkout of each AUR repository, and the maintainer's clone behind it.
+# Usage: setup_aur <pkgname> <bare> ; comaint_push <pkgname> <pkgrel> <note>
+setup_aur() {
+    local pkgname="$1" bare="$2"
+    git init -q --bare -b master "$bare" || exit 1
+    git clone -q "$bare" "$tmp/comaint-$pkgname" 2>/dev/null || exit 1
+    git -C "$tmp/comaint-$pkgname" config user.email c@example.com
+    git -C "$tmp/comaint-$pkgname" config user.name c
+    comaint_push "$pkgname" 1 seed >/dev/null || exit 1
+    mkdir -p "$clones"
+    git clone -q "ssh://aur@aur.archlinux.org/$pkgname.git" "$clones/$pkgname" || exit 1
+}
+comaint_push() {
+    local pkgname="$1" pkgrel="$2" note="$3" dir="$tmp/comaint-$1"
+    # The co-maintainer builds on what the AUR serves, the maintainer's deploys included.
+    git -C "$dir" fetch -q origin 2>/dev/null || return 1
+    if git -C "$dir" rev-parse -q --verify refs/remotes/origin/master >/dev/null; then
+        git -C "$dir" reset -q --hard origin/master || return 1
+    fi
+    printf 'pkgname=%s\npkgver=1.0.0\npkgrel=%s\n# %s\n' "$pkgname" "$pkgrel" "$note" > "$dir/PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 1.0.0\n\tpkgrel = %s\n\npkgname = %s\n' "$pkgname" "$pkgrel" "$pkgname" > "$dir/.SRCINFO"
+    git -C "$dir" add PKGBUILD .SRCINFO
+    git -C "$dir" commit -q -m "$note"
+    git -C "$dir" push -q origin HEAD:master || return 1
+    git -C "$dir" rev-parse HEAD
+}
+
+clone="$clones/testpkg"
+setup_aur testpkg "$AUR_FAKE_REMOTE"
+upstream_head() { git -C "$AUR_FAKE_REMOTE" rev-parse refs/heads/master; }
+
+# --- 1. Without --pull a behind clone gives a stale pkgrel and the deploy refuses after the upload. ---
+comaint=$(comaint_push testpkg 3 "co-maintainer rebuild") || exit 1
+if run nopull --deploy aur; then
+    fail "--deploy aur without --pull passed with a behind clone" nopull
+fi
+grep -Fq "AUR clone $clone is behind origin" "$tmp/nopull.err" || fail "nopull: the deploy did not refuse the behind clone" nopull
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 2 ]] || fail "nopull: aur did not read the stale pkgrel 1" nopull
+
+# --- 2. --pull --deploy aur pulls, regenerates from pkgrel 3, commits and pushes in one run. ---
+run pull-deploy --pull --deploy aur || fail "--pull --deploy aur failed with a behind clone" pull-deploy
+grep -Fq "[aur-pull] Fast-forwarded $clone by 1 commit(s)" "$tmp/pull-deploy.out" || fail "pull-deploy: no fast-forward message" pull-deploy
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 4 ]] || fail "pull-deploy: aur did not read pkgrel 3 from the pulled clone" pull-deploy
+[[ "$(srcinfo_pkgrel "$clone/.SRCINFO")" == 4 ]] || fail "pull-deploy: the clone commit is not pkgrel 4" pull-deploy
+[[ "$(git -C "$clone" rev-parse HEAD^)" == "$comaint" ]] || fail "pull-deploy: the deploy commit is not on the co-maintainer's commit" pull-deploy
+[[ "$(upstream_head)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "pull-deploy: the deploy commit was not pushed" pull-deploy
+
+# --- 3. --strict --pull --deploy aur: the pull runs before the strict behind-origin check. ---
+comaint=$(comaint_push testpkg 7 "second rebuild") || exit 1
+run strict --strict --pull --deploy aur || fail "--strict --pull --deploy aur failed with a behind clone" strict
+[[ "$(srcinfo_pkgrel "$clone/.SRCINFO")" == 8 ]] || fail "strict: the clone commit is not pkgrel 8" strict
+[[ "$(git -C "$clone" rev-parse HEAD^)" == "$comaint" ]] || fail "strict: the deploy commit is not on the co-maintainer's commit" strict
+[[ "$(upstream_head)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "strict: the deploy commit was not pushed" strict
+
+# --- 4. --pull aur without --deploy pulls and regenerates; nothing is committed. ---
+comaint=$(comaint_push testpkg 10 "third rebuild") || exit 1
+run pull-only --pull aur || fail "--pull aur failed with a behind clone" pull-only
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$comaint" ]] || fail "pull-only: the clone was not fast-forwarded" pull-only
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 11 ]] || fail "pull-only: aur did not read pkgrel 10" pull-only
+[[ "$(upstream_head)" == "$comaint" ]] || fail "pull-only: something was pushed" pull-only
+
+# --- 5. --dry-run --pull previews the pull and changes neither the clone nor aur/. ---
+comaint=$(comaint_push testpkg 12 "fourth rebuild") || exit 1
+clone_before=$(clone_state "$clone")
+aur_before=$(aur_snapshot)
+run dry --dry-run --pull --deploy aur || fail "--dry-run --pull --deploy aur failed" dry
+grep -Fq "[aur-pull] (dry run) Would fetch origin's master" "$tmp/dry.out" || fail "dry: no pull preview" dry
+[[ "$(clone_state "$clone")" == "$clone_before" ]] || fail "dry: the preview changed the clone" dry
+aur_after=$(aur_snapshot)
+[[ "$aur_after" == "$aur_before" ]] || fail "dry: the preview changed aur/: $(diff <(printf '%s\n' "$aur_before") <(printf '%s\n' "$aur_after"))" dry
+no_release_calls dry
+
+# --- 6. --json --pull --deploy aur: one document on stdout, the pull's messages on stderr. ---
+run json --json --pull --deploy aur || fail "--json --pull --deploy aur failed" json
+jq -e --slurp 'length == 1 and .[0].package == "testpkg" and .[0].deploy.committed == true and .[0].deploy.pushed == true' \
+    "$tmp/json.out" >/dev/null || fail "json: stdout is not one deploy document" json
+[[ "$(wc -l < "$tmp/json.out")" == 1 ]] || fail "json: stdout is not one line" json
+grep -Fq "[aur-pull] Fast-forwarded $clone by 1 commit(s)" "$tmp/json.err" || fail "json: the pull message is not on stderr" json
+[[ "$(git -C "$clone" rev-parse HEAD^)" == "$comaint" ]] || fail "json: the deploy commit is not on the co-maintainer's commit" json
+[[ "$(upstream_head)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "json: the deploy commit was not pushed" json
+
+# --- 7. A diverged or dirty clone stops the run before aur/ or any release is touched. ---
+# Usage: refused <label> <message> <aurgen args...>
+refused() {
+    local label="$1" message="$2"
+    shift 2
+    local clone_before aur_before
+    clone_before=$(clone_state "$clone")
+    aur_before=$(aur_snapshot)
+    if run "$label" "$@"; then
+        fail "$label: aurgen $* passed" "$label"
+    fi
+    grep -Fq -- "$message" "$tmp/$label.err" || fail "$label: missing message: $message" "$label"
+    [[ "$(aur_snapshot)" == "$aur_before" ]] || fail "$label changed aur/" "$label"
+    if [[ "$label" != diverged* ]]; then
+        [[ "$(clone_state "$clone")" == "$clone_before" ]] || fail "$label changed the clone" "$label"
+    fi
+    no_release_calls "$label"
+    if compgen -G "$repo/aur/.aurgen-recovery.*" >/dev/null; then
+        fail "$label left a recovery directory" "$label"
+    fi
+}
+
+printf 'local\n' >> "$clone/PKGBUILD"
+git -C "$clone" commit -q -am local
+local_head=$(git -C "$clone" rev-parse HEAD)
+comaint_push testpkg 20 diverged >/dev/null || exit 1
+refused diverged "AUR clone $clone has diverged from origin" --pull --deploy aur
+refused diverged-strict "AUR clone $clone has diverged from origin" --strict --pull --deploy aur
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "diverged: the clone's HEAD moved" diverged
+git -C "$clone" reset -q --hard origin/master
+
+printf 'edit\n' >> "$clone/PKGBUILD"
+refused dirty "AUR clone $clone has uncommitted changes" --pull --deploy aur
+refused dirty-json "AUR clone $clone has uncommitted changes" --json --pull --deploy aur
+[[ ! -s "$tmp/dirty-json.out" ]] || fail "dirty-json wrote stdout" dirty-json
+git -C "$clone" checkout -q -- PKGBUILD
+
+mv "$clone" "$tmp/clone-real"
+mkdir "$clone"
+refused stray "$clone exists but is not the root of a git clone" --pull aur
+rmdir "$clone"
+
+# --- 8. A clone that does not exist yet is skipped. ---
+run absent --dry-run --pull --deploy aur || fail "--dry-run --pull --deploy aur refused a missing clone" absent
+grep -Fq "[aur-pull] No AUR clone at $clone yet; nothing to pull" "$tmp/absent.out" || fail "absent: no skip message" absent
+[[ ! -e "$clone" ]] || fail "absent: the preview created the clone" absent
+mv "$tmp/clone-real" "$clone"
+
+# --- 9. --pull --deploy git pulls the <name>-git clone. ---
+git_clone="$clones/testpkg-git"
+setup_aur testpkg-git "$AUR_FAKE_REMOTE_GIT"
+comaint=$(comaint_push testpkg-git 2 "git co-maintainer edit") || exit 1
+aur_head=$(git -C "$clone" rev-parse HEAD)
+run git --pull --deploy git || fail "--pull --deploy git failed with a behind clone" git
+grep -Fq "[aur-pull] Fast-forwarded $git_clone by 1 commit(s)" "$tmp/git.out" || fail "git: the -git clone was not pulled" git
+[[ "$(git -C "$git_clone" rev-parse HEAD^)" == "$comaint" ]] || fail "git: the deploy commit is not on the co-maintainer's commit" git
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$(git -C "$git_clone" rev-parse HEAD)" ]] \
+    || fail "git: the deploy commit was not pushed" git
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "git: the testpkg clone changed" git
+
+# --json --pull --deploy git prints one document as well.
+comaint_push testpkg-git 3 "git co-maintainer edit 2" >/dev/null || exit 1
+run git-json --json --pull --deploy git || fail "--json --pull --deploy git failed" git-json
+jq -e --slurp 'length == 1 and .[0].package == "testpkg-git" and .[0].deploy.pushed == true' "$tmp/git-json.out" >/dev/null \
+    || fail "git-json: stdout is not one deploy document" git-json
+
+printf 'PASS: --pull fast-forwards the AUR clone before aur and git\n'

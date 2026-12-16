@@ -1670,6 +1670,28 @@ pull_from_aur() {
     fi
 }
 
+# --pull: fast-forward the AUR clone of <pkgname> before aur or git reads its pkgrel and before
+# the deploy checks it against origin. A clone that does not exist yet is skipped, since the deploy
+# creates it on first publication. Anything else at that path goes to pull_from_aur, which refuses
+# what it cannot fast-forward without changing it. The commands its messages print name the clone
+# with --package: aur-pull alone would pick the package aur/.SRCINFO names.
+# Usage: aur_pull_if_present <pkgname>
+aur_pull_if_present() {
+    local pkgname="$1"
+    load_aur_integration_config || return 1
+    _aur_validate_clone_target "$pkgname" || return 1
+    if [[ ! -e "$AUR_REPO_DIR/$pkgname" ]]; then
+        log "[aur-pull] No AUR clone at $AUR_REPO_DIR/$pkgname yet; nothing to pull"
+        return 0
+    fi
+    # aur-pull would call this "missing" and name aur-init; the deploy refuses it the same way.
+    if ! check_aur_repo_exists "$pkgname"; then
+        err "[aur-pull] $AUR_REPO_DIR/$pkgname exists but is not the root of a git clone; move/remove it or run 'aurgen aur-init' to reinitialize"
+        return 1
+    fi
+    AURGEN_AUR_PACKAGE="$pkgname" pull_from_aur "$pkgname"
+}
+
 # A pull also runs in a writable clone whose parent is read-only, as git pull --ff-only did.
 # It takes the shared per-package lock whenever it can create or open it. Otherwise no other
 # aurgen mode can lock, and so change, the clone either, and concurrent pulls exclude each

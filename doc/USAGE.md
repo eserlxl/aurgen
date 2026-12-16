@@ -188,6 +188,7 @@ aurgen --package demopkg-git aur-pull
 - Exits 0 without changing anything when the clone is up to date or only ahead (it then names `aurgen aur-push`), or when `origin` has no `master` yet
 - Exits non-zero for a clone that has diverged from `origin` (unpushed commits on a base `origin` has moved past), naming `aurgen aur-deploy --rollback`
 - With `--dry-run`, queries `origin` with `git ls-remote` and changes no refs, `FETCH_HEAD` or index. A tip the clone already holds is counted; one it has not fetched yet is previewed as a fast-forward when the last fetched `origin/master` contains `HEAD`, and otherwise exits non-zero, since only the real run can fetch the history and tell a fast-forward from a divergence
+- [`--pull`](#--pull) runs the same pull as the first step of `aur` or `git`, so `aurgen --pull --deploy aur` pulls, regenerates and deploys in one command
 
 **Requirements:**
 - Git must be installed
@@ -576,6 +577,15 @@ Only valid with `test`, `lint` and `aur`; any other mode is refused before `aur/
 aurgen --strict test
 aurgen --strict --json lint
 aurgen --strict --deploy aur
+```
+
+#### `--pull`
+Only valid with `aur` and `git` (also with `--deploy`, `--build-only`, `--strict`, `--dry-run` and `--json`); any other mode, `aur-deploy`, `aur-push` and `aur-pull` included, is refused before `aur/` is created. Only the command-line flag turns it on. Before `aur/` is cleaned and before the `--strict` checks, it runs the [`aur-pull`](#aur-pull) fast-forward on the AUR clone the run publishes to (`<name>` for `aur`, `<name>-git` for `git`), so `aur` reads `pkgver` and `pkgrel` from what a co-maintainer or another workstation pushed and the `--deploy` step finds the clone up to date instead of refusing it as behind `origin`. A clone that does not exist yet is skipped. A diverged or dirty clone, a leftover `index.lock`, an unfinished git operation, a detached `HEAD`, a symlink or a stray directory at the clone path stop the run before `aur/` is touched and before any tarball, signature or GitHub call. With `--dry-run` the pull is only previewed: the clone's refs and `aur/` are left as they were, so the preview still reads the clone's current `pkgrel`. With `--json` the pull's messages go to stderr and stdout keeps the one result document. `aur-deploy` alone takes no `--pull`: it copies the `aur/` files generated before the pull, which could carry an older `pkgrel` than the one pulled; run `aurgen aur-pull` and then `aur` or `git` again instead.
+
+```bash
+aurgen --pull --deploy aur
+aurgen --pull --deploy git
+aurgen --dry-run --pull --deploy aur
 ```
 
 #### `--non-interactive`
