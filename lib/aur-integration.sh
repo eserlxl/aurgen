@@ -801,12 +801,15 @@ _aur_https_push_url() {
 }
 
 # True when <url> names the repository of <pkgname> on aur.archlinux.org, directly or through an
-# ssh_config host alias. With https-ok, the anonymous https URL of the package also counts.
+# ssh_config host alias. With https-ok, the anonymous https URL of the package also counts; a
+# fetch over cleartext http does not. With web-ok, which only places a URL on the AUR host for a
+# check that sends nothing over it, both http and https URLs count.
 # An empty <pkgname> matches any repository on the AUR host.
-# Usage: _aur_push_url_reaches_aur <url> <pkgname> [https-ok]
+# Usage: _aur_push_url_reaches_aur <url> <pkgname> [https-ok|web-ok]
 _aur_push_url_reaches_aur() {
     local LC_ALL=C url="$1" pkgname="$2" user="" host="" path="" resolved=""
-    if [[ "${3:-}" == https-ok && "${url,,}" =~ ^https?://aur\.archlinux\.org/ ]]; then
+    if [[ ( "${3:-}" == https-ok && "${url,,}" =~ ^https://aur\.archlinux\.org/ ) ||
+          ( "${3:-}" == web-ok && "${url,,}" =~ ^https?://aur\.archlinux\.org/ ) ]]; then
         host=aur.archlinux.org path="${url#*://*/}"
     elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)(:[0-9]+)?/+(.*)$ ]]; then
         user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[4]}"
@@ -856,7 +859,7 @@ _aur_verify_push_destination() {
         return 1
     fi
     if [[ "${3:-}" == commit ]]; then
-        https="https-ok"
+        https="web-ok"
         status=1
         while IFS= read -r url; do
             _aur_push_url_reaches_aur "$url" "" "$https" && { status=0; break; }
@@ -1730,25 +1733,23 @@ _aur_fetch_publish_ref() {
         2>>"${AURGEN_ERROR_LOG:-/dev/null}"
 }
 
-# A pull queries origin with the AUR SSH key and fast-forwards to what it serves, so every
+# A pull queries origin with the AUR SSH key and fast-forwards to what it serves, so the
 # effective fetch URL of origin, after insteadOf rewrites, must be the AUR repository of
-# <pkgname>. The anonymous https URL counts: the AUR serves fetches over it.
+# <pkgname>. Git fetches from the first remote.origin.url only; later entries are push-only.
+# The anonymous https URL counts: the AUR serves fetches over it. Cleartext http does not.
 # Usage: _aur_verify_fetch_origin <aur_repo_path> <pkgname> <label>
 _aur_verify_fetch_origin() { _aur_untraced _aur_verify_fetch_origin_untraced "$@"; }
 _aur_verify_fetch_origin_untraced() {
-    local repo="$1" pkgname="$2" label="$3" urls="" url="" shown="" status=0
+    local repo="$1" pkgname="$2" label="$3" url="" shown=""
     local fix="point origin at ssh://aur@aur.archlinux.org/${pkgname}.git and drop any url.*.insteadOf rule that rewrites it"
-    if ! urls=$(_aur_clone_git "$repo" remote get-url --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
+    if ! url=$(_aur_clone_git "$repo" remote get-url origin 2>/dev/null) || [[ -z "$url" ]]; then
         err "$label Cannot read the URL of origin in AUR clone $repo; $fix"
         return 1
     fi
-    while IFS= read -r url; do
-        _aur_push_url_reaches_aur "$url" "$pkgname" https-ok && continue
-        shown=$(_aur_display_push_url "$url")
-        err "$label AUR clone $repo fetches from $shown, which is not the AUR repository of $pkgname; $fix"
-        status=1
-    done <<< "$urls"
-    return "$status"
+    _aur_push_url_reaches_aur "$url" "$pkgname" https-ok && return 0
+    shown=$(_aur_display_push_url "$url")
+    err "$label AUR clone $repo fetches from $shown, which is not the AUR repository of $pkgname over https or SSH; $fix"
+    return 1
 }
 
 _aur_pull_repo() {

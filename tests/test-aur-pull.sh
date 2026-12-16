@@ -492,6 +492,10 @@ expect_bad_origin other-package "ssh://aur@aur.archlinux.org/demo-git.git"
 expect_bad_origin other-host "ssh://aur@aur.example.org/demo.git"
 expect_bad_origin local-path "$upstream"
 expect_bad_origin https-credentials "https://user:s3cret@aur.example.org/demo.git"
+# Cleartext http would fetch the packaging files unauthenticated and unencrypted.
+expect_bad_origin cleartext-http "http://aur.archlinux.org/demo.git"
+grep -Fq "fetches from http://aur.archlinux.org/demo.git," "$tmp/cleartext-http-mode_aur_pull.err" \
+    || fail "the refusal did not name the cleartext origin URL" "$tmp/cleartext-http-mode_aur_pull.err"
 grep -Fq "fetches from https://aur.example.org/demo.git," "$tmp/https-credentials-mode_aur_pull.err" \
     || fail "the refusal did not name the redacted origin URL" "$tmp/https-credentials-mode_aur_pull.err"
 # DEBUG_LEVEL=2 runs aur-pull under set -x: the trace goes on, but the raw origin URL stays out
@@ -543,6 +547,19 @@ for url in "aur-alias:demo.git" "aur@aur.archlinux.org:demo.git"; do
     remote_tip=$(git -C "$upstream" rev-parse master)
 done
 git -C "$clone" remote set-url origin "$aur_url"
+# Git fetches from the first remote.origin.url only; a second one is a push mirror and is not
+# what the pull fetches, so it does not make the AUR fetch origin fail the check.
+git -C "$clone" config --add remote.origin.url "https://mirror.example.org/demo.git"
+( dry_run=1 mode_aur_pull ) >"$tmp/mirror-dry.out" 2>"$tmp/mirror-dry.err" \
+    || fail "preview refused an AUR fetch origin with a second push-only URL" "$tmp/mirror-dry.err"
+grep -Fq "Would fetch origin's master ${remote_tip:0:12}" "$tmp/mirror-dry.out" \
+    || fail "preview did not query the AUR fetch origin" "$tmp/mirror-dry.out"
+( mode_aur_pull ) >"$tmp/mirror.out" 2>"$tmp/mirror.err" \
+    || fail "aur-pull refused an AUR fetch origin with a second push-only URL" "$tmp/mirror.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward with a second origin URL" "$tmp/mirror.err"
+git -C "$clone" config --replace-all remote.origin.url "$aur_url"
+other_commit "$other" "# co-maintainer after the mirror pull"
+remote_tip=$(git -C "$upstream" rev-parse master)
 
 # 13. The master fetch ignores the clone's refmaps, tag fetching and pruning settings: it writes
 # origin/master and HEAD only, fetches no remote tag, and prunes no ref or tag it already had.

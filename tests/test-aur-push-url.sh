@@ -206,6 +206,25 @@ if aur_verify_push_destination "$clone" demo 2>"$tmp/port.err"; then
     fail "another package's AUR SSH URL with a port was accepted"
 fi
 
+# A commit-only deploy still places a cleartext http URL on the AUR host, so it must name this
+# package, while the anonymous https URL of the package passes there.
+git -C "$clone" remote set-url --push origin "http://aur.archlinux.org/other.git"
+if aur_verify_push_destination "$clone" demo commit 2>"$tmp/commit.err"; then
+    fail "a commit-only deploy accepted another package's cleartext http AUR URL"
+fi
+grep -Fq "pushes to http://aur.archlinux.org/other.git, which is not" "$tmp/commit.err" \
+    || fail "the commit-only refusal did not name the http URL" "$tmp/commit.err"
+git -C "$clone" remote set-url --push origin "https://aur.archlinux.org/demo.git"
+aur_verify_push_destination "$clone" demo commit 2>"$tmp/commit.err" \
+    || fail "a commit-only deploy refused the anonymous https URL of the package" "$tmp/commit.err"
+# A real push refuses the cleartext http URL like the https one, naming the set-url fix.
+git -C "$clone" remote set-url --push origin "http://aur.archlinux.org/demo.git"
+if aur_check_push_destination "$clone" demo 2>"$tmp/http.err"; then
+    fail "the cleartext http push URL was accepted"
+fi
+grep -Fq "remote set-url --push origin ssh://aur@aur.archlinux.org/demo.git" "$tmp/http.err" \
+    || fail "the http push refusal did not name the set-url fix" "$tmp/http.err"
+
 # aur-push --dry-run refuses the same clone the real push refuses.
 export LIB_INSTALL_DIR="$ROOT/lib" AUR_DIR="$tmp/proj" SRCINFO="$tmp/proj/.SRCINFO" dry_run=1
 export SILVER="" RESET="" YELLOW="" GREEN="" RED="" CYAN=""
