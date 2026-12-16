@@ -40,6 +40,7 @@ Helper libraries and mode scripts that provide the core functionality:
 - `init.sh` — Initialization and setup functions
 - `valid-modes.sh` — Mode validation and usage information
 - `aur-integration.sh` — AUR integration functionality and repository management
+- `aur-recipe-verify.sh` — Read-only recipe verification for `aur` mode: the `check()` Make target verifier and the PKGBUILD `source=` parser and archive-tag validator; a leaf library that `modes/aur.sh` sources (from `LIB_INSTALL_DIR`, else next to `modes/`)
 - `colors.sh` — Color output and formatting
 - `detect-deps.sh` — Automatic dependency detection for build systems
 - `shell-scan.sh` — Shell script scanner used by runtime dependency detection (commands and presence guards)
