@@ -361,7 +361,9 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 - Run `git -C <aur_repo_dir>/<package> pull --ff-only` (or `aurgen aur-deploy --rollback` first if diverged), then `aurgen --deploy aur` or `aurgen --deploy git` to match the refused package (aur reads the pkgrel from the updated clone)
 
 **Failed to push to AUR**
-- Error: `[aur-integration] Failed to push to AUR`
+- Error: `[aur-integration] Failed to push to AUR`, followed by `[aur-integration] The commit stays in <path>; run 'aurgen aur-push --package <name>' to retry` (with `aurgen -c <file>` when the run used `-c`)
+- The next line names the rollback: `To drop it, preview with 'aurgen aur-deploy --rollback --dry-run --package <name>', then run 'aurgen aur-deploy --rollback --package <name>'`, and says the real rollback resets every unpushed commit, discards uncommitted changes and untracked files in the clone, and refuses unless `@{u}` matches origin's master. When the clone has no valid upstream tracking branch, it says instead that `aur-deploy --rollback` cannot drop the commit
+- `--package` pins the failed clone when it is the configured package or its `-git` sibling. For any other package base, the hint has no `--package` and says that `aur-push` and `aur-deploy --rollback` pick the clone from `aur/.SRCINFO`, which must still name the failed package
 - The commit is already in the local clone, but pushing to the AUR failed (e.g., connection drops, SSH authentication issues, or remote errors)
 - Retry with `aurgen aur-push` without recommitting (works for both release and `-git` packages based on `aur/.SRCINFO`). If you have since generated the other package, retry with `aurgen --package <name> aur-push` (or `<name>-git`) instead of regenerating
 - If you need to revert unpushed commits instead, run `aurgen aur-deploy --rollback` (preview with `aurgen --dry-run aur-deploy --rollback`). Note that `--rollback` cannot rewind when there is no upstream yet (refuses with `[aur-integration] No valid upstream tracking branch (@{u}) in <path>; refusing history rollback to protect pushed commits`)

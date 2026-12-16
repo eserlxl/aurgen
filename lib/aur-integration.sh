@@ -1934,6 +1934,31 @@ _aur_commit() {
     _aur_clone_git "$repo" commit -m "$message"
 }
 
+# A deploy whose push failed leaves its commit in the clone: name the retry, and the
+# rollback with what it discards and when it refuses. --package pins the failed clone
+# when it is a sibling of the configured package; any other clone comes from aur/.SRCINFO.
+# Usage: _aur_push_failed <pkgname> <clone-path>
+_aur_push_failed() {
+    local pkgname="$1" repo="$2" next select="" base="${PKGNAME:-}" upstream=""
+    next=$(aurgen_next_cmd)
+    base="${base%-git}"
+    if [[ -n "$base" && ( "$pkgname" == "$base" || "$pkgname" == "$base-git" ) ]]; then
+        select=" --package $(printf '%q' "$pkgname")"
+    fi
+    err "[aur-integration] Failed to push to AUR"
+    err "[aur-integration] The commit stays in $repo; run '$next aur-push$select' to retry"
+    if [[ -z "$select" ]]; then
+        err "[aur-integration] aur-push and aur-deploy --rollback pick the clone from aur/.SRCINFO, which must still name $pkgname"
+    fi
+    if ! upstream=$(_aur_clone_git "$repo" rev-parse --symbolic-full-name '@{u}' 2>/dev/null) \
+        || [[ -z "$upstream" ]] \
+        || ! _aur_clone_git "$repo" rev-parse --verify --quiet "${upstream}^{commit}" >/dev/null 2>&1; then
+        err "[aur-integration] '$next aur-deploy --rollback$select' cannot drop it: $repo has no valid upstream tracking branch (@{u})"
+        return 0
+    fi
+    err "[aur-integration] To drop it, preview with '$next aur-deploy --rollback --dry-run$select', then run '$next aur-deploy --rollback$select'. It resets every unpushed commit and discards uncommitted changes and untracked files in $repo, and refuses unless @{u} matches origin's master"
+}
+
 # Usage: deploy_to_aur <pkgname> [srcinfo]
 deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
@@ -2138,7 +2163,7 @@ _aur_deploy_to_repo() {
                 if [[ "$ahead" =~ ^[1-9][0-9]*$ ]]; then
                     log "[aur-integration] Pushing a previous unpushed commit"
                     if ! push_to_aur "$pkgname"; then
-                        err "[aur-integration] Failed to push to AUR"
+                        _aur_push_failed "$pkgname" "$aur_repo_path"
                         return 1
                     fi
                     # shellcheck disable=SC2034 # read by aur-deploy.sh
@@ -2159,7 +2184,7 @@ _aur_deploy_to_repo() {
     # Push to AUR if auto-push is enabled
     if [[ "$AUR_AUTO_PUSH" == "true" ]]; then
         if ! push_to_aur "$pkgname"; then
-            err "[aur-integration] Failed to push to AUR"
+            _aur_push_failed "$pkgname" "$aur_repo_path"
             return 1
         fi
         # shellcheck disable=SC2034 # read by aur-deploy.sh

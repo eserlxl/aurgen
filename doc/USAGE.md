@@ -137,6 +137,7 @@ aurgen aur-deploy
 - When `auto_push` is true (the generated default), pushes with `git push origin HEAD:master`
 - When `auto_push` is false, the commit stays in the local clone. `aurgen aur-push` performs the push
 - If that commit has nothing new and an earlier commit was never pushed, pushes that commit instead
+- When the push fails, the commit stays in the clone. The error names the clone and the retry, `aurgen aur-push --package <name>`. It also names the rollback preview `aurgen aur-deploy --rollback --dry-run --package <name>` before the real rollback, and says what the real rollback discards (every unpushed commit, uncommitted changes and untracked files). The error keeps `-c <file>` when the run used it. A clone without a valid upstream tracking branch is reported as one the rollback cannot rewind. `--package` is used only for the configured package or its `-git` sibling; for any other package base, the error says `aur/.SRCINFO` must still name the failed clone
 - After a successful push, prints the version the AUR website reports (`AUR web: ...`). A package the index has not listed yet says the index can lag a few minutes. A numeric `OutOfDate` appends ` (flagged out of date since YYYY-MM-DD)`; a null `Maintainer` appends ` (orphaned)`
 
 **Requirements:**

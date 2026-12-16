@@ -207,6 +207,11 @@ if grep -F -q " push" "$GIT_ARGV_LOG"; then
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
+if grep -F -q -e 'aur-push' -e 'aur-deploy --rollback' "$tmp/mode.err"; then
+    echo "failing commit named a recovery for a commit it did not make"
+    cat "$tmp/mode.err"
+    exit 1
+fi
 if ! grep -F -q "diff --cached --quiet" "$GIT_ARGV_LOG"; then
     echo "failing commit did not check the index"
     cat "$GIT_ARGV_LOG"
@@ -1050,6 +1055,135 @@ assert_deploy_copied() {
     done
 ) || exit 1
 
+# A push the AUR rejects leaves the commit in the clone: the failure names the clone,
+# the retry and the rollback, with the -c config of the run. A successful push does not.
+(
+    export PATH="${PATH#"$stub:"}"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C GIT_ALLOW_PROTOCOL=file:ssh
+    unset AURGEN_CONFIG_FILE
+    AUR_REPO_DIR="$tmp/reject-aur"
+    AUR_AUTO_PUSH=true
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME="tester"
+    AUR_GIT_USER_EMAIL="tester@example.com"
+    aur_web_version() { :; }
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    origin="$tmp/reject-origin.git"
+    export AUR_FAKE_REMOTE="$origin"
+    git init -q --bare --initial-branch=master "$origin" || exit 1
+    git clone -q "$origin" "$clone" 2>/dev/null || exit 1
+    printf 'pkgname=%s\npkgver=1\npkgrel=1\n' "$PKGNAME" >| "$clone/PKGBUILD" || exit 1
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" >| "$clone/.SRCINFO" || exit 1
+    git -C "$clone" add PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
+        -c commit.gpgsign=false commit -qm baseline || exit 1
+    git -C "$clone" push -q -u origin master || exit 1
+    git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+    git -C "$clone" config commit.gpgsign false || exit 1
+    printf '#!/bin/sh\necho "rejected by the AUR" >&2\nexit 1\n' >| "$origin/hooks/pre-receive" || exit 1
+    chmod +x "$origin/hooks/pre-receive" || exit 1
+    PKGBUILD="$tmp/reject.PKGBUILD"
+    SRCINFO="$tmp/reject.SRCINFO"
+    printf 'pkgname=%s\npkgver=2\npkgrel=1\n' "$PKGNAME" > "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 2\n\tpkgrel = 1\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" > "$SRCINFO"
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+
+    deploy_pkg="$PKGNAME"
+    # Usage: expect_push_hint <label> <needle>...
+    expect_push_hint() {
+        local label="$1" needle
+        shift
+        if dry_run=0 deploy_to_aur "$deploy_pkg" >|"$tmp/reject.out" 2>|"$tmp/reject.err"; then
+            echo "deploy whose push was rejected succeeded ($label)"
+            exit 1
+        fi
+        for needle in "The commit stays in $clone;" "$@"; do
+            if ! grep -F -q -- "$needle" "$tmp/reject.err"; then
+                echo "rejected push did not print \"$needle\" ($label)"
+                cat "$tmp/reject.err"
+                exit 1
+            fi
+        done
+    }
+    # Usage: refute_push_hint <label> <needle>...
+    refute_push_hint() {
+        local label="$1" needle
+        shift
+        for needle in "$@"; do
+            if grep -F -q -- "$needle" "$tmp/reject.err"; then
+                echo "rejected push printed \"$needle\" ($label)"
+                cat "$tmp/reject.err"
+                exit 1
+            fi
+        done
+    }
+    # A new commit whose push fails: the hints pin this clone with --package, preview the
+    # rollback first and say what the real rollback discards.
+    expect_push_hint "new commit" \
+        "run 'aurgen aur-push --package $PKGNAME' to retry" \
+        "preview with 'aurgen aur-deploy --rollback --dry-run --package $PKGNAME'" \
+        "then run 'aurgen aur-deploy --rollback --package $PKGNAME'" \
+        "resets every unpushed commit and discards uncommitted changes and untracked files in $clone" \
+        "refuses unless @{u} matches origin's master"
+    refute_push_hint "new commit" "must still name" "cannot drop it"
+    head_after=$(git -C "$clone" rev-parse HEAD) || exit 1
+    if [[ "$head_after" == "$head_before" ]] || ! grep -F -x -q 'pkgver=2' "$clone/PKGBUILD"; then
+        echo "rejected push did not leave the new commit in the clone"
+        exit 1
+    fi
+    if [[ "$(git -C "$origin" rev-parse master)" != "$head_before" ]]; then
+        echo "rejected push moved the remote branch"
+        exit 1
+    fi
+    # The previewed rollback finds the commit the hint names and leaves it in place.
+    if ! dry_run=1 rollback_aur_repo "$PKGNAME" >|"$tmp/reject-rb.out" 2>|"$tmp/reject-rb.err" \
+        || ! grep -F -q "Would reset 1 unpushed commit(s)" "$tmp/reject-rb.out" "$tmp/reject-rb.err" \
+        || [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_after" ]]; then
+        echo "the rollback preview named by the hint did not find the unpushed commit"
+        cat "$tmp/reject-rb.out" "$tmp/reject-rb.err"
+        exit 1
+    fi
+    # The same deploy again pushes the earlier unpushed commit; -c config is kept in the hint.
+    AURGEN_CONFIG_FILE="$tmp/reject-config.yaml" expect_push_hint "earlier commit" \
+        "run 'aurgen -c $tmp/reject-config.yaml aur-push --package $PKGNAME' to retry" \
+        "then run 'aurgen -c $tmp/reject-config.yaml aur-deploy --rollback --package $PKGNAME'"
+    if [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_after" ]]; then
+        echo "retried deploy changed the unpushed commit"
+        exit 1
+    fi
+    # A clone that is no sibling of the configured package cannot be pinned with --package:
+    # the hint says aur/.SRCINFO must still name it.
+    PKGNAME="otherpkg" expect_push_hint "other package base" \
+        "run 'aurgen aur-push' to retry" \
+        "pick the clone from aur/.SRCINFO, which must still name $deploy_pkg" \
+        "then run 'aurgen aur-deploy --rollback'."
+    refute_push_hint "other package base" "--package"
+    # Without an upstream the rollback refuses: the hint keeps the retry and says so.
+    git -C "$clone" branch -q --unset-upstream || exit 1
+    expect_push_hint "no upstream" \
+        "run 'aurgen aur-push --package $PKGNAME' to retry" \
+        "'aurgen aur-deploy --rollback --package $PKGNAME' cannot drop it: $clone has no valid upstream tracking branch (@{u})"
+    refute_push_hint "no upstream" "To drop it" "--dry-run"
+    git -C "$clone" branch -q --set-upstream-to=origin/master || exit 1
+    # Once the AUR accepts the push, nothing names a recovery.
+    rm -- "$origin/hooks/pre-receive" || exit 1
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/reject.out" 2>|"$tmp/reject.err"; then
+        echo "deploy after the AUR accepted pushes failed"
+        cat "$tmp/reject.err"
+        exit 1
+    fi
+    if grep -F -q -e 'aur-push' -e 'aur-deploy --rollback' "$tmp/reject.err"; then
+        echo "successful push printed a recovery hint"
+        cat "$tmp/reject.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$origin" rev-parse master)" != "$head_after" ]]; then
+        echo "deploy after the AUR accepted pushes did not push the earlier commit"
+        exit 1
+    fi
+) || exit 1
+
 seed_clone_markers
 : >| "$GIT_ARGV_LOG"
 if GIT_MERGE_BASE_STATUS=1 dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/behind.out" 2>|"$tmp/behind.err"; then
@@ -1376,6 +1510,11 @@ fi
     fi
     if ! grep -F -q "Failed to commit changes" "$tmp/hook.err"; then
         echo "failing hook did not report the commit error"
+        cat "$tmp/hook.err"
+        exit 1
+    fi
+    if grep -F -q -e 'aur-push' -e 'aur-deploy --rollback' "$tmp/hook.err"; then
+        echo "failing hook named a recovery for a commit it did not make"
         cat "$tmp/hook.err"
         exit 1
     fi
