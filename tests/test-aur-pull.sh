@@ -457,6 +457,24 @@ expect_bad_origin local-path "$upstream"
 expect_bad_origin https-credentials "https://user:s3cret@aur.example.org/demo.git"
 grep -Fq "fetches from https://aur.example.org/demo.git," "$tmp/https-credentials-mode_aur_pull.err" \
     || fail "the refusal did not name the redacted origin URL" "$tmp/https-credentials-mode_aur_pull.err"
+# DEBUG_LEVEL=2 runs aur-pull under set -x: the trace goes on, but the raw origin URL stays out
+# of it, whether it is set directly or comes from an insteadOf rewrite.
+expect_traced_refusal() {
+    local name="$1" mode
+    for mode in mode_aur_pull env_dry_run_pull; do
+        freeze_index
+        expect_refused "$name-$mode" "which is not the AUR repository of demo" eval "set -x; $mode"
+        grep -q '^+' "$tmp/$name-$mode.err" || fail "set -x did not trace aur-pull ($mode)" "$tmp/$name-$mode.err"
+        if grep -Fq 's3cret' "$tmp/$name-$mode.out" "$tmp/$name-$mode.err"; then
+            fail "the set -x trace of aur-pull ($mode) printed the credentials of origin $name" "$tmp/$name-$mode.err"
+        fi
+    done
+}
+expect_traced_refusal traced-credentials
+git -C "$clone" remote set-url origin "$aur_url"
+git -C "$clone" config "url.https://user:s3cret@aur.example.org/.insteadOf" "ssh://aur@aur.archlinux.org/"
+expect_traced_refusal traced-insteadof
+git -C "$clone" config --remove-section "url.https://user:s3cret@aur.example.org/"
 git -C "$clone" remote set-url origin "$aur_url"
 git -C "$clone" config "url.ssh://aur@aur.example.org/.insteadOf" "ssh://aur@aur.archlinux.org/"
 expect_bad_origin insteadof ""

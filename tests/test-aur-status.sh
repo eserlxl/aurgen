@@ -855,11 +855,19 @@ assert d["github_release"] == {"tag": "v2.0.0", "tarball": "present", "signature
 PY
 
 # 2b. A credentialed origin gives the same release line, and a DEBUG_LEVEL=2 trace
-# never writes its token to stdout or stderr.
+# never writes its token to stdout or stderr. The AUR clone's push URL carries a token too:
+# the push URL check reads it raw before it knows the URL is not the anonymous AUR URL.
 git -C "$gh_proj" remote set-url origin https://user:status-token-987@github.com/example/ghpkg.git
+git -C "$gh_clone" remote set-url --push origin https://user:aur-push-token-654@aur.example.org/ghpkg.git
 gh_trace_rc=0
 (cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-trace.out" 2>|"$tmp/gh-trace.err" || gh_trace_rc=$?
 git -C "$gh_proj" remote set-url origin https://github.com/example/ghpkg.git
+git -C "$gh_clone" config --unset-all remote.origin.pushurl
+if grep -Fq aur-push-token-654 "$tmp/gh-trace.out" "$tmp/gh-trace.err"; then
+    echo "gh-trace: aur-status wrote the AUR clone's push URL credential"
+    grep -Fn aur-push-token-654 "$tmp/gh-trace.out" "$tmp/gh-trace.err"
+    exit 1
+fi
 (( gh_trace_rc == 0 )) || { echo "gh-trace exited $gh_trace_rc"; cat "$tmp/gh-trace.out" "$tmp/gh-trace.err"; exit 1; }
 grep -Fq 'GitHub release: v2.0.0 (tarball: present, signature: present)' "$tmp/gh-trace.out" || { echo "gh-trace prose mismatch"; cat "$tmp/gh-trace.out"; exit 1; }
 grep -Fq '+ ' "$tmp/gh-trace.err" || { echo "gh-trace: DEBUG_LEVEL=2 did not trace"; exit 1; }

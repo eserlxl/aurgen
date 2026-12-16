@@ -141,6 +141,24 @@ check_refused "a push URL with embedded credentials" "pushes to https://example.
 git -C "$clone" remote set-url --push origin "ssh://aur:token@example.com/x.git"
 check_refused "an SSH push URL with a password" "pushes to ssh://example.com/x.git, which is not"
 ! grep -Fq "token" "$tmp/refused.err" || fail "the refusal printed the SSH push URL's password" "$tmp/refused.err"
+# DEBUG_LEVEL=2 runs aur-push under set -x: the trace goes on, but the raw push URL stays out of it,
+# whether it is set directly or comes from an insteadOf rewrite.
+check_traced_refusal() {
+    : > "$AUR_SSH_LOG"
+    if ( set -x; push_to_aur demo ) >"$tmp/traced.out" 2>"$tmp/traced.err" </dev/null; then
+        fail "push_to_aur accepted $1 under set -x"
+    fi
+    grep -Fq "pushes to $2, which is not" "$tmp/traced.err" || fail "push_to_aur did not report $1 under set -x" "$tmp/traced.err"
+    grep -q '^+' "$tmp/traced.err" || fail "set -x did not trace push_to_aur" "$tmp/traced.err"
+    ! grep -Fq "token" "$tmp/traced.out" "$tmp/traced.err" || fail "the set -x trace printed the credentials of $1" "$tmp/traced.err"
+    [[ ! -s "$AUR_SSH_LOG" ]] || fail "push_to_aur contacted a remote for $1 under set -x" "$AUR_SSH_LOG"
+}
+git -C "$clone" remote set-url --push origin "https://user:token@example.com/x.git"
+check_traced_refusal "a push URL with embedded credentials" "https://example.com/x.git"
+git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org/demo.git"
+git -C "$clone" config "url.https://user:token@example.com/.insteadOf" "ssh://aur@aur.archlinux.org/"
+check_traced_refusal "a push URL rewritten to embed credentials" "https://example.com/demo.git"
+git -C "$clone" config --remove-section "url.https://user:token@example.com/"
 # A rewritten URL is the one git pushes to, so it is the one checked.
 git -C "$clone" remote set-url --push origin "ssh://aur@aur.archlinux.org/demo.git"
 git -C "$clone" config "url.$upstream.insteadOf" "ssh://aur@aur.archlinux.org/demo.git"

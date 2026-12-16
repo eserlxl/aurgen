@@ -777,10 +777,23 @@ aur_clone_unlocked() {
     fi
 }
 
+# Run a command with xtrace suspended and restore it on every return path. Origin URLs can
+# embed credentials, directly or through insteadOf rewrites, and a DEBUG_LEVEL=2 trace would
+# print them to stderr before _aur_display_push_url redacts them.
+# Usage: _aur_untraced <command> [args...]
+_aur_untraced() {
+    { local restore=""; [[ "$-" != *x* ]] || restore=1; set +x; } 2>/dev/null
+    local status=0
+    "$@" || status=$?
+    [[ -z "$restore" ]] || set -x
+    return "$status"
+}
+
 # Print the clone's push URL when it is the anonymous https URL, which the AUR never
 # accepts a push on; 1 otherwise.
 # Usage: aur_https_push_url <aur_repo_path>
-aur_https_push_url() {
+aur_https_push_url() { _aur_untraced _aur_https_push_url "$@"; }
+_aur_https_push_url() {
     local push_url=""
     push_url="$(_aur_clone_git "$1" remote get-url --push origin 2>/dev/null || true)"
     [[ "$push_url" =~ ^https?://aur\.archlinux\.org/ ]] || return 1
@@ -834,7 +847,8 @@ _aur_display_push_url() {
 # an origin with no URL on the AUR host, which aur-push refuses before anything is sent.
 # Once any URL reaches the AUR host, every URL must be the AUR repository of <pkgname>.
 # Usage: aur_verify_push_destination <aur_repo_path> <pkgname> [commit]
-aur_verify_push_destination() {
+aur_verify_push_destination() { _aur_untraced _aur_verify_push_destination "$@"; }
+_aur_verify_push_destination() {
     local repo="$1" pkgname="$2" https="" urls url shown status=0
     local fix="point every push URL of origin at ssh://aur@aur.archlinux.org/${pkgname}.git"
     if ! urls=$(_aur_clone_git "$repo" remote get-url --push --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
@@ -879,7 +893,8 @@ _aur_check_srcinfo_base() {
 
 # Read-only destination checks a push must pass.
 # Usage: aur_check_push_destination <aur_repo_path> <pkgname>
-aur_check_push_destination() {
+aur_check_push_destination() { _aur_untraced _aur_check_push_destination "$@"; }
+_aur_check_push_destination() {
     local aur_repo_path="$1" pkgname="$2" push_url=""
     # The anonymous https URL clones but cannot push; the AUR takes pushes over SSH only.
     if push_url="$(aur_https_push_url "$aur_repo_path")"; then
@@ -1719,7 +1734,8 @@ _aur_fetch_publish_ref() {
 # effective fetch URL of origin, after insteadOf rewrites, must be the AUR repository of
 # <pkgname>. The anonymous https URL counts: the AUR serves fetches over it.
 # Usage: _aur_verify_fetch_origin <aur_repo_path> <pkgname> <label>
-_aur_verify_fetch_origin() {
+_aur_verify_fetch_origin() { _aur_untraced _aur_verify_fetch_origin_untraced "$@"; }
+_aur_verify_fetch_origin_untraced() {
     local repo="$1" pkgname="$2" label="$3" urls="" url="" shown="" status=0
     local fix="point origin at ssh://aur@aur.archlinux.org/${pkgname}.git and drop any url.*.insteadOf rule that rewrites it"
     if ! urls=$(_aur_clone_git "$repo" remote get-url --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
