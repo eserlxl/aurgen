@@ -559,7 +559,7 @@ aurgen_init() {
                 fi
                 _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
-                    err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
+                    err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0." >&2
                     exit 1
                 else
                     log "[aurgen] Created new PKGBUILD.0 in $PKGBUILD0"
@@ -569,7 +569,7 @@ aurgen_init() {
                 warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
                 _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
-                    err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0.\n" >&2
+                    err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0." >&2
                     exit 1
                 fi
             fi

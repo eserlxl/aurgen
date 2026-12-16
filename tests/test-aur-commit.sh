@@ -1152,6 +1152,21 @@ assert_deploy_copied() {
         echo "retried deploy changed the unpushed commit"
         exit 1
     fi
+    # Backslashes in the -c config and the clone path reach stderr verbatim: \c does not
+    # cut the message off and the printf %q escapes of the commands are not collapsed.
+    bs_config="$tmp/re\\cject\\n\\\\-config.yaml"
+    bs_clone="$tmp/re\\cject\\n\\\\-aur/$PKGNAME"
+    mkdir -p -- "${bs_clone%/*}" && mv -- "$clone" "$bs_clone" || exit 1
+    (
+        AUR_REPO_DIR="${bs_clone%/*}"
+        clone="$bs_clone"
+        bs_quoted=$(printf %q "$bs_config")
+        AURGEN_CONFIG_FILE="$bs_config" expect_push_hint "backslash paths" \
+            "run 'aurgen -c $bs_quoted aur-push --package $PKGNAME' to retry" \
+            "then run 'aurgen -c $bs_quoted aur-deploy --rollback --package $PKGNAME'" \
+            "discards uncommitted changes and untracked files in $bs_clone"
+    ) || exit 1
+    mv -- "$bs_clone" "$clone" || exit 1
     # A clone that is no sibling of the configured package cannot be pinned with --package:
     # the hint says aur/.SRCINFO must still name it.
     PKGNAME="otherpkg" expect_push_hint "other package base" \

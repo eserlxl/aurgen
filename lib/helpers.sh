@@ -18,8 +18,9 @@ fi
 # Set color_enabled=1 by default if not set
 : "${color_enabled:=1}"
 err() {
-    # Print error message in red to stderr
-    echo -e "${RED:-}[ERROR] $*${RESET:-}" >&2
+    # Print error message in red to stderr; the message is printed literally, so
+    # backslashes in paths and printf %q-quoted commands are kept.
+    printf '%b[ERROR] %s%b\n' "${RED:-}" "$*" "${RESET:-}" >&2
 }
 init_error_trap() {
     set -E
@@ -34,10 +35,11 @@ warn() {
     fi
 }
 log() {
+    # The message is printed literally: backslashes are not interpreted as escapes.
     if (( ${AURGEN_JSON:-0} )); then
-        printf '%b\n' "$*" >&2
+        printf '%s\n' "$*" >&2
     else
-        printf '%b\n' "$*"
+        printf '%s\n' "$*"
     fi
 }
 debug() {

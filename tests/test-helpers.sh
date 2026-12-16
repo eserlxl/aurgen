@@ -318,3 +318,38 @@ if [[ -s "$tmp/hint-json.out" ]]; then
 fi
 grep -Fq 'Hint: Install' "$tmp/hint-json.err" || { echo "hint printed nothing to stderr under AURGEN_JSON=1"; cat "$tmp/hint-json.err"; exit 1; }
 
+# err and log print their messages literally: backslash sequences are not escapes.
+literal='a\\b \c \n \t %s end'
+(
+    set +u
+    export color_enabled=0 RED='' RESET=''
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    err "$literal"
+    log "$literal"
+    AURGEN_JSON=1 log "json $literal"
+) >| "$tmp/literal.out" 2>| "$tmp/literal.err"
+if [[ "$(<"$tmp/literal.out")" != "$literal" ]]; then
+    echo "log did not print its message literally"
+    cat "$tmp/literal.out"
+    exit 1
+fi
+if [[ "$(<"$tmp/literal.err")" != "[ERROR] $literal"$'\n'"json $literal" ]]; then
+    echo "err or log under AURGEN_JSON=1 did not print its message literally to stderr"
+    cat "$tmp/literal.err"
+    exit 1
+fi
+# Colors still wrap the error message.
+(
+    set +u
+    export RED=$'\033[31m' RESET=$'\033[0m'
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    err "$literal"
+) 2>| "$tmp/literal-color.err"
+if [[ "$(<"$tmp/literal-color.err")" != $'\033[31m'"[ERROR] $literal"$'\033[0m' ]]; then
+    echo "err did not wrap its literal message in RED and RESET"
+    cat -v "$tmp/literal-color.err"
+    exit 1
+fi
+
