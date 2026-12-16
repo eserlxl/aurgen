@@ -2372,6 +2372,199 @@ _aur_push_to_repo() {
     return 0
 }
 
+# Fast-forward an AUR clone to origin's master, the branch every push publishes. A clone that is
+# current or only ahead is left alone and a diverged one is refused. A dry run reads origin's
+# master with ls-remote and writes nothing to the clone. The results are left in AUR_PULL_BEFORE
+# and AUR_PULL_AFTER (HEAD before and after; empty on an unborn branch), AUR_PULL_COMMITS (the
+# commits the fast-forward takes; empty when a preview cannot count them) and AUR_PULL_UPDATED.
+# Usage: pull_from_aur <pkgname>
+pull_from_aur() {
+    AUR_PULL_BEFORE="" AUR_PULL_AFTER="" AUR_PULL_COMMITS=0 AUR_PULL_UPDATED=false
+    if (( ${dry_run:-0} )); then
+        GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_pull_repo "$1"
+    else
+        _aur_with_pull_lock _aur_pull_repo "$1"
+    fi
+}
+
+# A pull also runs in a writable clone whose parent is read-only, as git pull --ff-only did.
+# It takes the shared per-package lock whenever it can create or open it. Otherwise no other
+# aurgen mode can lock, and so change, the clone either, and concurrent pulls exclude each
+# other through a lock in the clone's own Git directory.
+# Usage: _aur_with_pull_lock <command> <pkgname> [args...]
+_aur_with_pull_lock() {
+    local pkgname="$2"
+    _aur_validate_clone_target "$pkgname" || return 1
+    local lock_dir="$AUR_REPO_DIR/.aurgen-locks"
+    local lock_path="$lock_dir/$pkgname" git_dir=""
+    if [[ -w "$lock_path" ]] || { [[ ! -e "$lock_path" ]] && mkdir -p -- "$lock_dir" 2>/dev/null && [[ -w "$lock_dir" ]]; }; then
+        _aur_with_clone_lock "$@"
+        return $?
+    fi
+    if [[ ! -e "$lock_path" ]]; then
+        # The command reports a missing clone without changing anything.
+        if ! check_aur_repo_exists "$pkgname"; then
+            "$@"
+            return $?
+        fi
+        if ! git_dir=$(_aur_clone_git "$AUR_REPO_DIR/$pkgname" rev-parse --absolute-git-dir 2>/dev/null) || [[ -z "$git_dir" ]]; then
+            err "[aur-integration] Cannot find the Git directory of $AUR_REPO_DIR/$pkgname"
+            return 1
+        fi
+        lock_path="$git_dir/aurgen-pull.lock"
+        debug "[aur-integration] $lock_dir is not writable; locking the pull with $lock_path"
+    fi
+    local lock_fd rc=0
+    # flock takes an exclusive lock through a read-only descriptor too.
+    if [[ -e "$lock_path" && ! -w "$lock_path" ]]; then
+        exec {lock_fd}<"$lock_path" || { err "[aur-integration] Cannot open AUR clone lock $lock_path"; return 1; }
+    elif ! exec {lock_fd}>>"$lock_path"; then
+        err "[aur-integration] Cannot open AUR clone lock $lock_path"
+        return 1
+    fi
+    if aurgen_lock_output "$lock_fd" "$lock_path"; then
+        "$@" || rc=$?
+        # Git may have passed the descriptor to a background helper.
+        flock -u "$lock_fd"
+    else
+        err "[aur-integration] AUR clone $AUR_REPO_DIR/$pkgname is locked by another operation. Retry when it finishes."
+        rc=1
+    fi
+    exec {lock_fd}>&-
+    return "$rc"
+}
+
+# The commands a pull message names keep the sibling clone --package selected.
+# Usage: _aur_pull_command <pkgname> <mode words...>
+_aur_pull_command() {
+    local pkgname="$1"
+    shift
+    if [[ -n "${AURGEN_AUR_PACKAGE:-}" ]]; then
+        printf 'aurgen %s --package %s\n' "$*" "$pkgname"
+    else
+        printf 'aurgen %s\n' "$*"
+    fi
+}
+
+# A preview cannot fetch the tip origin advertises. A HEAD that the last fetched origin/master
+# already contains is only behind, since the AUR refuses non-fast-forward pushes.
+# Usage: _aur_preview_unfetched_pull <aur_repo_path> <pkgname> <head-or-empty> <tip>
+_aur_preview_unfetched_pull() {
+    local repo="$1" pkgname="$2" before="$3" tip="$4" own=""
+    AUR_PULL_COMMITS=""
+    if [[ -n "$before" ]] && { ! own=$(aur_publish_ahead_count "$repo") || [[ "$own" != 0 ]]; }; then
+        err "[aur-pull] (dry run) origin has commits not yet fetched into $repo, and the clone has commits the last fetched origin/master lacks, so the preview cannot tell a fast-forward from a divergence; run $(_aur_pull_command "$pkgname" aur-pull) without --dry-run, which fetches them and refuses a diverged clone without changing it"
+        return 1
+    fi
+    log "[aur-pull] (dry run) Would fetch origin's master ${tip:0:12} and fast-forward $repo to it (its commits are not fetched yet)"
+}
+
+_aur_pull_repo() {
+    local pkgname="$1"
+    local aur_repo_path="$AUR_REPO_DIR/$pkgname" label="[aur-pull]"
+    local op="" repo_status="" head_status=0 before="" refs="" tip="" counts="" behind="" ahead=0
+    (( ${dry_run:-0} )) && label="[aur-pull] (dry run)"
+    if ! check_aur_repo_exists "$pkgname"; then
+        err "[aur-pull] AUR clone does not exist: $aur_repo_path; run aurgen aur-init first"
+        return 1
+    fi
+    aur_clone_unlocked "$aur_repo_path" || return 1
+    if op=$(aur_clone_operation "$aur_repo_path"); then
+        err "[aur-pull] AUR clone $aur_repo_path has a $op in progress; $(aur_clone_operation_hint "$aur_repo_path" "$op")"
+        return 1
+    fi
+    if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+        err "[aur-pull] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes there before pulling"
+        return 1
+    fi
+    _aur_clone_git "$aur_repo_path" symbolic-ref -q HEAD >/dev/null 2>&1 || head_status=$?
+    if (( head_status == 1 )); then
+        err "[aur-pull] AUR clone $aur_repo_path has a detached HEAD; check out its branch first: git -C $(printf '%q' "$aur_repo_path") switch master"
+        return 1
+    elif (( head_status != 0 )); then
+        err "[aur-pull] Cannot read HEAD in $aur_repo_path"
+        return 1
+    fi
+    before=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || before=""
+    # shellcheck disable=SC2034 # result variable read by mode_aur_pull
+    AUR_PULL_BEFORE="$before" AUR_PULL_AFTER="$before"
+
+    local -a git_cmd=(_aur_clone_git "$aur_repo_path")
+    aur_apply_ssh_key git_cmd
+    if ! refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+        err "$label Cannot query origin from $aur_repo_path; check its origin URL and the AUR SSH access, then retry"
+        return 1
+    fi
+    # ls-remote patterns can match a suffix of another ref. Use only the exact name.
+    tip=$(awk -F '\t' '$2 == "refs/heads/master" { print $1; exit }' <<< "$refs") || return 1
+    if [[ -z "$tip" ]]; then
+        log "$label origin has no master branch yet; nothing to pull into $aur_repo_path"
+        return 0
+    fi
+    if (( ! ${dry_run:-0} )); then
+        if ! "${git_cmd[@]}" fetch -q origin "+refs/heads/master:$AUR_PUBLISH_REF" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            err "[aur-pull] Cannot fetch master from origin into $aur_repo_path"
+            return 1
+        fi
+        # origin may have moved since ls-remote: fast-forward to what was fetched.
+        tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${AUR_PUBLISH_REF}^{commit}" 2>/dev/null) || tip=""
+        if [[ -z "$tip" ]]; then
+            err "[aur-pull] Cannot read the fetched origin/master in $aur_repo_path"
+            return 1
+        fi
+    elif ! _aur_clone_git "$aur_repo_path" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+        _aur_preview_unfetched_pull "$aur_repo_path" "$pkgname" "$before" "$tip"
+        return $?
+    fi
+
+    if [[ -z "$before" ]]; then
+        behind=$(_aur_clone_git "$aur_repo_path" rev-list --count "$tip" -- 2>/dev/null) || behind=""
+    elif counts=$(_aur_clone_git "$aur_repo_path" rev-list --left-right --count "$tip...HEAD" -- 2>/dev/null); then
+        IFS=$'\t' read -r behind ahead <<< "$counts"
+    fi
+    if [[ ! "$behind" =~ ^[0-9]+$ || ! "$ahead" =~ ^[0-9]+$ ]]; then
+        err "$label Cannot compare HEAD with origin's master in $aur_repo_path"
+        return 1
+    fi
+    if (( behind == 0 )); then
+        if (( ahead > 0 )); then
+            log "$label AUR clone $aur_repo_path is up to date with origin's master and has $ahead unpushed commit(s); run $(_aur_pull_command "$pkgname" aur-push) to publish them"
+        else
+            log "$label AUR clone $aur_repo_path is up to date with origin's master"
+        fi
+        return 0
+    fi
+    if (( ahead > 0 )); then
+        # Missing parents in a shallow clone can look like divergence.
+        if [[ "$(_aur_clone_git "$aur_repo_path" rev-parse --is-shallow-repository 2>/dev/null)" != false ]]; then
+            err "$label Cannot verify ancestry of origin's master with the history in $aur_repo_path. Fetch the missing history from origin and retry."
+            return 1
+        fi
+        err "$label AUR clone $aur_repo_path has diverged from origin (it has $ahead unpushed commit(s) and origin has $behind commit(s) it lacks); run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then re-run $(_aur_pull_command "$pkgname" aur-pull)"
+        return 1
+    fi
+    # shellcheck disable=SC2034 # result variable read by mode_aur_pull
+    AUR_PULL_COMMITS="$behind"
+    if (( ${dry_run:-0} )); then
+        log "$label Would fast-forward $aur_repo_path by $behind commit(s) to origin's master ${tip:0:12}"
+        return 0
+    fi
+    # An unborn branch takes origin's master as its first commit. Like a deploy, never replace
+    # an ignored local file (a patch being prepared) with an incoming one.
+    if ! _aur_clone_git "$aur_repo_path" merge --ff-only --no-overwrite-ignore -q "$tip"; then
+        err "[aur-pull] Failed to fast-forward $aur_repo_path to origin's master; if Git named local files the incoming commits would overwrite, move them aside and retry"
+        return 1
+    fi
+    AUR_PULL_AFTER=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null) || AUR_PULL_AFTER=""
+    if [[ "$AUR_PULL_AFTER" != "$tip" ]]; then
+        err "[aur-pull] HEAD of $aur_repo_path is not origin's master after the fast-forward"
+        return 1
+    fi
+    # shellcheck disable=SC2034 # result variable read by mode_aur_pull
+    AUR_PULL_UPDATED=true
+    log "[aur-pull] Fast-forwarded $aur_repo_path by $behind commit(s) to origin's master ${tip:0:12}"
+}
+
 # Validate AUR repository. With a commit, install= hooks are read from that commit.
 # Usage: validate_aur_repo <pkgname> [commit]
 # Returns: 0 if valid, 1 if invalid

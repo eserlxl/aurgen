@@ -384,8 +384,8 @@ aurgen_init() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/config-import.sh"
     fi
-    # The AUR modes read their settings (aur_repo_dir, and for aur-init and
-    # aur-push the clone name) from the config the real run's import writes, so
+    # The AUR modes read their settings (aur_repo_dir, and for aur-init,
+    # aur-push and aur-pull the clone name) from the config the real run's import writes, so
     # their dry runs stage that import under aur/dry-run/ too and fail when it
     # fails. A rollback preview creates nothing under aur/.
     # AURGEN_IMPORT_PREVIEW_CONFIG names the staged file for load_aur_integration_config.
@@ -393,7 +393,7 @@ aurgen_init() {
     local import_preview=0 import_previewed=0
     if (( ${dry_run:-0} )); then
         case "${AURGEN_MODE:-}" in
-            aur-init|aur-push) import_preview=1 ;;
+            aur-init|aur-push|aur-pull) import_preview=1 ;;
             aur-deploy) (( ${AURGEN_ROLLBACK:-0} )) || import_preview=1 ;;
         esac
     fi
@@ -515,9 +515,9 @@ aurgen_init() {
 
     # Skip PKGBUILD.0 and GH_USER logic for the modes that never read them: lint, clean,
     # config, test, aur-status, doctor, recover and the AUR clone modes (aur-init, aur-deploy,
-    # aur-push), so those never write aur/ files or .gitattributes (and for non-isolated dry runs
+    # aur-push, aur-pull), so those never write aur/ files or .gitattributes (and for non-isolated dry runs
     # whose mode reads aur/ directly).
-    if [[ "$config_loaded" -eq 1 && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" && "${AURGEN_MODE:-}" != "recover" && "${AURGEN_MODE:-}" != "aur-init" && "${AURGEN_MODE:-}" != "aur-deploy" && "${AURGEN_MODE:-}" != "aur-push" ]] && (( dry_isolated || ${dry_run:-0} == 0 )); then
+    if [[ "$config_loaded" -eq 1 && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" && "${AURGEN_MODE:-}" != "recover" && "${AURGEN_MODE:-}" != "aur-init" && "${AURGEN_MODE:-}" != "aur-deploy" && "${AURGEN_MODE:-}" != "aur-push" && "${AURGEN_MODE:-}" != "aur-pull" ]] && (( dry_isolated || ${dry_run:-0} == 0 )); then
         # Source PKGBUILD.0 checker
         # shellcheck source=../lib/check-pkgbuild0.sh
         . "$LIB_INSTALL_DIR/check-pkgbuild0.sh"

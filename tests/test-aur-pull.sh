@@ -1,0 +1,365 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of AURGen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# aur-pull fast-forwards a behind AUR clone to origin's master, leaves a current or ahead clone
+# alone, refuses diverged, dirty, locked, mid-operation, detached and missing clones without
+# changing them, previews without writing to the clone, and emits one JSON document on --json.
+
+set -uo pipefail
+
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+tmp="$(mktemp -d)"
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+
+fail() {
+    echo "$1"
+    [[ -n "${2:-}" && -f "$2" ]] && cat "$2"
+    exit 1
+}
+
+command -v jq >/dev/null 2>&1 || fail "jq is required to check the aur-pull JSON document"
+
+unset RELEASE AURGEN_LIB_DIR AURGEN_AUR_PACKAGE AURGEN_JSON AURGEN_CONFIG_FILE
+export color_enabled=0 AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log" LIB_INSTALL_DIR="$ROOT/lib"
+export HOME="$tmp/home" dry_run=0 PKGNAME=demo
+export XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
+export SILVER="" RESET="" YELLOW="" GREEN="" RED="" CYAN=""
+mkdir -p "$HOME" "$tmp/proj/aur"
+export AUR_DIR="$tmp/proj/aur" SRCINFO="$tmp/proj/aur/.SRCINFO"
+printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$SRCINFO"
+write_config() {
+    printf 'aur_integration:\n  aur_repo_dir: %s\n' "$tmp/aur" > "$AUR_DIR/aurgen.install.yaml"
+    if [[ -n "${1:-}" ]]; then
+        printf '  ssh_key: %s\n' "$1" >> "$AUR_DIR/aurgen.install.yaml"
+    fi
+}
+write_config
+# shellcheck source=../lib/helpers.sh
+source "$ROOT/lib/helpers.sh"
+# shellcheck source=../lib/config.sh
+source "$ROOT/lib/config.sh"
+# shellcheck source=../lib/modes/aur-deploy.sh
+source "$ROOT/lib/modes/aur-deploy.sh"
+
+# The AUR SSH URLs are served from local bare repositories by an ssh on PATH, which also
+# receives the core.sshCommand an ssh_key adds. Every call is logged.
+upstream="$tmp/upstream.git"
+upstream_git="$tmp/upstream-git.git"
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/ssh" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$SSH_LOG"
+cmd="${*: -1}"
+case "$cmd" in
+    "git-upload-pack '/demo.git'"|"git-receive-pack '/demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+    "git-upload-pack '/demo-git.git'"|"git-receive-pack '/demo-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
+esac
+exit 1
+EOF
+chmod +x "$tmp/bin/ssh"
+unset GIT_SSH GIT_SSH_COMMAND GIT_SSH_VARIANT
+export PATH="$tmp/bin:$PATH" SSH_LOG="$tmp/ssh.log" GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0
+export AUR_FAKE_REMOTE="$upstream" AUR_FAKE_REMOTE_GIT="$upstream_git"
+
+commit_in() {
+    git -C "$1" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m "$2"
+}
+
+# A co-maintainer's checkout publishes straight to the bare repository.
+other_commit() {
+    printf '%s\n' "$2" >> "$1/PKGBUILD"
+    git -C "$1" add PKGBUILD && commit_in "$1" "$2" && git -C "$1" push -q origin HEAD:master
+}
+
+clone_state() {
+    git -C "$clone" show-ref
+    git -C "$clone" symbolic-ref -q HEAD || git -C "$clone" rev-parse HEAD
+    sha256sum "$clone/.git/index"
+    if [[ -e "$clone/.git/FETCH_HEAD" ]]; then
+        sha256sum "$clone/.git/FETCH_HEAD"
+    fi
+}
+
+# Freeze the clean file's cached timestamp so a refreshing git status would show in the index.
+freeze_index() {
+    touch -d '2001-01-01 UTC' "$clone/PKGBUILD"
+}
+
+env_dry_run_pull() {
+    dry_run=1 mode_aur_pull
+}
+
+expect_refused() {
+    local name="$1" message="$2" before_state
+    shift 2
+    before_state=$(clone_state)
+    if ( "$@" ) >"$tmp/$name.out" 2>"$tmp/$name.err"; then
+        fail "aur-pull accepted $name" "$tmp/$name.out"
+    fi
+    grep -Fq -- "$message" "$tmp/$name.err" || fail "aur-pull did not explain $name" "$tmp/$name.err"
+    [[ "$(clone_state)" == "$before_state" ]] || fail "aur-pull changed the clone while refusing $name"
+}
+
+git init -q --bare -b master "$upstream"
+git init -q --bare -b master "$upstream_git"
+other="$tmp/other"
+git clone -q "$upstream" "$other" 2>/dev/null
+other_commit "$other" "pkgname=demo"
+clone="$tmp/aur/demo"
+mkdir -p "$tmp/aur"
+git clone -q "$upstream" "$clone" 2>/dev/null
+git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo.git"
+
+# 1. A clone that matches origin is already up to date.
+( mode_aur_pull ) >"$tmp/current.out" 2>"$tmp/current.err" || fail "aur-pull failed on a current clone" "$tmp/current.err"
+grep -Fq "is up to date with origin's master" "$tmp/current.out" || fail "a current clone was not reported up to date" "$tmp/current.out"
+[[ -s "$SSH_LOG" ]] || fail "aur-pull did not query origin over the AUR SSH URL"
+if grep -Fq -- '-i ' "$SSH_LOG"; then
+    fail "aur-pull passed an identity without ssh_key" "$SSH_LOG"
+fi
+
+# 2. Commits a co-maintainer pushed: the preview cannot fetch them, the real run does.
+other_commit "$other" "# co-maintainer 1"
+other_commit "$other" "# co-maintainer 2"
+remote_tip=$(git -C "$upstream" rev-parse master)
+local_before=$(git -C "$clone" rev-parse HEAD)
+freeze_index
+state=$(clone_state)
+( dry_run=1 mode_aur_pull ) >"$tmp/unfetched.out" 2>"$tmp/unfetched.err" || fail "preview refused a behind clone" "$tmp/unfetched.err"
+grep -Fq "(dry run) Would fetch origin's master ${remote_tip:0:12}" "$tmp/unfetched.out" || fail "preview did not name the unfetched tip" "$tmp/unfetched.out"
+[[ "$(clone_state)" == "$state" ]] || fail "preview changed refs, FETCH_HEAD or the index"
+( AURGEN_JSON=1 dry_run=1 mode_aur_pull ) >"$tmp/unfetched.json" 2>"$tmp/unfetched-json.err" || fail "JSON preview failed" "$tmp/unfetched-json.err"
+[[ "$(wc -l < "$tmp/unfetched.json")" == 1 ]] || fail "JSON preview did not print one line" "$tmp/unfetched.json"
+jq -e --arg h "$local_before" '.package == "demo" and .before == $h and .after == $h and .updated == false and .commits == null and .dry_run == true' \
+    "$tmp/unfetched.json" >/dev/null || fail "JSON preview document is wrong" "$tmp/unfetched.json"
+grep -Fq 'Would fetch' "$tmp/unfetched-json.err" || fail "JSON preview diagnostics did not go to stderr" "$tmp/unfetched-json.err"
+[[ "$(clone_state)" == "$state" ]] || fail "JSON preview changed the clone"
+
+( AURGEN_JSON=1 mode_aur_pull ) >"$tmp/pull.json" 2>"$tmp/pull.err" || fail "aur-pull failed on a behind clone" "$tmp/pull.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward HEAD" "$tmp/pull.err"
+[[ "$(git -C "$clone" rev-parse refs/remotes/origin/master)" == "$remote_tip" ]] || fail "aur-pull did not refresh origin/master"
+grep -Fq '# co-maintainer 2' "$clone/PKGBUILD" || fail "aur-pull did not update the worktree"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-pull left the clone dirty"
+[[ "$(wc -l < "$tmp/pull.json")" == 1 ]] || fail "aur-pull --json did not print one line" "$tmp/pull.json"
+jq -e --arg b "$local_before" --arg a "$remote_tip" '.package == "demo" and .before == $b and .after == $a and .updated == true and .commits == 2 and .dry_run == false' \
+    "$tmp/pull.json" >/dev/null || fail "aur-pull JSON document is wrong" "$tmp/pull.json"
+grep -Fq 'Fast-forwarded' "$tmp/pull.err" || fail "aur-pull --json did not report the fast-forward on stderr" "$tmp/pull.err"
+[[ -e "$tmp/aur/.aurgen-locks/demo" ]] || fail "aur-pull did not take the per-package clone lock"
+
+# A held clone lock stops a real pull.
+other_commit "$other" "# co-maintainer 3"
+(
+    exec {held_fd}>>"$tmp/aur/.aurgen-locks/demo" || exit 1
+    flock -n "$held_fd" || exit 1
+    expect_refused locked "is locked by another operation" mode_aur_pull
+) || exit 1
+
+# 3. A tip the clone already holds is previewed with its commit count.
+git -C "$clone" fetch -q origin
+remote_tip=$(git -C "$upstream" rev-parse master)
+freeze_index
+state=$(clone_state)
+( dry_run=1 mode_aur_pull ) >"$tmp/known.out" 2>"$tmp/known.err" || fail "preview refused a fetched behind clone" "$tmp/known.err"
+grep -Fq "(dry run) Would fast-forward $clone by 1 commit(s)" "$tmp/known.out" || fail "preview did not count the fetched commits" "$tmp/known.out"
+[[ "$(clone_state)" == "$state" ]] || fail "counted preview changed the clone"
+
+# 4. Clones aur-pull refuses before it fetches, all still behind origin.
+printf '# dirty\n' >> "$clone/PKGBUILD"
+expect_refused dirty "has uncommitted changes" mode_aur_pull
+git -C "$clone" show HEAD:PKGBUILD > "$clone/PKGBUILD"
+
+: > "$clone/.git/index.lock"
+expect_refused index-lock "leftover $clone/.git/index.lock" mode_aur_pull
+expect_refused index-lock-preview "leftover $clone/.git/index.lock" env_dry_run_pull
+rm -f "$clone/.git/index.lock"
+
+git -C "$clone" rev-parse HEAD > "$clone/.git/MERGE_HEAD"
+expect_refused merge "has a merge in progress" mode_aur_pull
+grep -Fq "git -C $clone merge --abort" "$tmp/merge.err" || fail "the merge refusal did not name the abort" "$tmp/merge.err"
+rm -f "$clone/.git/MERGE_HEAD"
+mkdir "$clone/.git/rebase-merge"
+expect_refused rebase "has a rebase in progress" mode_aur_pull
+rmdir "$clone/.git/rebase-merge"
+
+git -C "$clone" update-ref --no-deref HEAD "$(git -C "$clone" rev-parse HEAD)"
+expect_refused detached "has a detached HEAD" mode_aur_pull
+git -C "$clone" symbolic-ref HEAD refs/heads/master
+
+mv "$clone" "$tmp/aside"
+if ( mode_aur_pull ) >"$tmp/missing.out" 2>"$tmp/missing.err"; then
+    fail "aur-pull accepted a missing clone"
+fi
+grep -Fq "AUR clone does not exist: $clone" "$tmp/missing.err" || fail "a missing clone was not reported" "$tmp/missing.err"
+[[ ! -e "$clone" ]] || fail "aur-pull created the missing clone"
+ln -s "$tmp/aside" "$clone"
+if ( mode_aur_pull ) >"$tmp/symlink.out" 2>"$tmp/symlink.err"; then
+    fail "aur-pull accepted a symlinked clone"
+fi
+grep -Fq "Refusing to use the symlinked AUR clone" "$tmp/symlink.err" || fail "a symlinked clone was not refused" "$tmp/symlink.err"
+[[ "$(git -C "$tmp/aside" rev-parse HEAD)" != "$remote_tip" ]] || fail "aur-pull pulled through a symlink"
+rm -f "$clone"
+mv "$tmp/aside" "$clone"
+
+# 5. ssh_key reaches the fetch, and the behind clone is fast-forwarded.
+: > "$tmp/aur key"
+write_config "$tmp/aur key"
+: > "$SSH_LOG"
+( mode_aur_pull ) >"$tmp/key.out" 2>"$tmp/key.err" || fail "aur-pull failed with ssh_key" "$tmp/key.err"
+grep -Fq -- "-o IdentitiesOnly=yes -i $tmp/aur key " "$SSH_LOG" || fail "aur-pull did not use the configured ssh_key" "$SSH_LOG"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull with ssh_key did not fast-forward" "$tmp/key.err"
+write_config
+
+# 6. A clone that is only ahead is left alone.
+printf '# local\n' >> "$clone/PKGBUILD"
+git -C "$clone" add PKGBUILD && commit_in "$clone" local
+local_head=$(git -C "$clone" rev-parse HEAD)
+( mode_aur_pull ) >"$tmp/ahead.out" 2>"$tmp/ahead.err" || fail "aur-pull refused a clone that is only ahead" "$tmp/ahead.err"
+grep -Fq "has 1 unpushed commit(s); run aurgen aur-push" "$tmp/ahead.out" || fail "an ahead clone was not reported" "$tmp/ahead.out"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull moved an ahead clone"
+
+# 7. Diverged: the preview cannot tell before the fetch, the real run refuses after it.
+git -C "$other" pull -q --ff-only
+other_commit "$other" "# co-maintainer 4"
+freeze_index
+expect_refused diverged-unfetched "cannot tell a fast-forward from a divergence" env_dry_run_pull
+if ( AURGEN_JSON=1 dry_run=1 mode_aur_pull ) >"$tmp/div-json.out" 2>"$tmp/div-json.err"; then
+    fail "JSON preview accepted a possibly diverged clone"
+fi
+[[ ! -s "$tmp/div-json.out" ]] || fail "a failed JSON preview printed a document" "$tmp/div-json.out"
+upstream_before=$(git -C "$upstream" rev-parse master)
+if ( mode_aur_pull ) >"$tmp/diverged.out" 2>"$tmp/diverged.err"; then
+    fail "aur-pull accepted a diverged clone"
+fi
+grep -Fq "has diverged from origin (it has 1 unpushed commit(s) and origin has 1 commit(s) it lacks)" "$tmp/diverged.err" || fail "a diverged clone was not reported" "$tmp/diverged.err"
+grep -Fq "aurgen aur-deploy --rollback" "$tmp/diverged.err" || fail "the diverged refusal does not name the rollback" "$tmp/diverged.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull moved a diverged clone"
+[[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "aur-pull changed origin"
+freeze_index
+expect_refused diverged-known "has diverged from origin" env_dry_run_pull
+if ( AURGEN_JSON=1 mode_aur_pull ) >"$tmp/div-real-json.out" 2>"$tmp/div-real-json.err"; then
+    fail "aur-pull --json accepted a diverged clone"
+fi
+[[ ! -s "$tmp/div-real-json.out" ]] || fail "a failed aur-pull --json printed a document" "$tmp/div-real-json.out"
+
+# 8. --package selects the -git sibling. Its clone of an empty repository is unborn.
+clone_git="$tmp/aur/demo-git"
+git clone -q "$upstream_git" "$clone_git" 2>/dev/null
+git -C "$clone_git" remote set-url origin "ssh://aur@aur.archlinux.org/demo-git.git"
+( AURGEN_AUR_PACKAGE=demo-git dry_run=1 mode_aur_pull ) >"$tmp/empty-preview.out" 2>"$tmp/empty-preview.err" || fail "preview failed on an empty origin" "$tmp/empty-preview.err"
+grep -Fq "origin has no master branch yet" "$tmp/empty-preview.out" || fail "the preview did not report an empty origin" "$tmp/empty-preview.out"
+[[ ! -e "$tmp/aur/.aurgen-locks/demo-git" ]] || fail "preview created a clone lock"
+( AURGEN_AUR_PACKAGE=demo-git mode_aur_pull ) >"$tmp/empty.out" 2>"$tmp/empty.err" || fail "aur-pull failed on an empty origin" "$tmp/empty.err"
+grep -Fq "origin has no master branch yet" "$tmp/empty.out" || fail "an empty origin was not reported" "$tmp/empty.out"
+other_git="$tmp/other-git"
+git clone -q "$upstream_git" "$other_git" 2>/dev/null
+other_commit "$other_git" "pkgname=demo-git"
+git_tip=$(git -C "$upstream_git" rev-parse master)
+( AURGEN_AUR_PACKAGE=demo-git dry_run=1 mode_aur_pull ) >"$tmp/unborn-preview.out" 2>"$tmp/unborn-preview.err" || fail "preview refused an unborn clone" "$tmp/unborn-preview.err"
+grep -Fq "Would fetch origin's master ${git_tip:0:12}" "$tmp/unborn-preview.out" || fail "unborn preview did not name the tip" "$tmp/unborn-preview.out"
+if git -C "$clone_git" rev-parse -q --verify HEAD >/dev/null; then
+    fail "the unborn preview created a commit"
+fi
+( AURGEN_AUR_PACKAGE=demo-git AURGEN_JSON=1 mode_aur_pull ) >"$tmp/unborn.json" 2>"$tmp/unborn.err" || fail "aur-pull failed on an unborn clone" "$tmp/unborn.err"
+[[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "aur-pull did not fast-forward the unborn branch" "$tmp/unborn.err"
+grep -Fq 'pkgname=demo-git' "$clone_git/PKGBUILD" || fail "the unborn branch's worktree was not checked out"
+jq -e --arg a "$git_tip" '.package == "demo-git" and .before == null and .after == $a and .updated == true and .commits == 1' \
+    "$tmp/unborn.json" >/dev/null || fail "the unborn JSON document is wrong" "$tmp/unborn.json"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "--package demo-git changed the demo clone"
+if ( AURGEN_AUR_PACKAGE=other mode_aur_pull ) >"$tmp/badpkg.out" 2>"$tmp/badpkg.err"; then
+    fail "aur-pull accepted an unrelated --package"
+fi
+grep -Fq -- "--package must name demo or demo-git, not other" "$tmp/badpkg.err" || fail "an unrelated --package was not refused" "$tmp/badpkg.err"
+
+# 9. The CLI: --package and --json reach the mode, and nothing is generated in aur/.
+cli_repo="$tmp/demo"
+mkdir -p "$cli_repo/aur"
+git init -q -b main "$cli_repo"
+git -C "$cli_repo" remote add origin "https://github.com/example/demo.git"
+printf 'aur_integration:\n  aur_repo_dir: %s\n' "$tmp/aur" > "$cli_repo/aur/aurgen.install.yaml"
+printf 'pkgbase = demo-git\n' > "$cli_repo/aur/.SRCINFO"
+other_commit "$other_git" "# co-maintainer git"
+git_tip=$(git -C "$upstream_git" rev-parse master)
+if ! (cd "$cli_repo" && env -u PKGNAME -u AUR_DIR -u SRCINFO -u LIB_INSTALL_DIR -u dry_run "$ROOT/bin/aurgen" -n --json --package demo-git aur-pull </dev/null) \
+    >"$tmp/cli.json" 2>"$tmp/cli.err"; then
+    fail "aurgen --json --package demo-git aur-pull failed" "$tmp/cli.err"
+fi
+jq -e --arg a "$git_tip" '.package == "demo-git" and .after == $a and .updated == true and .commits == 1 and .dry_run == false' \
+    "$tmp/cli.json" >/dev/null || fail "the CLI JSON document is wrong" "$tmp/cli.json"
+[[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "the CLI did not fast-forward the -git clone"
+if ! (cd "$cli_repo" && env -u PKGNAME -u AUR_DIR -u SRCINFO -u LIB_INSTALL_DIR -u dry_run "$ROOT/bin/aurgen" -n --dry-run aur-pull </dev/null) \
+    >"$tmp/cli-dry.out" 2>"$tmp/cli-dry.err"; then
+    fail "aurgen --dry-run aur-pull failed" "$tmp/cli-dry.err"
+fi
+grep -Fq "AUR clone $clone_git is up to date" "$tmp/cli-dry.out" || fail "the CLI did not select the clone aur/.SRCINFO names" "$tmp/cli-dry.out"
+[[ ! -e "$cli_repo/aur/PKGBUILD.0" && ! -e "$cli_repo/.gitattributes" ]] || fail "aur-pull generated PKGBUILD.0 or .gitattributes"
+
+# 10. A writable clone under a read-only parent still pulls, as git pull --ff-only did.
+ro_parent="$tmp/ro-aur"
+clone="$ro_parent/demo"
+mkdir -p "$ro_parent"
+git clone -q "$upstream" "$clone" 2>/dev/null
+git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo.git"
+printf 'aur_integration:\n  aur_repo_dir: %s\n' "$ro_parent" > "$AUR_DIR/aurgen.install.yaml"
+chmod 0555 "$ro_parent"
+if [[ -w "$ro_parent" ]]; then
+    echo "SKIP read-only clone parent checks: the parent stays writable for this user"
+else
+    other_commit "$other" "# co-maintainer 5"
+    remote_tip=$(git -C "$upstream" rev-parse master)
+    ( mode_aur_pull ) >"$tmp/ro.out" 2>"$tmp/ro.err" || fail "aur-pull failed under a read-only clone parent" "$tmp/ro.err"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward under a read-only parent" "$tmp/ro.err"
+    [[ ! -e "$ro_parent/.aurgen-locks" ]] || fail "aur-pull created a lock directory in a read-only parent"
+    [[ -e "$clone/.git/aurgen-pull.lock" ]] || fail "aur-pull did not lock the clone under a read-only parent"
+
+    # Concurrent pulls still exclude each other through that lock.
+    other_commit "$other" "# co-maintainer 6"
+    (
+        exec {held_fd}>>"$clone/.git/aurgen-pull.lock" || exit 1
+        flock -n "$held_fd" || exit 1
+        expect_refused ro-locked "is locked by another operation" mode_aur_pull
+    ) || exit 1
+
+    # An existing shared lock the parent cannot replace is still honored.
+    chmod 0755 "$ro_parent"
+    mkdir "$ro_parent/.aurgen-locks"
+    : > "$ro_parent/.aurgen-locks/demo"
+    chmod 0444 "$ro_parent/.aurgen-locks/demo"
+    chmod 0555 "$ro_parent/.aurgen-locks" "$ro_parent"
+    (
+        exec {held_fd}<"$ro_parent/.aurgen-locks/demo" || exit 1
+        flock -n "$held_fd" || exit 1
+        expect_refused ro-shared-locked "is locked by another operation" mode_aur_pull
+    ) || exit 1
+    remote_tip=$(git -C "$upstream" rev-parse master)
+    ( mode_aur_pull ) >"$tmp/ro-shared.out" 2>"$tmp/ro-shared.err" || fail "aur-pull failed with a read-only shared lock" "$tmp/ro-shared.err"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward with a read-only shared lock"
+fi
+chmod 0755 "$ro_parent"
+[[ ! -d "$ro_parent/.aurgen-locks" ]] || chmod 0755 "$ro_parent/.aurgen-locks"
+
+# 11. Like a deploy, a pull never replaces an ignored local file with an incoming one.
+printf 'fix.patch\n' >> "$clone/.git/info/exclude"
+printf 'local work\n' > "$clone/fix.patch"
+printf 'published\n' > "$other/fix.patch"
+git -C "$other" add fix.patch && commit_in "$other" "add fix.patch" && git -C "$other" push -q origin HEAD:master
+local_head=$(git -C "$clone" rev-parse HEAD)
+if ( mode_aur_pull ) >"$tmp/ignored.out" 2>"$tmp/ignored.err"; then
+    fail "aur-pull overwrote an ignored local file"
+fi
+grep -Fq "move them aside and retry" "$tmp/ignored.err" || fail "the ignored-file refusal did not explain itself" "$tmp/ignored.err"
+grep -Fq "fix.patch" "$tmp/ignored.err" || fail "the ignored-file refusal did not name the file" "$tmp/ignored.err"
+[[ "$(<"$clone/fix.patch")" == "local work" ]] || fail "aur-pull replaced the ignored local fix.patch"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull moved HEAD while refusing an ignored file"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-pull left the clone dirty after refusing an ignored file"
+mv "$clone/fix.patch" "$tmp/fix.patch.aside"
+( mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
+[[ "$(<"$clone/fix.patch")" == "published" ]] || fail "aur-pull did not check out the published fix.patch"
+
+echo "PASS test-aur-pull.sh"

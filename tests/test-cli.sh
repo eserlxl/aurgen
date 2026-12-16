@@ -423,12 +423,13 @@ check_message_refused() {
 }
 check_message_refused message-status '--message is only valid with aur-deploy' --message x aur-status
 check_message_refused message-push '--message is only valid with aur-deploy' --message x aur-push
+check_message_refused message-pull '--message is only valid with aur-deploy' --message x aur-pull
 check_message_refused message-aur '--message is only valid with aur-deploy' --message x aur
 check_message_refused message-rollback '--message cannot be combined with --rollback' --message x aur-deploy --rollback
 check_message_refused message-empty '--message needs a non-empty text' --message '' aur-deploy
 grep -F -q -- '--message TEXT' "$ROOT/lib/valid-modes.sh" || fail "usage text does not list --message"
 
-# --package only selects the clone aur-push or aur-deploy --rollback reads; every other mode,
+# --package only selects the clone aur-push, aur-pull or aur-deploy --rollback reads; every other mode,
 # and an empty name, is refused before aur/ is created.
 for bad_package_args in aur-status aur-deploy aur-init aur git local; do
     pkg_bad_repo="$tmp/package-$bad_package_args"
@@ -438,7 +439,7 @@ for bad_package_args in aur-status aur-deploy aur-init aur git local; do
     if (cd "$pkg_bad_repo" && env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --package demopkg "$bad_package_args") >|"$tmp/pkg-$bad_package_args.out" 2>|"$tmp/pkg-$bad_package_args.err"; then
         fail "--package unexpectedly accepted with $bad_package_args"
     fi
-    grep -Fq -- "--package is only valid with aur-push, or aur-deploy with --rollback" "$tmp/pkg-$bad_package_args.err" \
+    grep -Fq -- "--package is only valid with aur-push, aur-pull, or aur-deploy with --rollback" "$tmp/pkg-$bad_package_args.err" \
         || fail "--package refusal missing for $bad_package_args" "$tmp/pkg-$bad_package_args.err"
     [[ ! -e "$pkg_bad_repo/aur" ]] || fail "--package preflight refusal created aur/ for $bad_package_args"
 done
@@ -925,7 +926,7 @@ color_count="$(color_run COLOR=1 -n)" || exit 1
 # aur and git only write packaging files; the AUR push is aur-deploy (or --deploy).
 "$ROOT/bin/aurgen" --help >"$tmp/help.out" 2>&1 || fail "--help failed" "$tmp/help.out"
 grep -F -q -- 'on stdout (aur, aur-status, doctor' "$tmp/help.out" || fail "--help does not list aur among the --json modes" "$tmp/help.out"
-grep -F -q -- 'lint, test, aur-deploy, aur-push)' "$tmp/help.out" || fail "--help does not list aur-deploy and aur-push among the --json modes" "$tmp/help.out"
+grep -F -q -- 'lint, test, aur-deploy, aur-push, aur-pull)' "$tmp/help.out" || fail "--help does not list aur-deploy, aur-push and aur-pull among the --json modes" "$tmp/help.out"
 # The doc/ paths exist only in a checkout; an installed aurgen must name where the package puts them.
 grep -F -q -- '/usr/share/doc/aurgen/' "$tmp/help.out" || fail "--help does not name the installed guides under /usr/share/doc/aurgen/" "$tmp/help.out"
 if grep -E -q '^  (aur|git) .*upload to AUR' "$tmp/help.out"; then
@@ -1014,7 +1015,7 @@ grep -Fq 'must be sourced, not executed' "$tmp/vm-direct.err" || fail "lib/valid
 if ! (
     # shellcheck source=../lib/valid-modes.sh
     source "$ROOT/lib/valid-modes.sh"
-    expected_modes=(local aur git aur-init aur-deploy aur-push aur-status doctor clean recover test lint golden config)
+    expected_modes=(local aur git aur-init aur-deploy aur-push aur-pull aur-status doctor clean recover test lint golden config)
     [[ "${#VALID_MODES[@]}" -eq "${#expected_modes[@]}" ]] || exit 1
     for m in "${expected_modes[@]}"; do
         is_valid_mode "$m" || exit 2
@@ -1027,6 +1028,7 @@ if ! (
     usage_out="$(usage)"
     [[ "$usage_out" == *"Usage: aurgen <mode> [options]"* ]] || exit 4
     [[ "$usage_out" == *"aur-push"* && "$usage_out" == *"--build-only"* && "$usage_out" == *"--rollback"* ]] || exit 5
+    [[ "$usage_out" == *"  aur-pull  Fast-forward a behind AUR clone from the AUR"* ]] || exit 8
     [[ "$usage_out" == *"  recover   Restore the backups an interrupted run left in aur/"* ]] || exit 7
     [[ "$usage_out" != *"no changes, for testing"* && "$usage_out" == *"--dry-run       Preview"*"aur/dry-run/"* ]] || exit 6
 ); then
@@ -1270,7 +1272,7 @@ grep -F -q -- "--diff" <<< "$help_out" || fail "--help missing --diff" "$help_ou
 grep -F -q -- "--json" <<< "$help_out" || fail "--help missing --json" "$help_out"
 grep -F -q -- "--non-interactive" <<< "$help_out" || fail "--help missing --non-interactive" "$help_out"
 
-json_modes_refusal="--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push"
+json_modes_refusal="--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull"
 expect_refused_in_scratch diff-badmode "--diff is only valid with aur-status" --diff local
 expect_refused_in_scratch json-badmode "$json_modes_refusal" --json clean
 expect_refused_in_scratch json-deploy "--json cannot be combined with --deploy" --json --deploy aur
@@ -1710,7 +1712,7 @@ if grep -Fq -- '--nocheck' "$tmp/nc-env-makepkg.log"; then
 fi
 
 # --rollback is only valid with aur-deploy, fails before aurgen_init creates aur/, and env leakage is ignored.
-for bad_rollback_mode in local aur git aur-init aur-push aur-status clean lint config; do
+for bad_rollback_mode in local aur git aur-init aur-push aur-pull aur-status clean lint config; do
     rb_bad_repo="$tmp/rollback-$bad_rollback_mode"
     mkdir -p "$rb_bad_repo"
     git -C "$rb_bad_repo" init -q -b main

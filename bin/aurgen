@@ -523,8 +523,8 @@ fi
 export AURGEN_ROLLBACK="$rollback"
 if (( package_given )); then
     # aur-status and a plain aur-deploy compare or copy the generated files of one package.
-    if [[ "$MODE" != "aur-push" ]] && ! { [[ "$MODE" == "aur-deploy" ]] && (( rollback )); }; then
-        printf '%b--package is only valid with aur-push, or aur-deploy with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
+    if [[ "$MODE" != "aur-push" && "$MODE" != "aur-pull" ]] && ! { [[ "$MODE" == "aur-deploy" ]] && (( rollback )); }; then
+        printf '%b--package is only valid with aur-push, aur-pull, or aur-deploy with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
         exit 1
     fi
     if [[ -z "${AURGEN_AUR_PACKAGE:-}" ]]; then
@@ -625,24 +625,24 @@ else
 fi
 if (( status_json )); then
     case "$MODE" in
-        aur|aur-deploy|aur-push|aur-status|doctor|lint|test) ;;
+        aur|aur-deploy|aur-push|aur-pull|aur-status|doctor|lint|test) ;;
         config)
             case "${AURGEN_CONFIG_ACTION:-}" in
                 detect) ;;
                 show|s|list|l)
                     if [[ "${CONFIG_ARGS[1]:-}" != "effective" ]]; then
-                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
+                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
                         exit 1
                     fi
                     ;;
                 *)
-                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
+                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
                     exit 1
                     ;;
             esac
             ;;
         *)
-            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy or aur-push%b\n' "${RED:-}" "${RESET:-}" >&2
+            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
             exit 1
             ;;
     esac
@@ -785,7 +785,7 @@ case "$MODE" in
         # validate_before_push runs makepkg --printsrcinfo in the clone before the push.
         require makepkg git || exit 1
         ;;
-    aur-status)
+    aur-pull|aur-status)
         require git || exit 1
         ;;
     lint)
@@ -961,6 +961,11 @@ case "$MODE" in
     aur-push)
         status=0
         mode_aur_push || status=$?
+        exit "$status"
+        ;;
+    aur-pull)
+        status=0
+        mode_aur_pull || status=$?
         exit "$status"
         ;;
     aur-status)

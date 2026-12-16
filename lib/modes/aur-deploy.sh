@@ -6,7 +6,7 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-# aurgen aur-deploy and aur-push mode-specific logic
+# aurgen aur-deploy, aur-push and aur-pull mode-specific logic
 
 # Prevent direct execution
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -84,8 +84,8 @@ _aur_deploy_locked() {
     return "$status"
 }
 
-# The clone aur-push and aur-deploy --rollback act on. --package (AURGEN_AUR_PACKAGE) names
-# either sibling of the configured package, so neither needs a regeneration to switch clones.
+# The clone aur-push, aur-pull and aur-deploy --rollback act on. --package (AURGEN_AUR_PACKAGE) names
+# either sibling of the configured package, so none needs a regeneration to switch clones.
 # Without it the clone comes from aur/.SRCINFO, as for a deploy.
 # Usage: _aur_selected_package_name <mode>
 _aur_selected_package_name() {
@@ -269,6 +269,37 @@ _aur_push_mode() {
         printf '{"package":"%s","commit":%s,"pushed":%s,"dry_run":%s}\n' \
             "$(_aurgen_json_escape "$push_name")" "$(_aurgen_json_nullable_string "$commit")" \
             "$pushed" "$(_aur_json_bool "${dry_run:-0}")" >&"$_aur_json_fd" || return 1
+    fi
+    return 0
+}
+
+mode_aur_pull() {
+    if (( ${AURGEN_JSON:-0} )); then
+        _aur_with_json_stdout _aur_pull_mode
+        return $?
+    fi
+    _aur_pull_mode
+}
+
+_aur_pull_mode() {
+    log "${SILVER}[aur-pull] Fast-forward the AUR clone to origin's master.${RESET}"
+
+    # shellcheck disable=SC1091
+    . "$LIB_INSTALL_DIR/aur-integration.sh"
+
+    load_aur_integration_config || return 1
+
+    local pull_name
+    pull_name=$(_aur_selected_package_name aur-pull) || return 1
+    pull_from_aur "$pull_name" || return 1
+    if [[ -n "${_aur_json_fd:-}" ]]; then
+        # commits is null when a preview cannot count commits origin has but the clone lacks.
+        local commits=null
+        [[ -z "$AUR_PULL_COMMITS" ]] || commits="$AUR_PULL_COMMITS"
+        printf '{"package":"%s","before":%s,"after":%s,"updated":%s,"commits":%s,"dry_run":%s}\n' \
+            "$(_aurgen_json_escape "$pull_name")" "$(_aurgen_json_nullable_string "$AUR_PULL_BEFORE")" \
+            "$(_aurgen_json_nullable_string "$AUR_PULL_AFTER")" "$(_aur_json_bool "$AUR_PULL_UPDATED")" \
+            "$commits" "$(_aur_json_bool "${dry_run:-0}")" >&"$_aur_json_fd" || return 1
     fi
     return 0
 }

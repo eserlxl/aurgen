@@ -13,6 +13,7 @@ aurgen local                    # Build and test locally
 aurgen aur                      # Prepare for AUR release
 aurgen aur-deploy               # Deploy to AUR
 aurgen aur-push                 # Push a deployed clone to the AUR
+aurgen aur-pull                 # Fast-forward a behind AUR clone from the AUR
 aurgen aur-status               # Check AUR repository status
 ```
 
@@ -170,6 +171,30 @@ aurgen aur-push
 - SSH access to the AUR
 
 **Use case:** Push after `auto_push: false`, or from a machine that holds the AUR SSH key
+
+#### `aur-pull`
+Fast-forward a local AUR clone to the AUR's `master` after a co-maintainer or another workstation pushed to it.
+
+```bash
+aurgen aur-pull
+aurgen --dry-run aur-pull
+aurgen --package demopkg-git aur-pull
+```
+
+**What it does:**
+- Uses the package in `aur/.SRCINFO` (`pkgbase`, else `pkgname`), or the sibling clone `--package` names, under the same per-package clone lock as `aur-deploy` and `aur-push`
+- Refuses, without changing the clone, a missing or symlinked clone, a leftover `index.lock`, a rebase, `git am`, merge, cherry-pick or revert in progress (naming its `--abort` and `--continue`), uncommitted changes to tracked files and a detached `HEAD`
+- Fetches `origin`'s `master` with the configured `ssh_key` and fast-forwards `HEAD` with `git merge --ff-only`; an unborn branch takes `origin`'s `master` as it is
+- Exits 0 without changing anything when the clone is up to date or only ahead (it then names `aurgen aur-push`), or when `origin` has no `master` yet
+- Exits non-zero for a clone that has diverged from `origin` (unpushed commits on a base `origin` has moved past), naming `aurgen aur-deploy --rollback`
+- With `--dry-run`, queries `origin` with `git ls-remote` and changes no refs, `FETCH_HEAD` or index. A tip the clone already holds is counted; one it has not fetched yet is previewed as a fast-forward when the last fetched `origin/master` contains `HEAD`, and otherwise exits non-zero, since only the real run can fetch the history and tell a fast-forward from a divergence
+
+**Requirements:**
+- Git must be installed
+- A local AUR clone from `aurgen aur-init` or `aurgen aur-deploy`
+- SSH access to the AUR
+
+**Use case:** Bring the clone up to date after `aur-deploy`, `aur-push` or `aur-status` reports it behind origin, instead of running `git pull` past aurgen's lock and SSH key
 
 #### `aur-status`
 Check the status of your AUR repository.
@@ -453,10 +478,11 @@ aurgen aur-deploy --rollback
 ```
 
 #### `--package NAME`
-The AUR clone `aur-push` pushes or `aur-deploy --rollback` rolls back, instead of the one `aur/.SRCINFO` names. A maintainer who publishes both `<name>` and `<name>-git` can push or roll back either clone without running `aur` or `git` again first. Only the configured package name and its `-git` sibling are accepted; any other name stops the run. Every other mode, a plain `aur-deploy` and an empty name are refused before anything runs, since `aur-status` and a deploy compare or copy the generated files of one package.
+The AUR clone `aur-push` pushes, `aur-pull` fast-forwards or `aur-deploy --rollback` rolls back, instead of the one `aur/.SRCINFO` names. A maintainer who publishes both `<name>` and `<name>-git` can push, pull or roll back either clone without running `aur` or `git` again first. Only the configured package name and its `-git` sibling are accepted; any other name stops the run. Every other mode, a plain `aur-deploy` and an empty name are refused before anything runs, since `aur-status` and a deploy compare or copy the generated files of one package.
 
 ```bash
 aurgen --package demopkg aur-push
+aurgen --package demopkg-git aur-pull
 aurgen --dry-run --package demopkg-git aur-deploy --rollback
 ```
 
@@ -493,6 +519,7 @@ Emit a single JSON document to stdout and send informational/debug messages to s
 - `aur`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` as written), `release_tag`, `tarball_url`, `release` (`"created"`, `"existing"`, or `"none"` when no release was created or reused), `uploaded` (array of asset filenames uploaded this run), and `dry_run` (bool).
 - `aur-deploy`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` from the deployed `.SRCINFO`), `committed` (bool: this run created a commit), `commit` (the clone's `HEAD`, or `null` when it has none, as on a dry run without a clone), `pushed` (bool: this run pushed) and `dry_run` (bool). Pushing an earlier unpushed commit reports `committed: false, pushed: true`; `auto_push: false` reports `pushed: false`. Git output, the dry-run diff and the `AUR web:` line go to stderr; a failed run prints no document.
 - `aur-push`: emits `package`, `commit` (the clone's `HEAD`, or `null`), `pushed` (bool; `false` for `Nothing to push` and for `--dry-run`) and `dry_run` (bool). A failed run prints no document.
+- `aur-pull`: emits `package`, `before` and `after` (the clone's `HEAD` before and after the run, or `null` on an unborn branch; on `--dry-run` both are the unchanged `HEAD`), `updated` (bool: this run moved `HEAD`), `commits` (the commits the fast-forward took or would take; `0` when up to date, `null` when a `--dry-run` cannot count commits it has not fetched) and `dry_run` (bool). A failed run, a diverged clone included, prints no document.
 - `aur-status`: preserves `0`/`3` exit codes for up-to-date/missing clone vs deploy/push pending.
 - `doctor`: emits `ready`, `next` (the next command, or `null` when a check fails), `result`, `summary`, and `checks` (with `hints`) while preserving `0`/`1` exit codes.
 - `config detect`: emits detected metadata, dependencies, `systemd_units`, `copy_rules`, and `next` without creating `aur/`.
@@ -504,6 +531,7 @@ Emit a single JSON document to stdout and send informational/debug messages to s
 aurgen --json aur
 aurgen --json aur-deploy
 aurgen --json aur-push
+aurgen --json aur-pull
 aurgen --json aur-status
 aurgen --json doctor
 aurgen --json config detect

@@ -136,6 +136,29 @@ This command:
 - Existing local AUR clone with committed changes (for example after `aurgen aur-deploy` with `auto_push: false`)
 - Git and SSH access to AUR
 
+### `aurgen aur-pull`
+
+Fast-forward a local AUR clone to what a co-maintainer or another workstation pushed to the AUR.
+
+```bash
+aurgen aur-pull
+aurgen --dry-run aur-pull
+aurgen --json --package <name>-git aur-pull
+```
+
+This command:
+- Uses the package in `aur/.SRCINFO` (or the configured package name when `.SRCINFO` is absent), or the `<name>` / `<name>-git` sibling `--package` names, and takes the same per-package clone lock as `aur-deploy` and `aur-push`. A writable clone under a read-only `aur_repo_dir` still pulls: an existing shared lock is honored, and when none can be created the pull locks through `aurgen-pull.lock` in the clone's Git directory
+- Refuses a missing or symlinked clone, a leftover `index.lock`, a rebase, `git am`, merge, cherry-pick or revert in progress (with its `--abort` / `--continue` hint), uncommitted changes to tracked files and a detached `HEAD`, before it contacts `origin`
+- Fetches `master` from `origin` into `origin/master` (applying `ssh_key` if configured, with the clone isolated from a calling Git hook's environment) and fast-forwards `HEAD` with `git merge --ff-only --no-overwrite-ignore`, so an ignored local file (a patch being prepared) is never replaced by an incoming one; an unborn branch takes `origin`'s `master` as it is
+- Exits `0` without changes when `HEAD` already contains `origin`'s `master` (an ahead clone is told to run `aurgen aur-push`) or when `origin` has no `master` yet
+- Exits non-zero for a diverged clone, naming `aurgen aur-deploy --rollback` to drop the local commits before pulling again
+- `--dry-run` queries `origin` with `git ls-remote` under a read-only lock and leaves the clone's refs, `FETCH_HEAD` and index intact. A tip already in the clone is counted (`Would fast-forward <path> by N commit(s)`) or reported as diverged; a tip not fetched yet is previewed as a fast-forward when the last fetched `origin/master` contains `HEAD` (the AUR refuses non-fast-forward pushes), and otherwise the preview exits non-zero and leaves the decision to the real run
+- With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `before`, `after`, `updated`, `commits` (`null` when a preview cannot count unfetched commits) and `dry_run`. A failed run prints no document and exits non-zero
+
+**Requirements:**
+- Existing local AUR clone (from `aurgen aur-init` or `aurgen aur-deploy`)
+- Git and SSH access to AUR
+
 ### `aurgen aur-status`
 
 Check the status of your AUR repository.
