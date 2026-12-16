@@ -293,13 +293,16 @@ _aur_pull_mode() {
     pull_name=$(_aur_selected_package_name aur-pull) || return 1
     pull_from_aur "$pull_name" || return 1
     if [[ -n "${_aur_json_fd:-}" ]]; then
-        # commits is null when a preview cannot count commits origin has but the clone lacks.
-        local commits=null
+        # pulled_commits is null when a preview cannot count commits origin has but the clone lacks.
+        # commit is the clone's HEAD, as in the aur-deploy and aur-push documents.
+        # before, after and commits are kept as aliases for scripts written against the first release.
+        local commits=null before after
         [[ -z "$AUR_PULL_COMMITS" ]] || commits="$AUR_PULL_COMMITS"
-        printf '{"package":"%s","before":%s,"after":%s,"updated":%s,"commits":%s,"dry_run":%s}\n' \
-            "$(_aurgen_json_escape "$pull_name")" "$(_aurgen_json_nullable_string "$AUR_PULL_BEFORE")" \
-            "$(_aurgen_json_nullable_string "$AUR_PULL_AFTER")" "$(_aur_json_bool "$AUR_PULL_UPDATED")" \
-            "$commits" "$(_aur_json_bool "${dry_run:-0}")" >&"$_aur_json_fd" || return 1
+        before=$(_aurgen_json_nullable_string "$AUR_PULL_BEFORE")
+        after=$(_aurgen_json_nullable_string "$AUR_PULL_AFTER")
+        printf '{"package":"%s","previous_commit":%s,"commit":%s,"updated":%s,"pulled_commits":%s,"dry_run":%s,"before":%s,"after":%s,"commits":%s}\n' \
+            "$(_aurgen_json_escape "$pull_name")" "$before" "$after" "$(_aur_json_bool "$AUR_PULL_UPDATED")" \
+            "$commits" "$(_aur_json_bool "${dry_run:-0}")" "$before" "$after" "$commits" >&"$_aur_json_fd" || return 1
     fi
     return 0
 }

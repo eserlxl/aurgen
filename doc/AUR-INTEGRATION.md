@@ -153,7 +153,7 @@ This command:
 - Exits `0` without changes when `HEAD` already contains `origin`'s `master` (an ahead clone is told to run `aurgen aur-push`) or when `origin` has no `master` yet
 - Exits non-zero for a diverged clone, naming `aurgen aur-deploy --rollback` to drop the local commits before pulling again
 - `--dry-run` queries `origin` with `git ls-remote` under a read-only lock and leaves the clone's refs, `FETCH_HEAD` and index intact. A tip already in the clone is counted (`Would fast-forward <path> by N commit(s)`) or reported as diverged; a tip not fetched yet is previewed as a fast-forward when the last fetched `origin/master` contains `HEAD` (the AUR refuses non-fast-forward pushes), and otherwise the preview exits non-zero and leaves the decision to the real run
-- With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `before`, `after`, `updated`, `commits` (`null` when a preview cannot count unfetched commits) and `dry_run`. A failed run prints no document and exits non-zero
+- With `--json`, prints one JSON line on stdout after a successful run, everything else on stderr: `package`, `previous_commit` and `commit` (the clone's `HEAD` before and after the run, `null` on an unborn branch), `updated`, `pulled_commits` (`null` when a preview cannot count unfetched commits) and `dry_run`, plus `before`, `after` and `commits` as aliases of the first three for older scripts. A failed run prints no document and exits non-zero
 
 **Requirements:**
 - Existing local AUR clone (from `aurgen aur-init` or `aurgen aur-deploy`)

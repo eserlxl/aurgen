@@ -137,7 +137,7 @@ grep -Fq "(dry run) Would fetch origin's master ${remote_tip:0:12}" "$tmp/unfetc
 [[ "$(clone_state)" == "$state" ]] || fail "preview changed refs, FETCH_HEAD or the index"
 ( AURGEN_JSON=1 dry_run=1 mode_aur_pull ) >"$tmp/unfetched.json" 2>"$tmp/unfetched-json.err" || fail "JSON preview failed" "$tmp/unfetched-json.err"
 [[ "$(wc -l < "$tmp/unfetched.json")" == 1 ]] || fail "JSON preview did not print one line" "$tmp/unfetched.json"
-jq -e --arg h "$local_before" '.package == "demo" and .before == $h and .after == $h and .updated == false and .commits == null and .dry_run == true' \
+jq -e --arg h "$local_before" '.package == "demo" and .previous_commit == $h and .commit == $h and .updated == false and .pulled_commits == null and .dry_run == true and .before == $h and .after == $h and (has("commits") and .commits == null)' \
     "$tmp/unfetched.json" >/dev/null || fail "JSON preview document is wrong" "$tmp/unfetched.json"
 grep -Fq 'Would fetch' "$tmp/unfetched-json.err" || fail "JSON preview diagnostics did not go to stderr" "$tmp/unfetched-json.err"
 [[ "$(clone_state)" == "$state" ]] || fail "JSON preview changed the clone"
@@ -148,7 +148,7 @@ grep -Fq 'Would fetch' "$tmp/unfetched-json.err" || fail "JSON preview diagnosti
 grep -Fq '# co-maintainer 2' "$clone/PKGBUILD" || fail "aur-pull did not update the worktree"
 [[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-pull left the clone dirty"
 [[ "$(wc -l < "$tmp/pull.json")" == 1 ]] || fail "aur-pull --json did not print one line" "$tmp/pull.json"
-jq -e --arg b "$local_before" --arg a "$remote_tip" '.package == "demo" and .before == $b and .after == $a and .updated == true and .commits == 2 and .dry_run == false' \
+jq -e --arg b "$local_before" --arg a "$remote_tip" '.package == "demo" and .previous_commit == $b and .commit == $a and .updated == true and .pulled_commits == 2 and .dry_run == false and .before == $b and .after == $a and .commits == 2' \
     "$tmp/pull.json" >/dev/null || fail "aur-pull JSON document is wrong" "$tmp/pull.json"
 grep -Fq 'Fast-forwarded' "$tmp/pull.err" || fail "aur-pull --json did not report the fast-forward on stderr" "$tmp/pull.err"
 [[ -e "$tmp/aur/.aurgen-locks/demo" ]] || fail "aur-pull did not take the per-package clone lock"
@@ -269,7 +269,7 @@ fi
 ( AURGEN_AUR_PACKAGE=demo-git AURGEN_JSON=1 mode_aur_pull ) >"$tmp/unborn.json" 2>"$tmp/unborn.err" || fail "aur-pull failed on an unborn clone" "$tmp/unborn.err"
 [[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "aur-pull did not fast-forward the unborn branch" "$tmp/unborn.err"
 grep -Fq 'pkgname=demo-git' "$clone_git/PKGBUILD" || fail "the unborn branch's worktree was not checked out"
-jq -e --arg a "$git_tip" '.package == "demo-git" and .before == null and .after == $a and .updated == true and .commits == 1' \
+jq -e --arg a "$git_tip" '.package == "demo-git" and .previous_commit == null and .commit == $a and .updated == true and .pulled_commits == 1 and (has("before") and .before == null) and .after == $a and .commits == 1' \
     "$tmp/unborn.json" >/dev/null || fail "the unborn JSON document is wrong" "$tmp/unborn.json"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "--package demo-git changed the demo clone"
 if ( AURGEN_AUR_PACKAGE=other mode_aur_pull ) >"$tmp/badpkg.out" 2>"$tmp/badpkg.err"; then
@@ -290,7 +290,7 @@ if ! (cd "$cli_repo" && env -u PKGNAME -u AUR_DIR -u SRCINFO -u LIB_INSTALL_DIR 
     >"$tmp/cli.json" 2>"$tmp/cli.err"; then
     fail "aurgen --json --package demo-git aur-pull failed" "$tmp/cli.err"
 fi
-jq -e --arg a "$git_tip" '.package == "demo-git" and .after == $a and .updated == true and .commits == 1 and .dry_run == false' \
+jq -e --arg a "$git_tip" '.package == "demo-git" and .commit == $a and .updated == true and .pulled_commits == 1 and .dry_run == false and .after == $a and .commits == 1' \
     "$tmp/cli.json" >/dev/null || fail "the CLI JSON document is wrong" "$tmp/cli.json"
 [[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "the CLI did not fast-forward the -git clone"
 if ! (cd "$cli_repo" && env -u PKGNAME -u AUR_DIR -u SRCINFO -u LIB_INSTALL_DIR -u dry_run "$ROOT/bin/aurgen" -n --dry-run aur-pull </dev/null) \
