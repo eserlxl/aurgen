@@ -15,7 +15,8 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-manifest-read.XXXXXX")"
+# An empty tmp would create HOME and the XDG directories under the root.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-manifest-read.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
@@ -354,5 +355,16 @@ expect "compiled: Windows-only maturin requirement" 1 "" pyproject_is_compiled "
     "requires = [\"maturin>=1; sys_platform == 'win32'\"]" 'build-backend = "hatchling.build"')"
 expect "compiled: maturin required outside [build-system]" 1 "" pyproject_is_compiled "$(toml c-other '[build-system]' \
     'requires = ["hatchling"]' 'build-backend = "hatchling.build"' '[tool.other]' 'requires = ["maturin"]')"
+
+# A failing mktemp stops this file before it builds a path from an empty tmp: the
+# mkdir probe logs any call, which would otherwise create $tmp/home as /home. The
+# probes are functions, so they also run when the temp mount is noexec.
+if ! fixture_mktemp_probe_child; then
+    if fixture_probe_failing_mktemp "$ROOT/tests/test-manifest-read.sh" "$tmp/probe.log" >"$tmp/probe.out" 2>&1; then
+        fail "test-manifest-read.sh succeeded although mktemp failed" "$tmp/probe.out"
+    fi
+    grep -q '^mktemp ' "$tmp/probe.log" || fail "the failing mktemp probe never ran" "$tmp/probe.out"
+    ! grep -q '^mkdir ' "$tmp/probe.log" || fail "test-manifest-read.sh created directories after mktemp failed" "$tmp/probe.log"
+fi
 
 printf 'manifest-read tests passed.\n'

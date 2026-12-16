@@ -15,7 +15,8 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d)"
+# An empty tmp would point every fixture path, such as $tmp/bin/ssh, at the root.
+tmp="$(mktemp -d)" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 fail() {
@@ -505,5 +506,31 @@ refs_after=$(other_refs)
 $refs_before
 after:
 $refs_after"
+
+# A failing mktemp stops this file before it builds a fixture path from an empty tmp:
+# the mkdir probe logs any call, which would otherwise create $tmp/home as /home. The
+# probes are functions, so they also run when the temp mount is noexec.
+if ! fixture_mktemp_probe_child; then
+    if fixture_probe_failing_mktemp "$ROOT/tests/test-aur-pull.sh" "$tmp/probe.log" >"$tmp/probe.out" 2>&1; then
+        fail "test-aur-pull.sh succeeded although mktemp failed" "$tmp/probe.out"
+    fi
+    grep -q '^mktemp ' "$tmp/probe.log" || fail "the failing mktemp probe never ran" "$tmp/probe.out"
+    ! grep -q '^mkdir ' "$tmp/probe.log" || fail "test-aur-pull.sh created directories after mktemp failed" "$tmp/probe.log"
+fi
+
+# fixture-env.sh clears an inherited GIT_TEMPLATE_DIR, so scratch repositories get no hooks from it.
+mkdir -p "$tmp/git-template/hooks"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/git-template/hooks/post-commit"
+chmod +x "$tmp/git-template/hooks/post-commit"
+GIT_TEMPLATE_DIR="$tmp/git-template" git init -q "$tmp/template-control" || fail "git init with a template failed"
+[[ -e "$tmp/template-control/.git/hooks/post-commit" ]] || fail "the hook template was not copied without fixture-env.sh"
+(
+    export GIT_TEMPLATE_DIR="$tmp/git-template"
+    # shellcheck source=fixture-env.sh
+    source "$ROOT/tests/fixture-env.sh" || exit 1
+    git init -q "$tmp/template-fixture"
+) || fail "git init after sourcing fixture-env.sh failed"
+[[ ! -e "$tmp/template-fixture/.git/hooks/post-commit" ]] \
+    || fail "a fixture repository copied a hook from the inherited GIT_TEMPLATE_DIR"
 
 echo "PASS test-aur-pull.sh"

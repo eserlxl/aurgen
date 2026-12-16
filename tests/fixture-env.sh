@@ -7,6 +7,8 @@
 # See the LICENSE file in the project root for details.
 
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+# An inherited template directory would copy its hooks into every scratch repository.
+unset GIT_TEMPLATE_DIR
 # Repository settings inherited from a Git hook take precedence over git -C.
 fixture_git_vars=$(command git rev-parse --local-env-vars) || return 1
 while IFS= read -r fixture_git_var; do
@@ -48,6 +50,28 @@ if [[ -z "${fixture_env_cleared+x}" || "${fixture_env_cleared@a}" == *x* ]]; the
     fixture_env_cleared=1
     export -n fixture_env_cleared
 fi
+
+# Run test file $1 in a child Bash whose mktemp and mkdir log each call to $2 and fail.
+# They are exported functions, not scratch executables, so a noexec temp mount cannot
+# make the child find the real tools. The exported log path marks the child, whose own
+# probe must skip (fixture_mktemp_probe_child), so a probe that misfires cannot recurse.
+# Returns the child's exit status.
+fixture_probe_failing_mktemp() {
+    local file=$1 log=$2
+    : > "$log" || return 125
+    (
+        mktemp() { printf 'mktemp %s\n' "$*" >> "$AURGEN_TEST_MKTEMP_PROBE_LOG"; return 1; }
+        mkdir() { printf 'mkdir %s\n' "$*" >> "$AURGEN_TEST_MKTEMP_PROBE_LOG"; return 1; }
+        export -f mktemp mkdir
+        export AURGEN_TEST_MKTEMP_PROBE_LOG="$log"
+        timeout 60 bash "$file"
+    )
+}
+
+# Succeed inside a child that fixture_probe_failing_mktemp started.
+fixture_mktemp_probe_child() {
+    [[ -n "${AURGEN_TEST_MKTEMP_PROBE_LOG:-}" ]]
+}
 
 # Succeed when bwrap is on PATH and can create the namespaces a real sandbox
 # needs; rows that import a PKGBUILD or scan make install skip otherwise.

@@ -847,21 +847,22 @@ if compgen -G "$asig/.aurgen-artifact.*" >/dev/null; then
 fi
 
 # aur_verify_published_assets with real gpg: curl serves files from $pub by URL basename.
-pub="$tmp/published"
+# Shell syntax in its name proves the stub reads the directory as data, never as code.
+pub="$tmp/published \$HOME \`false\`"
 mkdir -p "$pub" "$tmp/curlbin"
-cat > "$tmp/curlbin/curl" <<EOF
+cat > "$tmp/curlbin/curl" <<'EOF'
 #!/bin/bash
 out="" url=""
-while (( \$# )); do
-    case "\$1" in
-        -o) out="\$2"; shift ;;
+while (( $# )); do
+    case "$1" in
+        -o) out="$2"; shift ;;
         -*) ;;
-        *) url="\$1" ;;
+        *) url="$1" ;;
     esac
     shift
 done
-[[ -n "\$out" && -f "$pub/\${url##*/}" ]] || exit 22
-cp -- "$pub/\${url##*/}" "\$out"
+[[ -n "$out" && -f "$AURGEN_TEST_CURL_PUB/${url##*/}" ]] || exit 22
+cp -- "$AURGEN_TEST_CURL_PUB/${url##*/}" "$out"
 EOF
 chmod +x "$tmp/curlbin/curl"
 # verify_published ASCII_ARMOR KEY TARBALL_FILE SIGNATURE_FILE: publish and check them.
@@ -875,7 +876,7 @@ verify_published() {
     cp -- "$4" "$pub/demo-1.0.0.tar.gz$ext"
     (
         set +u
-        export PATH="$tmp/curlbin:$PATH" GNUPGHOME="$tmp/gnupg"
+        export PATH="$tmp/curlbin:$PATH" GNUPGHOME="$tmp/gnupg" AURGEN_TEST_CURL_PUB="$pub"
         export AURGEN_ERROR_LOG="$tmp/verify.aurerr" AURGEN_LOG="$tmp/verify.aurlog" color_enabled=0
         export ascii_armor="$1" GPG_KEY_ID="$2" out="$tmp/vassets"
         export TARBALL=demo-1.0.0.tar.gz TARBALL_URL=https://example.invalid/releases/demo-1.0.0.tar.gz
