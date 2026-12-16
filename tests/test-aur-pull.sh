@@ -49,16 +49,24 @@ source "$ROOT/lib/config.sh"
 source "$ROOT/lib/modes/aur-deploy.sh"
 
 # The AUR SSH URLs are served from local bare repositories by an ssh on PATH, which also
-# receives the core.sshCommand an ssh_key adds. Every call is logged.
+# receives the core.sshCommand an ssh_key adds. Every call is logged. ssh -G resolves the
+# host alias aur-alias to the AUR host and every other host to itself, as an empty ssh_config does.
 upstream="$tmp/upstream.git"
 upstream_git="$tmp/upstream-git.git"
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/ssh" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$SSH_LOG"
+if [[ "${1:-}" == -G ]]; then
+    host="${*: -1}"
+    host="${host#*@}"
+    [[ "$host" == aur-alias ]] && host=aur.archlinux.org
+    printf 'hostname %s\n' "$host"
+    exit 0
+fi
 cmd="${*: -1}"
 case "$cmd" in
-    "git-upload-pack '/demo.git'"|"git-receive-pack '/demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+    "git-upload-pack '/demo.git'"|"git-receive-pack '/demo.git'"|"git-upload-pack 'demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
     "git-upload-pack '/demo-git.git'"|"git-receive-pack '/demo-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
 esac
 exit 1
@@ -405,5 +413,63 @@ grep -Fq "fix.patch" "$tmp/ignored.err" || fail "the ignored-file refusal did no
 mv "$clone/fix.patch" "$tmp/fix.patch.aside"
 ( mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
 [[ "$(<"$clone/fix.patch")" == "published" ]] || fail "aur-pull did not check out the published fix.patch"
+
+# 12. origin must name this package's AUR repository after insteadOf rewrites. Anything else is
+# refused before ssh queries it with the AUR key, and embedded credentials stay out of the message.
+aur_url="ssh://aur@aur.archlinux.org/demo.git"
+other_commit "$other" "# co-maintainer 7"
+remote_tip=$(git -C "$upstream" rev-parse master)
+expect_bad_origin() {
+    local name="$1" url="$2" mode
+    [[ -z "$url" ]] || git -C "$clone" remote set-url origin "$url"
+    for mode in mode_aur_pull env_dry_run_pull; do
+        : > "$SSH_LOG"
+        freeze_index
+        expect_refused "$name-$mode" "which is not the AUR repository of demo" "$mode"
+        if grep -qv -- '^-G ' "$SSH_LOG"; then
+            fail "aur-pull ($mode) ran ssh against origin $name" "$SSH_LOG"
+        fi
+        if grep -Fq 's3cret' "$tmp/$name-$mode.err"; then
+            fail "aur-pull ($mode) printed the credentials of origin $name" "$tmp/$name-$mode.err"
+        fi
+    done
+}
+expect_bad_origin other-package "ssh://aur@aur.archlinux.org/demo-git.git"
+expect_bad_origin other-host "ssh://aur@aur.example.org/demo.git"
+expect_bad_origin local-path "$upstream"
+expect_bad_origin https-credentials "https://user:s3cret@aur.example.org/demo.git"
+grep -Fq "fetches from https://aur.example.org/demo.git," "$tmp/https-credentials-mode_aur_pull.err" \
+    || fail "the refusal did not name the redacted origin URL" "$tmp/https-credentials-mode_aur_pull.err"
+git -C "$clone" remote set-url origin "$aur_url"
+git -C "$clone" config "url.ssh://aur@aur.example.org/.insteadOf" "ssh://aur@aur.archlinux.org/"
+expect_bad_origin insteadof ""
+grep -Fq "fetches from ssh://aur@aur.example.org/demo.git," "$tmp/insteadof-mode_aur_pull.err" \
+    || fail "the refusal did not name the rewritten origin URL" "$tmp/insteadof-mode_aur_pull.err"
+git -C "$clone" config --remove-section "url.ssh://aur@aur.example.org/"
+[[ "$(git -C "$clone" rev-parse HEAD)" != "$remote_tip" ]] || fail "a refused origin moved the clone"
+
+# The anonymous https URL passes the check; https itself is not allowed in this test.
+git -C "$clone" remote set-url origin "https://aur.archlinux.org/demo.git"
+for mode in mode_aur_pull env_dry_run_pull; do
+    if ( "$mode" ) >"$tmp/https-$mode.out" 2>"$tmp/https-$mode.err"; then
+        fail "aur-pull ($mode) reached origin over https in a test" "$tmp/https-$mode.out"
+    fi
+    if grep -Fq "not the AUR repository" "$tmp/https-$mode.err"; then
+        fail "aur-pull ($mode) refused the anonymous https URL of the package" "$tmp/https-$mode.err"
+    fi
+    grep -Fq "Cannot query origin" "$tmp/https-$mode.err" || fail "aur-pull ($mode) did not query the https origin" "$tmp/https-$mode.err"
+done
+
+# An scp-style AUR URL and an ssh_config host alias for the AUR host both pull.
+for url in "aur-alias:demo.git" "aur@aur.archlinux.org:demo.git"; do
+    git -C "$clone" remote set-url origin "$url"
+    ( dry_run=1 mode_aur_pull ) >"$tmp/accepted-dry.out" 2>"$tmp/accepted-dry.err" || fail "preview refused origin $url" "$tmp/accepted-dry.err"
+    grep -Fq "Would fetch origin's master ${remote_tip:0:12}" "$tmp/accepted-dry.out" || fail "preview did not query origin $url" "$tmp/accepted-dry.out"
+    ( mode_aur_pull ) >"$tmp/accepted.out" 2>"$tmp/accepted.err" || fail "aur-pull refused origin $url" "$tmp/accepted.err"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "aur-pull did not fast-forward through origin $url" "$tmp/accepted.err"
+    other_commit "$other" "# co-maintainer via $url"
+    remote_tip=$(git -C "$upstream" rev-parse master)
+done
+git -C "$clone" remote set-url origin "$aur_url"
 
 echo "PASS test-aur-pull.sh"

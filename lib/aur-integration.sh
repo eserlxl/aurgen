@@ -1682,6 +1682,26 @@ _aur_preview_unfetched_pull() {
     log "[aur-pull] (dry run) Would fetch origin's master ${tip:0:12} and fast-forward $repo to it (its commits are not fetched yet)"
 }
 
+# A pull queries origin with the AUR SSH key and fast-forwards to what it serves, so every
+# effective fetch URL of origin, after insteadOf rewrites, must be the AUR repository of
+# <pkgname>. The anonymous https URL counts: the AUR serves fetches over it.
+# Usage: _aur_verify_fetch_origin <aur_repo_path> <pkgname> <label>
+_aur_verify_fetch_origin() {
+    local repo="$1" pkgname="$2" label="$3" urls="" url="" shown="" status=0
+    local fix="point origin at ssh://aur@aur.archlinux.org/${pkgname}.git and drop any url.*.insteadOf rule that rewrites it"
+    if ! urls=$(_aur_clone_git "$repo" remote get-url --all origin 2>/dev/null) || [[ -z "$urls" ]]; then
+        err "$label Cannot read the URL of origin in AUR clone $repo; $fix"
+        return 1
+    fi
+    while IFS= read -r url; do
+        _aur_push_url_reaches_aur "$url" "$pkgname" https-ok && continue
+        shown=$(_aur_display_push_url "$url")
+        err "$label AUR clone $repo fetches from $shown, which is not the AUR repository of $pkgname; $fix"
+        status=1
+    done <<< "$urls"
+    return "$status"
+}
+
 _aur_pull_repo() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname" label="[aur-pull]"
@@ -1712,6 +1732,7 @@ _aur_pull_repo() {
     # shellcheck disable=SC2034 # result variable read by mode_aur_pull
     AUR_PULL_BEFORE="$before" AUR_PULL_AFTER="$before"
 
+    _aur_verify_fetch_origin "$aur_repo_path" "$pkgname" "$label" || return 1
     local -a git_cmd=(_aur_clone_git "$aur_repo_path")
     aur_apply_ssh_key git_cmd
     if ! refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
