@@ -1948,6 +1948,45 @@ rollback_aur_repo() {
     fi
 }
 
+# A rollback's git clean keeps ignored files, but its reset to origin's tip overwrites any ignored
+# file that tip tracks, holds as a directory, or nests under one of its files. Ignored files are
+# listed one by one (traditional mode with -uall), so an ignored directory of build output collides
+# only through a file the tip also tracks, never because the tip adds other files beside it.
+# Usage: _aur_rollback_ignored_collisions <clone> <commit>; prints one colliding path per line.
+_aur_rollback_ignored_collisions() {
+    local aur_repo_path="$1" tip="$2" entry meta path parent
+    local -a tree_entries=() ignored_entries=()
+    local -A tracked=()
+    mapfile -d '' -t tree_entries < <(_aur_clone_git "$aur_repo_path" ls-tree -r -t -z --full-tree "$tip" 2>/dev/null)
+    wait "$!" || return 1
+    for entry in "${tree_entries[@]}"; do
+        meta="${entry%%$'\t'*}"
+        meta="${meta#* }"
+        tracked["${entry#*$'\t'}"]="${meta%% *}"
+    done
+    mapfile -d '' -t ignored_entries < <(
+        GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --ignored=traditional -uall -z 2>/dev/null
+    )
+    wait "$!" || return 1
+    for entry in "${ignored_entries[@]}"; do
+        [[ "$entry" == '!! '* ]] || continue
+        path="${entry:3}"
+        path="${path%/}"
+        if [[ -n "${tracked[$path]+set}" ]]; then
+            printf '%s\n' "${entry:3}"
+            continue
+        fi
+        parent="$path"
+        while [[ "$parent" == */* ]]; do
+            parent="${parent%/*}"
+            if [[ -n "${tracked[$parent]+set}" && "${tracked[$parent]}" != tree ]]; then
+                printf '%s\n' "${entry:3}"
+                break
+            fi
+        done
+    done
+}
+
 _aur_rollback_repo() (
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
@@ -2027,6 +2066,19 @@ _aur_rollback_repo() (
     if (( ahead_count == 0 )) && [[ -z "$git_status" ]]; then
         log "[aur-integration] AUR repository $aur_repo_path is clean and up to date with $upstream_short; nothing to roll back"
         return 0
+    fi
+
+    if (( ahead_count > 0 )); then
+        local collisions=""
+        if ! collisions=$(_aur_rollback_ignored_collisions "$aur_repo_path" "$tip"); then
+            err "[aur-integration] Failed to check ignored files in $aur_repo_path against $upstream_short"
+            return 1
+        fi
+        if [[ -n "$collisions" ]]; then
+            err "[aur-integration] Refusing to reset $aur_repo_path to $upstream_short: it would overwrite these ignored local files; move them aside and retry:"
+            printf '%s\n' "$collisions" | sed 's/^/  /' >&2
+            return 1
+        fi
     fi
 
     : "${dry_run:=0}"

@@ -427,7 +427,44 @@ grep -Fq "fix.patch" "$tmp/ignored.err" || fail "the ignored-file refusal did no
 [[ "$(<"$clone/fix.patch")" == "local work" ]] || fail "aur-pull replaced the ignored local fix.patch"
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "aur-pull moved HEAD while refusing an ignored file"
 [[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-pull left the clone dirty after refusing an ignored file"
+# The rollback a diverged pull points to resets to origin's tip, so its preview and the real run
+# refuse the same ignored file. Ignored build artifacts the tip does not track stay in place.
+behind_head="$local_head"
+# A real rollback takes the shared clone lock for writing, unlike the pull above.
+[[ ! -e "$ro_parent/.aurgen-locks/demo" ]] || chmod 0644 "$ro_parent/.aurgen-locks/demo"
+printf '*.pkg.tar.*\n/src/\n' >> "$clone/.git/info/exclude"
+printf 'built\n' > "$clone/demo-1.0.0-1-any.pkg.tar.zst"
+mkdir -p "$clone/src" && printf 'extracted\n' > "$clone/src/demo.c"
+# origin also starts tracking a file inside the ignored src/ directory. Only an ignored file at a
+# tracked path collides; the build output beside it does not block the reset.
+mkdir -p "$other/src" && printf 'upstream\n' > "$other/src/upstream.patch"
+git -C "$other" add src/upstream.patch && commit_in "$other" "add src/upstream.patch" && git -C "$other" push -q origin HEAD:master
+printf '# local diverging\n' >> "$clone/PKGBUILD"
+git -C "$clone" add PKGBUILD && commit_in "$clone" "local diverging"
+local_head=$(git -C "$clone" rev-parse HEAD)
+for rb_dry in 1 0; do
+    if ( AURGEN_ROLLBACK=1 dry_run=$rb_dry mode_aur_deploy ) >"$tmp/ignored-rb-$rb_dry.out" 2>"$tmp/ignored-rb-$rb_dry.err"; then
+        fail "aur-deploy --rollback (dry_run=$rb_dry) accepted a reset over an ignored local file" "$tmp/ignored-rb-$rb_dry.out"
+    fi
+    grep -Fq "it would overwrite these ignored local files; move them aside and retry" "$tmp/ignored-rb-$rb_dry.err" \
+        || fail "the rollback (dry_run=$rb_dry) did not explain the ignored-file refusal" "$tmp/ignored-rb-$rb_dry.err"
+    grep -Fxq "  fix.patch" "$tmp/ignored-rb-$rb_dry.err" || fail "the rollback (dry_run=$rb_dry) did not name fix.patch" "$tmp/ignored-rb-$rb_dry.err"
+    if grep -Eq 'pkg\.tar|src' "$tmp/ignored-rb-$rb_dry.err"; then
+        fail "the rollback (dry_run=$rb_dry) named an ignored file origin does not track" "$tmp/ignored-rb-$rb_dry.err"
+    fi
+    [[ "$(<"$clone/fix.patch")" == "local work" ]] || fail "the rollback (dry_run=$rb_dry) replaced the ignored local fix.patch"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$local_head" ]] || fail "the rollback (dry_run=$rb_dry) moved HEAD while refusing an ignored file"
+done
 mv "$clone/fix.patch" "$tmp/fix.patch.aside"
+( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/ignored-rb-ok.out" 2>"$tmp/ignored-rb-ok.err" \
+    || fail "the rollback failed once the ignored file moved aside" "$tmp/ignored-rb-ok.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$(git -C "$upstream" rev-parse master)" ]] || fail "the rollback did not reset to origin's master"
+[[ "$(<"$clone/fix.patch")" == "published" ]] || fail "the rollback did not check out the published fix.patch"
+[[ "$(<"$clone/demo-1.0.0-1-any.pkg.tar.zst")" == "built" && "$(<"$clone/src/demo.c")" == "extracted" ]] \
+    || fail "the rollback removed ignored build artifacts origin does not track"
+[[ "$(<"$clone/src/upstream.patch")" == "upstream" ]] || fail "the rollback did not check out origin's file inside the ignored src/"
+# Back to the behind clone, the ignored file still aside, so the pull fast-forwards over it.
+git -C "$clone" reset -q --hard "$behind_head"
 ( mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
 [[ "$(<"$clone/fix.patch")" == "published" ]] || fail "aur-pull did not check out the published fix.patch"
 
