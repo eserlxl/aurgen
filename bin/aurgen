@@ -559,10 +559,6 @@ if (( status_diff && status_json )); then
     printf '%b--diff cannot be combined with --json%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
 fi
-if (( status_json && deploy )); then
-    printf '%b--json cannot be combined with --deploy%b\n' "${RED:-}" "${RESET:-}" >&2
-    exit 1
-fi
 # A rollback reports what it reverted as text; it has no result document.
 if (( status_json && rollback )); then
     printf '%b--json cannot be combined with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
@@ -646,24 +642,24 @@ else
 fi
 if (( status_json )); then
     case "$MODE" in
-        aur|aur-deploy|aur-push|aur-pull|aur-status|doctor|lint|test) ;;
+        aur|git|aur-deploy|aur-push|aur-pull|aur-status|doctor|lint|test) ;;
         config)
             case "${AURGEN_CONFIG_ACTION:-}" in
                 detect) ;;
                 show|s|list|l)
                     if [[ "${CONFIG_ARGS[1]:-}" != "effective" ]]; then
-                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
+                        printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with git, aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
                         exit 1
                     fi
                     ;;
                 *)
-                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
+                    printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with git, aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
                     exit 1
                     ;;
             esac
             ;;
         *)
-            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
+            printf '%b--json is only valid with aur, aur-status, doctor, config detect, config show effective, lint, or test, and with git, aur-deploy, aur-push or aur-pull%b\n' "${RED:-}" "${RESET:-}" >&2
             exit 1
             ;;
     esac
@@ -839,6 +835,26 @@ _AURGEN_HAD_SRCINFO=0
 _AURGEN_ARTIFACTS_COMMITTED=0
 # Generated hook and release asset paths this run created.
 _AURGEN_RUN_ARTIFACTS=()
+# Scratch directory holding the step documents of a --json --deploy run.
+_AURGEN_JSON_TMP=""
+
+_aurgen_json_cleanup() {
+    [[ -n "$_AURGEN_JSON_TMP" ]] || return 0
+    rm -rf -- "$_AURGEN_JSON_TMP"
+    _AURGEN_JSON_TMP=""
+}
+
+# Print one document: the mode's fields plus "deploy" holding the deploy document.
+# Usage: _aurgen_print_merged_json <mode-json-file> <deploy-json-file>
+_aurgen_print_merged_json() {
+    local mode_doc="" deploy_doc=""
+    mode_doc=$(<"$1") && deploy_doc=$(<"$2") || return 1
+    if [[ "$mode_doc" != "{"*"}" || "$deploy_doc" != "{"*"}" || "$mode_doc" == *$'\n'* || "$deploy_doc" == *$'\n'* ]]; then
+        err "[aurgen] --json --deploy: a step did not print one JSON document"
+        return 1
+    fi
+    printf '%s,"deploy":%s}\n' "${mode_doc%"}"}" "$deploy_doc"
+}
 
 _aurgen_on_mode_exit() {
     local rc=$?
@@ -904,12 +920,12 @@ _aurgen_on_mode_exit() {
 _aurgen_on_output_locked() {
     # A build or Git helper can outlive the CLI with a copy of this descriptor.
     cli_lock_fd="$_AURGEN_LOCK_FD"
-    trap 'flock -u "$cli_lock_fd"' EXIT
+    trap '_aurgen_json_cleanup; flock -u "$cli_lock_fd"' EXIT
     case "$MODE" in local|aur|git) ;; *) return 0 ;; esac
     if (( ! dry_run && ${AURGEN_KEEP_PREV:-0} != 1 )); then
         # Keep backups on the output filesystem so hooks and release assets can be renamed.
         _AURGEN_RECOVERY_DIR="$(mktemp -d "$OUT_DIR/.aurgen-recovery.XXXXXX")" || return 1
-        trap '_aurgen_on_mode_exit; flock -u "$cli_lock_fd"' EXIT
+        trap '_aurgen_on_mode_exit; _aurgen_json_cleanup; flock -u "$cli_lock_fd"' EXIT
         mkdir -p -- "$_AURGEN_RECOVERY_DIR/prev" "$_AURGEN_RECOVERY_DIR/assets" || return 1
     fi
 }
@@ -965,11 +981,23 @@ case "$MODE" in
         # The mode closes its copy before install_pkg or on error. The CLI's
         # descriptor stays open through --deploy and any EXIT recovery.
         exec {mode_lock_fd}>&"$cli_lock_fd" || exit 1
-        _AURGEN_LOCK_FD="$mode_lock_fd" "mode_$MODE" || exit $?
+        if (( status_json && deploy )); then
+            # Capture each step's document in this shell, not a subshell: the recovery state
+            # and the lock descriptor must stay here for the EXIT handler. A failed step
+            # exits before anything reaches stdout.
+            _AURGEN_JSON_TMP=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-json.XXXXXX") || exit 1
+            _AURGEN_LOCK_FD="$mode_lock_fd" "mode_$MODE" >|"$_AURGEN_JSON_TMP/mode.json" || exit $?
+        else
+            _AURGEN_LOCK_FD="$mode_lock_fd" "mode_$MODE" || exit $?
+        fi
         if [[ "$MODE" != aur ]] && (( ! dry_run )); then
             aur_save_install_baseline "$OUT_DIR" || exit 1
         fi
-        if (( deploy )); then
+        if (( status_json && deploy )); then
+            mode_aur_deploy >|"$_AURGEN_JSON_TMP/deploy.json" || exit 1
+            _aurgen_print_merged_json "$_AURGEN_JSON_TMP/mode.json" "$_AURGEN_JSON_TMP/deploy.json" || exit 1
+            _aurgen_json_cleanup
+        elif (( deploy )); then
             mode_aur_deploy || exit 1
         fi
         ;;

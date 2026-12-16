@@ -639,7 +639,36 @@ _git_restore_pkgbuild() {
     fi
 }
 
+# [epoch:]pkgver-pkgrel as written in a PKGBUILD; prints nothing without pkgver or pkgrel.
+# Usage: _git_written_version <pkgbuild>
+_git_written_version() {
+    local file="$1" key line value epoch="" pkgver="" pkgrel=""
+    for key in epoch pkgver pkgrel; do
+        line=$(awk -v key="$key" '$0 ~ "^[[:space:]]*" key "[[:space:]]*=" { sub(/^[^=]*=/, ""); print; exit }' "$file") || return 1
+        [[ -n "$line" ]] || continue
+        value=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$line")")")
+        printf -v "$key" '%s' "$value"
+    done
+    [[ -n "$pkgver" && -n "$pkgrel" ]] || return 0
+    printf '%s' "${epoch:+${epoch}:}${pkgver}-${pkgrel}"
+}
+
+# The --json result document of a successful git run.
+# Usage: _git_print_json <package> <version> <branch> <dry_run>
+_git_print_json() {
+    local dry_json="false"
+    (( $4 )) && dry_json="true"
+    printf '{"package":"%s","version":%s,"branch":%s,"dry_run":%s}\n' \
+        "$(_aurgen_json_escape "$1")" "$(_aurgen_json_nullable_string "$2")" \
+        "$(_aurgen_json_nullable_string "$3")" "$dry_json"
+}
+
 mode_git() {
+    # Under --json, logs and build output go to stderr; the document goes to json_fd.
+    local json_fd=""
+    if (( ${AURGEN_JSON:-0} )); then
+        exec {json_fd}>&1 1>&2
+    fi
     log "[git] Prepare PKGBUILD for VCS (git) package. No tarball is created."
     # origin/HEAD is the clone default; a local checkout may be on another branch.
     local default_branch pkgname_short repo_name
@@ -723,5 +752,14 @@ mode_git() {
     else
         exec {lock_fd}>&-
         install_pkg "git" || exit $?
+    fi
+    if [[ -n "$json_fd" ]]; then
+        local written_version="" json_status=0
+        written_version=$(_git_written_version "$PKGBUILD") || json_status=1
+        if (( json_status == 0 )); then
+            _git_print_json "${pkgname_short}-git" "$written_version" "$default_branch" "${dry_run:-0}" >&"$json_fd" || json_status=1
+        fi
+        exec 1>&"$json_fd" {json_fd}>&-
+        return "$json_status"
     fi
 }

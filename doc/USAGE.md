@@ -484,10 +484,11 @@ AURGEN_OVERWRITE_ASSETS=1 AURGEN_NON_INTERACTIVE=1 aurgen --no-wait aur
 ```
 
 #### `--deploy`
-After a successful `aur` or `git` run, deploys the generated PKGBUILD and `.SRCINFO` to the AUR.
+After a successful `aur` or `git` run, deploys the generated PKGBUILD and `.SRCINFO` to the AUR. With `--json`, the run prints one document: the mode's fields plus a nested `deploy` object (see [`--json`](#--json)).
 
 ```bash
 aurgen --deploy git
+aurgen --json --deploy git
 ```
 
 #### `--rollback`
@@ -536,8 +537,10 @@ aurgen --online doctor
 ```
 
 #### `--json`
-Emit a single JSON document to stdout and send informational/debug messages to stderr. Cannot be combined with `--diff`, `--deploy` or `--rollback`.
+Emit a single JSON document to stdout and send informational/debug messages to stderr. Cannot be combined with `--diff` or `--rollback`.
 - `aur`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` as written), `release_tag`, `tarball_url`, `release` (`"created"`, `"existing"`, or `"none"` when no release was created or reused), `uploaded` (array of asset filenames uploaded this run), and `dry_run` (bool).
+- `git`: emits `package` (`<name>-git`), `version` (`[epoch:]pkgver-pkgrel` as written; after `--build-only`, the `pkgver` the build wrote back), `branch` (the `#branch=` written into the source, or `null` on a detached checkout that leaves it out) and `dry_run` (bool). Build output goes to stderr; a failed run prints no document.
+- `aur --deploy`, `git --deploy`: emit the mode's fields plus `deploy`, the `aur-deploy` document below, in one line. If generation or the deploy fails, the run prints no document and exits non-zero.
 - `aur-deploy`: emits `package`, `version` (`[epoch:]pkgver-pkgrel` from the deployed `.SRCINFO`), `committed` (bool: this run created a commit), `commit` (the clone's `HEAD`, or `null` when it has none, as on a dry run without a clone), `pushed` (bool: this run pushed) and `dry_run` (bool). Pushing an earlier unpushed commit reports `committed: false, pushed: true`; `auto_push: false` reports `pushed: false`. Git output, the dry-run diff and the `AUR web:` line go to stderr; a failed run prints no document.
 - `aur-push`: emits `package`, `commit` (the clone's `HEAD`, or `null`), `pushed` (bool; `false` for `Nothing to push` and for `--dry-run`) and `dry_run` (bool). A failed run prints no document.
 - `aur-pull`: emits `package`, `previous_commit` and `commit` (the clone's `HEAD` before and after the run, or `null` on an unborn branch; on `--dry-run` both are the unchanged `HEAD`), `updated` (bool: this run moved `HEAD`), `pulled_commits` (the commits the fast-forward took or would take; `0` when up to date, `null` when a `--dry-run` cannot count commits it has not fetched) and `dry_run` (bool). `before`, `after` and `commits` repeat `previous_commit`, `commit` and `pulled_commits` for scripts written against the first release. A failed run, a diverged clone included, prints no document.
@@ -550,6 +553,8 @@ Emit a single JSON document to stdout and send informational/debug messages to s
 
 ```bash
 aurgen --json aur
+aurgen --json git
+aurgen --json --deploy aur
 aurgen --json aur-deploy
 aurgen --json aur-push
 aurgen --json aur-pull

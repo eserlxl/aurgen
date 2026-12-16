@@ -290,8 +290,10 @@ aurgen --non-interactive aur-push    # pushes deployed commits; with nothing to 
 
 Any failing step (a diverged clone, validation, signing) ends the script non-zero, so the timer or
 CI job reports it. `aurgen --json aur` prints `package`, `version`, `release_tag`, `tarball_url`,
-`release` and `uploaded` (see [USAGE.md](USAGE.md#--json)); `--json` cannot be combined with
-`--deploy`, so the deploy is its own step. `aurgen --json aur-deploy` and `aurgen --json aur-push`
+`release` and `uploaded` (see [USAGE.md](USAGE.md#--json)). This job keeps the deploy as its own step
+so a failed deploy can be retried without a new release; a job that does not need the retry can run
+`aurgen --json --deploy aur` (or `aurgen --json --deploy git`), which prints one document with the
+mode's fields and a nested `deploy` object, and nothing when either step fails. `aurgen --json aur-deploy` and `aurgen --json aur-push`
 report `committed`, `commit` and `pushed`, so a wrapper can tell a new commit from "nothing to
 commit" and a pushed commit from one `auto_push: false` left in the clone.
 

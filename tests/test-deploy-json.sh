@@ -127,17 +127,13 @@ pkgrel=$(awk -F ' = ' '/^[[:space:]]*pkgrel[[:space:]]*=/ { print $2; exit }' "$
 [[ -n "$pkgver" && -n "$pkgrel" ]] || fail "git mode .SRCINFO has no pkgver or pkgrel"
 version="\"$pkgver-$pkgrel\""
 
-# Refused before anything runs: --rollback has no result document, --deploy leaves stdout to aur.
+# Refused before anything runs: --rollback has no result document. --json --deploy is
+# one aur or git run with a merged document; tests/test-git-deploy-json.sh checks it.
 if run json-rollback --json aur-deploy --rollback; then
     fail "--json aur-deploy --rollback succeeded" json-rollback
 fi
 grep -Fq -- '--json cannot be combined with --rollback' "$tmp/json-rollback.err" || fail "--json --rollback was not refused by the CLI check" json-rollback
 [[ ! -s "$tmp/json-rollback.out" ]] || fail "refused --json --rollback wrote stdout" json-rollback
-if run json-deploy-flag --json --deploy aur; then
-    fail "--json --deploy aur succeeded" json-deploy-flag
-fi
-grep -Fq -- '--json cannot be combined with --deploy' "$tmp/json-deploy-flag.err" || fail "--json --deploy was not refused" json-deploy-flag
-[[ ! -s "$tmp/json-deploy-flag.out" ]] || fail "refused --json --deploy wrote stdout" json-deploy-flag
 
 # A dry run previews on stderr and reports no commit: the clone has none yet.
 run dry --dry-run --json aur-deploy || fail "--dry-run --json aur-deploy failed" dry
