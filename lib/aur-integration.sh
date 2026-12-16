@@ -1684,10 +1684,28 @@ aur_check_push_destination() {
 
 # Compare with origin's fetched master, or the cached ref when offline.
 _aur_upstream_status() {
-    local repo="$1" push_enabled="$2" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
+    local repo="$1" push_enabled="$2" fetch_mode="${3:-fetch}" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
     local -a git_cmd=(_aur_clone_git "$repo")
     aur_apply_ssh_key git_cmd
-    if ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+    if [[ "$fetch_mode" == read-only ]]; then
+        # Look the tip up without writing FETCH_HEAD, refs or objects to the clone.
+        local tip=""
+        if refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+            tip=$(awk -F '\t' '$2 == "refs/heads/master" { print $1; exit }' <<< "$refs") || return 2
+        else
+            warn "[aur-integration] Cannot reach origin from $repo; checking against the last fetched state"
+        fi
+        if [[ -n "$tip" ]]; then
+            if _aur_clone_git "$repo" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+                _aur_clone_git "$repo" merge-base --is-ancestor "$tip" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
+                return $?
+            fi
+            # A complete clone holds every ancestor of HEAD, so an unknown tip is a commit it lacks.
+            # A shallow clone can miss old commits, so ancestry stays unverified there.
+            [[ "$(_aur_clone_git "$repo" rev-parse --is-shallow-repository 2>/dev/null)" == false ]] || return 2
+            return 1
+        fi
+    elif ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
     fi
     # The tracking branch does not decide publication, but one Git cannot read means a damaged clone.
@@ -1728,15 +1746,115 @@ _aur_upstream_status() {
 }
 
 # Return 0 to proceed, 1 for a non-ancestor, and 2 when ancestry cannot be verified.
-# Usage: aur_upstream_contained <repo> [push-enabled]
+# read-only compares with origin's current master without fetching into the clone.
+# Usage: aur_upstream_contained <repo> [push-enabled [fetch|read-only]]
 aur_upstream_contained() {
     local status=0
-    _aur_upstream_status "$1" "${2:-true}" || status=$?
+    _aur_upstream_status "$1" "${2:-true}" "${3:-fetch}" || status=$?
     if (( status > 1 )); then
         err "[aur-integration] Cannot verify ancestry in $1. Check the upstream ref and Git objects before retrying."
         return 2
     fi
     return "$status"
+}
+
+# Push URLs a deploy may commit for. With auto_push every push URL must be the AUR repository of
+# <pkgname>. A commit-only deploy may keep the anonymous https URL or an origin outside the AUR;
+# aur-push refuses those later. AUR URLs must all name this package now.
+# Usage: _aur_check_deploy_destination <aur_repo_path> <pkgname>
+_aur_check_deploy_destination() {
+    local aur_repo_path="$1" pkgname="$2" remotes
+    if [[ "$AUR_AUTO_PUSH" == true ]]; then
+        aur_check_push_destination "$aur_repo_path" "$pkgname"
+    elif ! remotes=$(_aur_clone_git "$aur_repo_path" remote); then
+        err "[aur-integration] Cannot list the remotes of AUR clone $aur_repo_path"
+        return 1
+    elif [[ $'\n'"$remotes"$'\n' == *$'\n'origin$'\n'* ]]; then
+        aur_verify_push_destination "$aur_repo_path" "$pkgname" commit
+    fi
+}
+
+# Refuse a clone that is behind origin or has diverged from it, naming the command that fixes it.
+# Usage: _aur_check_deploy_upstream <aur_repo_path> <pkgname> [fetch|read-only]
+_aur_check_deploy_upstream() {
+    local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0
+    aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" "${3:-fetch}" || status=$?
+    (( status == 0 )) && return 0
+    (( status == 1 )) || return 1
+    # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
+    [[ "$pkgname" == *-git ]] && rerun_mode=git
+    # With commits of its own the clone has diverged: a pull --ff-only would abort.
+    own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
+    if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
+        err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
+    else
+        err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
+    fi
+    return 1
+}
+
+# Usage: _aur_check_deploy_clean <aur_repo_path>
+_aur_check_deploy_clean() {
+    local repo_status
+    if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$1" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
+        err "[aur-integration] AUR clone $1 has uncommitted changes, or git status failed there; commit or discard the changes there before deploying"
+        return 1
+    fi
+}
+
+# The override, when set, is the identity; otherwise the clone's config (local, then global)
+# supplies it, and git also takes it from its environment.
+# Usage: _aur_check_commit_identity <aur_repo_path>
+_aur_check_commit_identity() {
+    local aur_repo_path="$1" git_name="$AUR_GIT_USER_NAME" git_email="$AUR_GIT_USER_EMAIL"
+    if [[ -z "$git_name" ]]; then
+        git_name=$(_aur_clone_git "$aur_repo_path" config user.name 2>/dev/null || true)
+    fi
+    if [[ -z "$git_email" ]]; then
+        git_email=$(_aur_clone_git "$aur_repo_path" config user.email 2>/dev/null || true)
+    fi
+    git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
+    git_email="${git_email:-${GIT_AUTHOR_EMAIL:-${GIT_COMMITTER_EMAIL:-${EMAIL:-}}}}"
+    if [[ -z "$git_name" || -z "$git_email" ]]; then
+        err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $(printf '%q' "$aur_repo_path") config user.name ... && git -C $(printf '%q' "$aur_repo_path") config user.email ..."
+        return 1
+    fi
+}
+
+# Read-only readiness checks for aur --strict --deploy: refuse, before the release is built,
+# signed or uploaded, a clone that the deploy after the upload would refuse. A missing clone
+# passes, since the deploy clones it. Outside a dry run origin's master is looked up with
+# ls-remote to check ancestry; nothing is fetched into the clone (FETCH_HEAD and refs stay).
+# An operation that holds the clone lock fails the check; no lock file is created.
+# Usage: aur_deploy_preflight <pkgname>
+aur_deploy_preflight() {
+    local -a extra_names=()
+    # shellcheck disable=SC2034 # Filled through a nameref; only the resolution check matters here.
+    local -A extra_sources=()
+    _aur_extra_sources extra_names extra_sources || return 1
+    _aur_with_clone_lock --read-only _aur_deploy_preflight "$1"
+}
+
+_aur_deploy_preflight() {
+    local pkgname="$1" aur_repo_path="$AUR_REPO_DIR/$1" op=""
+    if ! aur_is_clone_root "$aur_repo_path"; then
+        if [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
+            err "[aur-integration] $aur_repo_path exists but is not the root of a git clone; move/remove it or run 'aurgen aur-init' to reinitialize"
+            return 1
+        fi
+        return 0
+    fi
+    aur_clone_unlocked "$aur_repo_path" || return 1
+    if op=$(aur_clone_operation "$aur_repo_path"); then
+        err "[aur-integration] AUR clone $aur_repo_path has a $op in progress; $(aur_clone_operation_hint "$aur_repo_path" "$op")"
+        return 1
+    fi
+    _aur_check_deploy_clean "$aur_repo_path" || return 1
+    _aur_check_deploy_destination "$aur_repo_path" "$pkgname" || return 1
+    _aur_check_commit_identity "$aur_repo_path" || return 1
+    if (( ! ${dry_run:-0} )); then
+        _aur_check_deploy_upstream "$aur_repo_path" "$pkgname" read-only || return 1
+    fi
 }
 
 # Publish the completed inode without writing through a clone file or its hard links.
@@ -1895,40 +2013,10 @@ _aur_deploy_to_repo() {
                 return 1
             fi
         fi
-        local remotes
-        if [[ "$AUR_AUTO_PUSH" == true ]]; then
-            aur_check_push_destination "$aur_repo_path" "$pkgname" || return 1
-        elif ! remotes=$(_aur_clone_git "$aur_repo_path" remote); then
-            err "[aur-integration] Cannot list the remotes of AUR clone $aur_repo_path"
-            return 1
-        elif [[ $'\n'"$remotes"$'\n' == *$'\n'origin$'\n'* ]]; then
-            # A commit-only deploy may keep the anonymous https URL or an origin outside the AUR;
-            # aur-push refuses those later. AUR URLs must all name this package now.
-            aur_verify_push_destination "$aur_repo_path" "$pkgname" commit || return 1
-        fi
-        aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" || {
-            (( $? == 1 )) || return 1
-            # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
-            local rerun_mode=aur
-            [[ "$pkgname" == *-git ]] && rerun_mode=git
-            # With commits of its own the clone has diverged: a pull --ff-only would abort.
-            local own_commits=0
-            own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
-            if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
-                err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
-            else
-                err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
-            fi
-            return 1
-        }
-
+        _aur_check_deploy_destination "$aur_repo_path" "$pkgname" || return 1
+        _aur_check_deploy_upstream "$aur_repo_path" "$pkgname" || return 1
         aur_clone_unlocked "$aur_repo_path" || return 1
-
-        local repo_status
-        if ! repo_status=$(_aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
-            err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes there before deploying"
-            return 1
-        fi
+        _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
 
     local stale
@@ -1995,24 +2083,7 @@ _aur_deploy_to_repo() {
     fi
     
     # A commit with no identity fails after the copy and git add. Refuse first.
-    # The override, when set, is the identity; otherwise the clone's config
-    # (local, then global) supplies it.
-    local git_name git_email
-    git_name="$AUR_GIT_USER_NAME"
-    git_email="$AUR_GIT_USER_EMAIL"
-    if [[ -z "$git_name" ]]; then
-        git_name=$(_aur_clone_git "$aur_repo_path" config user.name 2>/dev/null || true)
-    fi
-    if [[ -z "$git_email" ]]; then
-        git_email=$(_aur_clone_git "$aur_repo_path" config user.email 2>/dev/null || true)
-    fi
-    # git also takes the identity from its environment.
-    git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
-    git_email="${git_email:-${GIT_AUTHOR_EMAIL:-${GIT_COMMITTER_EMAIL:-${EMAIL:-}}}}"
-    if [[ -z "$git_name" || -z "$git_email" ]]; then
-        err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $(printf '%q' "$aur_repo_path") config user.name ... && git -C $(printf '%q' "$aur_repo_path") config user.email ..."
-        return 1
-    fi
+    _aur_check_commit_identity "$aur_repo_path" || return 1
 
     local -a newly_created=()
     for i in "${!stage_files[@]}"; do

@@ -3142,6 +3142,51 @@ _aur_prepare_recipe() {
     generate_srcinfo
 }
 
+# --strict aur: refuse, before cleanup and before any tarball, signature or GitHub call, what a
+# default run warns about or finds only after the upload: no local tag for PKGVER (the archive
+# would fall back to HEAD), a VERSION bump without its tag (the older tag is packaged again), and
+# with --deploy an AUR clone the deploy would refuse. bin/aurgen calls it before cleanup, so a
+# refusal leaves aur/ (built packages included) as it was. It writes nothing to the AUR clone.
+# Reads PKGBUILD0, PROJECT_ROOT, PKGNAME, deploy and dry_run; sets PKGVER.
+aur_strict_preflight() {
+    local file_ver="" aur_name=""
+    extract_pkgbuild_data || return 1
+    if ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/v${PKGVER}" &&
+        ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/${PKGVER}"; then
+        err "[aur] --strict: no local tag v${PKGVER} or ${PKGVER}; tag the release first: git tag -a v${PKGVER} -m 'v${PKGVER}'"
+        return 1
+    fi
+    if [[ -f "$PROJECT_ROOT/VERSION" ]]; then
+        file_ver="$(tr -d '[:space:]' < "$PROJECT_ROOT/VERSION")" || return 1
+    fi
+    if [[ -n "$file_ver" && "$file_ver" != "$PKGVER" ]]; then
+        if ! command -v vercmp >/dev/null 2>&1; then
+            err "[aur] --strict: vercmp not found; it compares VERSION ($file_ver) with pkgver $PKGVER. Install it with: sudo pacman -S pacman"
+            return 1
+        fi
+        if (( $(vercmp "$file_ver" "$PKGVER") > 0 )); then
+            err "[aur] --strict: VERSION says $file_ver but the latest tag packages $PKGVER; tag the new version first: git tag -a v$file_ver -m 'v$file_ver'"
+            return 1
+        fi
+    fi
+    (( ${deploy:-0} )) || return 0
+    if [[ ! -f "${LIB_INSTALL_DIR:-}/aur-integration.sh" ]]; then
+        err "[aur] --strict --deploy: the AUR integration library is missing; cannot check the AUR clone"
+        return 1
+    fi
+    # shellcheck disable=SC1091
+    . "$LIB_INSTALL_DIR/aur-integration.sh" || return 1
+    load_aur_integration_config || return 1
+    # cleanup removes .SRCINFO before mode_aur, so the deploy's clone is named after PKGNAME
+    # until this run generates package metadata; a previous run's .SRCINFO does not decide it.
+    aur_name="${PKGNAME:-}"
+    _aur_validate_package_name "$aur_name" || return 1
+    aur_deploy_preflight "$aur_name" || {
+        err "[aur] --strict --deploy: the AUR clone is not ready; nothing was built, signed or uploaded"
+        return 1
+    }
+}
+
 mode_aur() {
     local json_fd=""
     if (( ${AURGEN_JSON:-0} )); then

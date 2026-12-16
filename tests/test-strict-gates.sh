@@ -110,19 +110,35 @@ new_repo() {
     git -C "$repo" commit -q -m init
 }
 
-# 1. --strict is refused before anything runs on every mode other than test and lint.
+# 1. --strict is refused before anything runs on every mode other than test, lint and aur.
 scratch="$tmp/scratch"
 new_repo "$scratch"
-for args in "local" "aur" "git" "golden" "doctor" "clean" "aur-status" "--json aur" "--dry-run local"; do
+for args in "local" "git" "golden" "doctor" "clean" "aur-status" "aur-deploy" "--dry-run local" "--deploy git"; do
     read -r -a argv <<< "$args"
     label="refuse-${args// /_}"
     if run_cli "$scratch" "$without_namcap" "$tmp/$label" "$ROOT/bin/aurgen" --strict "${argv[@]}"; then
         fail "--strict $args was not refused" "$tmp/$label.out"
     fi
-    grep -Fq -- '--strict is only valid with test or lint' "$tmp/$label.err" \
+    grep -Fq -- '--strict is only valid with test, lint or aur' "$tmp/$label.err" \
         || fail "--strict $args did not name the valid modes" "$tmp/$label.err"
     [[ ! -e "$scratch/aur" ]] || fail "--strict $args created aur/ before refusing"
 done
+# aur accepts --strict (tests/test-aur-strict.sh covers what it checks): the mode refusal is gone.
+printf 'edit\n' >> "$scratch/ok.sh"
+for args in "aur" "--json aur" "--dry-run aur"; do
+    read -r -a argv <<< "$args"
+    label="accept-${args// /_}"
+    if run_cli "$scratch" "$without_namcap" "$tmp/$label" "$ROOT/bin/aurgen" --strict "${argv[@]}"; then
+        fail "--strict $args passed on a dirty worktree" "$tmp/$label.out"
+    fi
+    if grep -Fq -- '--strict is only valid' "$tmp/$label.err"; then
+        fail "--strict $args was refused as an invalid mode" "$tmp/$label.err"
+    fi
+    grep -Fq -- '--strict: tracked files have uncommitted changes' "$tmp/$label.err" \
+        || fail "--strict $args did not stop at the dirty worktree" "$tmp/$label.err"
+    [[ ! -e "$scratch/aur" ]] || fail "--strict $args created aur/ on a dirty worktree"
+done
+git -C "$scratch" checkout -q -- ok.sh
 
 # 2. lint: a missing shellcheck fails a strict run, which still runs bash -n on every file.
 lint_repo="$tmp/lint-repo"

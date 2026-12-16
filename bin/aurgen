@@ -548,11 +548,11 @@ if (( status_json && rollback )); then
     exit 1
 fi
 if (( strict )); then
-    if [[ "$MODE" != "test" && "$MODE" != "lint" ]]; then
-        printf '%b--strict is only valid with test or lint%b\n' "${RED:-}" "${RESET:-}" >&2
+    if [[ "$MODE" != "test" && "$MODE" != "lint" && "$MODE" != "aur" ]]; then
+        printf '%b--strict is only valid with test, lint or aur%b\n' "${RED:-}" "${RESET:-}" >&2
         exit 1
     fi
-    # shellcheck disable=SC2034 # Read by lib/modes/test.sh and lib/modes/lint.sh
+    # shellcheck disable=SC2034 # Read by lib/modes/test.sh, lib/modes/lint.sh and lib/modes/aur.sh
     export AURGEN_STRICT=1
 fi
 if (( status_diff )) && [[ "$MODE" != "aur-status" ]]; then
@@ -602,6 +602,21 @@ if [[ "$MODE" == "aur" && -n "${AURGEN_RELEASE_NOTES_FILE:-}" ]] && \
     [[ ! -f "$AURGEN_RELEASE_NOTES_FILE" || ! -r "$AURGEN_RELEASE_NOTES_FILE" ]]; then
     printf '%b[aur] AURGEN_RELEASE_NOTES_FILE is not a readable file: %s%b\n' "${RED:-}" "$AURGEN_RELEASE_NOTES_FILE" "${RESET:-}" >&2
     exit 1
+fi
+# --strict aur: PKGBUILD.0 is generated from the worktree but the tarball from git, so an uncommitted
+# edit to a tracked file splits them. Refuse before aurgen_init touches aur/ or .gitattributes.
+# Untracked files (a redirected --json output) do not reach either; aurgen_init reports a missing repository.
+if (( strict )) && [[ "$MODE" == "aur" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! _aurgen_dirty=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain --untracked-files=no 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+        printf '%b[aur] --strict: git status failed; cannot check the worktree for uncommitted changes%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    if [[ -n "$_aurgen_dirty" ]]; then
+        printf '%b[aur] --strict: tracked files have uncommitted changes; commit or discard them before releasing:%b\n%s\n' \
+            "${RED:-}" "${RESET:-}" "$_aurgen_dirty" >&2
+        exit 1
+    fi
+    unset _aurgen_dirty
 fi
 if [[ "$MODE" == "config" ]]; then
     export AURGEN_CONFIG_ACTION="${CONFIG_ARGS[0]:-}"
@@ -878,6 +893,15 @@ if (( status_json )); then
     aurgen_init _aurgen_on_output_locked "$REPO_URL" >&2
 else
     aurgen_init _aurgen_on_output_locked "$REPO_URL"
+fi
+
+# --strict aur refuses before cleanup deletes earlier release files and built packages.
+if (( strict )) && [[ "$MODE" == "aur" ]]; then
+    if (( status_json )); then
+        aur_strict_preflight >&2 || exit 1
+    else
+        aur_strict_preflight || exit 1
+    fi
 fi
 
 # Clean up only after initialization and preflight checks succeed.

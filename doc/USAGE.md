@@ -512,13 +512,15 @@ aurgen --json test
 ```
 
 #### `--strict`
-Only valid with `test` and `lint`; any other mode is refused before `aur/` is created. Without it, both gates skip a check they cannot run and still pass; with it, a skipped check is an error:
+Only valid with `test`, `lint` and `aur`; any other mode is refused before `aur/` is created. Only the command-line flag turns it on: an inherited `AURGEN_STRICT=1` is ignored. Without it, the gates skip a check they cannot run and still pass, and `aur` warns and goes on; with it, a skipped check or a release hazard is an error:
 - `test`: each missing `aur/golden/PKGBUILD.<mode>.golden` (the mode keeps `golden_status: skipped_missing` and gets `ok: false`; `aurgen golden` creates the files) and a missing `namcap` count as errors, so the run exits `1` with `"ok": false`.
 - `lint`: a missing `shellcheck` is an error. `bash -n` still runs on every file, so syntax reports stay complete, and the run exits `1` with `"ok": false`, also when no bash files are found.
+- `aur` (also with `--dry-run` and `--json`): uncommitted changes to tracked files stop the run before `aur/` or `.gitattributes` is touched (untracked files are allowed); a missing local tag `v<pkgver>` or `<pkgver>` (a default run archives `HEAD` with a warning) and a `VERSION` file newer than the latest tag (a default run packages the older tag again) stop it before any tarball, signature or GitHub call. With `--deploy` the AUR clone is checked before the release is built or uploaded: `aur_integration.extra_files` must exist, and an existing clone must be a real clone (no symlink or stray directory), without a leftover `index.lock` or an unfinished rebase, merge, cherry-pick, revert or `git am`, without uncommitted tracked changes, with a valid push URL and a git identity, and, outside `--dry-run`, not behind or diverged from `origin`. These checks run before the cleanup of `aur/`, so a refused run leaves the previous `aur/` files, built packages included, as they were; the `origin` check uses `git ls-remote` and fetches nothing into the clone.
 
 ```bash
 aurgen --strict test
 aurgen --strict --json lint
+aurgen --strict --deploy aur
 ```
 
 #### `--non-interactive`
