@@ -742,6 +742,11 @@ aur_upload_assets() {
 
     aur_require_gh_auth
     "$prepare_recipe" || return 1
+    # --push-tag: publish the local tag object before gh release create --target can create
+    # a lightweight one. A failed auth or recipe check above leaves the remote untouched.
+    if [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+        AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
+    fi
     # Recipe preparation changes directory. Keep relative upload and notes paths valid.
     (
         cd "$upload_cwd" || exit 1
@@ -903,6 +908,25 @@ _aur_tag_remote() {
     if [[ -n "$override_url" ]]; then
         _tag_remote="$override_url.git"
         _tag_remote_name="$override_url"
+    fi
+}
+
+# --push-tag needs a local tag that peels to a commit. A dry run names the push a real
+# run would make without contacting the remote.
+# Usage: aur_check_push_tag <tag>
+aur_check_push_tag() {
+    local tag="$1" local_oid="" remote="" remote_name=""
+    if ! local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/$tag" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$local_oid" ]]; then
+        err "[aur] --push-tag: no local tag ${tag}; tag the release first: git tag -a ${tag} -m '${tag}'"
+        return 1
+    fi
+    if ! git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" >/dev/null 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+        err "[aur] Local tag ${tag} does not point to a commit"
+        return 1
+    fi
+    if (( ${dry_run:-0} )); then
+        _aur_tag_remote remote remote_name || return 1
+        log "[aur] (dry run) Would push tag ${tag} to ${remote_name}"
     fi
 }
 
@@ -1240,6 +1264,9 @@ _aur_prepare_release_archive() {
     elif ref_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/${PKGVER}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$ref_oid" ]]; then
         git_ref_label="${PKGVER}"
         log "[aur] Using tag ${PKGVER} for archiving"
+    elif [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+        err "[aur] --push-tag: no local tag v${PKGVER} or ${PKGVER}; tag the release first: git tag -a v${PKGVER} -m 'v${PKGVER}'"
+        return 1
     else
         warn "[aur] Warning: No tag found for version ${PKGVER}, using HEAD (this may cause checksum mismatches)"
         ref_oid="HEAD"
@@ -1284,6 +1311,10 @@ _aur_prepare_release_archive() {
 
     set_signature_ext
     _aur_resolve_release_tag "$git_ref_label"
+    # A real run pushes in aur_upload_assets, after gh auth and the recipe check pass.
+    if [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]] && (( dry_run )); then
+        aur_check_push_tag "$RELEASE_TAG" || return 1
+    fi
     TARBALL_URL="https://github.com/${GH_USER}/${repo_name}/releases/download/${RELEASE_TAG}/${TARBALL}"
     TARBALL_URL="${TARBALL_URL//\"/}"
 }
@@ -1732,6 +1763,10 @@ mode_aur() {
         archive|signed-tag)
             RELEASE_TAG="$(version_tag_name)"
             _aur_validate_recipe_source_tag "$PKGBUILD0" "$source_kind" "$RELEASE_TAG" || { _aur_release_lock; return 1; }
+            # A real run pushes in aur_require_remote_tag, armed by bin/aurgen's AURGEN_PUSH_TAG=1.
+            if [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+                aur_check_push_tag "$RELEASE_TAG" || { _aur_release_lock; return 1; }
+            fi
             ;;
         *)
             _aur_release_lock

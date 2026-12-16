@@ -65,7 +65,7 @@ aurgen --json aur   # Machine-readable JSON release result on stdout
 ```
 
 **What it does:**
-- With `package.source: release`, creates a reproducible tarball from `v<pkgver>` or `<pkgver>` (tracked files, including non-ASCII names); if neither tag exists, warns and uses `HEAD`
+- With `package.source: release`, creates a reproducible tarball from `v<pkgver>` or `<pkgver>` (tracked files, including non-ASCII names); if neither tag exists, warns and uses `HEAD` (`--push-tag` stops instead and pushes the tag before publishing; see [`--push-tag`](#--push-tag))
 - With `package.source: release`, signs the tarball with GPG (dry runs create a dummy signature)
 - With `package.source: release`, uploads tarball and signature to GitHub releases; a newly created GitHub release uses `--notes-file` / `AURGEN_RELEASE_NOTES_FILE` if set, else the matching `CHANGELOG.md` version section, and otherwise GitHub-generated notes. When the asset already exists on the release, prompts before overwriting (default: no; pass `--overwrite-assets` or set `AURGEN_OVERWRITE_ASSETS=1` to replace existing release assets without prompting). Reusing an existing release asset verifies the published tarball with `cmp`, verifies the signature with `gpg --verify`, and checks that its `VALIDSIG` signer matches the selected `GPG_KEY_ID` (and copies the published signature locally before `updpkgsums`). A failed tarball or signature upload stops the run. When `gh` is not logged in to github.com, the upload stops and names `gh auth login --hostname github.com`. Keeping an existing release does not check login
 - For `package.source` archive and signed-tag, selects `v<pkgver>` when that local tag exists, else bare `<pkgver>` (defaulting to `v<pkgver>` when neither exists), and stops with a `git push origin <tag>` hint when the selected tag is not on GitHub yet. `AURGEN_PUSH_TAG=1` pushes the existing local tag to origin without `--force` and continues; a failed push stops the run, and a missing local tag keeps the hint. `--dry-run` skips that remote check
@@ -408,7 +408,7 @@ AURGEN_CONFIG_FILE=ci/aurgen.install.yaml aurgen --dry-run local
 Dry run: write PKGBUILD, .SRCINFO, tarballs and signatures under `aur/dry-run/` (no package is built) and leave the published files in `aur/` unchanged. Checksums are `b2sums=('SKIP')` instead of `updpkgsums` (one `SKIP` per `source=` entry when `package.local_sources` adds files, which are copied beside the dry-run PKGBUILD). `aur-init` does not clone or delete.
 
 What a dry run leaves alone:
-- Nothing remote changes: no tag push (even with `AURGEN_PUSH_TAG=1`), no GitHub release or asset upload, no AUR clone, commit or push.
+- Nothing remote changes: no tag push (even with `--push-tag` or `AURGEN_PUSH_TAG=1`), no GitHub release or asset upload, no AUR clone, commit or push.
 - No package is built or installed.
 - The published `aur/PKGBUILD`, `aur/.SRCINFO`, `aur/PKGBUILD.0`, `aur/aurgen.install.yaml` and the project's `.gitattributes` are not touched.
 
@@ -482,6 +482,14 @@ Overwrite existing GitHub release tarball and signature assets without prompting
 ```bash
 aurgen --overwrite-assets --no-wait aur
 AURGEN_OVERWRITE_ASSETS=1 AURGEN_NON_INTERACTIVE=1 aurgen --no-wait aur
+```
+
+#### `--push-tag`
+Push the local release tag (`v<pkgver>`, or bare `<pkgver>` when only that tag exists) to GitHub before publishing, so the release keeps the local tag object (annotation and GPG tag signature) instead of a lightweight tag that `gh release create --target` would create (`aur` mode only; refused with other modes before `aur/` is created). The push never uses `--force`: a remote tag on another commit stops the run. With `package.source: release` a missing local tag stops the run before the tarball is made (instead of falling back to `HEAD`), and the push runs after `gh` login and the recipe check pass, just before the release is created or its assets are uploaded; a reused release asset needs no push. With `archive` and `signed-tag` it acts like `AURGEN_PUSH_TAG=1` and also requires the local tag. On `--dry-run`, checks that the local tag points to a commit and logs `(dry run) Would push tag <tag> to <remote>` without contacting the remote.
+
+```bash
+aurgen --push-tag aur
+aurgen --push-tag --dry-run aur
 ```
 
 #### `--deploy`
