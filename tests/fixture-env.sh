@@ -55,13 +55,15 @@ fi
 # They are exported functions, not scratch executables, so a noexec temp mount cannot
 # make the child find the real tools. The exported log path marks the child, whose own
 # probe must skip (fixture_mktemp_probe_child), so a probe that misfires cannot recurse.
+# mkdir exits rather than returns: a child that ignored the failed mktemp runs without -e,
+# and would otherwise go on to write files under an empty tmp, such as /bin/ssh.
 # Returns the child's exit status.
 fixture_probe_failing_mktemp() {
     local file=$1 log=$2
     : > "$log" || return 125
     (
         mktemp() { printf 'mktemp %s\n' "$*" >> "$AURGEN_TEST_MKTEMP_PROBE_LOG"; return 1; }
-        mkdir() { printf 'mkdir %s\n' "$*" >> "$AURGEN_TEST_MKTEMP_PROBE_LOG"; return 1; }
+        mkdir() { printf 'mkdir %s\n' "$*" >> "$AURGEN_TEST_MKTEMP_PROBE_LOG"; exit 1; }
         export -f mktemp mkdir
         export AURGEN_TEST_MKTEMP_PROBE_LOG="$log"
         timeout 60 bash "$file"

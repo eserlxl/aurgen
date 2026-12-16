@@ -588,6 +588,33 @@ if [[ "$actual" != "$expected" ]]; then
     exit 1
 fi
 
+# The failing-mktemp probe stops a child that ignores the failed mktemp at its first mkdir,
+# before it writes a file under the empty tmp. The child runs without -e, like the test files.
+mkdir "$tmp/mktemp-probe"
+probe_sentinel="$tmp/mktemp-probe/sentinel"
+{
+    printf 'set -uo pipefail\n'
+    printf 'tmp="$(mktemp -d)"\n'
+    printf 'mkdir -p "$tmp/bin"\n'
+    printf 'printf reached > %q\n' "$probe_sentinel"
+    printf 'exit 0\n'
+} > "$tmp/mktemp-probe/test-ignores-mktemp.sh"
+if bash -c 'source "$1" >/dev/null && fixture_probe_failing_mktemp "$2" "$3"' _ "$tests_dir/fixture-env.sh" \
+    "$tmp/mktemp-probe/test-ignores-mktemp.sh" "$tmp/mktemp-probe/probe.log" >"$tmp/mktemp-probe/probe.out" 2>&1; then
+    printf 'The failing-mktemp probe let a child that ignored mktemp succeed.\n' >&2
+    cat -- "$tmp/mktemp-probe/probe.out" >&2
+    exit 1
+fi
+if [[ -e "$probe_sentinel" ]]; then
+    printf 'The failing-mktemp probe let a child write files after its mkdir failed.\n' >&2
+    exit 1
+fi
+if ! grep -q '^mktemp ' "$tmp/mktemp-probe/probe.log" || ! grep -q '^mkdir ' "$tmp/mktemp-probe/probe.log"; then
+    printf 'The failing-mktemp probe did not log both mktemp and mkdir.\n' >&2
+    cat -- "$tmp/mktemp-probe/probe.log" >&2
+    exit 1
+fi
+
 offenders="$(fixture_env_unsourced "$tests_dir"/test-*.sh)"
 if [[ -n "$offenders" ]]; then
     printf '%s\n' "$offenders" >&2
