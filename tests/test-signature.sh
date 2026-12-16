@@ -845,6 +845,21 @@ fi
 if compgen -G "$asig/.aurgen-artifact.*" >/dev/null; then
     fail "signing left a staged artifact behind"
 fi
+# A real aur run signs the same tarball again with the same key: the local signature is
+# valid yet byte-distinct from the published one. EdDSA signing is deterministic, so a
+# hashed notation makes the bytes differ even when both signatures share a creation second.
+for ext in sig asc; do
+    armor=()
+    [[ "$ext" == asc ]] && armor=(--armor)
+    if ! gpg --batch --yes --sig-notation 'local-run@aurgen.test=1' "${armor[@]}" -u "$signer" --detach-sign \
+        --output "$asig/local.$ext" "$asig/demo-1.0.0.tar.gz" </dev/null >"$tmp/localsign.out" 2>&1; then
+        fail "real gpg could not create a second local .$ext signature" "$tmp/localsign.out"
+    fi
+    [[ "$(real_signer "$asig/local.$ext")" == "$signer" ]] || fail "the local .$ext signature should be valid and made by the signer key"
+    if cmp -s "$asig/local.$ext" "$asig/signer.$ext"; then
+        fail "the local .$ext signature should differ byte-for-byte from the published one"
+    fi
+done
 
 # aur_verify_published_assets with real gpg: curl serves files from $pub by URL basename.
 # Shell syntax in its name proves the stub reads the directory as data, never as code.
@@ -865,7 +880,8 @@ done
 cp -- "$AURGEN_TEST_CURL_PUB/${url##*/}" "$out"
 EOF
 chmod +x "$tmp/curlbin/curl"
-# verify_published ASCII_ARMOR KEY TARBALL_FILE SIGNATURE_FILE: publish and check them.
+# verify_published ASCII_ARMOR KEY TARBALL_FILE SIGNATURE_FILE [LOCAL_SIGNATURE_FILE]:
+# publish TARBALL_FILE and SIGNATURE_FILE, seed the local signature, and check them.
 verify_published() {
     local ext=.sig
     [[ "$1" == 1 ]] && ext=.asc
@@ -874,7 +890,11 @@ verify_published() {
     cp -- "$3" "$pub/demo-1.0.0.tar.gz"
     cp -- "$3" "$tmp/vassets/demo-1.0.0.tar.gz"
     # The local signature was made again this run: its bytes differ from the published one.
-    printf 'local signature made this run\n' > "$tmp/vassets/demo-1.0.0.tar.gz$ext"
+    if [[ -n "${5:-}" ]]; then
+        cp -- "$5" "$tmp/vassets/demo-1.0.0.tar.gz$ext"
+    else
+        printf 'local signature made this run\n' > "$tmp/vassets/demo-1.0.0.tar.gz$ext"
+    fi
     cp -- "$4" "$pub/demo-1.0.0.tar.gz$ext"
     (
         set +u
@@ -887,12 +907,12 @@ verify_published() {
         aur_verify_published_assets
     ) </dev/null >"$tmp/verify.out" 2>&1
 }
-verify_published 0 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.sig" \
+verify_published 0 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.sig" "$asig/local.sig" \
     || fail "a real signature by the selected key should be accepted" "$tmp/verify.out"
-cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.sig" "$asig/signer.sig" || fail "the accepted published .sig should replace the local one"
-verify_published 1 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.asc" \
+cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.sig" "$asig/signer.sig" || fail "the accepted published .sig should replace the valid local one"
+verify_published 1 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.asc" "$asig/local.asc" \
     || fail "a real armored signature by the selected key should be accepted" "$tmp/verify.out"
-cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.asc" "$asig/signer.asc" || fail "the accepted published .asc should replace the local one"
+cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.asc" "$asig/signer.asc" || fail "the accepted published .asc should replace the valid local one"
 if verify_published 0 "$other" "$asig/demo-1.0.0.tar.gz" "$asig/signer.sig"; then
     fail "a real signature by the signer key should be rejected when GPG_KEY_ID names the other key"
 fi
