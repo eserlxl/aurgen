@@ -809,6 +809,101 @@ if [[ "$SIGNATURE_EXT" != ".sig" || -n "$GPG_ARMOR_OPT" ]]; then
     fail "ascii_armor=0 should give .sig and no armor option, got '$SIGNATURE_EXT' '$GPG_ARMOR_OPT'"
 fi
 
+# Real gpg signs the file aurgen_write_artifact reserved with mktemp, without a prompt,
+# with the selected key; binary and armored signatures both verify.
+asig="$tmp/realsig"
+mkdir -p "$asig"
+printf 'release payload\n' > "$asig/demo-1.0.0.tar.gz"
+# real_sign ASCII_ARMOR KEY DESTINATION: sign $asig/demo-1.0.0.tar.gz with stdin closed.
+real_sign() {
+    (
+        set +u
+        export GNUPGHOME="$tmp/gnupg" AURGEN_ERROR_LOG="$tmp/realsign.aurerr" AURGEN_LOG="$tmp/realsign.aurlog"
+        export color_enabled=0 ascii_armor="$1" GPG_KEY_ID="$2"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        set_signature_ext
+        aurgen_write_artifact "$3" _aur_sign_tarball "$asig/demo-1.0.0.tar.gz"
+    ) </dev/null >"$tmp/realsign.out" 2>&1
+}
+# real_signer SIGNATURE: print the primary fingerprint of a valid signature over the payload.
+real_signer() {
+    gpg --batch --status-fd 1 --verify "$1" "$asig/demo-1.0.0.tar.gz" 2>/dev/null \
+        | awk '/\[GNUPG:\] VALIDSIG / { f = $NF } END { print f }'
+}
+# Each key signs once, so dropping -u fails whichever one is not gpg's default key.
+real_sign 0 "$other" "$asig/other.sig" || fail "real gpg could not create a binary signature with the other key" "$tmp/realsign.out"
+real_sign 0 "$signer" "$asig/signer.sig" || fail "real gpg could not create a binary signature with the signer key" "$tmp/realsign.out"
+real_sign 1 "$signer" "$asig/signer.asc" || fail "real gpg could not create an armored signature" "$tmp/realsign.out"
+[[ "$(real_signer "$asig/other.sig")" == "$other" ]] || fail "a binary signature should be made by the selected other key"
+[[ "$(real_signer "$asig/signer.sig")" == "$signer" ]] || fail "a binary signature should be made by the selected signer key"
+[[ "$(real_signer "$asig/signer.asc")" == "$signer" ]] || fail "an armored signature should be made by the selected signer key"
+[[ "$(head -n 1 "$asig/signer.asc")" == '-----BEGIN PGP SIGNATURE-----' ]] || fail "ascii_armor=1 should write an armored signature" "$asig/signer.asc"
+if grep -aq 'BEGIN PGP' "$asig/signer.sig"; then
+    fail "ascii_armor=0 should write a binary signature" "$asig/signer.sig"
+fi
+if compgen -G "$asig/.aurgen-artifact.*" >/dev/null; then
+    fail "signing left a staged artifact behind"
+fi
+
+# aur_verify_published_assets with real gpg: curl serves files from $pub by URL basename.
+pub="$tmp/published"
+mkdir -p "$pub" "$tmp/curlbin"
+cat > "$tmp/curlbin/curl" <<EOF
+#!/bin/bash
+out="" url=""
+while (( \$# )); do
+    case "\$1" in
+        -o) out="\$2"; shift ;;
+        -*) ;;
+        *) url="\$1" ;;
+    esac
+    shift
+done
+[[ -n "\$out" && -f "$pub/\${url##*/}" ]] || exit 22
+cp -- "$pub/\${url##*/}" "\$out"
+EOF
+chmod +x "$tmp/curlbin/curl"
+# verify_published ASCII_ARMOR KEY TARBALL_FILE SIGNATURE_FILE: publish and check them.
+verify_published() {
+    local ext=.sig
+    [[ "$1" == 1 ]] && ext=.asc
+    rm -rf "$pub" "$tmp/vassets"
+    mkdir -p "$pub" "$tmp/vassets"
+    cp -- "$3" "$pub/demo-1.0.0.tar.gz"
+    cp -- "$3" "$tmp/vassets/demo-1.0.0.tar.gz"
+    cp -- "$4" "$pub/demo-1.0.0.tar.gz$ext"
+    (
+        set +u
+        export PATH="$tmp/curlbin:$PATH" GNUPGHOME="$tmp/gnupg"
+        export AURGEN_ERROR_LOG="$tmp/verify.aurerr" AURGEN_LOG="$tmp/verify.aurlog" color_enabled=0
+        export ascii_armor="$1" GPG_KEY_ID="$2" out="$tmp/vassets"
+        export TARBALL=demo-1.0.0.tar.gz TARBALL_URL=https://example.invalid/releases/demo-1.0.0.tar.gz
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        aur_verify_published_assets
+    ) </dev/null >"$tmp/verify.out" 2>&1
+}
+verify_published 0 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.sig" \
+    || fail "a real signature by the selected key should be accepted" "$tmp/verify.out"
+cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.sig" "$asig/signer.sig" || fail "the accepted published .sig should replace the local one"
+verify_published 1 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/signer.asc" \
+    || fail "a real armored signature by the selected key should be accepted" "$tmp/verify.out"
+cmp -s "$tmp/vassets/demo-1.0.0.tar.gz.asc" "$asig/signer.asc" || fail "the accepted published .asc should replace the local one"
+if verify_published 0 "$other" "$asig/demo-1.0.0.tar.gz" "$asig/signer.sig"; then
+    fail "a real signature by the signer key should be rejected when GPG_KEY_ID names the other key"
+fi
+grep -Fq "was signed by $signer, not the selected key $other" "$tmp/verify.out" || fail "a wrong-key signature should name both keys" "$tmp/verify.out"
+if verify_published 0 "$signer" "$asig/demo-1.0.0.tar.gz" "$asig/other.sig"; then
+    fail "a real signature made by the other key should be rejected"
+fi
+grep -Fq "was signed by $other, not the selected key $signer" "$tmp/verify.out" || fail "a signature by the other key should name both keys" "$tmp/verify.out"
+printf 'tampered payload\n' > "$tmp/tampered.tar.gz"
+if verify_published 0 "$signer" "$tmp/tampered.tar.gz" "$asig/signer.sig"; then
+    fail "a real signature over another tarball should be rejected"
+fi
+grep -Fq 'GPG verification failed' "$tmp/verify.out" || fail "a tampered tarball should fail GPG verification" "$tmp/verify.out"
+
 # AURGEN_NON_INTERACTIVE=1 suppresses prompts and fails multi-key select_gpg_key immediately even with a real TTY attached.
 if ! python3 - "$ROOT" "$tmp/gnupg" "$tmp/pty-nonint.err" <<'PY'; then
 import os, pty, subprocess, sys
