@@ -1,0 +1,840 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of aurgen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# Read-only static recipe checks for AUR integration: .SRCINFO field readers,
+# install= and extra-file source resolution, local source and checksum checks, and
+# the PKGBUILD hook reference analysis. A leaf library sourced by
+# lib/aur-integration.sh; it reads the AUR_* configuration and calls the clone
+# helpers defined there at run time, and never changes the AUR clone.
+
+# Prevent direct execution
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    echo "This script is a library and must be sourced, not executed." >&2
+    exit 1
+fi
+
+set -euo pipefail
+
+# First "key = value" in a makepkg .SRCINFO. Leading tabs are normal.
+# Usage: aur_srcinfo_field <key> <file> [keep-empty]
+aur_srcinfo_field() {
+    local key="$1"
+    local file="$2"
+    local line value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*${key}[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        value="${BASH_REMATCH[1]}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ -n "$value" || "${3:-}" == keep-empty ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+# Collect distinct scriptlets from the pkgbase and all split-package sections.
+# Usage: _aur_srcinfo_install_files <srcinfo> <array> [pkgbuild for incomplete metadata]
+_aur_srcinfo_install_files() {
+    local -n _files="$2"
+    local LC_ALL=C line name fallback_pkgbuild="${3:-}"
+    local -A seen=()
+    _files=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(install|pkgname)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        fallback_pkgbuild=""
+        [[ "${BASH_REMATCH[1]}" == install ]] || continue
+        name="${BASH_REMATCH[2]}"
+        [[ -n "$name" ]] || continue
+        [[ -z "${seen[$name]:-}" ]] || continue
+        seen["$name"]=1
+        _files+=("$name")
+    done < "${1:-/dev/null}" || return 1
+
+    # makepkg emits a pkgname section. A fragment without install or pkgname
+    # leaves the recipe as the source of the active hook.
+    if [[ -n "$fallback_pkgbuild" ]]; then
+        name=$(pkgbuild_install_file "$fallback_pkgbuild") || return 1
+        [[ -z "$name" ]] || _files+=("$name")
+    fi
+    for name in "${_files[@]}"; do
+        if [[ "$name" == */* || "$name" == .* ]]; then
+            err "[aur-integration] Invalid install= path in ${fallback_pkgbuild:-.SRCINFO}: $name"
+            return 1
+        fi
+    done
+}
+
+_aur_resolve_install_source() {
+    local path="$1" project="$2" preview_file="${4:-}" label="${5:-install file}" target
+    local -n _resolved_source="$3"
+    if IFS= read -r -d '' target < <(realpath -eqz -- "$path") && [[ -f "$target" ]] \
+        && [[ "$target" == "${project%/}/"* || ( "$target" == "$preview_file" && ! -L "$path" ) ]]; then
+        _resolved_source="$target"
+        return 0
+    fi
+    err "[aur-integration] $label must resolve to a regular file within the project: $path"
+    return 1
+}
+
+# Generated scriptlets live beside PKGBUILD. Hand-written ones can remain in AUR_DIR.
+_aur_install_sources() {
+    local srcinfo="$1" pkgbuild_src="$2" dir project name path resolved
+    local preview_dir="" recipe_dir preview_file
+    local -n _names="$3" _sources="$4"
+    _aur_srcinfo_install_files "$srcinfo" "$3" "$pkgbuild_src" || return 1
+    (( ${#_names[@]} )) || return 0
+    dir=$(dirname -- "$pkgbuild_src") || return 1
+    # Direct library callers can omit PROJECT_ROOT when the recipe directory is the project.
+    IFS= read -r -d '' project < <(realpath -ez -- "${PROJECT_ROOT:-$dir}") || return 1
+    if [[ "${5:-}" == preview && -n "${OUT_DIR:-}" ]]; then
+        # A caller may preview a hook generated in a separate OUT_DIR. Keep links
+        # unresolved here so only the exact output file can match outside the project.
+        IFS= read -r -d '' preview_dir < <(realpath -msz -- "$OUT_DIR") || return 1
+        IFS= read -r -d '' recipe_dir < <(realpath -msz -- "$dir") || return 1
+        [[ "$recipe_dir" == "$preview_dir" ]] || preview_dir=""
+    fi
+    for name in "${_names[@]}"; do
+        path="$dir/$name"
+        preview_file="${preview_dir:+${preview_dir%/}/$name}"
+        if [[ ! -e "$path" && ! -L "$path" && -n "${AUR_DIR:-}" ]]; then
+            path="$AUR_DIR/$name"
+            preview_file=""
+        elif [[ -n "${AUR_DIR:-}" && "$dir" != "$AUR_DIR" && "$dir" -ef "${OUT_DIR:-}" && -f "$AUR_DIR/$name" ]]; then
+            # copy_install_for_makepkg may already have copied the hand-written hook into OUT_DIR.
+            _aur_resolve_install_source "$AUR_DIR/$name" "$project" resolved || return 1
+        fi
+        if [[ ! -e "$path" && ! -L "$path" ]]; then
+            if [[ "${5:-}" == allow-missing ]]; then
+                _sources["$name"]=""
+                continue
+            fi
+            err "[aur-integration] install file not found: $path"
+            return 1
+        fi
+        _aur_resolve_install_source "$path" "$project" resolved "$preview_file" || return 1
+        _sources["$name"]="$resolved"
+    done
+}
+
+# aur_integration.extra_files live in AUR_DIR and must resolve to regular files within the
+# project. A name already in the sources map (an install scriptlet) is staged once, as the
+# scriptlet. A missing file stops the caller unless allow-missing maps it to an empty source.
+# Usage: _aur_extra_sources <names-var> <sources-var> [allow-missing]
+_aur_extra_sources() {
+    local name path project resolved
+    local -a configured=("${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}")
+    local -n _extra_names="$1" _extra_sources="$2"
+    _extra_names=()
+    (( ${#configured[@]} )) || return 0
+    if [[ -z "${AUR_DIR:-}" ]]; then
+        err "[aur-integration] aur_integration.extra_files needs the aur/ directory, but AUR_DIR is not set"
+        return 1
+    fi
+    IFS= read -r -d '' project < <(realpath -ez -- "${PROJECT_ROOT:-$AUR_DIR}") || return 1
+    for name in "${configured[@]}"; do
+        [[ -z "${_extra_sources[$name]+set}" ]] || continue
+        path="$AUR_DIR/$name"
+        if [[ ! -e "$path" && ! -L "$path" ]]; then
+            if [[ "${3:-}" != allow-missing ]]; then
+                err "[aur-integration] extra file not found: $path (listed in aur_integration.extra_files)"
+                return 1
+            fi
+            _extra_sources["$name"]=""
+        else
+            _aur_resolve_install_source "$path" "$project" resolved "" "extra file" || return 1
+            _extra_sources["$name"]="$resolved"
+        fi
+        _extra_names+=("$name")
+    done
+}
+
+# Deploy stages the extra files, so a tracked *.install among them is not stale.
+# Usage: _aur_keep_staged_files <stale-array-var> [staged-name ...]
+_aur_keep_staged_files() {
+    local -n _stale_list="$1"
+    shift
+    (( $# && ${#_stale_list[@]} )) || return 0
+    local name
+    local -a kept=()
+    local -A staged=()
+    for name in "$@"; do
+        staged["$name"]=1
+    done
+    for name in "${_stale_list[@]}"; do
+        [[ -n "${staged[$name]:-}" ]] || kept+=("$name")
+    done
+    _stale_list=("${kept[@]+"${kept[@]}"}")
+}
+
+# A missing clone artifact is a new file on deploy. Existing entries must be regular files.
+_aur_safe_clone_artifact() {
+    [[ ! -L "$1" && ( ! -e "$1" || -f "$1" ) ]]
+}
+
+# AUR clone name. pkgbase wins (git mode stores the -git name there); else pkgname.
+# An absent .SRCINFO uses PKGNAME. Preparation can also allow an empty file.
+# Before regeneration, if-present accepts missing name fields without choosing a clone.
+# Usage: aur_package_name [srcinfo [allow-empty-file|if-present]]
+aur_package_name() {
+    local LC_ALL=C
+    local srcinfo="${1:-${SRCINFO:-}}" name
+    if [[ ! -e "$srcinfo" && ! -L "$srcinfo" ]]; then
+        name="${PKGNAME:-}"
+    elif [[ ! -f "$srcinfo" || ! -r "$srcinfo" ]]; then
+        err "[aur-integration] Cannot read .SRCINFO: $srcinfo"
+        return 1
+    elif ! name=$(aur_srcinfo_field pkgbase "$srcinfo" keep-empty) \
+        && ! name=$(aur_srcinfo_field pkgname "$srcinfo" keep-empty); then
+        [[ "${2:-}" == if-present ]] && return 0
+        if [[ "${2:-}" != allow-empty-file || -s "$srcinfo" ]]; then
+            err "[aur-integration] .SRCINFO has no pkgbase or pkgname"
+            return 1
+        fi
+        name="${PKGNAME:-}"
+    fi
+    _aur_validate_package_name "$name" || return 1
+    printf '%s\n' "$name"
+}
+
+# Store the file name makepkg looks up for a local .SRCINFO source in the build directory:
+# the download name before "::", else the last path component (makepkg's get_filename).
+_aur_srcinfo_local_source() {
+    local -n _source="$2"
+    [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
+    [[ "${BASH_REMATCH[2]}" != *://* ]] || return 1
+    if [[ "${BASH_REMATCH[2]}" == *::* ]]; then
+        _source="${BASH_REMATCH[2]%%::*}"
+    else
+        _source="${BASH_REMATCH[2]##*/}"
+    fi
+}
+
+# Follow a repo-relative path through <tree> (a commit, or :0 for the index) as makepkg's
+# -f test follows it in a checkout: the entry must be a regular file, or a symlink whose
+# chain of in-tree targets ends at one. Entries in the caller's _aur_planned map (path ->
+# missing|blob) override the tree. Stores the blob id, empty for a planned file.
+# Returns 1 when the path is not a file there, 2 when the clone cannot be read.
+# Usage: _aur_tree_file <repo> <tree> <path> <blob-var>
+_aur_tree_file() {
+    local LC_ALL=C repo="$1" tree="$2" path="$3" hops=0 line mode type oid target dir
+    local -n _blob="$4"
+    _blob=""
+    while (( hops++ < 40 )); do
+        case "${_aur_planned[$path]-}" in
+            blob) return 0 ;;
+            missing) return 1 ;;
+        esac
+        aur_is_clone_root "$repo" || return 2
+        line=$(_aur_clone_git "$repo" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$tree:$path") || return 2
+        read -r mode type oid <<< "$line"
+        [[ "$type" == blob ]] || return 1
+        case "$mode" in
+            100644|100755)
+                _blob="$oid"
+                return 0
+                ;;
+            120000) ;;
+            *) return 1 ;;
+        esac
+        # The sentinel keeps trailing newlines, which command substitution would strip.
+        target=$(_aur_clone_git "$repo" cat-file blob "$oid" && printf x) || return 2
+        target="${target%x}"
+        # A newline would split the next batch-check spec, so only its first line would be checked.
+        [[ -n "$target" && "$target" != /* && "$target" != *$'\n'* ]] || return 1
+        dir=.
+        [[ "$path" != */* ]] || dir="${path%/*}"
+        # Lexical: the target is looked up in the tree, never in the maintainer's checkout.
+        path=$(realpath -ms --relative-to="$repo" -- "$repo/$dir/$target") || return 2
+        [[ "$path" != . && "$path" != .. && "$path" != ../* ]] || return 1
+    done
+    return 1
+}
+
+# Read .SRCINFO on stdin. Every local source, install= hook and changelog= file must be a
+# file of the tree the AUR receives. Deploy overlays its planned changes on the index (:0);
+# push checks the commit it will publish.
+# Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file ...]
+aur_validate_local_sources() {
+    local LC_ALL=C
+    # shellcheck disable=SC2034 # Filled through _aur_tree_file's nameref; only its status matters here.
+    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1
+    shift 3
+    local -A _aur_planned=()
+    for name in "${@:1:removed_count}"; do
+        _aur_planned["$name"]=missing
+    done
+    shift "$removed_count"
+    for name in "$@"; do
+        _aur_planned["$name"]=blob
+    done
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && in_base=0
+        if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            # Split packages declare their own hooks; makepkg tests each path from the build directory.
+            value="${BASH_REMATCH[2]}"
+            [[ -n "$value" ]] || continue
+            path=..
+            if [[ "$value" != /* ]]; then
+                path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
+            fi
+        elif (( in_base )) && _aur_srcinfo_local_source "$line" value; then
+            # makepkg looks the name up as $startdir/<name>, even when it starts with a slash.
+            path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
+        else
+            continue
+        fi
+        status=1
+        if [[ -n "$value" && "$path" != . && "$path" != .. && "$path" != ../* ]]; then
+            _aur_tree_file "$repo" "$tree" "$path" blob && continue
+            status=$?
+        fi
+        if (( status == 2 )); then
+            err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
+        else
+            err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with aurgen aur or aurgen git."
+        fi
+        return 1
+    done
+    return 0
+}
+
+# A downloaded file must be pinned before it reaches the AUR: SKIP is only valid for a
+# VCS source (git+...), a local file, or a signature file. Reads .SRCINFO, where sources and each
+# checksum array are listed in the same order.
+aur_srcinfo_checksums_pinned() {
+    local LC_ALL=C
+    local srcinfo="$1" line key value i src fname arch_suffix
+    local -A sources_by_arch=()
+    local -A sums=()
+    local -a arch_sources=()
+    [[ -f "$srcinfo" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*([a-zA-Z0-9_]+)[[:space:]]=[[:space:]](.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        case "$key" in
+            pkgname) break ;;
+            source)
+                sources_by_arch["_"]+="$value"$'\n' ;;
+            source_*)
+                sources_by_arch["${key#source}"]+="$value"$'\n' ;;
+            md5sums|sha1sums|sha224sums|sha256sums|sha384sums|sha512sums|b2sums|cksums|\
+            md5sums_*|sha1sums_*|sha224sums_*|sha256sums_*|sha384sums_*|sha512sums_*|b2sums_*|cksums_*)
+                sums["$key"]+="$value"$'\n' ;;
+        esac
+    done < "$srcinfo"
+    for key in "${!sums[@]}"; do
+        if [[ "$key" == *_* ]]; then
+            arch_suffix="_${key#*_}"
+        else
+            arch_suffix="_"
+        fi
+        arch_sources=()
+        if [[ -n "${sources_by_arch[$arch_suffix]:-}" ]]; then
+            mapfile -t arch_sources <<< "${sources_by_arch[$arch_suffix]%$'\n'}"
+        fi
+        i=0
+        while IFS= read -r value; do
+            # makepkg itself writes SKIP for signature files (*.sig, *.sign, *.asc), judged by
+            # the name before "::"; gpg verifies those, so they are not unpinned downloads.
+            src="${arch_sources[i]:-}"
+            fname="${src%%::*}"
+            if [[ "$value" == SKIP && "$src" =~ ^([^:/]+::)?(https?|ftp):// \
+                  && "$fname" != *.sig && "$fname" != *.sign && "$fname" != *.asc ]]; then
+                err "[aur-integration] $key is SKIP for downloaded source $src; run aurgen aur so the checksum is pinned before deploying"
+                return 1
+            fi
+            i=$((i + 1))
+        done <<< "${sums[$key]%$'\n'}"
+    done
+    return 0
+}
+
+# Tracked root *.install files unused by the incoming PKGBUILD and .SRCINFO. Hooks,
+# changelogs and local sources in any section keep the file.
+# Usage: aur_stale_install_files <repo> <install-file> [srcinfo [-z]]
+aur_stale_install_files() {
+    local LC_ALL=C
+    local aur_repo_path="$1" install_file="$2" srcinfo="${3:-}"
+    local line value name metadata_hook=""
+    local -a pathspecs=(':(top,glob)*.install')
+    # No clone yet is a first deploy, which has no tracked hooks. Anything else at the path
+    # must be a clone we can list, or the stale set would be guessed as empty.
+    if [[ ! -e "$aur_repo_path" && ! -L "$aur_repo_path" ]]; then
+        return 0
+    fi
+    if ! aur_is_clone_root "$aur_repo_path"; then
+        err "[aur-integration] Cannot list tracked install files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run aurgen aur-init."
+        return 1
+    fi
+    if [[ -n "$srcinfo" ]]; then
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+                value="${BASH_REMATCH[2]}"
+            elif ! _aur_srcinfo_local_source "$line" value; then
+                continue
+            fi
+            [[ "$value" == *.install && "$value" != /* ]] || continue
+            name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
+            [[ "$name" == */* || "$name" == "$install_file" ]] && continue
+            metadata_hook="$name"
+            pathspecs+=(":(exclude,literal)$name")
+        done < "$srcinfo" || return 1
+        # A pkgbase fragment can accompany the explicitly staged hook. Additional
+        # references need the package sections to give us the complete keep set.
+        if [[ -n "$metadata_hook" ]] && ! aur_srcinfo_field pkgname "$srcinfo" >/dev/null; then
+            err "[aur-integration] .SRCINFO names $metadata_hook, but declares no pkgname. Regenerate .SRCINFO before deploying."
+            return 1
+        fi
+    fi
+    [[ -z "$install_file" ]] || pathspecs+=(":(exclude,literal)$install_file")
+    if ! _aur_clone_git "$aur_repo_path" -c core.quotePath=off ls-files "${@:4}" -- "${pathspecs[@]}"; then
+        err "[aur-integration] Failed to list install files in $aur_repo_path"
+        return 1
+    fi
+}
+
+# Print the 1-based index of each candidate root hook the recipe may name, without running
+# it. Reads what makepkg --printsrcinfo reads: top-level install= and source*= values, and
+# install= overrides in package functions, where $pkgname is the package being written.
+# Other function bodies are skipped unless the top level calls them. An expansion that
+# cannot be resolved statically matches any text; a construct that can set these values
+# out of static sight (eval, sourcing, a top-level function call) marks every candidate.
+# Usage: _aur_recipe_hook_references <pkgbuild> <name>...
+_aur_recipe_hook_references() {
+    local pkgbuild="$1"
+    shift
+    (( $# )) || return 0
+    LC_ALL=C awk -v sq="'" '
+    function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+    # Index of the character closing the ( or { group that opens at i.
+    function skip_group(s, i,    opn, cls, d, c, q, n) {
+        opn = substr(s, i, 1); cls = (opn == "(") ? ")" : "}"
+        d = 0; q = ""; n = length(s)
+        for (; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (q == sq) { if (c == sq) q = ""; continue }
+            if (q == "\"") { if (c == "\\") i++; else if (c == "\"") q = ""; continue }
+            if (c == "\\") { i++; continue }
+            if (c == sq || c == "\"") { q = c; continue }
+            if (c == opn) d++
+            else if (c == cls && --d == 0) return i
+        }
+        return n
+    }
+    # Physical-line lexer: append the comment-free text to buf and track open quotes,
+    # parentheses, the brace balance, a trailing backslash and a heredoc starting here.
+    function scan(s,    i, n, c, prev, out, j, d, strip) {
+        n = length(s); out = ""; prev = " "; cont = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(s, i, 1)
+            if (insq) { out = out c; if (c == sq) insq = 0; prev = c; continue }
+            if (indq) {
+                out = out c
+                if (c == "\\" && i < n) { i++; out = out substr(s, i, 1); c = "_" }
+                else if (c == "\"") indq = 0
+                prev = c; continue
+            }
+            if (c == "\\") {
+                if (i == n) { cont = 1; break }
+                i++; out = out c substr(s, i, 1); prev = "_"; continue
+            }
+            if (c == "#" && prev ~ /[[:space:];&|()]/) break
+            if (c == sq) insq = 1
+            else if (c == "\"") indq = 1
+            else if (c == "(") {
+                par++
+                # (( and $(( open arithmetic, where << is a shift until the pair closes.
+                if (prev == "(" && !arith) arith = par
+            }
+            else if (c == ")") { if (par > 0) par--; if (arith && par < arith) arith = 0 }
+            else if (c == "{") br++
+            else if (c == "}") br--
+            else if (c == "<" && !arith && prev != "<" && substr(s, i + 1, 1) == "<" && substr(s, i + 2, 1) != "<") {
+                j = i + 2; strip = 0; d = ""
+                if (substr(s, j, 1) == "-") { strip = 1; j++ }
+                while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
+                for (; j <= n; j++) {
+                    c = substr(s, j, 1)
+                    if (c == sq || c == "\"" || c == "\\") continue
+                    if (c ~ /[[:space:];&|()<>]/) break
+                    d = d c
+                }
+                # A number is an arithmetic shift, not a delimiter.
+                if (d != "" && d !~ /^[0-9]+$/) { newhd = d; newstrip = strip }
+                out = out "<<"; i++; prev = "<"; continue
+            }
+            out = out c; prev = c
+        }
+        buf = buf out (cont ? "" : "\n")
+    }
+    # Split at ; and newlines outside quotes and parentheses.
+    function split_cmds(s, arr,    n, i, c, q, d, cur) {
+        split("", arr); n = 0; q = ""; d = 0; cur = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (q == sq) { cur = cur c; if (c == sq) q = ""; continue }
+            if (q == "\"") {
+                cur = cur c
+                if (c == "\\") { i++; cur = cur substr(s, i, 1) } else if (c == "\"") q = ""
+                continue
+            }
+            if (c == "\\") { cur = cur c substr(s, i + 1, 1); i++; continue }
+            if (c == sq || c == "\"") q = c
+            else if (c == "(") d++
+            else if (c == ")") { if (d > 0) d-- }
+            else if ((c == ";" || c == "\n") && d == 0) { arr[++n] = cur; cur = ""; continue }
+            cur = cur c
+        }
+        arr[++n] = cur
+        return n
+    }
+    function strip_keywords(s) {
+        while (match(s, /^[[:space:]]*(then|do|else|\{)([[:space:]]|$)/)) s = substr(s, RLENGTH + 1)
+        return trim(s)
+    }
+    # The first shell word of s, quotes kept. The text after it goes to word_rest.
+    function first_word(s,    i, j, c, q, w) {
+        sub(/^[[:space:]]+/, "", s)
+        q = ""; w = ""
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (q == sq) { w = w c; if (c == sq) q = ""; continue }
+            if (q == "\"") {
+                w = w c
+                if (c == "\\") { i++; w = w substr(s, i, 1) } else if (c == "\"") q = ""
+                continue
+            }
+            if (c == "\\") { w = w c substr(s, i + 1, 1); i++; continue }
+            if (c == sq || c == "\"") { q = c; w = w c; continue }
+            if (c == "$" && substr(s, i + 1, 1) ~ /[({]/) {
+                j = skip_group(s, i + 1); w = w substr(s, i, j - i + 1); i = j; continue
+            }
+            if (c ~ /[[:space:];&|<>()]/) break
+            w = w c
+        }
+        word_rest = substr(s, i)
+        return w
+    }
+    # Words of an array body; -1 when it holds an operator.
+    function parse_words(s, arr,    n, w) {
+        split("", arr); n = 0
+        while (1) {
+            sub(/^[[:space:]]+/, "", s)
+            if (s == "") return n
+            w = first_word(s)
+            if (w == "") return -1
+            arr[++n] = w
+            s = word_rest
+        }
+    }
+    function lookup(name, bind) {
+        if (name == "pkgname" && bind != "") return bind
+        if (name in val) return val[name]
+        # makepkg defaults pkgbase to the first pkgname.
+        if (name == "pkgbase" && npkg > 0) return pkgs[1]
+        return SOH
+    }
+    function count_of(name, bind) {
+        if (name == "pkgname" && bind != "") return 1
+        return (name in cnt) ? cnt[name] : 1
+    }
+    function literal(s) { return s !~ /[][*?\\$`"(){}&]/ && !index(s, sq) }
+    # ${...} with literal strip, replace, case and slice operations on one variable.
+    function param(inner, bind,    name, op, idx, v, a, rest, m, pat, rep, out, k, p) {
+        if (inner ~ /^#[A-Za-z_][A-Za-z0-9_]*$/) {
+            v = lookup(substr(inner, 2), bind)
+            return index(v, SOH) ? SOH : length(v)
+        }
+        if (!match(inner, /^[A-Za-z_][A-Za-z0-9_]*/)) return SOH
+        name = substr(inner, 1, RLENGTH); op = substr(inner, RLENGTH + 1)
+        if (match(op, /^\[[^]]*\]/)) {
+            idx = substr(op, 2, RLENGTH - 2); op = substr(op, RLENGTH + 1)
+            if (idx == "@" || idx == "*") { if (count_of(name, bind) != 1) return SOH }
+            else if (idx != "0") return SOH
+        }
+        v = lookup(name, bind)
+        if (op == "") return v
+        if (index(v, SOH)) return SOH
+        if (match(op, /^(%%|%|##|#)/)) {
+            a = substr(op, 1, RLENGTH); pat = substr(op, RLENGTH + 1)
+            if (pat == "" || !literal(pat)) return SOH
+            if (index(a, "%")) {
+                if (length(v) >= length(pat) && substr(v, length(v) - length(pat) + 1) == pat)
+                    v = substr(v, 1, length(v) - length(pat))
+            } else if (substr(v, 1, length(pat)) == pat) v = substr(v, length(pat) + 1)
+            return v
+        }
+        if (match(op, /^\/\/?/)) {
+            a = RLENGTH; rest = substr(op, a + 1); m = index(rest, "/")
+            if (m) { pat = substr(rest, 1, m - 1); rep = substr(rest, m + 1) } else { pat = rest; rep = "" }
+            if (pat == "" || pat ~ /^[#%]/ || !literal(pat) || !literal(rep)) return SOH
+            out = ""
+            while ((k = index(v, pat))) {
+                out = out substr(v, 1, k - 1) rep; v = substr(v, k + length(pat))
+                if (a == 1) break
+            }
+            return out v
+        }
+        if (op == "^^") return toupper(v)
+        if (op == ",,") return tolower(v)
+        if (op == "^") return toupper(substr(v, 1, 1)) substr(v, 2)
+        if (op == ",") return tolower(substr(v, 1, 1)) substr(v, 2)
+        if (op ~ /^:[0-9]+(:[0-9]+)?$/) {
+            split(substr(op, 2), p, ":")
+            return (p[2] == "") ? substr(v, p[1] + 1) : substr(v, p[1] + 1, p[2])
+        }
+        return SOH
+    }
+    function app_all(alts, n, s,    k) { for (k = 1; k <= n; k++) alts[k] = alts[k] s; return n }
+    function cross(alts, n, parts, np,    k, j, m, tmp) {
+        if (n * np > 64) return app_all(alts, n, SOH)
+        m = 0
+        for (k = 1; k <= n; k++) for (j = 1; j <= np; j++) tmp[++m] = alts[k] parts[j]
+        for (k = 1; k <= m; k++) alts[k] = tmp[k]
+        return m
+    }
+    # Expand one word into its brace alternatives. Unresolved expansions become SOH.
+    function expand(w, bind, alts, braces,    n, i, j, c, t, q, v, inner, parts, np) {
+        split("", alts); alts[1] = ""; n = 1; q = ""
+        for (i = 1; i <= length(w); i++) {
+            c = substr(w, i, 1)
+            if (q == sq) { if (c == sq) q = ""; else n = app_all(alts, n, c); continue }
+            if (c == "\\") {
+                t = substr(w, ++i, 1)
+                if (q == "\"" && t !~ /[$`"\\]/) t = "\\" t
+                n = app_all(alts, n, t); continue
+            }
+            if (c == "\"" && q == "\"") { q = ""; continue }
+            if (q == "" && (c == sq || c == "\"")) { q = c; continue }
+            if (q == "" && c == "$" && substr(w, i + 1, 1) == sq) {
+                for (i += 2; i <= length(w) && substr(w, i, 1) != sq; i++) if (substr(w, i, 1) == "\\") i++
+                n = app_all(alts, n, SOH); continue
+            }
+            if (c == "`") {
+                j = index(substr(w, i + 1), "`"); i = j ? i + j : length(w)
+                n = app_all(alts, n, SOH); continue
+            }
+            if (c == "$") {
+                t = substr(w, i + 1, 1)
+                if (t == "{") { j = skip_group(w, i + 1); v = param(substr(w, i + 2, j - i - 2), bind); i = j }
+                else if (t == "(") { i = skip_group(w, i + 1); v = SOH }
+                else if (t ~ /[A-Za-z_]/) {
+                    match(substr(w, i + 1), /^[A-Za-z_][A-Za-z0-9_]*/)
+                    v = lookup(substr(w, i + 1, RLENGTH), bind); i += RLENGTH
+                } else if (t ~ /[0-9@*#?$!-]/) { v = SOH; i++ }
+                else v = "$"
+                n = app_all(alts, n, v); continue
+            }
+            if (q == "" && c == "{" && braces) {
+                j = skip_group(w, i); inner = substr(w, i + 1, j - i - 1)
+                if (substr(w, j, 1) == "}" && index(inner, ",") && literal(inner)) {
+                    np = split(inner, parts, ",")
+                    n = cross(alts, n, parts, np); i = j; continue
+                }
+            }
+            n = app_all(alts, n, c)
+        }
+        return n
+    }
+    function add_install(word, bind,    n, k, alts) {
+        n = expand(word, bind, alts, 0)
+        for (k = 1; k <= n; k++) refs[++nref] = alts[k]
+    }
+    function assign(name, app, words, m, isarr,    i, k, n, v, alts, vals, nv, old) {
+        if (name == "install") { for (i = 1; i <= m; i++) add_install(words[i], ""); return }
+        nv = 0
+        for (i = 1; i <= m; i++) {
+            n = expand(words[i], "", alts, isarr)
+            for (k = 1; k <= n; k++) vals[++nv] = alts[k]
+        }
+        if (name ~ /^source(_[A-Za-z0-9_]+)?$/) {
+            for (k = 1; k <= nv; k++) {
+                v = vals[k]
+                # A URL is downloaded, never a file of the clone.
+                if (index(v, "://")) continue
+                if (index(v, "::")) v = substr(v, index(v, "::") + 2)
+                refs[++nref] = v
+            }
+            return
+        }
+        if (name == "pkgname") {
+            if (!app) {
+                old = ""
+                for (k = 1; k <= npkg; k++) old = old SUBSEP pkgs[k]
+                if (npkg && old != "" ) { npkg = 1; pkgs[1] = SOH; val[name] = SOH; cnt[name] = 1; return }
+                npkg = 0
+            }
+            for (k = 1; k <= nv; k++) pkgs[++npkg] = vals[k]
+            val[name] = (npkg ? pkgs[1] : ""); cnt[name] = npkg
+            return
+        }
+        v = (nv ? vals[1] : "")
+        if (app) {
+            if (!isarr) val[name] = lookup(name, "") v
+            else if (!(name in val)) val[name] = v
+            cnt[name] = (name in cnt ? cnt[name] : 1) + (isarr ? nv : 0)
+            return
+        }
+        # A second, different value may be conditional: keep neither.
+        if ((name in val) && val[name] != v) v = SOH
+        val[name] = v; cnt[name] = isarr ? nv : 1
+    }
+    # A top-level command that is not a plain assignment.
+    function other(piece,    sk, i, c, q, n, segs, toks, t, first) {
+        sk = ""; q = ""
+        for (i = 1; i <= length(piece); i++) {
+            c = substr(piece, i, 1)
+            if (q == sq) { if (c == sq) q = ""; continue }
+            if (q == "\"") { if (c == "\\") i++; else if (c == "\"") q = ""; continue }
+            if (c == "\\") { i++; sk = sk " "; continue }
+            if (c == sq || c == "\"") { q = c; sk = sk " "; continue }
+            sk = sk c
+        }
+        gsub(/\$\{[^}]*\}/, " ", sk); gsub(/\$[A-Za-z_][A-Za-z0-9_]*/, " ", sk); gsub(/\$[^(]/, " ", sk)
+        n = split(sk, segs, /[;&|!(){}]+/)
+        for (i = 1; i <= n; i++) {
+            first = trim(segs[i]); sub(/[[:space:]].*$/, "", first)
+            if (first == "eval" || first == "source" || first == ".") { unsafe = 1; return }
+        }
+        gsub(/[^A-Za-z0-9_.:@+-]/, " ", sk)
+        n = split(sk, toks, " ")
+        for (i = 1; i <= n; i++) {
+            t = toks[i]
+            if ((t in defined) || t == "eval" || t == "install" || t == "pkgname" || t == "pkgbase" \
+                || t ~ /^source(_[A-Za-z0-9_]+)?$/) { unsafe = 1; return }
+            if (t in val) { val[t] = SOH; cnt[t] = 1 }
+        }
+    }
+    function top_level(stmt,    n, i, piece, name, app, rest, k, m, words) {
+        n = split_cmds(stmt, tpieces)
+        for (i = 1; i <= n; i++) {
+            piece = strip_keywords(tpieces[i])
+            if (piece == "" || piece == "}") continue
+            if (!match(piece, /^[A-Za-z_][A-Za-z0-9_]*\+?=/)) { other(piece); continue }
+            name = substr(piece, 1, RLENGTH - 1); app = sub(/\+$/, "", name)
+            rest = substr(piece, RLENGTH + 1)
+            if (rest ~ /^\(/) {
+                k = skip_group(rest, 1)
+                m = (trim(substr(rest, k + 1)) == "") ? parse_words(substr(rest, 2, k - 2), words) : -1
+                if (m < 0) { other(piece); continue }
+                assign(name, app, words, m, 1)
+            } else {
+                split("", words); words[1] = first_word(rest)
+                if (trim(word_rest) != "") { other(piece); continue }
+                assign(name, app, words, 1, 0)
+            }
+        }
+    }
+    # makepkg reads install= lines of package functions, with pkgname set to the package.
+    function package_body(stmt,    n, i, k, piece, w) {
+        n = split_cmds(stmt, ppieces)
+        for (i = 1; i <= n; i++) {
+            piece = strip_keywords(ppieces[i])
+            if (!match(piece, /^install\+?=/) || substr(piece, RLENGTH + 1, 1) == "(") continue
+            w = first_word(substr(piece, RLENGTH + 1))
+            if (fn != "package") add_install(w, substr(fn, 9))
+            else if (!npkg) add_install(w, SOH)
+            else for (k = 1; k <= npkg; k++) add_install(w, pkgs[k])
+        }
+    }
+    function open_fn(name, body, nb) {
+        fn = name; pkgfn = (name == "package" || name ~ /^package_./); fdepth = nb
+        sub(/^[[:space:]]*\{/, "", body)
+        if (pkgfn) package_body(body)
+        if (fdepth <= 0) fn = ""
+    }
+    function handle(stmt, nb,    name, rest) {
+        if (fn != "") {
+            if (pkgfn) package_body(stmt)
+            fdepth += nb
+            if (fdepth <= 0) fn = ""
+            return
+        }
+        if (pending != "") {
+            if (stmt ~ /^[[:space:]]*$/) return
+            name = pending; pending = ""
+            if (stmt ~ /^[[:space:]]*\{/) open_fn(name, stmt, nb)
+            else unsafe = 1
+            return
+        }
+        if (match(stmt, /^[[:space:]]*(function[[:space:]]+)?[A-Za-z_][A-Za-z0-9_.:@+-]*[[:space:]]*\([[:space:]]*\)/) \
+            || match(stmt, /^[[:space:]]*function[[:space:]]+[A-Za-z_][A-Za-z0-9_.:@+-]*/)) {
+            name = substr(stmt, 1, RLENGTH); rest = substr(stmt, RLENGTH + 1)
+            sub(/^[[:space:]]*(function[[:space:]]+)?/, "", name)
+            sub(/[[:space:]]*\([[:space:]]*\)$/, "", name)
+            defined[name] = 1
+            if (rest ~ /^[[:space:]]*$/) pending = name
+            else if (rest ~ /^[[:space:]]*\{/) open_fn(name, rest, nb)
+            else unsafe = 1
+            return
+        }
+        top_level(stmt)
+    }
+    function normpath(p,    n, i, d, segs, st, out) {
+        if (substr(p, 1, 1) == "/") return SOH
+        n = split(p, segs, "/"); d = 0
+        for (i = 1; i <= n; i++) {
+            if (segs[i] == "" || segs[i] == ".") continue
+            if (segs[i] == "..") { if (!d) return SOH; d--; continue }
+            st[++d] = segs[i]
+        }
+        out = ""
+        for (i = 1; i <= d; i++) out = out (i > 1 ? "/" : "") st[i]
+        return out
+    }
+    function globmatch(s, p,    n, parts, i, k, pos, limit) {
+        n = split(p, parts, SOH)
+        if (length(s) < length(parts[1]) + length(parts[n])) return 0
+        if (substr(s, 1, length(parts[1])) != parts[1]) return 0
+        if (substr(s, length(s) - length(parts[n]) + 1) != parts[n]) return 0
+        pos = length(parts[1]) + 1; limit = length(s) - length(parts[n])
+        for (i = 2; i < n; i++) {
+            if (parts[i] == "") continue
+            k = index(substr(s, pos, limit - pos + 1), parts[i])
+            if (!k) return 0
+            pos += k - 1 + length(parts[i])
+        }
+        return 1
+    }
+    function hook_match(name, p,    k) {
+        if (!index(p, SOH)) return normpath(p) == name
+        # An unresolved part can hide ./ or ../ steps: compare the last path component.
+        while ((k = index(p, "/"))) p = substr(p, k + 1)
+        return globmatch(name, p)
+    }
+    BEGIN {
+        SOH = sprintf("%c", 1)
+        for (i = 2; i < ARGC; i++) { cand[++ncand] = ARGV[i]; delete ARGV[i] }
+    }
+    {
+        if (hd != "") {
+            t = $0
+            if (hdstrip) sub(/^\t+/, "", t)
+            if (t == hd) hd = ""
+            next
+        }
+        scan($0)
+        if (newhd != "") { hd = newhd; hdstrip = newstrip; newhd = "" }
+        if (insq || indq || par > 0 || cont) next
+        stmt = buf; nb = br; buf = ""; br = 0
+        handle(stmt, nb)
+    }
+    END {
+        # An unclosed heredoc swallowed the rest of the recipe, which may name any candidate.
+        if (buf !~ /^[[:space:]]*$/ || fn != "" || pending != "" || hd != "") unsafe = 1
+        for (i = 1; i <= ncand; i++) {
+            if (unsafe) { print i; continue }
+            for (r = 1; r <= nref; r++) if (hook_match(cand[i], refs[r])) { print i; break }
+        }
+    }
+    ' "$pkgbuild" "$@"
+}
