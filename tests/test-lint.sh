@@ -87,6 +87,10 @@ if ! run_mode_lint "$repo" "$tmp/stub:$PATH" >"$tmp/pass.out" 2>"$tmp/pass.err";
     fail "mode_lint failed on clean scripts (including -n.sh)" "$tmp/pass.err"
 fi
 grep -Fq '2 passed, 0 failed' "$tmp/pass.out" || fail "unexpected pass summary" "$tmp/pass.out"
+# A leading-dash name must reach dirname/basename as an operand, not an option.
+if grep -Eq 'dirname:|basename:|mkdir:' "$tmp/pass.err"; then
+    fail "mode_lint passed a leading-dash path to a coreutil as an option" "$tmp/pass.err"
+fi
 
 # Silent non-zero shellcheck exit must still mark the file failed, and leading -n diagnostic text must not be eaten by echo.
 cat >| "$tmp/stub/shellcheck" <<'EOF'
@@ -311,6 +315,63 @@ assert data["ok"] is True
 assert data["summary"] == {"total": 2, "passed": 2, "failed": 0}
 assert all(f["passed"] is True for f in data["files"])
 PY
+
+# Leading-dash root file and directory under the real CLI (set -euo pipefail plus the ERR trap):
+# clean scripts pass, failing ones get mirrored reports whose JSON paths match.
+dash_repo="$tmp/dash-repo"
+mkdir -p "$dash_repo/-dir"
+printf '#!/bin/bash\nprintf "dash\\n"\n' >| "$dash_repo/-n.sh"
+printf '#!/bin/bash\nprintf "check\\n"\n' >| "$dash_repo/-dir/check.sh"
+git -C "$dash_repo" init -q
+git -C "$dash_repo" remote add origin "https://github.com/example/dash.git"
+git -C "$dash_repo" add -- -n.sh -dir/check.sh
+run_dash_cli() {
+    local tag="$1"
+    shift
+    (
+        cd "$dash_repo" || exit 1
+        export RELEASE=0 HOME="$tmp/home" XDG_STATE_HOME="$tmp/state" AURGEN_LOG="$tmp/dash-$tag.log" AURGEN_ERROR_LOG="$tmp/dash-$tag-err.log" PATH="$json_sc:$PATH"
+        "$ROOT/bin/aurgen" "$@"
+    ) >|"$tmp/dash-$tag.out" 2>|"$tmp/dash-$tag.err"
+}
+run_dash_cli plain lint || fail "aurgen lint failed on clean leading-dash scripts" "$tmp/dash-plain.err"
+run_dash_cli json --json lint || fail "aurgen --json lint failed on clean leading-dash scripts" "$tmp/dash-json.err"
+for tag in plain json; do
+    if grep -Eq 'dirname:|basename:|mkdir:|\[FATAL\]' "$tmp/dash-$tag.err"; then
+        fail "aurgen $tag lint mishandled a leading-dash path" "$tmp/dash-$tag.err"
+    fi
+done
+python3 - "$tmp/dash-json.out" <<'PY' || fail "--json lint leading-dash passing JSON mismatch" "$tmp/dash-json.out"
+import json, sys
+data = json.loads(open(sys.argv[1]).read())
+assert data["ok"] is True
+assert data["summary"] == {"total": 2, "passed": 2, "failed": 0}
+assert sorted(f["path"] for f in data["files"]) == ["-dir/check.sh", "-n.sh"]
+PY
+
+printf '#!/bin/bash\nunused=1\nif\n' >| "$dash_repo/-n.sh"
+printf '#!/bin/bash\nunused=1\nif\n' >| "$dash_repo/-dir/check.sh"
+if run_dash_cli jsonfail --json lint; then
+    fail "aurgen --json lint passed on failing leading-dash scripts" "$tmp/dash-jsonfail.out"
+fi
+if grep -Eq 'dirname:|basename:|mkdir:|\[FATAL\]' "$tmp/dash-jsonfail.err"; then
+    fail "aurgen --json lint mishandled a failing leading-dash path" "$tmp/dash-jsonfail.err"
+fi
+python3 - "$tmp/dash-jsonfail.out" <<'PY' || fail "--json lint leading-dash failing JSON mismatch" "$tmp/dash-jsonfail.out"
+import json, sys
+data = json.loads(open(sys.argv[1]).read())
+assert data["ok"] is False
+assert data["summary"] == {"total": 2, "passed": 0, "failed": 2}
+by_path = {f["path"]: f for f in data["files"]}
+for path in ("-n.sh", "-dir/check.sh"):
+    entry = by_path[path]
+    assert entry["shellcheck_ok"] is False and entry["bashn_ok"] is False, entry
+    assert entry["shellcheck_report"] == f"aur/lint/{path}.shellcheck.txt", entry
+    assert entry["bashn_report"] == f"aur/lint/{path}.bashn.txt", entry
+PY
+for report in -n.sh.shellcheck.txt -n.sh.bashn.txt -dir/check.sh.shellcheck.txt -dir/check.sh.bashn.txt; do
+    [[ -s "$dash_repo/aur/lint/$report" ]] || fail "missing leading-dash report aur/lint/$report"
+done
 
 # Empty git repo: report_dir is null, files is [], ok is true
 empty_repo="$tmp/json-empty-repo"

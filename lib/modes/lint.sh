@@ -166,21 +166,21 @@ mode_lint() {
         rel_path="${file#"$PROJECT_ROOT"/}"
         rel_path="${rel_path#./}"
         local rel_dir
-        rel_dir="$(dirname "$rel_path")"
+        rel_dir="$(dirname -- "$rel_path")"
         if [[ "$rel_dir" == "." ]]; then
             out_dir="$LINT_DIR"
         else
             out_dir="$LINT_DIR/$rel_dir"
         fi
-        mkdir -p "$out_dir"
+        mkdir -p -- "$out_dir"
         warn "[lint] Checking $file"
         FILE_OK=1
         local file_bashn_ok="true"
         local file_sc_ok="null"
         local file_sc_report=""
         local file_bashn_report=""
-        shellcheck_out="$out_dir/$(basename "$file").shellcheck.txt"
-        bashn_out="$out_dir/$(basename "$file").bashn.txt"
+        shellcheck_out="$out_dir/$(basename -- "$file").shellcheck.txt"
+        bashn_out="$out_dir/$(basename -- "$file").bashn.txt"
         if [[ "$SHELLCHECK_AVAILABLE" -eq 1 ]]; then
             file_sc_ok="true"
             shellcheck_status=0
