@@ -623,16 +623,30 @@ _doctor_check_signing() {
     # published the release; check with deploy's own resolver so the two cannot disagree.
     # An invalid config is reported once, under Configuration. The resolver stops at the
     # first failure, so each name is resolved on its own to list every file deploy refuses.
-    if (( config_ok )) && (( ${#AUR_EXTRA_FILES[@]} )); then
+    # package.local_sources are staged by the same resolver, and gen_pkgbuild0 refuses the same files.
+    local local_source_count=${#PKG_LOCAL_SOURCES[@]}
+    if (( config_ok )) && (( ${#AUR_EXTRA_FILES[@]} + local_source_count )); then
         local extra_out="" extra_line=""
         local -A extra_seen=()
         if extra_out="$(
-            declare -a extra_names=() extra_all=() extra_each=("${AUR_EXTRA_FILES[@]}")
+            declare -a extra_names=() extra_all=() extra_each=()
             # shellcheck disable=SC2034 # Filled through the resolver's nameref
             declare -A extra_sources=()
             extra_failed=0
+            for extra_name in "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"; do
+                extra_each+=("extra:$extra_name")
+            done
+            for extra_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+                extra_each+=("local:$extra_name")
+            done
             for extra_name in "${extra_each[@]}"; do
-                AUR_EXTRA_FILES=("$extra_name")
+                AUR_EXTRA_FILES=()
+                PKG_LOCAL_SOURCES=()
+                if [[ "$extra_name" == extra:* ]]; then
+                    AUR_EXTRA_FILES=("${extra_name#extra:}")
+                else
+                    PKG_LOCAL_SOURCES=("${extra_name#local:}")
+                fi
                 if RED='' RESET='' _aur_extra_sources extra_names extra_sources 2>&1 >/dev/null; then
                     extra_all+=("${extra_names[@]}")
                 else
@@ -653,7 +667,11 @@ _doctor_check_signing() {
                 extra_seen[$extra_line]=1
                 _doctor_emit FAIL "AUR extra files" "$extra_line"
             done <<< "${extra_out:-cannot resolve aur_integration.extra_files}"
-            _doctor_hint "Add each listed file to aur/ (git add -f), or remove it from aur_integration.extra_files"
+            if (( local_source_count )); then
+                _doctor_hint "Add each listed file to aur/ (git add -f), or remove it from aur_integration.extra_files or package.local_sources"
+            else
+                _doctor_hint "Add each listed file to aur/ (git add -f), or remove it from aur_integration.extra_files"
+            fi
         fi
     fi
 

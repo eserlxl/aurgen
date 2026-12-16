@@ -340,6 +340,8 @@ aur_integration:
 
 `aur-deploy` copies each one into the clone and commits it with PKGBUILD and `.SRCINFO`, so a `.SRCINFO` that names `source = fix.patch` passes the local-source check. Each name must resolve to a regular file inside the project; a missing file stops the deploy before anything is copied, in a `--dry-run` too. A name that `install=` already stages is staged once. The same refusals as for PKGBUILD apply in the clone: a symlink, an untracked file at the same path, or an assume-unchanged or skip-worktree flag stops the deploy. `--dry-run` prints `new file: <name>` or the file's diff, and `aur-status` reports `deploy pending; extra file <name> differs or is missing` (exit 3) until the clone matches `aur/`. `aurgen doctor` resolves the list the same way in an `AUR extra files` check: `[PASS]` with the names, or one `[FAIL]` per file that is missing or resolves outside the project, and exit 1. It is silent without the key or when the configuration is invalid.
 
+A file that `source=` should list, such as a patch applied in `prepare()`, belongs in `package.local_sources` instead: generation then writes it into `source=` with its `b2sums=` entry, and deploy, `--verify-build`, `aur-status` and `doctor` handle it as an extra file, so it is not listed twice (see [PKGBUILD-GENERATION.md](PKGBUILD-GENERATION.md#package-section)). `doctor` names the key in a failure (`listed in package.local_sources`).
+
 A name dropped from the list is not deleted from the clone: remove it there with `git rm` and commit. The generated `aur/.gitignore` ignores everything in `aur/` except the config, so track the files in the project with `git add -f aur/<name>`.
 
 ### AUR keywords

@@ -314,9 +314,15 @@ _git_depends_has_git() {
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6"
+    local depends_has_git="$6" local_entries="" local_skips="" local_name
+    # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
+    for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        local_entries+=" '$local_name'"
+        local_skips+=' "SKIP"'
+    done
     LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
+        -v local_entries="$local_entries" -v local_skips="$local_skips" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
         # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
         # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
@@ -466,7 +472,7 @@ _git_write_pkgbuild() {
                 flush_arr()
             }
         }
-        BEGIN { sums = "b2sums=(\"SKIP\")" }
+        BEGIN { sums = "b2sums=(\"SKIP\"" local_skips ")" }
         # Recognize function scope on both passes.
         FNR == 1 { scope_reset() }
         # Index top-level arrays first. A checksum can precede its matching source.
@@ -539,7 +545,7 @@ _git_write_pkgbuild() {
         # A one-line source=(...) already closed the array; skipping until ")" drops every function.
         /^source=\(/ {
             branch_spec = (branch != "" && branch != "HEAD") ? "#branch=" branch : ""
-            print "source=(\"git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\")";
+            print "source=(\"git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\"" local_entries ")";
             print sums;
             in_source=1;
             if (unquoted($0) ~ /\)[[:space:]]*$/) {
@@ -714,6 +720,10 @@ mode_git() {
     _git_write_pkgbuild "$PKGBUILD0" "$out/PKGBUILD.git" "$pkgname_short" "$repo_name" \
         "$default_branch" "$depends_has_git" || { exec {lock_fd}>&-; exit 1; }
     write_validpgpkeys "$out/PKGBUILD.git" "" || { exec {lock_fd}>&-; exit 1; }
+    if (( ! ${dry_run:-0} )); then
+        # Hash package.local_sources from aur/ without cloning the git source.
+        pin_local_source_sums "$out/PKGBUILD.git" || { exec {lock_fd}>&-; exit 1; }
+    fi
     _git_insert_pkgver "$out/PKGBUILD.git" "$repo_name" || { exec {lock_fd}>&-; exit 1; }
     PKGBUILD_TEMPLATE="$out/PKGBUILD.git"
     cp -f "$PKGBUILD_TEMPLATE" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }

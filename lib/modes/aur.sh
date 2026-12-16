@@ -1627,6 +1627,8 @@ _aur_prepare_recipe() {
         write_validpgpkeys "$PKGBUILD" "$tag_signer" || return 1
         if (( ! dry_run )) && [[ "$source_kind" != "archive" ]]; then
             aur_require_remote_tag "$RELEASE_TAG" "$verified_tag_oid" || return 1
+            # Hash package.local_sources from aur/ without cloning the signed tag.
+            pin_local_source_sums "$PKGBUILD" || return 1
         fi
         if [[ "$source_kind" == "archive" ]]; then
             # A shared source cache can hold an older archive under the same name; hash the tag's.

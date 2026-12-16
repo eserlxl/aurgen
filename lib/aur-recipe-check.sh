@@ -126,24 +126,33 @@ _aur_install_sources() {
 # aur_integration.extra_files live in AUR_DIR and must resolve to regular files within the
 # project. A name already in the sources map (an install scriptlet) is staged once, as the
 # scriptlet. A missing file stops the caller unless allow-missing maps it to an empty source.
+# package.local_sources, which source= lists, are staged the same way after the extra files.
 # Usage: _aur_extra_sources <names-var> <sources-var> [allow-missing]
 _aur_extra_sources() {
-    local name path project resolved
+    local name path project resolved key
     local -a configured=("${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}")
+    local -a local_sources=("${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}")
+    local -A from_local=()
     local -n _extra_names="$1" _extra_sources="$2"
     _extra_names=()
+    for name in "${local_sources[@]+"${local_sources[@]}"}"; do
+        from_local["$name"]=1
+        configured+=("$name")
+    done
     (( ${#configured[@]} )) || return 0
     if [[ -z "${AUR_DIR:-}" ]]; then
-        err "[aur-integration] aur_integration.extra_files needs the aur/ directory, but AUR_DIR is not set"
+        err "[aur-integration] aur_integration.extra_files and package.local_sources need the aur/ directory, but AUR_DIR is not set"
         return 1
     fi
     IFS= read -r -d '' project < <(realpath -ez -- "${PROJECT_ROOT:-$AUR_DIR}") || return 1
     for name in "${configured[@]}"; do
         [[ -z "${_extra_sources[$name]+set}" ]] || continue
         path="$AUR_DIR/$name"
+        key=aur_integration.extra_files
+        [[ -z "${from_local[$name]:-}" ]] || key=package.local_sources
         if [[ ! -e "$path" && ! -L "$path" ]]; then
             if [[ "${3:-}" != allow-missing ]]; then
-                err "[aur-integration] extra file not found: $path (listed in aur_integration.extra_files)"
+                err "[aur-integration] extra file not found: $path (listed in $key)"
                 return 1
             fi
             _extra_sources["$name"]=""

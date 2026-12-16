@@ -573,6 +573,135 @@ pkgbuild_install_file() {
     printf '%s\n' "$install_file"
 }
 
+# package.local_sources live in AUR_DIR and must resolve to regular files within the project.
+# Usage: local_source_path <name> <path-var>
+local_source_path() {
+    # Prefixed locals: the caller's variable name must not resolve to one of them.
+    local _lsp_file="${AUR_DIR:-}/$1" _lsp_project _lsp_target
+    local -n _local_source_path="$2"
+    if [[ -z "${AUR_DIR:-}" ]]; then
+        err "[aurgen] package.local_sources needs the aur/ directory, but AUR_DIR is not set"
+        return 1
+    fi
+    if [[ ! -e "$_lsp_file" && ! -L "$_lsp_file" ]]; then
+        err "[aurgen] local source not found: $_lsp_file (listed in package.local_sources)"
+        return 1
+    fi
+    IFS= read -r -d '' _lsp_project < <(realpath -ez -- "${PROJECT_ROOT:-$AUR_DIR}") || return 1
+    if IFS= read -r -d '' _lsp_target < <(realpath -eqz -- "$_lsp_file") \
+        && [[ -f "$_lsp_target" && "$_lsp_target" == "${_lsp_project%/}/"* ]]; then
+        _local_source_path="$_lsp_target"
+        return 0
+    fi
+    err "[aurgen] package.local_sources entry must resolve to a regular file within the project: $_lsp_file"
+    return 1
+}
+
+# The package.local_sources a PKGBUILD's source= array lists, one per line, in source order.
+# Usage: pkgbuild_listed_local_sources <pkgbuild>
+pkgbuild_listed_local_sources() {
+    local file="$1" block token name
+    local -a configured=("${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}")
+    (( ${#configured[@]} )) || return 0
+    block=$(awk '
+        /^[[:space:]]*source[[:space:]]*=/ { capture = 1 }
+        capture { print }
+        capture && /\)/ { exit }
+    ' "$file") || return 1
+    while [[ "$block" =~ [\"\']([^\"\']+)[\"\'] ]]; do
+        token="${BASH_REMATCH[1]}"
+        for name in "${configured[@]}"; do
+            if [[ "$token" == "$name" ]]; then
+                printf '%s\n' "$name"
+                break
+            fi
+        done
+        block="${block#*"${BASH_REMATCH[0]}"}"
+    done
+}
+
+# Every entry of a PKGBUILD's source= array, one per line.
+# Usage: _pkgbuild_source_entries <pkgbuild>
+_pkgbuild_source_entries() {
+    local block
+    block=$(awk '
+        /^[[:space:]]*source[[:space:]]*=/ { capture = 1 }
+        capture { print }
+        capture && /\)/ { exit }
+    ' "$1") || return 1
+    while [[ "$block" =~ [\"\']([^\"\']+)[\"\'] ]]; do
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        block="${block#*"${BASH_REMATCH[0]}"}"
+    done
+}
+
+# Pin package.local_sources in b2sums= from the files in aur/; every other entry stays SKIP.
+# For VCS-primary recipes (git, signed-tag): nothing is downloaded or cloned.
+# Usage: pin_local_source_sums <pkgbuild>
+pin_local_source_sums() {
+    local pkg="$1" entry name path sum sums=""
+    local -a entries=() listed=()
+    mapfile -t listed < <(pkgbuild_listed_local_sources "$pkg") || return 1
+    (( ${#listed[@]} )) || return 0
+    mapfile -t entries < <(_pkgbuild_source_entries "$pkg") || return 1
+    for entry in "${entries[@]}"; do
+        sum=SKIP
+        for name in "${listed[@]}"; do
+            [[ "$entry" == "$name" ]] || continue
+            local_source_path "$name" path || return 1
+            sum=$(b2sum < "$path") || { err "[aurgen] b2sum failed for $path"; return 1; }
+            sum="${sum%% *}"
+            break
+        done
+        sums+="${sums:+ }'$sum'"
+    done
+    # Replace the top-level b2sums= array (one or more lines) with the pinned one.
+    LC_ALL=C awk -v sums_line="b2sums=($sums)" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
+        /^(build|check|package|prepare|pkgver)\(\)/ { in_func = 1 }
+        in_func {
+            print
+            if (/^}[[:space:]]*$/) { in_func = 0 }
+            next
+        }
+        in_sums && unquoted($0) ~ /\)[[:space:]]*$/ { in_sums = 0; next }
+        in_sums { next }
+        /^[[:space:]]*b2sums=/ {
+            if (!emitted) {
+                print sums_line
+                emitted = 1
+            }
+            u = unquoted($0)
+            if (u ~ /=[[:space:]]*\(/ && u !~ /\)[[:space:]]*$/) {
+                in_sums = 1
+            }
+            next
+        }
+        { print }
+        END {
+            if (!emitted) {
+                print sums_line
+            }
+        }
+    ' "$pkg" >| "$pkg.tmp" || { rm -f -- "$pkg.tmp"; return 1; }
+    mv -f -- "$pkg.tmp" "$pkg" || return 1
+    log "[AURGen] Pinned b2sums for local sources: ${listed[*]}"
+}
+
+# makepkg reads local sources next to the PKGBUILD. A dry run writes that PKGBUILD
+# under OUT_DIR, so the files in AUR_DIR are copied across; AUR_DIR keeps its own.
+# Usage: copy_local_sources_for_makepkg <dest-dir>
+copy_local_sources_for_makepkg() {
+    local dest="$1" name path staged
+    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        local_source_path "$name" path || return 1
+        staged=$(mktemp -- "${dest%/}/.${name}.XXXXXX") || return 1
+        if ! cp -pT -- "$path" "$staged" || ! mv -fT -- "$staged" "$dest/$name"; then
+            rm -f -- "$staged"
+            return 1
+        fi
+    done
+}
+
 # makepkg resolves install= next to the PKGBUILD. A dry run writes that PKGBUILD
 # under OUT_DIR, so the hand-written file stays in AUR_DIR and is copied across.
 copy_install_for_makepkg() {
@@ -583,6 +712,7 @@ copy_install_for_makepkg() {
     [[ -f "$pkg" ]] || return 0
     dest=$(dirname -- "$pkg") || return 1
     [[ "$dest" == "$AUR_DIR" || "$dest" -ef "$AUR_DIR" ]] && return 0
+    copy_local_sources_for_makepkg "$dest" || return 1
     install_file=$(pkgbuild_install_file "$pkg") || return 1
     [[ -n "$install_file" && "$install_file" != */* && "$install_file" != .* ]] || return 0
     [[ -f "$AUR_DIR/$install_file" ]] || return 0
@@ -610,9 +740,17 @@ update_checksums() {
     if (( dry_run )); then
         # In dry-run mode, use a consistent test checksum instead of downloading the tarball.
         # A signature entry stays SKIP as well so the array length matches source=.
-        local skip_line='b2sums=("SKIP")'
+        local skip_line='b2sums=("SKIP")' local_listed
+        local -a source_entries=()
         if source_lists_signature "$PKGBUILD"; then
             skip_line='b2sums=("SKIP" "SKIP")'
+        fi
+        local_listed=$(pkgbuild_listed_local_sources "$PKGBUILD") || return 1
+        if [[ -n "$local_listed" ]]; then
+            # package.local_sources: one SKIP per source= entry, local files included.
+            mapfile -t source_entries < <(_pkgbuild_source_entries "$PKGBUILD")
+            skip_line="b2sums=($(printf '"SKIP" %.0s' "${source_entries[@]}")"
+            skip_line="${skip_line% })"
         fi
         LC_ALL=C awk -v skip_line="$skip_line" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
             /^(build|check|package|prepare|pkgver)\(\)/ { in_func = 1 }
@@ -1274,12 +1412,19 @@ update_source_array_in_pkgbuild() {
     local sig_url="${3:-}"
     
     copy_install_for_makepkg "$pkgbuild_file" || return 1
+    # package.local_sources follow the tarball (and signature) as single-quoted names.
+    # shellcheck disable=SC2034 # local_path is filled through the resolver's nameref; only the check matters.
+    local local_entries="" local_name local_path
+    for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        local_source_path "$local_name" local_path || return 1
+        local_entries+=" '$local_name'"
+    done
     # Keep the original until makepkg accepts the rewritten source array.
     cp "$pkgbuild_file" "$pkgbuild_file.backup" || return 1
-    
+
     # Use a more robust awk script that properly handles both single-line and multi-line arrays.
     # >| replaces a leftover .tmp; noclobber would otherwise keep the old source array.
-    if ! awk -v newurl="$tarball_url" -v sigurl="$sig_url" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
+    if ! awk -v newurl="$tarball_url" -v sigurl="$sig_url" -v locals="$local_entries" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
         BEGIN {
             in_source = 0
         }
@@ -1287,9 +1432,9 @@ update_source_array_in_pkgbuild() {
             replaced = 1
             in_source = 1
             if (sigurl != "") {
-                print "source=(\"" newurl "\" \"" sigurl "\")"
+                print "source=(\"" newurl "\" \"" sigurl "\"" locals ")"
             } else {
-                print "source=(\"" newurl "\")"
+                print "source=(\"" newurl "\"" locals ")"
             }
             # Check if this line also contains the closing parenthesis (single-line array)
             if (unquoted($0) ~ /\)[[:space:]]*$/) {

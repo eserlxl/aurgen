@@ -348,6 +348,7 @@ assert pkg["license"] == ["GPL-3.0-or-later", "MIT"], pkg
 assert pkg["post_package"] == ["echo done"], pkg
 assert pkg["prepare"] == [], pkg
 assert pkg["build"] == [], pkg
+assert pkg["local_sources"] == [], pkg
 assert pkg["install_messages"] == {
     "post_install": ["Run demo --setup", "", "See demo --help"],
     "post_upgrade": [],
@@ -392,6 +393,7 @@ pkg = d["package"]
 for key in ("name", "description", "url", "epoch", "install", "check", "source", "git_branch", "gpg_key"):
     assert pkg[key] is None, (key, pkg[key])
 assert pkg["build"] == [], pkg["build"]
+assert pkg["local_sources"] == [], pkg["local_sources"]
 assert len(d["copy_rules"]) == 8, d["copy_rules"]
 assert d["copy_rules"][0] == {"source": "bin", "destination": "usr/bin", "permissions": "755", "excludes": []}
 assert d["aur_integration"]["auto_push"] is True

@@ -281,6 +281,11 @@ mode_clean() {
         "$dry/.SRCINFO" "$dry/.SRCINFO.prev" \
         "$dry/${PKGNAME}-"*.tar.gz "$dry/${PKGNAME}-"*.tar.gz.sig \
         "$dry/${PKGNAME}-"*.tar.gz.asc "$dry"/*.pkg.tar.* "$dry"/*.install
+    # A dry run copies package.local_sources beside its PKGBUILD; the originals in aur/ stay.
+    local local_name
+    for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        rm -f -- "$dry/$local_name"
+    done
     rm -f -- "$golden_dir"/PKGBUILD.{local,aur,git}.golden
     rm -f -- "$dry/.aurgen.lock"
     rmdir --ignore-fail-on-non-empty "$dry"

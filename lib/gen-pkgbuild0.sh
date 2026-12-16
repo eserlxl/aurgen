@@ -705,19 +705,27 @@ _pkgbuild0_emit_depends_and_sources() {
             source_repo_url="$override_url"
         fi
     fi
+    # package.local_sources follow the upstream source; each must be a regular file in aur/.
+    # shellcheck disable=SC2034 # local_path is filled through the resolver's nameref; only the check matters.
+    local local_entries="" local_skips="" local_name local_path
+    for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        if ! local_source_path "$local_name" local_path; then
+            rm -f "$PKGBUILD0"
+            return 1
+        fi
+        local_entries+=" $(pkgbuild_squote "$local_name")"
+        local_skips+=" 'SKIP'"
+    done
     # shellcheck disable=SC2016 # the source lines hold makepkg variables
     if [[ "$source_kind" == "archive" ]]; then
-        printf 'source=("$pkgname-$pkgver.tar.gz::%s/archive/refs/tags/%s.tar.gz")\n' "$source_repo_url" "$source_tag" >> "$PKGBUILD0"
+        printf 'source=("$pkgname-$pkgver.tar.gz::%s/archive/refs/tags/%s.tar.gz"%s)\n' "$source_repo_url" "$source_tag" "$local_entries" >> "$PKGBUILD0"
     elif [[ "$source_kind" == "signed-tag" ]]; then
-        printf 'source=("$pkgname::git+%s.git#tag=%s?signed")\n' "$source_repo_url" "$source_tag" >> "$PKGBUILD0"
+        printf 'source=("$pkgname::git+%s.git#tag=%s?signed"%s)\n' "$source_repo_url" "$source_tag" "$local_entries" >> "$PKGBUILD0"
     else
         # One tarball name. local and aur replace this line; git writes its own.
-        printf 'source=("$pkgname-$pkgver.tar.gz")\n' >> "$PKGBUILD0"
+        printf 'source=("$pkgname-$pkgver.tar.gz"%s)\n' "$local_entries" >> "$PKGBUILD0"
     fi
-    cat >> "$PKGBUILD0" <<'EOF'
-b2sums=('SKIP')
-
-EOF
+    printf "b2sums=('SKIP'%s)\n\n" "$local_skips" >> "$PKGBUILD0"
 }
 
 # Emit build() and check() sections into PKGBUILD.0.

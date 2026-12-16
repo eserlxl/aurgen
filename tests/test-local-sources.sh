@@ -1,0 +1,481 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of AURGen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# package.local_sources: each listed file in aur/ is appended to source= after the upstream
+# source, with a pinned b2sum (SKIP under --dry-run), in local, aur (release, archive,
+# signed-tag) and git modes; deploy and --verify-build stage it without extra_files, aur-status
+# reports an edit, doctor refuses a missing or escaping file, config validate refuses bad names,
+# and clean drops only the dry-run copy. Without the key the generated recipes are unchanged.
+
+set -uo pipefail
+
+if ! command -v makepkg >/dev/null 2>&1; then
+    echo "test-local-sources requires a real makepkg to generate .SRCINFO" >&2
+    exit 1
+fi
+
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-local-sources.XXXXXX")" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache" GNUPGHOME="$tmp/gnupg"
+export TMPDIR="$tmp/scratch"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR" || exit 1
+mkdir -m 700 "$GNUPGHOME" || exit 1
+unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_SSH_COMMAND RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG PKGVER PKGREL
+unset SRCDEST PKGDEST BUILDDIR
+
+fail() {
+    echo "FAIL: $1"
+    local name
+    for name in "${@:2}"; do
+        [[ -f "$tmp/$name.out" ]] && { echo "--- $name stdout ---"; cat "$tmp/$name.out"; }
+        [[ -f "$tmp/$name.err" ]] && { echo "--- $name stderr ---"; cat "$tmp/$name.err"; }
+        [[ -f "$name" ]] && { echo "--- $name ---"; cat "$name"; }
+    done
+    exit 1
+}
+
+b2() {
+    local sum
+    sum=$(b2sum < "$1") || exit 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# --- Stubs -------------------------------------------------------------------------------
+real_makepkg="$(command -v makepkg)"
+stub="$tmp/bin"
+mkdir -p "$stub" || exit 1
+# curl -f exits 22 on any HTTP error; only the code written by -w marks a 404.
+printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$stub/curl"
+cat > "$stub/gh" <<'EOF'
+#!/bin/bash
+case "$1 $2" in
+    "release view") exit 1 ;;
+esac
+exit 0
+EOF
+cat > "$stub/gpg" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *--list-secret-keys* ]]; then
+    exit 1
+fi
+if [[ "$*" == *--verify* ]]; then
+    cat >/dev/null
+    subkey=FEDCBA9876543210FEDCBA9876543210FEDCBA98
+    printf '%s\n' \
+        '[GNUPG:] NEWSIG' \
+        "[GNUPG:] GOODSIG ${subkey:24} Test <t@example.com>" \
+        "[GNUPG:] VALIDSIG ${subkey} 1700000000 1700000000 0 4 0 22 10 00 ${TAG_SIGNER}" \
+        '[GNUPG:] TRUST_ULTIMATE 0 pgp'
+    exit 0
+fi
+args=("$@")
+for (( i = 0; i < ${#args[@]}; i++ )); do
+    [[ "${args[$i]}" == --output ]] && printf 'sig\n' > "${args[$((i + 1))]}"
+done
+exit 0
+EOF
+# Like updpkgsums: hash every source= entry, local files from ./ and downloads from SRCDEST
+# (written there first when missing, as a download would).
+cat > "$stub/updpkgsums" <<'EOF'
+#!/bin/bash
+printf 'called\n' >> "$UPD_LOG"
+[[ -f PKGBUILD ]] || exit 1
+source ./PKGBUILD || exit 1
+sums=()
+for entry in "${source[@]}"; do
+    name="${entry%%::*}"
+    if [[ "$entry" != *::* && "$entry" == *://* ]]; then
+        name="${entry##*/}"
+    fi
+    if [[ -f "./$name" ]]; then
+        file="./$name"
+    else
+        file="${SRCDEST:-$PWD}/$name"
+        [[ -f "$file" ]] || printf 'download %s\n' "$entry" > "$file" || exit 1
+    fi
+    sum=$(b2sum < "$file") || exit 1
+    sums+=("'${sum%% *}'")
+done
+sed -i "s/^b2sums=.*/b2sums=(${sums[*]})/" PKGBUILD
+EOF
+# Package builds are recorded with the files staged beside the PKGBUILD; --printsrcinfo goes
+# to the real makepkg. --verifysource succeeds without a download.
+cat > "$stub/makepkg" <<EOF
+#!/bin/bash
+real_makepkg=$(printf '%q' "$real_makepkg")
+EOF
+cat >> "$stub/makepkg" <<'EOF'
+case "${1:-}" in
+    -sf*|-s|-si*)
+        {
+            printf 'makepkg %s\n' "$*"
+            printf 'cwd=%s\n' "$PWD"
+            printf 'staged=%s\n' "$(LC_ALL=C ls -A | tr '\n' ' ')"
+        } >> "$BUILD_LOG"
+        : > "${PKGDEST:-$PWD}/stub-pkg-1-1-any.pkg.tar.zst"
+        exit 0
+        ;;
+    --packagelist)
+        printf '%s/stub-pkg-1-1-any.pkg.tar.zst\n' "${PKGDEST:-$PWD}"
+        exit 0
+        ;;
+    --verifysource|-i) exit 0 ;;
+esac
+exec "$real_makepkg" "$@"
+EOF
+printf '#!/bin/bash\nexit 0\n' > "$stub/namcap"
+chmod +x "$stub/curl" "$stub/gh" "$stub/gpg" "$stub/updpkgsums" "$stub/makepkg" "$stub/namcap"
+export PATH="$stub:$PATH"
+export UPD_LOG="$tmp/upd.log" BUILD_LOG="$tmp/build.log"
+export TAG_SIGNER='89ABCDEF0123456789ABCDEF0123456789ABCDEF'
+KEY='0123456789ABCDEF0123456789ABCDEF01234567'
+: > "$UPD_LOG"
+: > "$BUILD_LOG"
+
+PATCH_BODY=$'--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-demo package\n+patched package\n'
+
+# --- Part 1: aur mode source kinds (library entry points, as tests/test-source-kind.sh) ---
+
+new_repo() {
+    local name="$1"
+    local repo="$tmp/$name"
+    local origin="$tmp/remotes/$name/testuser/testpkg.git"
+    mkdir -p "$repo/aur"
+    git init -q --bare "$origin"
+    git -C "$repo" init -q
+    git -C "$repo" config user.email "t@example.com"
+    git -C "$repo" config user.name "t"
+    git -C "$repo" remote add origin "$origin"
+    printf 'all:\n\t@true\ncheck:\n\t@true\n' > "$repo/Makefile"
+    printf 'demo package\n' > "$repo/README.md"
+    git -C "$repo" add Makefile README.md
+    git -C "$repo" commit -q -m init
+    printf '%s' "$PATCH_BODY" > "$repo/aur/fix.patch"
+    printf '%s\n' "$repo"
+}
+
+# Usage: write_kind_config <repo> <kind> [local_sources line]
+write_kind_config() {
+    printf 'package:\n  name: testpkg\n  source: %s\n' "$2" > "$1/aur/aurgen.install.yaml"
+    [[ -z "${3:-}" ]] || printf '  %s\n' "$3" >> "$1/aur/aurgen.install.yaml"
+}
+
+signed_tag() {
+    local repo="$1" commit tagfile tagsha
+    commit="$(git -C "$repo" rev-parse HEAD)"
+    tagfile="$tmp/tagobj"
+    cat > "$tagfile" << EOF
+object ${commit}
+type commit
+tag v1.0.0
+tagger Test <t@example.com> 1700000000 +0000
+
+v1.0.0
+
+-----BEGIN PGP SIGNATURE-----
+
+ZmFrZQ==
+-----END PGP SIGNATURE-----
+EOF
+    tagsha="$(git -C "$repo" hash-object -t tag -w "$tagfile")"
+    git -C "$repo" update-ref refs/tags/v1.0.0 "$tagsha"
+}
+
+# Usage: run_aur <repo> <dry 0|1>; output in $tmp/aur.out and $tmp/aur.err.
+run_aur() {
+    local repo="$1" dry="$2"
+    : > "$UPD_LOG"
+    (
+        export LIB_INSTALL_DIR="$ROOT/lib"
+        export PROJECT_ROOT="$repo"
+        export AUR_DIR="$repo/aur"
+        if (( dry )); then
+            export OUT_DIR="$repo/aur/dry-run"
+            mkdir -p "$OUT_DIR"
+            export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+        else
+            export OUT_DIR="$repo/aur"
+            export GPG_KEY_ID="$KEY"
+        fi
+        export PKGBUILD0="$OUT_DIR/PKGBUILD.0"
+        export PKGBUILD="$OUT_DIR/PKGBUILD"
+        export SRCINFO="$OUT_DIR/.SRCINFO"
+        export PKGNAME=testpkg REPO_NAME=testpkg GH_USER=testuser
+        export AURGEN_ERROR_LOG="$tmp/aur-error.log" AURGEN_LOG="$tmp/aur-out.log"
+        export AURGEN_MODE=aur color_enabled=0 dry_run="$dry" no_wait=1 ascii_armor=0
+        export _AURGEN_OFFLINE_DRY_RUN="$dry"
+        cd "$repo" || exit 1
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        load_aurgen_config || exit 1
+        gen_pkgbuild0 || exit 1
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        mode_aur
+    ) >"$tmp/aur.out" 2>"$tmp/aur.err"
+}
+
+expect_line() {
+    grep -F -x -q -- "$2" "$1" || fail "$3: expected line '$2'" "$1" aur
+}
+
+release_url='https://github.com/testuser/testpkg/releases/download/v1.0.0/testpkg-1.0.0.tar.gz'
+for kind in release archive signed-tag; do
+    repo="$(new_repo "kind-$kind")"
+    patch_sum=$(b2 "$repo/aur/fix.patch")
+    write_kind_config "$repo" "$kind" 'local_sources: [fix.patch]'
+    if [[ "$kind" == signed-tag ]]; then
+        signed_tag "$repo"
+    else
+        git -C "$repo" tag -a v1.0.0 -m v1.0.0
+    fi
+    [[ "$kind" == release ]] || git -C "$repo" push -q origin refs/tags/v1.0.0 || fail "could not publish the $kind tag"
+
+    # Dry run: SKIP for every source entry; aur/ keeps no recipe and its fix.patch.
+    run_aur "$repo" 1 || fail "$kind --dry-run with local_sources failed" aur
+    pkg="$repo/aur/dry-run/PKGBUILD"
+    case "$kind" in
+        release)
+            expect_line "$pkg" "source=(\"$release_url\" \"$release_url.sig\" 'fix.patch')" "$kind dry run"
+            expect_line "$pkg" 'b2sums=("SKIP" "SKIP" "SKIP")' "$kind dry run"
+            ;;
+        archive)
+            expect_line "$pkg" "source=(\"\$pkgname-\$pkgver.tar.gz::\$url/archive/refs/tags/v\$pkgver.tar.gz\" 'fix.patch')" "$kind dry run"
+            expect_line "$pkg" 'b2sums=("SKIP" "SKIP")' "$kind dry run"
+            ;;
+        signed-tag)
+            expect_line "$pkg" "source=(\"\$pkgname::git+\$url.git#tag=v\$pkgver?signed\" 'fix.patch')" "$kind dry run"
+            expect_line "$pkg" "b2sums=('SKIP' 'SKIP')" "$kind dry run"
+            ;;
+    esac
+    cmp -s "$repo/aur/fix.patch" "$repo/aur/dry-run/fix.patch" || fail "$kind dry run did not copy fix.patch beside its PKGBUILD" aur
+    [[ "$(cat "$repo/aur/fix.patch")"$'\n' == "$PATCH_BODY" ]] || fail "$kind dry run changed aur/fix.patch"
+    [[ ! -e "$repo/aur/PKGBUILD" ]] || fail "$kind dry run wrote aur/PKGBUILD" "$repo/aur/PKGBUILD"
+    [[ ! -s "$UPD_LOG" ]] || fail "$kind dry run ran updpkgsums" "$UPD_LOG"
+
+    # Real run: the local file's hash is pinned.
+    run_aur "$repo" 0 || fail "$kind with local_sources failed" aur
+    pkg="$repo/aur/PKGBUILD"
+    case "$kind" in
+        release)
+            expect_line "$pkg" "source=(\"$release_url\" \"$release_url.sig\" 'fix.patch')" "$kind"
+            grep -Eq "^b2sums=\('[0-9a-f]{128}' '[0-9a-f]{128}' '$patch_sum'\)$" "$pkg" \
+                || fail "$kind did not pin the fix.patch b2sum" "$pkg"
+            ;;
+        archive)
+            expect_line "$pkg" "source=(\"\$pkgname-\$pkgver.tar.gz::\$url/archive/refs/tags/v\$pkgver.tar.gz\" 'fix.patch')" "$kind"
+            grep -Eq "^b2sums=\('[0-9a-f]{128}' '$patch_sum'\)$" "$pkg" || fail "$kind did not pin the fix.patch b2sum" "$pkg"
+            ;;
+        signed-tag)
+            expect_line "$pkg" "source=(\"\$pkgname::git+\$url.git#tag=v\$pkgver?signed\" 'fix.patch')" "$kind"
+            expect_line "$pkg" "b2sums=('SKIP' '$patch_sum')" "$kind"
+            [[ ! -s "$UPD_LOG" ]] || fail "signed-tag ran updpkgsums (it clones the tag)" "$UPD_LOG"
+            ;;
+    esac
+    [[ "$(grep -c '^b2sums=' "$pkg")" == 1 ]] || fail "$kind wrote more than one b2sums= line" "$pkg"
+
+    # Without the key (absent or empty) the recipe keeps its single-source form.
+    for variant in absent empty; do
+        if [[ "$variant" == absent ]]; then
+            write_kind_config "$repo" "$kind"
+        else
+            write_kind_config "$repo" "$kind" 'local_sources: []'
+        fi
+        rm -f "$repo/aur/PKGBUILD" "$repo/aur/.SRCINFO"
+        run_aur "$repo" 0 || fail "$kind without local_sources ($variant) failed" aur
+        cp "$repo/aur/PKGBUILD.0" "$tmp/PKGBUILD.0.$variant"
+        cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.$variant"
+        grep -Fq fix.patch "$repo/aur/PKGBUILD" && fail "$kind without local_sources ($variant) listed fix.patch" "$repo/aur/PKGBUILD"
+    done
+    cmp -s "$tmp/PKGBUILD.0.absent" "$tmp/PKGBUILD.0.empty" || fail "$kind: local_sources: [] changed PKGBUILD.0"
+    cmp -s "$tmp/PKGBUILD.absent" "$tmp/PKGBUILD.empty" || fail "$kind: local_sources: [] changed PKGBUILD"
+    expect_line "$tmp/PKGBUILD.0.absent" "b2sums=('SKIP')" "$kind PKGBUILD.0 without local_sources"
+    case "$kind" in
+        release)
+            expect_line "$tmp/PKGBUILD.0.absent" 'source=("$pkgname-$pkgver.tar.gz")' "release PKGBUILD.0 without local_sources"
+            expect_line "$tmp/PKGBUILD.absent" "source=(\"$release_url\" \"$release_url.sig\")" "release without local_sources"
+            ;;
+        signed-tag)
+            expect_line "$tmp/PKGBUILD.absent" "b2sums=('SKIP')" "signed-tag without local_sources"
+            ;;
+    esac
+done
+
+# A missing or escaping local source stops generation before PKGBUILD.0 is left behind.
+repo="$(new_repo refuse)"
+git -C "$repo" tag -a v1.0.0 -m v1.0.0
+git -C "$repo" push -q origin refs/tags/v1.0.0
+write_kind_config "$repo" archive 'local_sources: [missing.patch]'
+run_aur "$repo" 0 && fail "a missing local source was accepted" aur
+grep -Fq "local source not found: $repo/aur/missing.patch (listed in package.local_sources)" "$tmp/aur.err" \
+    || fail "a missing local source was not named" aur
+[[ ! -e "$repo/aur/PKGBUILD.0" ]] || fail "a missing local source left PKGBUILD.0" "$repo/aur/PKGBUILD.0"
+printf 'outside\n' > "$tmp/outside.patch"
+ln -s "$tmp/outside.patch" "$repo/aur/link.patch"
+write_kind_config "$repo" archive 'local_sources: [link.patch]'
+run_aur "$repo" 0 && fail "a local source outside the project was accepted" aur
+grep -Fq "package.local_sources entry must resolve to a regular file within the project: $repo/aur/link.patch" "$tmp/aur.err" \
+    || fail "a local source outside the project was not refused" aur
+
+# --- Part 2: the CLI on a fixture project (local, git, deploy, status, doctor, clean) ------
+
+repo="$tmp/src"
+mkdir -p "$repo"
+cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$repo/"
+printf 'Shipped beside the PKGBUILD.\n' > "$repo/aur/note.txt"
+cp "$repo/aur/aurgen.install.yaml" "$tmp/base.yaml"
+cat > "$tmp/aur.yaml" <<EOF
+
+aur_integration:
+  aur_repo_dir: $tmp/aur
+  auto_push: true
+  commit_message: Update to version {version}
+  git_user_name: AURGen Test
+  git_user_email: test@example.com
+  validate_before_push: false
+EOF
+# Usage: write_config [package line ...]
+write_config() {
+    local line
+    cp "$tmp/base.yaml" "$repo/aur/aurgen.install.yaml"
+    for line in "$@"; do
+        printf '  %s\n' "$line" >> "$repo/aur/aurgen.install.yaml"
+    done
+    cat "$tmp/aur.yaml" >> "$repo/aur/aurgen.install.yaml"
+}
+write_config 'local_sources: [note.txt]'
+git -C "$repo" init -q -b master
+git -C "$repo" config user.email "t@example.com"
+git -C "$repo" config user.name "t"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m init
+git -C "$repo" tag v9.8.7
+git -C "$repo" remote add origin "https://github.com/eserlxl/tmpCleaner.git"
+note_sum=$(b2 "$repo/aur/note.txt")
+
+pkg_git="linux-tmpcleaner-git"
+clone="$tmp/aur/$pkg_git"
+upstream="$tmp/upstream.git"
+mkdir -p "$tmp/aur"
+git init -q -b master "$clone"
+git -C "$clone" config user.email "test@example.com"
+git -C "$clone" config user.name "AURGen Test"
+git init -q --bare -b master "$upstream" || exit 1
+cat > "$stub/aur-ssh" <<'EOF'
+#!/bin/bash
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/linux-tmpcleaner-git.git'"|"git-upload-pack '/linux-tmpcleaner-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+chmod +x "$stub/aur-ssh"
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple GIT_ALLOW_PROTOCOL=file:ssh AUR_FAKE_REMOTE="$upstream"
+git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/$pkg_git.git" || exit 1
+
+# Usage: run <name> <aurgen args...>; stdout and stderr go to $tmp/<name>.out and .err.
+run() {
+    local name="$1"
+    shift
+    (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >|"$tmp/$name.out" 2>|"$tmp/$name.err"
+}
+
+# config validate refuses names that are not flat files in aur/; duplicates collapse.
+for entry in 'sub/note.txt' 'PKGBUILD' '.hidden' '../note.txt'; do
+    write_config "local_sources: [$entry]"
+    run bad-name config validate && fail "config validate accepted local_sources entry $entry" bad-name
+    grep -Fq "Invalid package.local_sources entry: $entry " "$tmp/bad-name.out" "$tmp/bad-name.err" \
+        || fail "config validate did not name the bad local_sources entry $entry" bad-name
+done
+write_config 'local_sources:' '  - note.txt' '  - note.txt'
+run good-name config validate || fail "config validate refused local_sources: [note.txt]" good-name
+run eff-json --json config show effective || fail "--json config show effective failed" eff-json
+python3 -I - "$tmp/eff-json.out" <<'PY' || fail "--json config show effective did not report local_sources" eff-json
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["package"]["local_sources"] == ["note.txt"], doc["package"]
+PY
+run eff-text config show effective || fail "config show effective failed" eff-text
+if ! grep -Fxq 'local_sources:' "$tmp/eff-text.out" || ! grep -Fxq '  - note.txt' "$tmp/eff-text.out"; then
+    fail "config show effective did not list local_sources" eff-text
+fi
+write_config 'local_sources: [note.txt]'
+
+# local --dry-run: SKIP per entry, a copy beside the dry-run PKGBUILD, aur/ untouched.
+run local-dry --dry-run local || fail "local --dry-run with local_sources failed" local-dry
+pkg="$repo/aur/dry-run/PKGBUILD"
+expect_line "$pkg" "source=(\"linux-tmpcleaner-9.8.7.tar.gz\" 'note.txt')" "local --dry-run"
+expect_line "$pkg" 'b2sums=("SKIP" "SKIP")' "local --dry-run"
+cmp -s "$repo/aur/note.txt" "$repo/aur/dry-run/note.txt" || fail "local --dry-run did not copy note.txt" local-dry
+[[ ! -e "$repo/aur/PKGBUILD" ]] || fail "local --dry-run wrote aur/PKGBUILD" local-dry
+grep -Fq 'note.txt' "$repo/aur/dry-run/.SRCINFO" || fail "local --dry-run .SRCINFO does not list note.txt" "$repo/aur/dry-run/.SRCINFO"
+
+# local --build-only: the hash is pinned and makepkg sees note.txt beside the PKGBUILD.
+: > "$BUILD_LOG"
+run local-build --build-only local || fail "local --build-only with local_sources failed" local-build
+pkg="$repo/aur/PKGBUILD"
+expect_line "$pkg" "source=(\"linux-tmpcleaner-9.8.7.tar.gz\" 'note.txt')" "local --build-only"
+grep -Eq "^b2sums=\('[0-9a-f]{128}' '$note_sum'\)$" "$pkg" || fail "local did not pin the note.txt b2sum" "$pkg"
+grep -q '^staged=.* note.txt ' "$BUILD_LOG" || fail "local build did not see note.txt beside the PKGBUILD" "$BUILD_LOG"
+
+# git --dry-run: SKIP per entry.
+run git-dry --dry-run git || fail "git --dry-run with local_sources failed" git-dry
+pkg="$repo/aur/dry-run/PKGBUILD"
+grep -Eq "^source=\(\"git\+https://github.com/eserlxl/tmpCleaner.git(#branch=[^\"]*)?\" 'note.txt'\)$" "$pkg" \
+    || fail "git --dry-run source= does not list note.txt" "$pkg"
+expect_line "$pkg" 'b2sums=("SKIP" "SKIP")' "git --dry-run"
+cmp -s "$repo/aur/note.txt" "$repo/aur/dry-run/note.txt" || fail "git --dry-run did not copy note.txt" git-dry
+
+# git --deploy --verify-build: pinned offline, staged, built and committed without extra_files.
+: > "$BUILD_LOG"
+run git-deploy --deploy --verify-build git || fail "git --deploy --verify-build with local_sources failed" git-deploy
+pkg="$repo/aur/PKGBUILD"
+grep -Eq "^source=\(\"git\+https://github.com/eserlxl/tmpCleaner.git(#branch=[^\"]*)?\" 'note.txt'\)$" "$pkg" \
+    || fail "git source= does not list note.txt" "$pkg"
+expect_line "$pkg" "b2sums=('SKIP' '$note_sum')" "git"
+grep -q '^staged=.* note.txt ' "$BUILD_LOG" || fail "--verify-build did not stage note.txt" "$BUILD_LOG"
+git -C "$clone" cat-file -e HEAD:note.txt 2>/dev/null || fail "the deploy did not commit note.txt" git-deploy
+[[ "$(git -C "$clone" show HEAD:note.txt)" == "$(cat "$repo/aur/note.txt")" ]] || fail "the committed note.txt differs" git-deploy
+
+status_rc=0
+run status-clean aur-status || status_rc=$?
+[[ "$status_rc" == 0 ]] || fail "aur-status after the deploy exited $status_rc, expected 0" status-clean
+printf 'Edited beside the PKGBUILD.\n' > "$repo/aur/note.txt"
+status_rc=0
+run status-edit aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "aur-status with an edited local source exited $status_rc, expected 3" status-edit
+if ! grep -Fq 'deploy pending' "$tmp/status-edit.out" || ! grep -Fq 'note.txt differs or is missing' "$tmp/status-edit.out"; then
+    fail "aur-status did not report the edited local source as deploy pending" status-edit
+fi
+
+# doctor refuses a missing and an escaping local source.
+run doctor-ok doctor
+grep -Eq 'PASS.*AUR extra files.*note\.txt' "$tmp/doctor-ok.out" || fail "doctor did not pass the local source" doctor-ok
+write_config 'local_sources: [note.txt, missing.txt]'
+run doctor-missing doctor && fail "doctor passed a missing local source" doctor-missing
+grep -Fq "extra file not found: $repo/aur/missing.txt (listed in package.local_sources)" "$tmp/doctor-missing.out" \
+    || fail "doctor did not name the missing local source" doctor-missing
+ln -s "$tmp/outside.patch" "$repo/aur/link.txt"
+write_config 'local_sources: [link.txt]'
+run doctor-link doctor && fail "doctor passed a local source outside the project" doctor-link
+grep -Fq "extra file must resolve to a regular file within the project: $repo/aur/link.txt" "$tmp/doctor-link.out" \
+    || fail "doctor did not refuse the escaping local source" doctor-link
+rm -f "$repo/aur/link.txt"
+write_config 'local_sources: [note.txt]'
+
+# clean removes the dry-run copy and keeps aur/note.txt.
+run clean clean || fail "clean failed" clean
+[[ ! -e "$repo/aur/dry-run/note.txt" ]] || fail "clean kept aur/dry-run/note.txt" clean
+[[ -f "$repo/aur/note.txt" ]] || fail "clean removed aur/note.txt" clean
+
+echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"

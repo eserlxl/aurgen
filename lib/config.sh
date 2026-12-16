@@ -88,6 +88,8 @@ PKG_POST_PACKAGE=()
 PKG_PREPARE=()
 # build lines replace the generated build() body.
 PKG_BUILD=()
+# local_sources name flat files in aur/ that source= lists after the upstream source.
+PKG_LOCAL_SOURCES=()
 
 # Same quote stripping as copy-rule values: one leading and one trailing quote.
 # Strip one matching pair of outer quotes only. A shell line such as
@@ -234,6 +236,7 @@ _reset_package_vars() {
     PKG_POST_PACKAGE=()
     PKG_PREPARE=()
     PKG_BUILD=()
+    PKG_LOCAL_SOURCES=()
 }
 
 _check_install_var_keys() {
@@ -330,6 +333,18 @@ _pkg_add() {
         post_package) PKG_POST_PACKAGE+=("$item") ;;
         prepare) PKG_PREPARE+=("$item") ;;
         build) PKG_BUILD+=("$item") ;;
+        local_sources)
+            # Same rule as aur_integration.extra_files: a flat file name in aur/, not PKGBUILD.
+            if [[ ! "$item" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "$item" == PKGBUILD ]]; then
+                echo "[config] Invalid package.local_sources entry: $item (use a file name in aur/ made of letters, digits, '.', '_', '+' and '-', starting with a letter or digit, other than PKGBUILD)" >&2
+                return 1
+            fi
+            local listed
+            for listed in "${PKG_LOCAL_SOURCES[@]}"; do
+                [[ "$listed" == "$item" ]] && return 0
+            done
+            PKG_LOCAL_SOURCES+=("$item")
+            ;;
         install_messages_post_install) PKG_POST_INSTALL+=("$item") ;;
         install_messages_post_upgrade) PKG_POST_UPGRADE+=("$item") ;;
         install_messages_pre_remove) PKG_PRE_REMOVE+=("$item") ;;
@@ -568,7 +583,7 @@ parse_yaml_config() {
     local messages_indent=-1 indent
     local prev_line="" cur_line=""
     local key value item line_no=0 in_exclude_list=0
-    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, git_branch, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build"
+    local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, git_branch, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build, local_sources"
     local copy_known_keys="source, destination, permissions, exclude"
 
     _reset_package_vars
@@ -685,7 +700,7 @@ parse_yaml_config() {
                 esac
             else
                 case "$pkg_list_key" in
-                    name|description|url|epoch|gpg_key|install|check|source|git_branch|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build) ;;
+                    name|description|url|epoch|gpg_key|install|check|source|git_branch|arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build|local_sources) ;;
                     *)
                         echo "[config] Unknown package key '$pkg_list_key' in ${config_file}:${line_no}; known keys: ${pkg_known_keys}" >&2
                         return 1
@@ -800,7 +815,7 @@ parse_yaml_config() {
                         return 1
                     fi
                     ;;
-                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build)
+                arch|depends|optdepends|makedepends|checkdepends|conflicts|groups|provides|replaces|options|backup|install_vars|build_vars|cmake_args|meson_args|keep|exclude|license|post_package|prepare|build|local_sources)
                     _pkg_set_inline "$key" "$value" || return 1
                     ;;
                 *)
