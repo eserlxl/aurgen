@@ -1186,6 +1186,54 @@ _aur_push_failed() {
     err "[aur-integration] To drop it, preview with '$next aur-deploy --rollback --dry-run$select', then run '$next aur-deploy --rollback$select'. It resets every unpushed commit and discards uncommitted changes and untracked files in $repo, and refuses unless @{u} matches origin's master"
 }
 
+# --verify-build: copy exactly the files a deploy stages into a scratch directory, build them
+# there without installing, and namcap-check the packages, so a recipe that does not build never
+# reaches the clone. Sources are fetched into and reused from SRCDEST (aur/ unless the caller set
+# one); the packages go to the scratch directory, which is removed afterwards.
+# Usage: _aur_verify_staged_build <names-var> <sources-var>
+_aur_verify_staged_build() {
+    local -n _aur_vb_names="$1" _aur_vb_sources="$2"
+    local verify_dir srcdest="${SRCDEST:-${OUT_DIR:-$AUR_DIR}}" status=0
+    [[ "$srcdest" == /* ]] || srcdest="$PWD/$srcdest"
+    if ! verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-verify-build.XXXXXX"); then
+        err "[aur-integration] --verify-build: could not create a scratch directory"
+        return 1
+    fi
+    # PKGDEST must stay valid after the build changes into the directory.
+    [[ "$verify_dir" == /* ]] || verify_dir="$PWD/$verify_dir"
+    (
+        # A signal exits through the EXIT trap, so an interrupted build leaves no scratch directory.
+        trap 'rm -rf -- "$verify_dir"' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        local i name
+        # shellcheck disable=SC2034 # Filled and read through namerefs
+        local -a verify_flags=()
+        for i in "${!_aur_vb_names[@]}"; do
+            name="${_aur_vb_names[i]}"
+            if [[ "$name" == */* ]]; then
+                mkdir -p -- "$verify_dir/${name%/*}" || exit 1
+            fi
+            cp -- "${_aur_vb_sources[i]}" "$verify_dir/$name" || exit 1
+        done
+        cd -- "$verify_dir" || exit 1
+        # BUILDDIR from makepkg.conf or the environment would let makepkg delete the
+        # $BUILDDIR/$pkgbase/{src,pkg} trees an earlier build left there; build in the scratch
+        # directory instead.
+        export SRCDEST="$srcdest" PKGDEST="$verify_dir" BUILDDIR="$verify_dir/build"
+        _validate_and_collect_makepkg_flags verify_flags || exit 1
+        _aurgen_build_and_check_pkgs "[aur-integration]" verify_flags 1 \
+            "[aur-integration] --verify-build: running makepkg -sf on the staged files in $verify_dir"
+    ) || status=$?
+    rm -rf -- "$verify_dir"
+    if (( status != 0 )); then
+        err "[aur-integration] --verify-build: the staged files did not build or did not pass namcap; the AUR clone was not changed"
+        return 1
+    fi
+    log "[aur-integration] --verify-build: the staged files built and passed namcap"
+}
+
 # Usage: deploy_to_aur <pkgname> [srcinfo]
 deploy_to_aur() {
     # shellcheck disable=SC2034 # read by aur-deploy.sh
@@ -1311,6 +1359,9 @@ _aur_deploy_to_repo() {
 
     # Preview only. The copy, commit, and push below must not run.
     if (( dry_run )); then
+        if (( ${AURGEN_VERIFY_BUILD:-0} == 1 )); then
+            log "[aur-integration] --verify-build: a real run would build and namcap-check the staged files in a scratch directory before copying them"
+        fi
         local preview_name preview_src preview_dest preview_status
         for i in "${!stage_files[@]}"; do
             preview_name="${stage_files[i]}"
@@ -1336,6 +1387,11 @@ _aur_deploy_to_repo() {
     
     # A commit with no identity fails after the copy and git add. Refuse first.
     _aur_check_commit_identity "$aur_repo_path" || return 1
+
+    # The last check before the clone changes: the staged files must build and pass namcap.
+    if (( ${AURGEN_VERIFY_BUILD:-0} == 1 )); then
+        _aur_verify_staged_build stage_files stage_sources || return 1
+    fi
 
     local -a newly_created=()
     for i in "${!stage_files[@]}"; do

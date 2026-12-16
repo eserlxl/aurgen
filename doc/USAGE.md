@@ -440,11 +440,32 @@ aurgen --build-only git
 ```
 
 #### `--nocheck`
-Skip the PKGBUILD `check()` function by forwarding `--nocheck` to `makepkg` (or after `--` to `makechrootpkg` when `AURGEN_CHROOT_DIR` is set). Only valid with `local`, or `aur`/`git` combined with `--build-only`.
+Skip the PKGBUILD `check()` function by forwarding `--nocheck` to `makepkg` (or after `--` to `makechrootpkg` when `AURGEN_CHROOT_DIR` is set). Only valid with `local`, `aur`/`git` combined with `--build-only`, or with `--verify-build`.
 
 ```bash
 aurgen --nocheck local
 aurgen --build-only --nocheck git
+aurgen --verify-build --nocheck aur-deploy
+```
+
+#### `--verify-build`
+Before `aur-deploy` (or `aur`/`git` with `--deploy`) copies anything into the AUR
+clone, copy exactly the files it would commit (`PKGBUILD`, `.SRCINFO`, the install
+scriptlet and `extra_files`) into a scratch directory under `TMPDIR`, build them
+there with `makepkg -sf` (or `makechrootpkg -c -r` when `AURGEN_CHROOT_DIR` is set),
+and check every built package with namcap. A failed build or a namcap `E:` finding
+stops the deploy with the clone unchanged and no commit. Sources are fetched into
+and reused from `SRCDEST` (`aur/` unless set); the built packages and the build
+tree (`BUILDDIR`) stay in the scratch directory, which is removed afterwards, so no
+`.pkg.tar.*` reaches `aur/` or the clone and the trees an earlier build left in
+your own `BUILDDIR` are kept. `--nocheck` and `AURGEN_MAKEPKG_FLAGS` apply to this build, with the
+same refusals as `--build-only`. namcap must be installed. `--dry-run` only reports
+that the build would run. Other modes, `--rollback` and `--build-only` refuse it
+before anything runs. Without the flag, deploys build nothing.
+
+```bash
+aurgen --verify-build aur-deploy
+aurgen --deploy --verify-build git
 ```
 
 #### `--no-wait`
@@ -712,10 +733,10 @@ The value is a 40-hex fingerprint or a hex suffix of one (16 characters or more)
 - `AURGEN_DOCTOR_ONLINE`: Set to `1` to have `aurgen doctor` probe GitHub login (`gh auth status --hostname github.com`, when `gh` is installed) and AUR SSH authentication (`aur_probe_ssh`); `--online` does the same. Only `doctor` reads it: unset or `0` keeps it offline, and any other non-empty value makes `doctor` exit 1 unless `--online` is given
 - `AURGEN_PUSH_TAG`: Set to `1` to push the selected local version tag (`v<pkgver>`, or bare `<pkgver>` when only the bare tag exists) to origin when archive or signed-tag aur mode finds it missing there. A missing local tag, or any value other than `1`, keeps the push hint and stops. A failed push stops the run
 - `AURGEN_CONFIG_FILE`: Path to an alternate YAML configuration file to use instead of `aur/aurgen.install.yaml` (overridden by `-c, --config FILE`)
-- `AURGEN_CHROOT_DIR`: An existing makechrootpkg chroot. `local`, and `aur` or `git` with `--build-only`, build there with `makechrootpkg -c -r` and install nothing; see [`local`](#local). A relative path is resolved from the directory aurgen was started in.
+- `AURGEN_CHROOT_DIR`: An existing makechrootpkg chroot. `local`, `aur` or `git` with `--build-only`, and the `--verify-build` deploy check build there with `makechrootpkg -c -r` and install nothing; see [`local`](#local). A relative path is resolved from the directory aurgen was started in.
 - `AURGEN_RELEASE_NOTES_FILE`: File with release notes for `aur` mode (or `--notes-file FILE`). Passed to `gh release create --notes-file` instead of `--generate-notes`. A relative path is resolved against the start directory; an unreadable path stops `aur` mode before any upload. Without it, the `CHANGELOG.md` section under the first Markdown heading (outside ```` ``` ```` or `~~~` fences) whose first whitespace-separated token is `<version>`, `v<version>`, `[<version>]`, `[v<version>]`, or a `[<version>](...)` / `[v<version>](...)` link becomes the notes; without such a section the notes are generated.
 - `AURGEN_COMMIT_MESSAGE`: Commit message for an AUR deploy instead of `aur_integration.commit_message` (or `--message TEXT`), with the same placeholders. Only the deploy commit reads it; unset or empty uses the configured template
-- `AURGEN_MAKEPKG_FLAGS`: Space-separated extra flags (each matching `^-[A-Za-z0-9-]+$`, such as `--cleanbuild --noconfirm`) forwarded to `makepkg` (and after `--` to `makechrootpkg`) during `local` and `--build-only` builds. `--noconfirm` is also forwarded to the post-namcap `makepkg -i` step; invalid tokens fail before any package command runs
+- `AURGEN_MAKEPKG_FLAGS`: Space-separated extra flags (each matching `^-[A-Za-z0-9-]+$`, such as `--cleanbuild --noconfirm`) forwarded to `makepkg` (and after `--` to `makechrootpkg`) during `local`, `--build-only` and `--verify-build` builds. `--noconfirm` is also forwarded to the post-namcap `makepkg -i` step; invalid tokens fail before any package command runs
 - `ASCII_ARMOR_DEFAULT`: Set to `1` to sign with `.asc` signatures by default, the same as `--ascii-armor`
 - `SOURCE_DATE_EPOCH`: Unix timestamp used for reproducible release and local tarball member modification times when set
 - `DRY_RUN`: Set to `1` to enable dry-run mode, the same as `--dry-run` (see [`-d, --dry-run`](#-d---dry-run) for what it writes and leaves alone)

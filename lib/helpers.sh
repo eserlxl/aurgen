@@ -767,6 +767,11 @@ _validate_and_collect_makepkg_flags() {
             err "[install_pkg] --build-only refuses AURGEN_MAKEPKG_FLAGS token: $f"
             return 1
         fi
+        # The deploy verification build only builds, like --build-only.
+        if [[ "${AURGEN_VERIFY_BUILD:-0}" == 1 ]] && _makepkg_flag_conflicts_with_build_only "$f"; then
+            err "[install_pkg] --verify-build refuses AURGEN_MAKEPKG_FLAGS token: $f"
+            return 1
+        fi
         duplicate=0
         for existing in ${_target[@]+"${_target[@]}"}; do
             if [[ "$existing" == "$f" ]]; then
@@ -1109,6 +1114,91 @@ _aurgen_snapshot_pkg_dir() {
     done
 }
 
+# Refuse a chroot build before it starts when the chroot or makechrootpkg is missing.
+# Usage: _aurgen_check_chroot_build <tag>
+_aurgen_check_chroot_build() {
+    local tag="$1"
+    if [[ ! -d "$AURGEN_CHROOT_DIR/root" ]]; then
+        err "$tag Chroot root directory missing: $AURGEN_CHROOT_DIR/root"
+        return 1
+    fi
+    if ! command -v makechrootpkg >/dev/null 2>&1; then
+        err "$tag makechrootpkg is required for chroot builds (install devtools)."
+        return 1
+    fi
+}
+
+# Build the PKGBUILD in the current directory without installing it: makechrootpkg -c in
+# AURGEN_CHROOT_DIR when that is set, else makepkg -sf. Every package --packagelist names must
+# be freshly built, and namcap (when installed) must report no E: line on any of them.
+# <flags-var> names the array _validate_and_collect_makepkg_flags filled. With <list-with-flags>
+# set to 1 those flags also reach --packagelist, since -p and -D change which files it lists.
+# Usage: _aurgen_build_and_check_pkgs <tag> <flags-var> <list-with-flags> <makepkg-message>
+_aurgen_build_and_check_pkgs() {
+    local tag="$1" list_with_flags="$3" makepkg_message="$4"
+    local -n _aurgen_bc_flags="$2"
+    local -a list_flags=() pkgs=()
+    local -A pre_pkg_state=()
+    local pkg_output_dir list pkg pkg_key pkg_id failed=0
+    if (( list_with_flags )); then
+        list_flags=(${_aurgen_bc_flags[@]+"${_aurgen_bc_flags[@]}"})
+    fi
+    if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
+        _aurgen_check_chroot_build "$tag" || return 1
+    fi
+    pkg_output_dir=$(_makepkg_output_dir ${list_flags[@]+"${list_flags[@]}"})
+    _aurgen_snapshot_pkg_dir pre_pkg_state "$pkg_output_dir"
+    if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
+        warn "$tag Building in chroot: $AURGEN_CHROOT_DIR"
+        if (( ${#_aurgen_bc_flags[@]} > 0 )); then
+            _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${_aurgen_bc_flags[@]}" || return $?
+        else
+            _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+        fi
+    else
+        warn "$makepkg_message"
+        _run_package_build makepkg -sf ${_aurgen_bc_flags[@]+"${_aurgen_bc_flags[@]}"} || return $?
+    fi
+    # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
+    # stale package left in the build directory is not checked.
+    list=$(makepkg --packagelist ${list_flags[@]+"${list_flags[@]}"}) || {
+        err "$tag makepkg --packagelist failed."
+        return 1
+    }
+    while IFS= read -r pkg; do
+        [[ -n "$pkg" ]] || continue
+        if [[ ! -f "$pkg" ]]; then
+            if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"}; then
+                continue
+            fi
+            err "$tag Missing expected package file: $pkg"
+            return 1
+        fi
+        pkg_key=$(_aurgen_canonical_pkg_path "$pkg")
+        if [[ -n "${pre_pkg_state[$pkg_key]+x}" ]]; then
+            pkg_id=$(_aurgen_stat -L -c '%d:%i:%z' -- "$pkg") || {
+                err "$tag Failed to inspect expected package file: $pkg"
+                return 1
+            }
+            if [[ "$pkg_id" == "${pre_pkg_state[$pkg_key]}" ]]; then
+                err "$tag Stale expected package file was not rebuilt: $pkg"
+                return 1
+            fi
+        fi
+        pkgs+=("$pkg")
+    done <<< "$list"
+    if (( ${#pkgs[@]} == 0 )); then
+        err "$tag makepkg --packagelist returned no packages."
+        return 1
+    fi
+    if command -v namcap >/dev/null 2>&1; then
+        for pkg in "${pkgs[@]}"; do
+            namcap_report "$pkg" || failed=1
+        done
+        (( failed == 0 )) || return 1
+    fi
+}
+
 install_pkg() {
     local mode="$1"
     local orig_mode="$mode"
@@ -1124,95 +1214,32 @@ install_pkg() {
     fi
     case "$mode" in
         local)
-            local -a extra_build_flags=() list_flags=() pkgs=()
-            local -A pre_pkg_state=()
-            local check_packages=0 pkg_output_dir=""
+            local -a extra_build_flags=()
+            local list_with_flags=0 makepkg_message="[install_pkg] Running makepkg -s, namcap, then makepkg -i."
             _validate_and_collect_makepkg_flags extra_build_flags || return 1
             if [[ "${build_only:-0}" == 1 ]]; then
                 # Options such as -p and -D also determine which outputs to list.
-                list_flags=("${extra_build_flags[@]}")
-            fi
-            if [[ "${build_only:-0}" == 1 ]] || command -v namcap >/dev/null 2>&1; then
-                check_packages=1
-            fi
-            if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
-                if [[ ! -d "$AURGEN_CHROOT_DIR/root" ]]; then
-                    err "[install_pkg] Chroot root directory missing: $AURGEN_CHROOT_DIR/root"
-                    return 1
-                fi
-                if ! command -v makechrootpkg >/dev/null 2>&1; then
-                    err "[install_pkg] makechrootpkg is required for chroot builds (install devtools)."
-                    return 1
-                fi
-                if (( check_packages )); then
-                    pkg_output_dir=$(_makepkg_output_dir ${list_flags[@]+"${list_flags[@]}"})
-                    _aurgen_snapshot_pkg_dir pre_pkg_state "$pkg_output_dir"
-                fi
-                warn "[install_pkg] Building in chroot: $AURGEN_CHROOT_DIR"
-                if (( ${#extra_build_flags[@]} > 0 )); then
-                    _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
+                list_with_flags=1
+                makepkg_message="[install_pkg] --build-only: running makepkg -sf."
+            elif ! command -v namcap >/dev/null 2>&1; then
+                # Nothing to check before installing: build and install in one step.
+                if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
+                    _aurgen_check_chroot_build "[install_pkg]" || return 1
+                    warn "[install_pkg] Building in chroot: $AURGEN_CHROOT_DIR"
+                    if (( ${#extra_build_flags[@]} > 0 )); then
+                        _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
+                    else
+                        _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+                    fi
                 else
-                    _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+                    warn "[install_pkg] Running makepkg -sif for local install."
+                    # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
+                    _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
                 fi
-                if (( ! check_packages )); then
-                    _install_pkg_next_command "$orig_mode"
-                    return 0
-                fi
-            elif (( ! check_packages )); then
-                warn "[install_pkg] Running makepkg -sif for local install."
-                # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
-                _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
                 _install_pkg_next_command "$orig_mode"
                 return 0
-            else
-                pkg_output_dir=$(_makepkg_output_dir ${list_flags[@]+"${list_flags[@]}"})
-                _aurgen_snapshot_pkg_dir pre_pkg_state "$pkg_output_dir"
-                if [[ "${build_only:-0}" == 1 ]]; then
-                    warn "[install_pkg] --build-only: running makepkg -sf."
-                else
-                    warn "[install_pkg] Running makepkg -s, namcap, then makepkg -i."
-                fi
-                _run_package_build makepkg -sf ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
             fi
-            # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
-            # stale package left in the build directory is not checked.
-            local list pkg pkg_key pkg_id failed=0
-            list=$(makepkg --packagelist ${list_flags[@]+"${list_flags[@]}"}) || {
-                err "[install_pkg] makepkg --packagelist failed."
-                return 1
-            }
-            while IFS= read -r pkg; do
-                [[ -n "$pkg" ]] || continue
-                if [[ ! -f "$pkg" ]]; then
-                    if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"}; then
-                        continue
-                    fi
-                    err "[install_pkg] Missing expected package file: $pkg"
-                    return 1
-                fi
-                pkg_key=$(_aurgen_canonical_pkg_path "$pkg")
-                if [[ -n "${pre_pkg_state[$pkg_key]+x}" ]]; then
-                    pkg_id=$(_aurgen_stat -L -c '%d:%i:%z' -- "$pkg") || {
-                        err "[install_pkg] Failed to inspect expected package file: $pkg"
-                        return 1
-                    }
-                    if [[ "$pkg_id" == "${pre_pkg_state[$pkg_key]}" ]]; then
-                        err "[install_pkg] Stale expected package file was not rebuilt: $pkg"
-                        return 1
-                    fi
-                fi
-                pkgs+=("$pkg")
-            done <<< "$list"
-            if (( ${#pkgs[@]} == 0 )); then
-                err "[install_pkg] makepkg --packagelist returned no packages."
-                return 1
-            fi
-            if command -v namcap >/dev/null 2>&1; then
-                for pkg in "${pkgs[@]}"; do
-                    namcap_report "$pkg" || failed=1
-                done
-                (( failed == 0 )) || return 1
-            fi
+            _aurgen_build_and_check_pkgs "[install_pkg]" extra_build_flags "$list_with_flags" "$makepkg_message" || return $?
             if [[ -n "${AURGEN_CHROOT_DIR:-}" || "${build_only:-0}" == 1 ]]; then
                 _install_pkg_next_command "$orig_mode"
                 return 0

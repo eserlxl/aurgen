@@ -232,6 +232,9 @@ dry_run=${DRY_RUN:-0}
 export build_only=0
 export nocheck=0
 unset AURGEN_NOCHECK
+# Only --verify-build builds the staged deploy files; an inherited value must not.
+export AURGEN_VERIFY_BUILD=0
+verify_build=0
 # shellcheck disable=SC2034 # Used in sourced scripts
 no_wait=${NO_WAIT:-0}
 deploy=0
@@ -280,7 +283,7 @@ fi
 trap - ERR
 set +e
 # Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
-getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,help,usage,no-wait,overwrite-assets,deploy,rollback,strict,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version -- "$@")
+getopt_output=$(getopt --shell bash -o -nac:dhv --long no-color,ascii-armor,config:,dry-run,build-only,nocheck,verify-build,help,usage,no-wait,overwrite-assets,deploy,rollback,strict,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR
@@ -312,6 +315,8 @@ while (( $# > 0 )); do
             build_only=1; shift ;;
         --nocheck)
             nocheck=1; shift ;;
+        --verify-build)
+            verify_build=1; shift ;;
         --no-wait)
             # shellcheck disable=SC2034 # Used in sourced scripts
             no_wait=1; shift ;;
@@ -489,12 +494,28 @@ if (( build_only )) && [[ "$MODE" != "local" && "$MODE" != "aur" && "$MODE" != "
     printf '%b--build-only is only valid with local, aur or git%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
 fi
+if (( verify_build )); then
+    if (( build_only )); then
+        printf '%b--verify-build cannot be combined with --build-only%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    if (( rollback )); then
+        printf '%b--verify-build cannot be combined with --rollback%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    if [[ "$MODE" != "aur-deploy" ]] && ! { [[ "$MODE" == "aur" || "$MODE" == "git" ]] && (( deploy )); }; then
+        printf '%b--verify-build is only valid with aur-deploy, or aur/git with --deploy%b\n' "${RED:-}" "${RESET:-}" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2034 # Read by lib/aur-integration.sh and lib/helpers.sh
+    export AURGEN_VERIFY_BUILD=1
+fi
 is_build_mode=0
-if [[ "$MODE" == "local" ]] || { [[ "$MODE" == "aur" || "$MODE" == "git" ]] && (( build_only )); }; then
+if [[ "$MODE" == "local" ]] || { [[ "$MODE" == "aur" || "$MODE" == "git" ]] && (( build_only )); } || (( verify_build )); then
     is_build_mode=1
 fi
 if (( nocheck && ! is_build_mode )); then
-    printf '%b--nocheck is only valid with local, or aur/git with --build-only%b\n' "${RED:-}" "${RESET:-}" >&2
+    printf '%b--nocheck is only valid with local, or aur/git with --build-only, or with --verify-build%b\n' "${RED:-}" "${RESET:-}" >&2
     exit 1
 fi
 if [[ -n "${AURGEN_MAKEPKG_FLAGS:-}" ]] && (( is_build_mode )); then
@@ -805,6 +826,10 @@ case "$MODE" in
         ;;
     # clean and test modes do not require special tools
 esac
+# The verification build exists to namcap-check the package; without namcap it would pass unchecked.
+if (( verify_build )); then
+    require makepkg namcap || exit 1
+fi
 
 _AURGEN_LOCK_FD=""
 _AURGEN_RECOVERY_DIR=""

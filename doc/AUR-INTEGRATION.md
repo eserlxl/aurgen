@@ -89,6 +89,7 @@ aurgen --dry-run aur-deploy --rollback
 aurgen aur-deploy --rollback
 aurgen --package demopkg-git aur-deploy --rollback
 aurgen --message 'Rebuild for libfoo 3 ({version})' aur-deploy
+aurgen --verify-build aur-deploy
 ```
 
 `aurgen --dry-run aur-deploy` prints a per-file diff, each root `*.install` file that would be removed, and the commit message. Nothing is copied, committed, or pushed.
@@ -101,6 +102,7 @@ This command:
 - Fetches `origin` in an existing clone and refuses to deploy, before anything is copied, when the clone is behind the branch it tracks (`origin/master` when no upstream is set); when the clone has also diverged with unpushed commits, it fails with a diverged error naming `aurgen aur-deploy --rollback`. This happens when you deploy from two machines or with a co-maintainer: run `git -C <aur_repo_dir>/<package> pull --ff-only` (or `aurgen aur-deploy --rollback` first if diverged), then `aurgen --deploy aur` or `aurgen --deploy git` to match the refused package, so the pkgrel is read from the updated clone. When the fetch fails (offline), a warning is printed and the check uses the last fetched state
 - Copies PKGBUILD, .SRCINFO, and the file named by `install=`. The file is read beside the PKGBUILD being deployed, otherwise from `aur/`, where a generated scriptlet is written. A path, a leading `.`, or a missing file stops the deploy
 - Refuses to deploy when `.SRCINFO` has a `SKIP` checksum for a downloaded (`http`, `https`, or `ftp`) source; run `aurgen aur` so the checksum is pinned. `SKIP` stays valid for `git+` sources and for signature files (`.sig`, `.sign`, `.asc`), which makepkg itself leaves as `SKIP` because gpg verifies them
+- With `--verify-build`, after every other check passes and before anything is copied into the clone, copies the files it would commit into a scratch directory under `TMPDIR`, builds them with `makepkg -sf` (or `makechrootpkg -c -r` when `AURGEN_CHROOT_DIR` is set; `--nocheck` and `AURGEN_MAKEPKG_FLAGS` apply) and runs `namcap` on every built package. A failed build or a namcap `E:` finding stops the deploy with the clone unchanged and no commit. Sources come from `SRCDEST` (`aur/` unless set); the packages and the build tree (`BUILDDIR`) stay in the scratch directory, which is removed afterwards, so trees an earlier build left in your `BUILDDIR` are kept. `--dry-run` reports that the build would run and builds nothing. `aurgen --deploy --verify-build aur` and `aurgen --deploy --verify-build git` run the same check
 - Commits changes with the configured commit message, or with `--message TEXT` (`AURGEN_COMMIT_MESSAGE`) for this deploy only; the config file is not changed. Both take the same placeholders (`{version}` is `[epoch:]pkgver-pkgrel` from `.SRCINFO`, with `epoch:` only when the package sets one; `{pkgname}` is the AUR package name, `{pkgver}`, `{pkgrel}` and `{epoch}` are the single `.SRCINFO` fields, `{epoch}` empty when unset; any other `{word}` stays as written)
 - When `auto_push` is true, pushes with `git push origin HEAD:master` (the local branch name does not matter)
 - When the files match the checkout, so the new commit is empty, and an earlier commit is still unpushed, pushes that commit instead
@@ -110,6 +112,7 @@ This command:
 **Requirements:**
 - PKGBUILD and .SRCINFO must exist (run `aurgen aur` first)
 - Git must be installed
+- With `--verify-build`: `makepkg` and `namcap` (and `makechrootpkg` with `AURGEN_CHROOT_DIR`)
 - SSH access to AUR (if auto-push is enabled)
 
 ### `aurgen aur-push`

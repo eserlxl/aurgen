@@ -1279,6 +1279,16 @@ expect_refused_in_scratch json-deploy "--json cannot be combined with --deploy" 
 expect_refused_in_scratch json-rollback "--json cannot be combined with --rollback" --json aur-deploy --rollback
 expect_refused_in_scratch json-badcfg "$json_modes_refusal" --json config edit
 
+# --verify-build only checks a deploy; tests/test-deploy-verify-build.sh runs the build itself.
+grep -F -q -- "--verify-build" <<< "$usage_out" || fail "--usage missing --verify-build" "$usage_out"
+grep -F -q -- "--verify-build" <<< "$help_out" || fail "--help missing --verify-build" "$help_out"
+verify_build_refusal="--verify-build is only valid with aur-deploy, or aur/git with --deploy"
+expect_refused_in_scratch verify-build-local "$verify_build_refusal" --verify-build local
+expect_refused_in_scratch verify-build-aur "$verify_build_refusal" --verify-build aur
+expect_refused_in_scratch verify-build-push "$verify_build_refusal" --verify-build aur-push
+expect_refused_in_scratch verify-build-rollback "--verify-build cannot be combined with --rollback" --verify-build aur-deploy --rollback
+expect_refused_in_scratch verify-build-build-only "--verify-build cannot be combined with --build-only" --verify-build --build-only aur
+
 lint_json_repo="$tmp/lint-json-repo"
 mkdir -p "$lint_json_repo"
 printf '#!/bin/bash\nprintf "ok\\n"\n' >| "$lint_json_repo/ok.sh"
