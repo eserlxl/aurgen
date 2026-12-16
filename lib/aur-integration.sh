@@ -1758,7 +1758,15 @@ _aur_pull_repo() {
     local op="" repo_status="" head_status=0 before="" refs="" tip="" counts="" behind="" ahead=0
     (( ${dry_run:-0} )) && label="[aur-pull] (dry run)"
     if ! check_aur_repo_exists "$pkgname"; then
-        err "[aur-pull] AUR clone does not exist: $aur_repo_path; run $(aurgen_next_cmd) aur-init first"
+        # aur-init has no --package: it initializes the package aur/.SRCINFO names.
+        local init_pkg="" gen_mode=aur
+        init_pkg=$(aur_package_name 2>/dev/null) || init_pkg=""
+        if [[ "$init_pkg" == "$pkgname" ]]; then
+            err "[aur-pull] AUR clone does not exist: $aur_repo_path; run $(aurgen_next_cmd) aur-init first"
+        else
+            [[ "$pkgname" == *-git ]] && gen_mode=git
+            err "[aur-pull] AUR clone does not exist: $aur_repo_path; aur-init initializes the package aur/.SRCINFO names (${init_pkg:-none}), so run $(aurgen_next_cmd) $gen_mode to generate $pkgname first, then $(aurgen_next_cmd) aur-init"
+        fi
         return 1
     fi
     aur_clone_unlocked "$aur_repo_path" || return 1

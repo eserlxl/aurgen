@@ -212,6 +212,20 @@ if ( AURGEN_CONFIG_FILE="$missing_config" mode_aur_pull ) >"$tmp/missing-c.out" 
     fail "aur-pull -c accepted a missing clone"
 fi
 grep -Fq "run aurgen -c $(printf '%q' "$missing_config") aur-init first" "$tmp/missing-c.err" || fail "the missing-clone error dropped -c" "$tmp/missing-c.err"
+# aur-init takes its package from aur/.SRCINFO (demo), so a missing demo-git clone needs
+# demo-git generated first; a bare aur-init would target the demo clone instead.
+[[ ! -e "$tmp/aur/demo-git" ]] || fail "the demo-git clone exists before the missing-sibling check"
+# A preview takes no lock, so no demo-git lock is left for section 8 to find.
+if ( AURGEN_AUR_PACKAGE=demo-git dry_run=1 mode_aur_pull ) >"$tmp/missing-git.out" 2>"$tmp/missing-git.err"; then
+    fail "aur-pull --package demo-git accepted a missing clone"
+fi
+grep -Fq "AUR clone does not exist: $tmp/aur/demo-git;" "$tmp/missing-git.err" || fail "a missing demo-git clone was not reported" "$tmp/missing-git.err"
+! grep -Fq "aur-init first" "$tmp/missing-git.err" || fail "a missing demo-git clone suggested an aur-init that targets demo" "$tmp/missing-git.err"
+grep -Fq "run aurgen git to generate demo-git first, then aurgen aur-init" "$tmp/missing-git.err" || fail "a missing demo-git clone did not name generating demo-git first" "$tmp/missing-git.err"
+if ( AURGEN_CONFIG_FILE="$missing_config" AURGEN_AUR_PACKAGE=demo-git dry_run=1 mode_aur_pull ) >"$tmp/missing-git-c.out" 2>"$tmp/missing-git-c.err"; then
+    fail "aur-pull -c --package demo-git accepted a missing clone"
+fi
+grep -Fq "run aurgen -c $(printf '%q' "$missing_config") git to generate demo-git first, then aurgen -c $(printf '%q' "$missing_config") aur-init" "$tmp/missing-git-c.err" || fail "the missing demo-git error dropped -c" "$tmp/missing-git-c.err"
 [[ ! -e "$clone" ]] || fail "aur-pull created the missing clone"
 ln -s "$tmp/aside" "$clone"
 if ( mode_aur_pull ) >"$tmp/symlink.out" 2>"$tmp/symlink.err"; then
