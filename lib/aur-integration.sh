@@ -41,35 +41,61 @@ AUR_DEPLOY_VERSION=""
 AUR_SSH_PROBE=""
 
 # Static recipe checks, read-only status inspection and clone pull and rollback live
-# in leaf libraries, looked up in LIB_INSTALL_DIR, then beside this file. A copy of
-# this file sourced from a directory without them (a test stub layered over the real
-# library) keeps the leaf functions an earlier source already defined.
-_aur_integration_lib_dir="${LIB_INSTALL_DIR:-}"
-if [[ -z "$_aur_integration_lib_dir" || ! -f "$_aur_integration_lib_dir/aur-recipe-check.sh" ||
-      ! -f "$_aur_integration_lib_dir/aur-status-inspect.sh" ||
-      ! -f "$_aur_integration_lib_dir/aur-clone-sync.sh" ]]; then
-    _aur_integration_lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
-fi
-if [[ -f "$_aur_integration_lib_dir/aur-recipe-check.sh" &&
-      -f "$_aur_integration_lib_dir/aur-status-inspect.sh" &&
-      -f "$_aur_integration_lib_dir/aur-clone-sync.sh" ]]; then
-    # shellcheck source=lib/aur-recipe-check.sh
-    # shellcheck disable=SC1091
-    . "$_aur_integration_lib_dir/aur-recipe-check.sh" || return 1
-    # shellcheck source=lib/aur-status-inspect.sh
-    # shellcheck disable=SC1091
-    . "$_aur_integration_lib_dir/aur-status-inspect.sh" || return 1
-    # shellcheck source=lib/aur-clone-sync.sh
-    # shellcheck disable=SC1091
-    . "$_aur_integration_lib_dir/aur-clone-sync.sh" || return 1
-elif ! declare -F aur_srcinfo_field >/dev/null || ! declare -F get_aur_status >/dev/null ||
-     ! declare -F pull_from_aur >/dev/null || ! declare -F rollback_aur_repo >/dev/null; then
-    printf 'aur-integration.sh: aur-recipe-check.sh, aur-status-inspect.sh and aur-clone-sync.sh not found in %s\n' \
-        "$_aur_integration_lib_dir" >&2
-    unset _aur_integration_lib_dir
+# in leaf libraries, each looked up on its own in LIB_INSTALL_DIR, then beside this
+# file. A copy of this file sourced from a directory without a leaf (a test stub
+# layered over the real library) keeps that leaf's functions an earlier source defined.
+# Prints the directory holding leaf library $1, or nothing when neither directory has it
+# but its functions $2... are already defined; fails naming the leaf otherwise.
+# Usage: _aur_integration_leaf_dir <leaf> <function>...
+_aur_integration_leaf_dir() {
+    local leaf="$1" self_dir dir fn
+    shift
+    self_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+    for dir in "${LIB_INSTALL_DIR:-}" "$self_dir"; do
+        if [[ -n "$dir" && -f "$dir/$leaf" ]]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    done
+    for fn in "$@"; do
+        if ! declare -F "$fn" >/dev/null; then
+            printf 'aur-integration.sh: %s not found in %s\n' \
+                "$leaf" "${LIB_INSTALL_DIR:+$LIB_INSTALL_DIR or }$self_dir" >&2
+            return 1
+        fi
+    done
+}
+# Resolve every leaf before sourcing any, so the error names each missing one.
+_aur_integration_missing=0
+_aur_integration_recipe_dir="$(_aur_integration_leaf_dir aur-recipe-check.sh aur_srcinfo_field)" ||
+    _aur_integration_missing=1
+_aur_integration_status_dir="$(_aur_integration_leaf_dir aur-status-inspect.sh get_aur_status)" ||
+    _aur_integration_missing=1
+_aur_integration_sync_dir="$(_aur_integration_leaf_dir aur-clone-sync.sh pull_from_aur rollback_aur_repo)" ||
+    _aur_integration_missing=1
+unset -f _aur_integration_leaf_dir
+if [[ "$_aur_integration_missing" == 1 ]]; then
+    unset _aur_integration_missing _aur_integration_recipe_dir _aur_integration_status_dir \
+        _aur_integration_sync_dir
     return 1
 fi
-unset _aur_integration_lib_dir
+if [[ -n "$_aur_integration_recipe_dir" ]]; then
+    # shellcheck source=lib/aur-recipe-check.sh
+    # shellcheck disable=SC1091
+    . "$_aur_integration_recipe_dir/aur-recipe-check.sh" || return 1
+fi
+if [[ -n "$_aur_integration_status_dir" ]]; then
+    # shellcheck source=lib/aur-status-inspect.sh
+    # shellcheck disable=SC1091
+    . "$_aur_integration_status_dir/aur-status-inspect.sh" || return 1
+fi
+if [[ -n "$_aur_integration_sync_dir" ]]; then
+    # shellcheck source=lib/aur-clone-sync.sh
+    # shellcheck disable=SC1091
+    . "$_aur_integration_sync_dir/aur-clone-sync.sh" || return 1
+fi
+unset _aur_integration_missing _aur_integration_recipe_dir _aur_integration_status_dir \
+    _aur_integration_sync_dir
 
 # Load AUR integration configuration from aurgen.install.yaml
 # Usage: load_aur_integration_config

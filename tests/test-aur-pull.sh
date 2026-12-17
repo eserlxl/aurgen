@@ -636,18 +636,20 @@ clone_sync_fns="pull_from_aur aur_pull_if_present _aur_with_pull_lock _aur_pull_
     _aur_pull_preview_command _aur_preview_unfetched_pull _aur_fetch_publish_ref
     _aur_verify_fetch_origin _aur_verify_fetch_origin_untraced _aur_pull_repo rollback_aur_repo
     _aur_rollback_ignored_collisions _aur_rollback_repo"
-# Prints <function> <defining file> for each pull and rollback function.
-# Usage: clone_sync_origins <lib-install-dir> <aur-integration.sh to source> [file sourced first]
+# Prints <function> <defining file> for each pull and rollback function, or for each
+# function named in ORIGIN_FNS when it is set.
+# Usage: [ORIGIN_FNS=...] clone_sync_origins <lib-install-dir> <aur-integration.sh to source> [file sourced first]
 clone_sync_origins() {
-    LIB_INSTALL_DIR="$1" FNS="$clone_sync_fns" bash -c '
+    LIB_INSTALL_DIR="$1" FNS="${ORIGIN_FNS:-$clone_sync_fns}" bash -c '
         shopt -s extdebug
         if [[ -n "${3:-}" ]]; then source "$3" || exit 1; fi
         LIB_INSTALL_DIR="$1"
         source "$2" || exit 1
         for fn in $FNS; do
-            declare -F "$fn" >/dev/null || { echo "$fn missing"; exit 1; }
-            set -- $(declare -F "$fn")
-            echo "$1 $3"
+            def=$(declare -F "$fn") || { echo "$fn missing"; exit 1; }
+            # declare -F prints <name> <line> <file>; the file may contain spaces.
+            def=${def#* }
+            echo "$fn ${def#* }"
         done' _ "$1" "$2" "${3:-}"
 }
 expect_clone_sync_from() {
@@ -665,6 +667,21 @@ cp "$ROOT/lib/aur-recipe-check.sh" "$ROOT/lib/aur-status-inspect.sh" "$tmp/parti
 origins=$(clone_sync_origins "$tmp/partial-lib" "$ROOT/lib/aur-integration.sh") \
     || fail "sourcing aur-integration.sh with a partial LIB_INSTALL_DIR failed: $origins"
 expect_clone_sync_from "$origins" "$ROOT/lib/aur-clone-sync.sh"
+# Each leaf resolves on its own: the two leaves the partial directory has still load from it.
+origins=$(ORIGIN_FNS="aur_srcinfo_field get_aur_status" \
+    clone_sync_origins "$tmp/partial-lib" "$ROOT/lib/aur-integration.sh") \
+    || fail "sourcing aur-integration.sh with a partial LIB_INSTALL_DIR failed: $origins"
+grep -qxF "aur_srcinfo_field $tmp/partial-lib/aur-recipe-check.sh" <<<"$origins" \
+    || fail "a partial LIB_INSTALL_DIR lost its aur-recipe-check.sh override: $origins"
+grep -qxF "get_aur_status $tmp/partial-lib/aur-status-inspect.sh" <<<"$origins" \
+    || fail "a partial LIB_INSTALL_DIR lost its aur-status-inspect.sh override: $origins"
+# A library directory whose path contains spaces is reported in full.
+mkdir -p "$tmp/spaced lib dir"
+cp "$ROOT/lib/aur-integration.sh" "$ROOT/lib/aur-recipe-check.sh" "$ROOT/lib/aur-status-inspect.sh" \
+    "$ROOT/lib/aur-clone-sync.sh" "$tmp/spaced lib dir/"
+origins=$(clone_sync_origins "" "$tmp/spaced lib dir/aur-integration.sh") \
+    || fail "sourcing aur-integration.sh from a directory with spaces failed: $origins"
+expect_clone_sync_from "$origins" "$tmp/spaced lib dir/aur-clone-sync.sh"
 mkdir -p "$tmp/layered-lib"
 cp "$ROOT/lib/aur-integration.sh" "$tmp/layered-lib/"
 origins=$(clone_sync_origins "" "$tmp/layered-lib/aur-integration.sh" "$ROOT/lib/aur-integration.sh") \
