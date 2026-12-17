@@ -401,11 +401,16 @@ grep -Fq 'cannot determine dropped extra files' "$tmp/base-status.out" \
     || fail "aur-status did not report that a pkgbase-only .SRCINFO hides the dropped files" base-status
 grep -Eq '(NEWS|CHANGELOG\.md) will be deleted' "$tmp/base-status.out" \
     && fail "aur-status promised to delete a file an omitted pkgname section may keep" base-status
+# The saved aur/.SRCINFO is the last deployed one; the refused regeneration must not replace it.
+cp "$tmp/link.srcinfo" "$repo/aur/.SRCINFO"
 if run base-deploy aur-deploy; then
     fail "aur-deploy pruned with a pkgbase-only .SRCINFO" base-deploy
 fi
 grep -Fq '.SRCINFO declares no pkgname' "$tmp/base-deploy.out" "$tmp/base-deploy.err" \
     || fail "aur-deploy did not name the missing pkgname" base-deploy
+cmp -s "$tmp/link.srcinfo" "$repo/aur/.SRCINFO" \
+    || fail "a refused pkgbase-only deploy replaced aur/.SRCINFO with the metadata it refused" base-deploy
+compgen -G "$repo/aur/.SRCINFO.*" >/dev/null && fail "a refused pkgbase-only deploy left a temporary .SRCINFO behind" base-deploy
 [[ "$(head_of "$clone")" == "$head_before" ]] || fail "a refused pkgbase-only deploy committed" base-deploy
 [[ -z "$(git -C "$clone" status --porcelain)" && -L "$clone/NEWS" && -f "$clone/CHANGELOG.md" ]] \
     || fail "a refused pkgbase-only deploy changed the clone" base-deploy

@@ -126,6 +126,21 @@ _aur_write_deploy_srcinfo() (
     makepkg --printsrcinfo >| "$target"
 )
 
+# Replace the saved .SRCINFO with the metadata the deploy accepted. Reads and sets the
+# deploy_srcinfo, cmp_status and srcinfo_saved locals of _aur_deploy_package.
+_aur_deploy_save_srcinfo() {
+    (( ! srcinfo_saved )) || return 0
+    if ! mv -fT -- "$deploy_srcinfo" "$SRCINFO"; then
+        rm -f -- "$deploy_srcinfo"
+        err "[aur-deploy] Could not replace $SRCINFO with the deployed metadata"
+        return 1
+    fi
+    srcinfo_saved=1
+    if (( cmp_status == 1 )); then
+        log "[aur-deploy] Regenerated .SRCINFO from $PKGBUILD"
+    fi
+}
+
 _aur_deploy_package() {
     if (( ${AURGEN_ROLLBACK:-0} )); then
         log "${SILVER}[aur-deploy] Rolling back unpushed local AUR clone state.${RESET}"
@@ -175,23 +190,57 @@ _aur_deploy_package() {
         return 1
     fi
     if (( ! dry_run )); then
-        if ! chmod --reference="$SRCINFO" -- "$deploy_srcinfo" || ! mv -fT -- "$deploy_srcinfo" "$SRCINFO"; then
+        # A new clone file takes the mode of its source, so the temporary copy needs the saved mode.
+        if ! chmod --reference="$SRCINFO" -- "$deploy_srcinfo"; then
             rm -f -- "$deploy_srcinfo"
             return 1
-        fi
-        deploy_srcinfo="$SRCINFO"
-        if (( cmp_status == 1 )); then
-            log "[aur-deploy] Regenerated .SRCINFO from $PKGBUILD"
         fi
     elif (( cmp_status == 1 )); then
         log "[aur-deploy] (dry run) .SRCINFO would be regenerated from $PKGBUILD"
     fi
-    
+
     log "[aur-deploy] Deploying package $deploy_name to AUR"
-    
+
+    AUR_COMMIT_CREATED="false"
+    local srcinfo_saved=0 push_impl="" signal_traps=""
+    if (( ! dry_run )); then
+        # A cancelled deploy must not leave its temporary .SRCINFO beside the saved one.
+        # The path is fixed now: once saved, the name is gone and rm -f does nothing.
+        signal_traps=$(trap -p HUP INT TERM)
+        local quoted_srcinfo
+        quoted_srcinfo=$(printf '%q' "$deploy_srcinfo")
+        # shellcheck disable=SC2064 # Expand the path now; the local is gone when a signal arrives later.
+        trap "rm -f -- $quoted_srcinfo; exit 129" HUP
+        # shellcheck disable=SC2064
+        trap "rm -f -- $quoted_srcinfo; exit 130" INT
+        # shellcheck disable=SC2064
+        trap "rm -f -- $quoted_srcinfo; exit 143" TERM
+        # deploy_to_aur pushes through push_to_aur only after the clone accepted the metadata.
+        # Save it there, before SSH starts, so a stalled or cancelled push still leaves
+        # aur/.SRCINFO in step with the committed clone.
+        if push_impl=$(declare -f push_to_aur); then
+            eval "_aur_deploy_push_impl${push_impl#push_to_aur}"
+            # shellcheck disable=SC2329 # Invoked by deploy_to_aur.
+            push_to_aur() {
+                _aur_deploy_save_srcinfo || return 1
+                _aur_deploy_push_impl "$@"
+            }
+        fi
+    fi
     deploy_to_aur "$deploy_name" "$deploy_srcinfo" || deploy_status=$?
-    if (( dry_run )); then
-        rm -f -- "$deploy_srcinfo"
+    if [[ -n "$push_impl" ]]; then
+        eval "$push_impl"
+        unset -f _aur_deploy_push_impl
+    fi
+    # The saved .SRCINFO is replaced only once the deploy accepted the metadata: a refused
+    # deploy keeps it, and a commit whose push failed still syncs it with the clone.
+    if (( ! dry_run && ! srcinfo_saved )) && { (( deploy_status == 0 )) || [[ "$AUR_COMMIT_CREATED" == "true" ]]; }; then
+        _aur_deploy_save_srcinfo || deploy_status=1
+    fi
+    rm -f -- "$deploy_srcinfo"
+    if (( ! dry_run )); then
+        trap - HUP INT TERM
+        eval "$signal_traps"
     fi
     if (( deploy_status != 0 )); then
         err "[aur-deploy] Failed to deploy $deploy_name to AUR"

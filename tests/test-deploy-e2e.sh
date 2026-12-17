@@ -548,6 +548,12 @@ git init -q --bare -b master "$upstream" || exit 1
 cat > "$stub/aur-ssh" <<'EOF'
 #!/bin/bash
 cmd="${*: -1}"
+# A stalled fetch or push: signal that it started, then hang until the test cancels it.
+if [[ -n "${AUR_FAKE_STALL:-}" && "$cmd" == "${AUR_FAKE_STALL_ON:-git-receive-pack}"* ]]; then
+    : >"$AUR_FAKE_STALL"
+    sleep 30
+    exit 1
+fi
 case "$cmd" in
     "git-receive-pack '/linux-tmpcleaner-git.git'"|"git-upload-pack '/linux-tmpcleaner-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
 esac
@@ -763,6 +769,11 @@ other="$tmp/other"
 } 2>"$tmp/upstream.err" || { cat "$tmp/upstream.err"; fail "upstream setup failed"; }
 # A changed PKGBUILD: a deploy that copied it would dirty the clone.
 printf '# local change\n' >> "$repo/aur/PKGBUILD"
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.behind" || exit 1
+# A new pkgrel makes the regenerated .SRCINFO differ; the refused deploy must not save it.
+sed -i 's/^pkgrel=.*/pkgrel=3/' "$repo/aur/PKGBUILD" || exit 1
+grep -qx 'pkgrel=3' "$repo/aur/PKGBUILD" || fail "behind setup did not set pkgrel=3"
+cp "$srcinfo" "$tmp/srcinfo.behind" || exit 1
 before=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
 if (
     cd "$repo" || exit 1
@@ -775,6 +786,11 @@ grep -F -q "AUR clone $git_pkg is behind origin; run git -C $(printf '%q' "$git_
 after=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
 [[ "$before" == "$after" ]] || fail "behind clone still committed"
 [[ -z "$(git -C "$git_pkg" status --porcelain --untracked-files=all)" ]] || fail "behind clone worktree was changed"
+cmp -s "$tmp/srcinfo.behind" "$srcinfo" || fail "a refused deploy replaced aur/.SRCINFO with the metadata it refused"
+if compgen -G "$srcinfo.*" >/dev/null; then
+    fail "a refused deploy left a temporary .SRCINFO behind"
+fi
+cp "$tmp/PKGBUILD.behind" "$repo/aur/PKGBUILD" || exit 1
 
 # Once pulled, the clone deploys on top of origin.
 git -C "$git_pkg" pull -q --ff-only 2>"$tmp/pull.err" || { cat "$tmp/pull.err"; fail "pull --ff-only failed"; }
@@ -790,6 +806,72 @@ git -C "$git_pkg" show HEAD:PKGBUILD | grep -qx '# local change' || fail "up-to-
 if grep -F -q "Cannot fetch origin" "$tmp/uptodate.out"; then
     fail "up-to-date deploy warned about fetch"
 fi
+
+# An auto-push that stalls after the commit: aur/.SRCINFO is saved before SSH starts, and a
+# cancelled push leaves it in step with the committed clone and no temporary file behind.
+config="$repo/aur/aurgen.install.yaml"
+cp "$config" "$tmp/config.stall" || exit 1
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.stall" || exit 1
+sed -i 's/^  auto_push: false$/  auto_push: true/' "$config" || exit 1
+grep -qx '  auto_push: true' "$config" || fail "stall setup did not enable auto_push"
+sed -i 's/^pkgrel=.*/pkgrel=4/' "$repo/aur/PKGBUILD" || exit 1
+grep -qx 'pkgrel=4' "$repo/aur/PKGBUILD" || fail "stall setup did not set pkgrel=4"
+stall="$tmp/ssh-stalled"
+# Start aur-deploy with the SSH stub hanging on <git-upload-pack|git-receive-pack> and wait
+# until it does. Its own process group lets the cancel reach git and the stub, as a terminal would.
+# Usage: start_stalled_deploy <ssh-command>
+start_stalled_deploy() {
+    rm -f -- "$stall"
+    (
+        cd "$repo" || exit 1
+        AUR_FAKE_STALL="$stall" AUR_FAKE_STALL_ON="$1" exec setsid "$ROOT/bin/aurgen" -n aur-deploy
+    ) >"$tmp/stall.out" 2>"$tmp/stall.err" &
+    stall_pid=$!
+    for (( i = 0; i < 300; i++ )); do
+        [[ -e "$stall" ]] && return 0
+        kill -0 "$stall_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    cat "$tmp/stall.err"
+    stall_fail "aur-deploy never reached $1"
+}
+# A failure before the cancel must not leave the stalled deploy writing into the removed tree.
+stall_fail() {
+    kill -KILL -- "-$stall_pid" 2>/dev/null
+    wait "$stall_pid" 2>/dev/null
+    fail "$@"
+}
+cancel_stalled_deploy() {
+    kill -TERM -- "-$stall_pid" || fail "could not cancel the stalled deploy"
+    local status=0
+    wait "$stall_pid" || status=$?
+    (( status != 0 )) || fail "a cancelled deploy reported success"
+}
+
+# Cancelled while fetching, before the commit: aur/.SRCINFO keeps its contents.
+cp "$srcinfo" "$tmp/srcinfo.fetch" || exit 1
+before=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
+start_stalled_deploy git-upload-pack
+compgen -G "$srcinfo.*" >/dev/null || stall_fail "the stalled fetch ran without the temporary .SRCINFO"
+cancel_stalled_deploy
+cmp -s "$tmp/srcinfo.fetch" "$srcinfo" || fail "a deploy cancelled before its commit replaced aur/.SRCINFO"
+if compgen -G "$srcinfo.*" >/dev/null; then
+    fail "a deploy cancelled while fetching left a temporary .SRCINFO behind"
+fi
+[[ "$(git -C "$git_pkg" rev-parse HEAD)" == "$before" ]] || fail "a deploy cancelled while fetching committed"
+
+# Cancelled while pushing, after the commit.
+start_stalled_deploy git-receive-pack
+git -C "$git_pkg" show HEAD:.SRCINFO >"$tmp/stall.committed" || stall_fail "stalled deploy did not commit"
+grep -Eq '^[[:space:]]*pkgrel = 4$' "$tmp/stall.committed" || stall_fail "stalled deploy did not commit the pkgrel=4 metadata"
+cmp -s "$tmp/stall.committed" "$srcinfo" || stall_fail "aur/.SRCINFO was not saved before the push started"
+cancel_stalled_deploy
+cmp -s "$tmp/stall.committed" "$srcinfo" || fail "a cancelled push left aur/.SRCINFO behind the committed clone"
+if compgen -G "$srcinfo.*" >/dev/null; then
+    fail "a cancelled push left a temporary .SRCINFO behind"
+fi
+cp "$tmp/config.stall" "$config" || exit 1
+cp "$tmp/PKGBUILD.stall" "$repo/aur/PKGBUILD" || exit 1
 
 # Offline: the fetch fails, a warning is printed, and the deploy goes on.
 # The origin URL stays the AUR one; a local path there is no longer an accepted destination.
