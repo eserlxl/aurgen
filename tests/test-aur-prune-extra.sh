@@ -374,6 +374,92 @@ grep -Fq '.SRCINFO declares no pkgname' "$tmp/base-deploy.out" "$tmp/base-deploy
 export FAKE_SRCINFO="$tmp/link.srcinfo"
 cp "$tmp/link.srcinfo" "$repo/aur/.SRCINFO"
 
+# Stale *.install files are removed whatever prune_extra_files says, so the same rules hold
+# there: a top-level submodule named vendor.install survives with its ignored file, and a
+# tracked symlink .SRCINFO names keeps its .install target (changelog HISTORY ->
+# shared.install, source src.patch -> real.install, install alias.install -> hook.install).
+# An unreferenced scriptlet and an unreferenced symlink are still deleted, once each.
+git -C "$clone" submodule add -q "$subsrc" vendor.install >/dev/null 2>&1 || fail "could not add the vendor.install submodule"
+printf 'shared\n' > "$clone/shared.install"
+printf 'real\n' > "$clone/real.install"
+ln -s shared.install "$clone/HISTORY"
+ln -s real.install "$clone/src.patch"
+git -C "$clone" add shared.install real.install HISTORY src.patch
+git -C "$clone" commit -q -m 'Add an install-named submodule and symlinked install targets'
+printf 'local secret\n' > "$clone/vendor.install/secret.local"
+[[ "$(git -C "$clone" ls-files -s vendor.install | cut -d' ' -f1)" == 160000 ]] || fail "vendor.install is not a gitlink in the clone"
+# Usage: expect_vendor_install <name>; the submodule checkout and its ignored file are intact.
+expect_vendor_install() {
+    [[ -f "$clone/vendor.install/README" && -f "$clone/vendor.install/secret.local" ]] \
+        || fail "$1 removed the vendor.install submodule checkout or its ignored file" "$1"
+    [[ "$(git -C "$clone" ls-files -s vendor.install | cut -d' ' -f1)" == 160000 ]] || fail "$1 dropped the vendor.install gitlink" "$1"
+    grep -Fq 'vendor.install' "$tmp/$1.out" && fail "$1 reported the vendor.install submodule" "$1"
+    return 0
+}
+# Usage: expect_kept_install <name> <kept-stems>; no kept .install file (stems as an ERE
+# alternation) is promised for deletion.
+expect_kept_install() {
+    grep -Fq 'cannot determine' "$tmp/$1.out" && fail "$1 could not determine the stale files" "$1"
+    grep -Eq "($2)\\.install (will be deleted|is not in \\.SRCINFO)|Diff \\(($2)\\.install\\)" "$tmp/$1.out" \
+        && fail "$1 promised to delete an .install file .SRCINFO keeps" "$1"
+    expect_vendor_install "$1"
+}
+srcinfo_with fix.patch alias.patch src.patch | sed 's/^\tarch = any$/&\n\tchangelog = NEWS/' > "$tmp/inst.srcinfo"
+printf '\tchangelog = HISTORY\n' >> "$tmp/inst.srcinfo"
+{ cat "$tmp/inst.srcinfo"; printf '\npkgname = demopkg-hook\n\tinstall = alias.install\n'; } > "$tmp/inst-hook.srcinfo"
+export FAKE_SRCINFO="$tmp/inst.srcinfo"
+cp "$tmp/inst.srcinfo" "$repo/aur/.SRCINFO"
+for key in 'prune_extra_files: false' 'prune_extra_files: true'; do
+    tag="inst-${key##* }"
+    write_config 'extra_files: [fix.patch]' "$key"
+    if [[ ! -e "$clone/hook.install" ]]; then
+        printf 'hook\n' > "$clone/hook.install"
+        ln -s hook.install "$clone/alias.install"
+        git -C "$clone" add hook.install alias.install
+        git -C "$clone" commit -q -m 'Add a hook scriptlet and its alias'
+    fi
+    # install = alias.install keeps hook.install through the symlink (aur-status only:
+    # deploy stages every install= hook as a regular file and refuses a symlink there).
+    cp "$tmp/inst-hook.srcinfo" "$repo/aur/.SRCINFO"
+    for args in '' --diff; do
+        run "$tag-hook${args:+-diff}" aur-status ${args:+"$args"}
+        expect_kept_install "$tag-hook${args:+-diff}" 'vendor|shared|real|hook'
+    done
+    cp "$tmp/inst.srcinfo" "$repo/aur/.SRCINFO"
+    for args in '' --diff; do
+        run "$tag-status${args:+-diff}" aur-status ${args:+"$args"}
+        expect_kept_install "$tag-status${args:+-diff}" 'vendor|shared|real'
+    done
+    grep -Fq 'stale install scriptlet hook.install will be deleted' "$tmp/$tag-status.out" \
+        || fail "aur-status ($tag) did not report the unused hook.install" "$tag-status"
+    grep -Fq 'stale install scriptlet alias.install will be deleted' "$tmp/$tag-status.out" \
+        || fail "aur-status ($tag) did not report the unreferenced alias.install symlink" "$tag-status"
+    run "$tag-dry" --dry-run aur-deploy || fail "--dry-run aur-deploy ($tag) failed" "$tag-dry"
+    [[ "$(grep '^deleted file: ' "$tmp/$tag-dry.out" | sort)" == $'deleted file: alias.install\ndeleted file: hook.install' ]] \
+        || fail "--dry-run aur-deploy ($tag) did not preview exactly alias.install and hook.install, once each" "$tag-dry"
+    expect_vendor_install "$tag-dry"
+    run "$tag-deploy" aur-deploy || fail "aur-deploy ($tag) failed" "$tag-deploy"
+    name_for_fail="$tag-deploy" expect_tree PKGBUILD .SRCINFO .gitignore .gitmodules .nvchecker.toml fix.patch vendor \
+        alias.patch sub real.patch NEWS CHANGELOG.md vendor.install shared.install real.install HISTORY src.patch
+    expect_vendor_install "$tag-deploy"
+done
+
+# A pkgbase-only .SRCINFO whose local source reaches an .install file through a symlink
+# is refused as one that names the hook directly, also with prune_extra_files: false.
+write_config 'extra_files: [fix.patch]' 'prune_extra_files: false'
+srcinfo_with fix.patch src.patch | sed '/^pkgname = /d' > "$tmp/inst-base.srcinfo"
+export FAKE_SRCINFO="$tmp/inst-base.srcinfo"
+cp "$tmp/inst-base.srcinfo" "$repo/aur/.SRCINFO"
+head_before=$(head_of "$clone")
+if run inst-base aur-deploy; then
+    fail "aur-deploy accepted a pkgbase-only .SRCINFO that keeps real.install through src.patch" inst-base
+fi
+grep -Fq '.SRCINFO names src.patch, but declares no pkgname' "$tmp/inst-base.out" "$tmp/inst-base.err" \
+    || fail "aur-deploy did not name src.patch and the missing pkgname" inst-base
+[[ "$(head_of "$clone")" == "$head_before" && -f "$clone/real.install" ]] || fail "a refused pkgbase-only deploy changed the clone" inst-base
+export FAKE_SRCINFO="$tmp/inst.srcinfo"
+cp "$tmp/inst.srcinfo" "$repo/aur/.SRCINFO"
+
 if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
 else

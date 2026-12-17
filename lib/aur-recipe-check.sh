@@ -375,13 +375,15 @@ aur_srcinfo_checksums_pinned() {
 }
 
 # Tracked root *.install files unused by the incoming PKGBUILD and .SRCINFO. Hooks,
-# changelogs and local sources in any section keep the file.
+# changelogs and local sources in any section keep the file, and so does every in-tree
+# path of a tracked symlink chain one of them starts. Submodules (gitlinks) are never
+# listed. Prints one name per line, or NUL-terminated with -z.
 # Usage: aur_stale_install_files <repo> <install-file> [srcinfo [-z]]
 aur_stale_install_files() {
     local LC_ALL=C
-    local aur_repo_path="$1" install_file="$2" srcinfo="${3:-}"
-    local line value name metadata_hook=""
-    local -a pathspecs=(':(top,glob)*.install')
+    local aur_repo_path="$1" install_file="$2" srcinfo="${3:-}" format='%s\n'
+    local line value name start metadata_hook=""
+    [[ "${4:-}" != -z ]] || format='%s\0'
     # No clone yet is a first deploy, which has no tracked hooks. Anything else at the path
     # must be a clone we can list, or the stale set would be guessed as empty.
     if [[ ! -e "$aur_repo_path" && ! -L "$aur_repo_path" ]]; then
@@ -391,18 +393,40 @@ aur_stale_install_files() {
         err "[aur-integration] Cannot list tracked install files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run aurgen aur-init."
         return 1
     fi
+    local -A keep_names=()
+    [[ -z "$install_file" ]] || keep_names["$install_file"]=1
     if [[ -n "$srcinfo" ]]; then
+        # A tracked symlink keeps every in-tree path of its chain, as aur_validate_local_sources
+        # follows it in the index. Nothing is planned here: the walk reads the index as it is.
+        # shellcheck disable=SC2034 # Filled through _aur_tree_file's nameref; only the chain matters here.
+        local blob status
+        local -a chain=()
+        local -A _aur_planned=()
         while IFS= read -r line || [[ -n "$line" ]]; do
             if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
                 value="${BASH_REMATCH[2]}"
+                # makepkg tests an absolute hook path as is, never inside the clone.
+                [[ "$value" != /* ]] || continue
             elif ! _aur_srcinfo_local_source "$line" value; then
                 continue
             fi
-            [[ "$value" == *.install && "$value" != /* ]] || continue
-            name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
-            [[ "$name" == */* || "$name" == "$install_file" ]] && continue
-            metadata_hook="$name"
-            pathspecs+=(":(exclude,literal)$name")
+            [[ -n "$value" ]] || continue
+            start=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
+            [[ "$start" != . && "$start" != .. && "$start" != ../* ]] || continue
+            chain=()
+            status=0
+            _aur_tree_file "$aur_repo_path" :0 "$start" blob chain || status=$?
+            if (( status == 2 )); then
+                err "[aur-integration] Cannot follow $value in the AUR clone at $aur_repo_path"
+                return 1
+            fi
+            for name in "$start" "${chain[@]}"; do
+                keep_names["$name"]=1
+                [[ "$name" == */* || "$name" != *.install || "$name" == "$install_file" ]] && continue
+                # Name the metadata entry itself when only its symlink chain reaches the hook.
+                metadata_hook="$value"
+                [[ "$name" != "$start" ]] || metadata_hook="$name"
+            done
         done < "$srcinfo" || return 1
         # A pkgbase fragment can accompany the explicitly staged hook. Additional
         # references need the package sections to give us the complete keep set.
@@ -411,11 +435,27 @@ aur_stale_install_files() {
             return 1
         fi
     fi
-    [[ -z "$install_file" ]] || pathspecs+=(":(exclude,literal)$install_file")
-    if ! _aur_clone_git "$aur_repo_path" -c core.quotePath=off ls-files "${@:4}" -- "${pathspecs[@]}"; then
+    # A gitlink (mode 160000) is a submodule checkout, which git rm would remove along with
+    # ignored local files inside it, so it is never stale. A conflicted path appears once
+    # per stage; print it once.
+    local -a index_entries=()
+    mapfile -d '' -t index_entries < <(_aur_clone_git "$aur_repo_path" ls-files -s -z -- ':(top,glob)*.install')
+    if ! wait "$!"; then
         err "[aur-integration] Failed to list install files in $aur_repo_path"
         return 1
     fi
+    local entry mode
+    local -A seen_names=()
+    for entry in "${index_entries[@]}"; do
+        [[ "$entry" == *$'\t'* ]] || continue
+        mode="${entry%% *}"
+        name="${entry#*$'\t'}"
+        [[ "$mode" != 160000 && -z "${seen_names[$name]:-}" ]] || continue
+        seen_names["$name"]=1
+        [[ -z "${keep_names[$name]:-}" ]] || continue
+        # shellcheck disable=SC2059 # The format is one of two fixed literals.
+        printf "$format" "$name"
+    done
 }
 
 # With aur_integration.prune_extra_files: true, print (NUL-terminated) each tracked root
