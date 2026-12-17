@@ -331,13 +331,14 @@ assert_aur_status() {
     local want="$2"
     local needle="$3"
     local rc=0
+    shift 3
     (
         cd "$proj" || exit 1
         env DEBUG_LEVEL=0 \
             PATH="$stub:$PATH" \
             XDG_STATE_HOME="$tmp/cli-state" \
             XDG_DATA_HOME="$tmp/cli-data" \
-            "$ROOT/bin/aurgen" aur-status
+            "$ROOT/bin/aurgen" aur-status "$@"
     ) >|"$tmp/$name.out" 2>|"$tmp/$name.err" || rc=$?
     if [[ "$rc" -ne "$want" ]]; then
         echo "$name: exit $rc, expected $want"
@@ -400,9 +401,33 @@ if grep -F -q 'old.install will be deleted' "$tmp/cli-reused-hook.out" \
     cat "$tmp/cli-reused-hook.out"
     exit 1
 fi
+# --diff lists only the deletions the verdict promises: the reused hook stays out, while an
+# unrelated stale hook beside it is still listed.
+printf 'post_remove() { :; }\n' > "$cli_clone/gone.install"
+git -C "$cli_clone" add gone.install
+assert_aur_status cli-reused-hook-diff 3 'Diff (gone.install): pending deletion from AUR clone' --diff
+if grep -F -q 'Diff (old.install): pending deletion from AUR clone' "$tmp/cli-reused-hook-diff.out"; then
+    echo "status --diff listed a hook the edited recipe uses for deletion"
+    cat "$tmp/cli-reused-hook-diff.out"
+    exit 1
+fi
+assert_aur_status cli-reused-hook-diff 3 'Diff (old.install): not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it' --diff
+# A hook name the scanner cannot resolve statically holds back every deletion promise, but
+# --diff still lists each candidate deploy may delete instead of dropping it.
+printf '%s\n' 'pkgname=demo-git' 'install="${pkgname%-*}.install"' >| "$proj/aur/PKGBUILD"
+printf 'install = demo.install\n' >> "$proj/aur/.SRCINFO"
+printf 'post_remove() { :; }\n' > "$cli_clone/legacy.install"
+git -C "$cli_clone" add legacy.install
+assert_aur_status cli-pattern-hook-diff 3 'Diff (legacy.install): not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it' --diff
+if grep -F -q 'legacy.install will be deleted' "$tmp/cli-pattern-hook-diff.out" \
+    || grep -F -q 'Diff (legacy.install): pending deletion from AUR clone' "$tmp/cli-pattern-hook-diff.out"; then
+    echo "status promised to delete a hook an unresolved install= may name"
+    cat "$tmp/cli-pattern-hook-diff.out"
+    exit 1
+fi
 printf 'pkg\n' >| "$proj/aur/PKGBUILD"
 write_srcinfo "$proj/aur/.SRCINFO" "1.2.3" "1"
-git -C "$cli_clone" rm -q --cached -- old.install
+git -C "$cli_clone" rm -q --cached -- old.install gone.install legacy.install
 git -C "$cli_clone" add PKGBUILD .SRCINFO
 git -C "$cli_clone" commit -q -m init
 assert_aur_status cli-match 0 'Version: AUR 1.2.3-1, generated 1.2.3-1 (up to date)'

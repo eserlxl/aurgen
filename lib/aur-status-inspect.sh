@@ -348,7 +348,7 @@ _aur_st_inspect_deployment() {
     # Deploy deletes what .SRCINFO omits. Promise that only when the current PKGBUILD cannot
     # name the hook either; otherwise .SRCINFO may predate an edit that uses it.
     local i
-    local -a recipe_uses=()
+    local -a recipe_uses=() confirmed=()
     local -A unconfirmed=()
     if (( ${#AUR_ST_STALE_FILES[@]} )) && [[ -f "$pkgbuild_src" ]]; then
         mapfile -t recipe_uses < <(_aur_recipe_hook_references "$pkgbuild_src" "${AUR_ST_STALE_FILES[@]}")
@@ -375,7 +375,15 @@ _aur_st_inspect_deployment() {
         else
             details+="${details:+, }stale install scriptlet $name will be deleted"
         fi
+        if [[ -n "${unconfirmed[$((i + 1))]:-}" ]]; then
+            AUR_ST_UNCONFIRMED_FILES+=("${AUR_ST_STALE_FILES[i]}")
+        else
+            confirmed+=("${AUR_ST_STALE_FILES[i]}")
+        fi
     done
+    # --diff promises deletion only for what the verdict promises; the rest stay listed as
+    # candidates that a regenerated .SRCINFO may keep or delete.
+    AUR_ST_STALE_FILES=("${confirmed[@]}")
 
     AUR_ST_GEN_VER=$(_aur_st_version "$srcinfo") || AUR_ST_GEN_VER=""
     if [[ -n "$details" ]]; then
@@ -410,6 +418,7 @@ _aur_inspect_status() {
     AUR_ST_FILES=()
     declare -gA AUR_ST_SOURCES=()
     AUR_ST_STALE_FILES=()
+    AUR_ST_UNCONFIRMED_FILES=()
     AUR_ST_AUR_WEB=""
     AUR_ST_OUT_OF_DATE=""
     AUR_ST_ORPHANED=""
@@ -672,6 +681,9 @@ get_aur_status() {
         done
         for name in "${AUR_ST_STALE_FILES[@]}"; do
             printf 'Diff (%q): pending deletion from AUR clone\n' "$name"
+        done
+        for name in "${AUR_ST_UNCONFIRMED_FILES[@]}"; do
+            printf 'Diff (%q): not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it\n' "$name"
         done
         if [[ -n "$AUR_ST_GIT_STATUS" && "$AUR_ST_GIT_STATUS" != "error" ]]; then
             _aur_clone_git "$AUR_ST_REPO_PATH" diff || true

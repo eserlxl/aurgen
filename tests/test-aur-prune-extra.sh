@@ -251,6 +251,13 @@ for tag in top split; do
             && fail "aur-status ($tag changelog=) promised to delete notes.txt" "chg-$tag${args:+-diff}"
         grep -Fq 'dropped extra file local.patch will be deleted' "$out" \
             || fail "aur-status ($tag changelog=) stopped reporting the dropped local.patch" "chg-$tag${args:+-diff}"
+        [[ -n "$args" ]] || continue
+        grep -Fxq 'Diff (notes.txt): pending deletion from AUR clone' "$out" \
+            && fail "aur-status --diff ($tag changelog=) listed notes.txt for deletion" "chg-$tag-diff"
+        grep -Fxq 'Diff (notes.txt): not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it' "$out" \
+            || fail "aur-status --diff ($tag changelog=) stopped listing notes.txt as a deletion candidate" "chg-$tag-diff"
+        grep -Fxq 'Diff (local.patch): pending deletion from AUR clone' "$out" \
+            || fail "aur-status --diff ($tag changelog=) stopped listing local.patch for deletion" "chg-$tag-diff"
     done
 done
 cp "$tmp/PKGBUILD.orig" "$repo/aur/PKGBUILD"
