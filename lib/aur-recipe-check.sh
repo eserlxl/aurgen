@@ -746,12 +746,7 @@ _aur_recipe_hook_references() {
         }
         return n
     }
-    function add_install(word, bind,    n, k, alts) {
-        n = expand(word, bind, alts, 0)
-        for (k = 1; k <= n; k++) refs[++nref] = alts[k]
-    }
     function assign(name, app, words, m, isarr,    i, k, n, v, alts, vals, nv, old) {
-        if (name == "install" || name == "changelog") { for (i = 1; i <= m; i++) add_install(words[i], ""); return }
         nv = 0
         for (i = 1; i <= m; i++) {
             n = expand(words[i], "", alts, isarr)
@@ -762,7 +757,10 @@ _aur_recipe_hook_references() {
                 v = vals[k]
                 # A URL is downloaded, never a file of the clone.
                 if (index(v, "://")) continue
-                if (index(v, "::")) v = substr(v, index(v, "::") + 2)
+                # makepkg looks up the download name before "::", else the last path
+                # component, in the build directory (as _aur_srcinfo_local_source does).
+                if (index(v, "::")) v = substr(v, 1, index(v, "::") - 1)
+                else sub(/.*\//, "", v)
                 refs[++nref] = v
             }
             return
@@ -779,6 +777,11 @@ _aur_recipe_hook_references() {
             return
         }
         v = (nv ? vals[1] : "")
+        # Each install= or changelog= value may be the final one; += extends the value so far.
+        if (name == "install" || name == "changelog") {
+            if (isarr) for (k = 1; k <= nv; k++) refs[++nref] = vals[k]
+            else refs[++nref] = app ? lookup(name, "") v : v
+        }
         if (app) {
             if (!isarr) val[name] = lookup(name, "") v
             else if (!(name in val)) val[name] = v
@@ -837,19 +840,31 @@ _aur_recipe_hook_references() {
     }
     # makepkg reads install= and changelog= lines of package functions, with pkgname set to
     # the package.
-    function package_body(stmt,    n, i, k, piece, w) {
+    function package_body(stmt,    n, i, k, piece, w, len, name, app) {
         n = split_cmds(stmt, ppieces)
         for (i = 1; i <= n; i++) {
             piece = strip_keywords(ppieces[i])
             if (!match(piece, /^(install|changelog)\+?=/) || substr(piece, RLENGTH + 1, 1) == "(") continue
-            w = first_word(substr(piece, RLENGTH + 1))
-            if (fn != "package") add_install(w, substr(fn, 9))
-            else if (!npkg) add_install(w, SOH)
-            else for (k = 1; k <= npkg; k++) add_install(w, pkgs[k])
+            len = RLENGTH; name = substr(piece, 1, len - 1); app = sub(/\+$/, "", name)
+            w = first_word(substr(piece, len + 1))
+            if (fn != "package") fn_hook(name, app, w, substr(fn, 9))
+            else if (!npkg) fn_hook(name, app, w, SOH)
+            else for (k = 1; k <= npkg; k++) fn_hook(name, app, w, pkgs[k])
         }
+    }
+    # Record one install= or changelog= value of the open package function for one $pkgname
+    # binding. += extends the value so far in this function; before any, the value it extends
+    # (the global one or empty) is unknown here.
+    function fn_hook(name, app, word, bind,    alts, v, key) {
+        expand(word, bind, alts, 0); v = alts[1]; key = bind SUBSEP name
+        if (app) v = ((key in fval) ? fval[key] : SOH) v
+        refs[++nref] = v
+        # A second, different value may be conditional: keep neither.
+        fval[key] = (!app && (key in fval) && fval[key] != v) ? SOH : v
     }
     function open_fn(name, body, nb) {
         fn = name; pkgfn = (name == "package" || name ~ /^package_./); fdepth = nb
+        split("", fval)
         sub(/^[[:space:]]*\{/, "", body)
         if (pkgfn) package_body(body)
         if (fdepth <= 0) fn = ""

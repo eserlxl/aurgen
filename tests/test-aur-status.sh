@@ -247,7 +247,20 @@ assert_recipe_refs split '2 3 ' $'pkgname=(a b)\npkgbase=base\npackage_b() {\n  
 assert_recipe_refs pkgbase-default '1 ' $'pkgname=(a b)\npackage_b() {\n  install=$pkgbase.install\n}' a.install b.install
 assert_recipe_refs package-each '1 2 ' $'pkgname=(a)\npkgname+=(b)\npackage() {\n  install=$pkgname.install\n}' a.install b.install c.install
 assert_recipe_refs ops '1 ' $'_pkgname=Foo-Bar\npkgname=${_pkgname,,}\ninstall=${pkgname//-/_}.install' foo_bar.install old.install
-assert_recipe_refs local-source '1 ' $'pkgname=x\nsource=(./old.install sub/new.install)' old.install new.install
+# makepkg finds a local source under its download name before "::", else its last path
+# component, in the build directory.
+assert_recipe_refs local-source '1 2 ' $'pkgname=x\nsource=(./old.install sub/new.install)' old.install new.install other.install
+assert_recipe_refs source-alias '1 ' $'pkgname=x\nsource=(\'fix.patch::target\')' fix.patch target
+assert_recipe_refs source-subdir '1 ' $'pkgname=x\nsource_x86_64=(\'patches/fix.patch\')' fix.patch patches
+# += extends the install= or changelog= value so far, at the top level and in package functions.
+assert_recipe_refs changelog-append '1 ' $'pkgname=x\nchangelog=notes\nchangelog+=.txt' notes.txt other.txt
+assert_recipe_refs install-append '1 ' $'pkgname=demopkg\ninstall=$pkgname\ninstall+=.install' demopkg.install x.install
+assert_recipe_refs package-append '1 2 ' $'pkgname=demopkg\npackage() {\n  changelog=notes; changelog+=.txt\n  install=$pkgname\n  install+=.install\n}' \
+    notes.txt demopkg.install other.txt
+assert_recipe_refs split-append '1 2 ' $'pkgname=(demopkg b)\npackage_demopkg() {\n  install="$pkgname"; install+=.install\n}\npackage_b() {\n  changelog=notes\n  changelog+=".txt"\n}' \
+    demopkg.install notes.txt b.install
+# A conditional second value leaves the value += extends unknown.
+assert_recipe_refs conditional-append '1 2 3 ' $'pkgname=x\nchangelog=a\nif true; then changelog=b; fi\nchangelog+=.txt' a b c.txt other
 assert_recipe_refs unresolved-source '1 ' $'pkgname=x\nsource=("$_hook")' old.install
 assert_recipe_refs conditional '1 ' $'pkgname=x\nif true; then install=old.install; fi' old.install
 assert_recipe_refs top-level-call '1 ' $'pkgname=x\nprepare() { :; }\nprepare' old.install
