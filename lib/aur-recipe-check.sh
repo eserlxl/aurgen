@@ -422,7 +422,8 @@ aur_stale_install_files() {
 # file of the clone that nothing keeps any more: not PKGBUILD, not a dotfile, not an
 # install=, changelog= or local source= of .SRCINFO in any section, not in
 # aur_integration.extra_files or package.local_sources, and not a kept name argument.
-# Prints nothing when the key is off or the clone does not exist yet.
+# Prints nothing when the key is off or the clone does not exist yet; fails when .SRCINFO
+# declares no pkgname, as omitted package sections could keep more files.
 # Usage: aur_pruned_extra_files <repo> <srcinfo> [kept-name ...]
 aur_pruned_extra_files() {
     local LC_ALL=C
@@ -438,6 +439,12 @@ aur_pruned_extra_files() {
     fi
     # Without the incoming metadata the keep set is unknown; prune nothing.
     [[ -n "$srcinfo" && -f "$srcinfo" ]] || return 0
+    # A pkgbase fragment leaves out the package sections, whose install=, changelog= and
+    # hooks would keep files; the keep set is incomplete, so refuse rather than prune.
+    if ! aur_srcinfo_field pkgname "$srcinfo" >/dev/null; then
+        err "[aur-integration] .SRCINFO declares no pkgname, so the files its package sections keep are unknown. Regenerate .SRCINFO before pruning extra files."
+        return 1
+    fi
     local -A keep_names=([PKGBUILD]=1)
     for name in "$@" "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}" \
         "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do

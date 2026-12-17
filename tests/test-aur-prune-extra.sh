@@ -343,6 +343,30 @@ name_for_fail=link-deploy expect_tree PKGBUILD .SRCINFO .gitignore .gitmodules .
 [[ "$(git -C "$upstream" ls-tree master sub/fwd NEWS alias.patch | cut -d' ' -f1)" == $'120000\n120000\n120000' ]] \
     || fail "the pushed tree lost a symlink of the kept chains" link-deploy
 
+# A pkgbase-only .SRCINFO omits the package sections, whose changelog= or install= may
+# keep files (here the changelog NEWS chain): nothing is promised or pruned, and the
+# deploy refuses before it commits.
+srcinfo_with fix.patch alias.patch | sed '/^pkgname = /d' > "$tmp/base.srcinfo"
+grep -q 'pkgname' "$tmp/base.srcinfo" && fail "the pkgbase-only fixture still declares a pkgname"
+export FAKE_SRCINFO="$tmp/base.srcinfo"
+cp "$tmp/base.srcinfo" "$repo/aur/.SRCINFO"
+head_before=$(head_of "$clone")
+run base-status aur-status
+grep -Fq 'cannot determine dropped extra files' "$tmp/base-status.out" \
+    || fail "aur-status did not report that a pkgbase-only .SRCINFO hides the dropped files" base-status
+grep -Eq '(NEWS|CHANGELOG\.md) will be deleted' "$tmp/base-status.out" \
+    && fail "aur-status promised to delete a file an omitted pkgname section may keep" base-status
+if run base-deploy aur-deploy; then
+    fail "aur-deploy pruned with a pkgbase-only .SRCINFO" base-deploy
+fi
+grep -Fq '.SRCINFO declares no pkgname' "$tmp/base-deploy.out" "$tmp/base-deploy.err" \
+    || fail "aur-deploy did not name the missing pkgname" base-deploy
+[[ "$(head_of "$clone")" == "$head_before" ]] || fail "a refused pkgbase-only deploy committed" base-deploy
+[[ -z "$(git -C "$clone" status --porcelain)" && -L "$clone/NEWS" && -f "$clone/CHANGELOG.md" ]] \
+    || fail "a refused pkgbase-only deploy changed the clone" base-deploy
+export FAKE_SRCINFO="$tmp/link.srcinfo"
+cp "$tmp/link.srcinfo" "$repo/aur/.SRCINFO"
+
 if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
 else
