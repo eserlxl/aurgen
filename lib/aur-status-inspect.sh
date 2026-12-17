@@ -269,8 +269,8 @@ _aur_st_version() {
 _aur_st_inspect_deployment() {
     local repo="$1" name src dest details="" changed=""
     local missing_hook=0 hook_difference="install scriptlet differs or is missing"
-    local -a install_files=() extra_files=()
-    local -A extra_names=()
+    local -a install_files=() extra_files=() pruned_files=()
+    local -A extra_names=() pruned_names=()
     [[ -n "${PKGBUILD:-}" || -n "${SRCINFO:-}" ]] || return 0
     local pkgbuild_src="${PKGBUILD:-$(dirname -- "$SRCINFO")/PKGBUILD}"
     local srcinfo="${SRCINFO:-$(dirname -- "$pkgbuild_src")/.SRCINFO}"
@@ -286,6 +286,16 @@ _aur_st_inspect_deployment() {
         if [[ -n "$srcinfo" ]]; then
             mapfile -d '' -t AUR_ST_STALE_FILES < <(aur_stale_install_files "$repo" "${install_files[0]:-}" "$srcinfo" -z)
             wait "$!" || details="cannot determine stale install scriptlets"
+            # prune_extra_files: deploy also deletes dropped extra files; listed names are kept.
+            mapfile -d '' -t pruned_files < <(aur_pruned_extra_files "$repo" "$srcinfo" "${install_files[@]}" "${AUR_ST_STALE_FILES[@]}")
+            if wait "$!"; then
+                for name in "${pruned_files[@]}"; do
+                    pruned_names["$name"]=1
+                done
+                AUR_ST_STALE_FILES+=("${pruned_files[@]}")
+            else
+                details+="${details:+, }cannot determine dropped extra files"
+            fi
         fi
     else
         details="cannot determine expected install scriptlets"
@@ -354,7 +364,13 @@ _aur_st_inspect_deployment() {
     fi
     for i in "${!AUR_ST_STALE_FILES[@]}"; do
         name="$(printf '%q' "${AUR_ST_STALE_FILES[i]}")"
-        if [[ -n "${unconfirmed[$((i + 1))]:-}" ]]; then
+        if [[ -n "${pruned_names[${AUR_ST_STALE_FILES[i]}]:-}" ]]; then
+            if [[ -n "${unconfirmed[$((i + 1))]:-}" ]]; then
+                details+="${details:+, }dropped extra file $name is not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it"
+            else
+                details+="${details:+, }dropped extra file $name will be deleted"
+            fi
+        elif [[ -n "${unconfirmed[$((i + 1))]:-}" ]]; then
             details+="${details:+, }install scriptlet $name is not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it"
         else
             details+="${details:+, }stale install scriptlet $name will be deleted"
@@ -551,13 +567,15 @@ _aur_print_status_json() {
     printf '"aur_orphaned": %s, ' "$orphaned_json"
     printf '"github_release": %s' "$github_release_json"
     if (( include_config )); then
-        local auto_push="false" validate_push="false"
+        local auto_push="false" validate_push="false" prune_extra="false"
         [[ "${AUR_AUTO_PUSH:-}" == "true" ]] && auto_push="true"
         [[ "${AUR_VALIDATE_BEFORE_PUSH:-}" == "true" ]] && validate_push="true"
+        [[ "${AUR_PRUNE_EXTRA_FILES:-}" == "true" ]] && prune_extra="true"
         printf ', "aur_integration": {'
         printf '"aur_repo_dir": "%s", ' "$(_aurgen_json_escape "${AUR_REPO_DIR:-}")"
         printf '"auto_push": %s, ' "$auto_push"
         printf '"validate_before_push": %s, ' "$validate_push"
+        printf '"prune_extra_files": %s, ' "$prune_extra"
         printf '"git_user_name": "%s", ' "$(_aurgen_json_escape "${AUR_GIT_USER_NAME:-}")"
         printf '"git_user_email": "%s", ' "$(_aurgen_json_escape "${AUR_GIT_USER_EMAIL:-}")"
         printf '"ssh_key": "%s"' "$(_aurgen_json_escape "${AUR_SSH_KEY:-}")"

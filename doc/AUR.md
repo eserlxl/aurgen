@@ -298,6 +298,8 @@ aur_integration:
   # keywords: [cli, packaging]
   # Extra files in aur/ published with PKGBUILD and .SRCINFO (a patch, a changelog).
   # extra_files: [fix.patch]
+  # git rm files dropped from extra_files or package.local_sources on deploy.
+  # prune_extra_files: false
   validate_before_push: true
 ```
 
@@ -314,6 +316,7 @@ The configuration file also includes AUR integration settings that control how y
 - **`validate_before_push`**: Whether to validate repository before pushing
 - **`keywords`**: AUR search keywords (`[a, b]` or a space- or comma-separated value), lowercased and de-duplicated. After a push aurgen runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>`; when unset, the AUR keywords are left alone
 - **`extra_files`**: Names of files in `aur/` (a patch or other local `source=` entry, a `changelog=` file) that `aur-deploy` copies into the AUR clone and commits with PKGBUILD and `.SRCINFO`; see [Extra files](AUR-INTEGRATION.md#extra-files)
+- **`prune_extra_files`**: `true` or `false` (default). When `true`, `aur-deploy` removes with `git rm` a tracked file in the AUR clone that `extra_files`, `package.local_sources` and the incoming `.SRCINFO` no longer name; dotfiles and `PKGBUILD` are never pruned. `--dry-run` previews it as `deleted file: <name>` and `aur-status` reports it as pending; see [Extra files](AUR-INTEGRATION.md#extra-files)
 
 For complete AUR integration documentation, see [doc/AUR-INTEGRATION.md](AUR-INTEGRATION.md).
 

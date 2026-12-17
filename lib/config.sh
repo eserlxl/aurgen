@@ -1033,6 +1033,9 @@ aur_integration:
   # named in source=. Plain file names only; track them with git add -f, since the
   # generated aur/.gitignore ignores the rest of aur/.
   # extra_files: [fix.patch]
+  # true lets each deploy git rm a tracked file in the AUR clone that extra_files,
+  # package.local_sources and .SRCINFO no longer name (dotfiles are never pruned).
+  # prune_extra_files: false
   # Validate AUR repository before pushing
   validate_before_push: true${custom_block}
 EOF

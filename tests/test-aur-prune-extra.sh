@@ -1,0 +1,292 @@
+#!/bin/bash
+# Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This file is part of AURGen project and is licensed under
+# the GNU General Public License v3.0 or later.
+# See the LICENSE file in the project root for details.
+
+# aur_integration.prune_extra_files: with the key true, a file dropped from
+# aur_integration.extra_files or package.local_sources is reported by aur-status, previewed
+# by --dry-run aur-deploy and removed by aur-deploy; dotfiles, files .SRCINFO still names and
+# flagged index entries are never pruned, and a failed commit rolls the removal back. With the
+# key unset or false, dropped files stay in the clone. A non-boolean value is refused.
+
+set -uo pipefail
+
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+# shellcheck source=fixture-env.sh
+source "$ROOT/tests/fixture-env.sh" || exit 1
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-prune-extra.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+unset GIT_SSH_COMMAND GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG PKGVER PKGREL
+
+fail() {
+    echo "FAIL: $1"
+    local name
+    for name in "${@:2}"; do
+        [[ -f "$tmp/$name.out" ]] && { echo "--- $name stdout ---"; cat "$tmp/$name.out"; }
+        [[ -f "$tmp/$name.err" ]] && { echo "--- $name stderr ---"; cat "$tmp/$name.err"; }
+    done
+    exit 1
+}
+
+stub="$tmp/bin"
+mkdir -p "$stub"
+# ssh: resolve -G for the push-destination check and serve the AUR URL from the bare remote.
+cat > "$stub/ssh" <<'EOF'
+#!/bin/bash
+if [[ "$1" == -G ]]; then
+    host="${*: -1}"
+    printf 'user %s\nhostname %s\n' "${host%@*}" "${host#*@}"
+    exit 0
+fi
+cmd="${*: -1}"
+case "$cmd" in
+    "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+esac
+exit 1
+EOF
+cp "$stub/ssh" "$stub/aur-ssh"
+# makepkg --printsrcinfo prints the fixture .SRCINFO the test selects.
+cat > "$stub/makepkg" <<'EOF'
+#!/bin/bash
+[[ "$*" == --printsrcinfo ]] || exit 1
+cat -- "$FAKE_SRCINFO"
+EOF
+printf '#!/bin/bash\nexit 22\n' > "$stub/curl"
+printf '#!/bin/bash\nexit 1\n' > "$stub/gh"
+chmod +x "$stub/ssh" "$stub/aur-ssh" "$stub/makepkg" "$stub/curl" "$stub/gh"
+export PATH="$stub:$PATH"
+
+repo="$tmp/repo"
+upstream="$tmp/upstream.git"
+clone="$XDG_DATA_HOME/aurgen/aur/demopkg"
+mkdir -p "$repo/aur" "$(dirname "$clone")"
+git init -q -b main "$repo"
+git -C "$repo" remote add origin "https://github.com/example/demopkg.git"
+printf 'pkgname=demopkg\npkgver=1.0.0\npkgrel=1\narch=(any)\nsource=()\npackage() { :; }\n' > "$repo/aur/PKGBUILD"
+srcinfo_with() {
+    local name
+    printf 'pkgbase = demopkg\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n'
+    for name in "$@"; do
+        printf '\tsource = %s\n' "$name"
+    done
+    for name in "$@"; do
+        printf '\tsha256sums = SKIP\n'
+    done
+    printf '\npkgname = demopkg\n'
+}
+srcinfo_with fix.patch > "$tmp/patch.srcinfo"
+srcinfo_with fix.patch notes.txt > "$tmp/notes.srcinfo"
+cp "$tmp/patch.srcinfo" "$repo/aur/.SRCINFO"
+printf -- '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n' > "$repo/aur/fix.patch"
+printf 'release notes\n' > "$repo/aur/notes.txt"
+printf 'backport\n' > "$repo/aur/local.patch"
+git init -q --bare -b master "$upstream"
+git init -q -b master "$clone"
+git -C "$clone" config user.email "t@example.com"
+git -C "$clone" config user.name "t"
+git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/demopkg.git"
+export GIT_SSH="$stub/aur-ssh" GIT_SSH_VARIANT=simple AUR_FAKE_REMOTE="$upstream"
+export GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0
+
+# Usage: write_config [aur_integration line ...]; a "package: " prefix goes under package:.
+write_config() {
+    local line
+    printf 'package:\n  name: demopkg\n' > "$repo/aur/aurgen.install.yaml"
+    for line in "$@"; do
+        [[ "$line" == 'package: '* ]] && printf '  %s\n' "${line#package: }" >> "$repo/aur/aurgen.install.yaml"
+    done
+    printf 'aur_integration:\n  validate_before_push: false\n' >> "$repo/aur/aurgen.install.yaml"
+    for line in "$@"; do
+        [[ "$line" == 'package: '* ]] || printf '  %s\n' "$line" >> "$repo/aur/aurgen.install.yaml"
+    done
+}
+
+# Usage: run <name> <aurgen args...>; stdout and stderr go to $tmp/<name>.out and .err.
+run() {
+    local name="$1"
+    shift
+    (cd "$repo" && "$ROOT/bin/aurgen" -n "$@") >|"$tmp/$name.out" 2>|"$tmp/$name.err"
+}
+
+head_of() {
+    git -C "$1" rev-parse -q --verify "${2:-HEAD}" 2>/dev/null || printf 'none\n'
+}
+
+# Usage: expect_tree <names...>; the pushed AUR tree holds exactly these files.
+expect_tree() {
+    local actual expected
+    actual=$(git -C "$upstream" ls-tree --name-only master | sort)
+    expected=$(printf '%s\n' "$@" | sort)
+    [[ "$actual" == "$expected" ]] || fail "pushed tree is [$(tr '\n' ' ' <<< "$actual")], expected [$(tr '\n' ' ' <<< "$expected")]" "${name_for_fail:-}"
+}
+
+# Usage: expect_status <name> <rc> [aur-status args...]
+expect_status() {
+    local name="$1" want="$2" status_rc=0
+    shift 2
+    run "$name" aur-status "$@" || status_rc=$?
+    [[ "$status_rc" == "$want" ]] || fail "aur-status $* exited $status_rc, expected $want" "$name"
+}
+
+# A non-boolean value is refused by config validate and by aur-deploy.
+write_config 'extra_files: [fix.patch]' 'prune_extra_files: maybe'
+if run bad-validate config validate; then
+    fail "config validate accepted prune_extra_files: maybe" bad-validate
+fi
+grep -Fq 'Invalid configuration value for prune_extra_files: expected true or false' "$tmp/bad-validate.out" "$tmp/bad-validate.err" \
+    || fail "config validate did not name prune_extra_files" bad-validate
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+if run bad-deploy aur-deploy; then
+    fail "aur-deploy accepted prune_extra_files: maybe" bad-deploy
+fi
+[[ "$(head_of "$clone")" == none ]] || fail "a refused deploy committed to the clone" bad-deploy
+
+# Publish fix.patch, notes.txt and local.patch, plus dotfiles the clone tracks on its own.
+printf '*.tar.gz\n' > "$clone/.gitignore"
+printf '[demopkg]\nsource = "github"\n' > "$clone/.nvchecker.toml"
+git -C "$clone" add .gitignore .nvchecker.toml
+git -C "$clone" commit -q -m 'Add dotfiles'
+write_config 'extra_files: [fix.patch, notes.txt]' 'package: local_sources: [local.patch]'
+run first aur-deploy || fail "the first aur-deploy failed" first
+name_for_fail=first expect_tree PKGBUILD .SRCINFO .gitignore .nvchecker.toml fix.patch notes.txt local.patch
+expect_status first-status 0
+
+# Unset or false: the dropped notes.txt and local.patch stay, and nothing reports them.
+for key in '' 'prune_extra_files: false' 'prune_extra_files: FALSE'; do
+    tag="off${key:+-${key##* }}"
+    write_config 'extra_files: [fix.patch]' ${key:+"$key"}
+    expect_status "$tag-status" 0
+    grep -Eq 'notes\.txt|local\.patch' "$tmp/$tag-status.out" && fail "aur-status ($tag) reported a dropped extra file" "$tag-status"
+    run "$tag-dry" --dry-run aur-deploy || fail "--dry-run aur-deploy ($tag) failed" "$tag-dry"
+    grep -q '^deleted file: ' "$tmp/$tag-dry.out" && fail "--dry-run aur-deploy ($tag) previewed a deletion" "$tag-dry"
+    run "$tag-deploy" aur-deploy || fail "aur-deploy ($tag) failed" "$tag-deploy"
+    name_for_fail="$tag-deploy" expect_tree PKGBUILD .SRCINFO .gitignore .nvchecker.toml fix.patch notes.txt local.patch
+done
+run eff-off --json config show effective || fail "--json config show effective failed" eff-off
+python3 - "$tmp/eff-off.out" <<'PY' || fail "--json config show effective did not report prune_extra_files false" eff-off
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["aur_integration"]["prune_extra_files"] is False, doc["aur_integration"]
+PY
+
+# true: aur-status and --dry-run report both dropped files; nothing in the clone moves.
+write_config 'extra_files: [fix.patch]' 'prune_extra_files: true'
+run eff-on --json config show effective || fail "--json config show effective failed" eff-on
+python3 - "$tmp/eff-on.out" <<'PY' || fail "--json config show effective did not report prune_extra_files true" eff-on
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["aur_integration"]["prune_extra_files"] is True, doc["aur_integration"]
+PY
+run eff-on-text config show effective || fail "config show effective failed" eff-on-text
+grep -Fxq '  prune_extra_files: true' "$tmp/eff-on-text.out" || fail "config show effective did not show prune_extra_files" eff-on-text
+
+head_before=$(head_of "$clone")
+expect_status on-status 3
+grep -Fq 'dropped extra file notes.txt will be deleted' "$tmp/on-status.out" \
+    || fail "aur-status did not report the dropped notes.txt" on-status
+grep -Fq 'dropped extra file local.patch will be deleted' "$tmp/on-status.out" \
+    || fail "aur-status did not report the dropped local.patch" on-status
+grep -Fxq 'Prune Extra Files: true' "$tmp/on-status.out" || fail "aur-status did not show the prune setting" on-status
+grep -Eq '\.gitignore|\.nvchecker\.toml|fix\.patch' <<< "$(grep 'deploy pending' "$tmp/on-status.out")" \
+    && fail "aur-status reported a kept file as pending deletion" on-status
+status_rc=0
+run on-json --json aur-status || status_rc=$?
+[[ "$status_rc" == 3 ]] || fail "--json aur-status with prune_extra_files exited $status_rc, expected 3" on-json
+python3 - "$tmp/on-json.out" <<'PY' || fail "--json aur-status did not report prune_extra_files true" on-json
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["aur_integration"]["prune_extra_files"] is True, doc.get("aur_integration")
+PY
+expect_status on-diff 3 --diff
+grep -Fxq 'Diff (notes.txt): pending deletion from AUR clone' "$tmp/on-diff.out" \
+    || fail "aur-status --diff did not list notes.txt for deletion" on-diff
+
+# A changelog= the PKGBUILD gained before .SRCINFO was regenerated keeps the file: deploy
+# regenerates the metadata, so aur-status must not promise the deletion. Both a top-level
+# assignment and a split-package override count.
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.orig"
+printf 'pkgname=demopkg\npkgver=1.0.0\npkgrel=1\narch=(any)\nchangelog=notes.txt\nsource=()\npackage() { :; }\n' \
+    > "$repo/aur/PKGBUILD"
+printf 'pkgname=(demopkg demopkg-doc)\npkgver=1.0.0\npkgrel=1\narch=(any)\nsource=()\npackage_demopkg() { :; }\npackage_demopkg-doc() {\n    changelog=notes.txt\n}\n' \
+    > "$tmp/split.PKGBUILD"
+for tag in top split; do
+    [[ "$tag" == split ]] && cp "$tmp/split.PKGBUILD" "$repo/aur/PKGBUILD"
+    for args in '' --diff; do
+        expect_status "chg-$tag${args:+-diff}" 3 ${args:+"$args"}
+        out="$tmp/chg-$tag${args:+-diff}.out"
+        grep -Fq 'dropped extra file notes.txt is not in .SRCINFO, but PKGBUILD may use it' "$out" \
+            || fail "aur-status ($tag changelog=) did not hold back the notes.txt deletion" "chg-$tag${args:+-diff}"
+        grep -Fq 'notes.txt will be deleted' "$out" \
+            && fail "aur-status ($tag changelog=) promised to delete notes.txt" "chg-$tag${args:+-diff}"
+        grep -Fq 'dropped extra file local.patch will be deleted' "$out" \
+            || fail "aur-status ($tag changelog=) stopped reporting the dropped local.patch" "chg-$tag${args:+-diff}"
+    done
+done
+cp "$tmp/PKGBUILD.orig" "$repo/aur/PKGBUILD"
+
+run on-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with prune_extra_files failed" on-dry
+[[ "$(grep '^deleted file: ' "$tmp/on-dry.out" | sort)" == $'deleted file: local.patch\ndeleted file: notes.txt' ]] \
+    || fail "--dry-run aur-deploy did not preview exactly notes.txt and local.patch" on-dry
+[[ "$(head_of "$clone")" == "$head_before" ]] || fail "--dry-run aur-deploy committed" on-dry
+[[ -f "$clone/notes.txt" && -f "$clone/local.patch" ]] || fail "--dry-run aur-deploy removed a file" on-dry
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "--dry-run aur-deploy left the clone dirty" on-dry
+
+# A file .SRCINFO still names as a local source is never pruned.
+export FAKE_SRCINFO="$tmp/notes.srcinfo"
+cp "$tmp/notes.srcinfo" "$repo/aur/.SRCINFO"
+run ref-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with notes.txt still in .SRCINFO failed" ref-dry
+[[ "$(grep '^deleted file: ' "$tmp/ref-dry.out")" == 'deleted file: local.patch' ]] \
+    || fail "--dry-run aur-deploy previewed pruning a file .SRCINFO still names" ref-dry
+expect_status ref-status 3
+grep -Fq 'notes.txt' "$tmp/ref-status.out" && fail "aur-status reported notes.txt while .SRCINFO names it" ref-status
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+cp "$tmp/patch.srcinfo" "$repo/aur/.SRCINFO"
+
+# An assume-unchanged entry is refused before anything changes.
+git -C "$clone" update-index --assume-unchanged notes.txt
+if run flag aur-deploy; then
+    fail "aur-deploy pruned an assume-unchanged file" flag
+fi
+grep -Fq "Refusing to change $clone/notes.txt: check its assume-unchanged or skip-worktree flag" "$tmp/flag.out" "$tmp/flag.err" \
+    || fail "aur-deploy did not name the flagged notes.txt" flag
+[[ "$(head_of "$clone")" == "$head_before" && -f "$clone/notes.txt" ]] || fail "a refused prune changed the clone" flag
+git -C "$clone" update-index --no-assume-unchanged notes.txt
+
+# A failed commit restores the pruned files.
+printf '#!/bin/sh\nexit 1\n' > "$clone/.git/hooks/pre-commit"
+chmod +x "$clone/.git/hooks/pre-commit"
+if run hook aur-deploy; then
+    fail "aur-deploy with a failing pre-commit hook succeeded" hook
+fi
+grep -Fq 'Failed to commit changes' "$tmp/hook.out" "$tmp/hook.err" || fail "aur-deploy did not report the commit failure" hook
+[[ "$(head_of "$clone")" == "$head_before" ]] || fail "a failed commit moved HEAD" hook
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "a failed commit left the clone dirty" hook
+[[ -f "$clone/notes.txt" && -f "$clone/local.patch" ]] || fail "a failed commit did not restore the pruned files" hook
+rm -f "$clone/.git/hooks/pre-commit"
+
+# The deploy removes both, keeps the dotfiles, and a stale *.install is deleted once.
+printf 'post_upgrade() { :; }\n' > "$clone/old.install"
+git -C "$clone" add old.install
+git -C "$clone" commit -q -m 'Add old.install'
+run old-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with a stale old.install failed" old-dry
+[[ "$(grep -Fxc 'deleted file: old.install' "$tmp/old-dry.out")" == 1 ]] \
+    || fail "--dry-run aur-deploy did not list old.install for deletion exactly once" old-dry
+run prune aur-deploy || fail "aur-deploy with prune_extra_files failed" prune
+name_for_fail=prune expect_tree PKGBUILD .SRCINFO .gitignore .nvchecker.toml fix.patch
+[[ ! -e "$clone/notes.txt" && ! -e "$clone/local.patch" ]] || fail "aur-deploy left a pruned file in the work tree" prune
+expect_status prune-status 0
+
+if [[ -f "$ROOT/doc/AUR.md" ]]; then
+    grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
+else
+    printf 'SKIP: doc/AUR.md absent (trimmed source tree), prune_extra_files doc row not run\n'
+fi
+
+echo "PASS: aur_integration.prune_extra_files status, dry run, deploy, refusals and rollback"

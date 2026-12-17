@@ -60,6 +60,7 @@ mode_aur_status() {
     echo "AUR Repository Directory: $AUR_REPO_DIR"
     echo "Auto Push: $AUR_AUTO_PUSH"
     echo "Validate Before Push: $AUR_VALIDATE_BEFORE_PUSH"
+    echo "Prune Extra Files: ${AUR_PRUNE_EXTRA_FILES:-false}"
     
     if [[ -n "$AUR_GIT_USER_NAME" ]]; then
         echo "Git User Name: $AUR_GIT_USER_NAME"

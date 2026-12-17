@@ -411,9 +411,57 @@ aur_stale_install_files() {
     fi
 }
 
-# Print the 1-based index of each candidate root hook the recipe may name, without running
-# it. Reads what makepkg --printsrcinfo reads: top-level install= and source*= values, and
-# install= overrides in package functions, where $pkgname is the package being written.
+# With aur_integration.prune_extra_files: true, print (NUL-terminated) each tracked root
+# file of the clone that nothing keeps any more: not PKGBUILD, not a dotfile, not an
+# install=, changelog= or local source= of .SRCINFO in any section, not in
+# aur_integration.extra_files or package.local_sources, and not a kept name argument.
+# Prints nothing when the key is off or the clone does not exist yet.
+# Usage: aur_pruned_extra_files <repo> <srcinfo> [kept-name ...]
+aur_pruned_extra_files() {
+    local LC_ALL=C
+    local aur_repo_path="$1" srcinfo="$2" line value name
+    shift 2
+    [[ "${AUR_PRUNE_EXTRA_FILES:-false}" == true ]] || return 0
+    if [[ ! -e "$aur_repo_path" && ! -L "$aur_repo_path" ]]; then
+        return 0
+    fi
+    if ! aur_is_clone_root "$aur_repo_path"; then
+        err "[aur-integration] Cannot list tracked files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run aurgen aur-init."
+        return 1
+    fi
+    # Without the incoming metadata the keep set is unknown; prune nothing.
+    [[ -n "$srcinfo" && -f "$srcinfo" ]] || return 0
+    local -A keep_names=([PKGBUILD]=1)
+    for name in "$@" "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}" \
+        "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        [[ -z "$name" ]] || keep_names["$name"]=1
+    done
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            value="${BASH_REMATCH[2]}"
+        elif ! _aur_srcinfo_local_source "$line" value; then
+            continue
+        fi
+        [[ -n "$value" ]] || continue
+        name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
+        keep_names["$name"]=1
+    done < "$srcinfo" || return 1
+    local -a tracked_files=()
+    mapfile -d '' -t tracked_files < <(_aur_clone_git "$aur_repo_path" ls-files -z -- ':(top,glob)*')
+    if ! wait "$!"; then
+        err "[aur-integration] Failed to list tracked files in $aur_repo_path"
+        return 1
+    fi
+    for name in "${tracked_files[@]}"; do
+        [[ "$name" != .* && -z "${keep_names[$name]:-}" ]] || continue
+        printf '%s\0' "$name"
+    done
+}
+
+# Print the 1-based index of each candidate root file the recipe may name, without running
+# it. Reads what makepkg --printsrcinfo reads: top-level install=, changelog= and source*=
+# values, and install= and changelog= overrides in package functions, where $pkgname is the
+# package being written.
 # Other function bodies are skipped unless the top level calls them. An expansion that
 # cannot be resolved statically matches any text; a construct that can set these values
 # out of static sight (eval, sourcing, a top-level function call) marks every candidate.
@@ -659,7 +707,7 @@ _aur_recipe_hook_references() {
         for (k = 1; k <= n; k++) refs[++nref] = alts[k]
     }
     function assign(name, app, words, m, isarr,    i, k, n, v, alts, vals, nv, old) {
-        if (name == "install") { for (i = 1; i <= m; i++) add_install(words[i], ""); return }
+        if (name == "install" || name == "changelog") { for (i = 1; i <= m; i++) add_install(words[i], ""); return }
         nv = 0
         for (i = 1; i <= m; i++) {
             n = expand(words[i], "", alts, isarr)
@@ -718,7 +766,7 @@ _aur_recipe_hook_references() {
         n = split(sk, toks, " ")
         for (i = 1; i <= n; i++) {
             t = toks[i]
-            if ((t in defined) || t == "eval" || t == "install" || t == "pkgname" || t == "pkgbase" \
+            if ((t in defined) || t == "eval" || t == "install" || t == "changelog" || t == "pkgname" || t == "pkgbase" \
                 || t ~ /^source(_[A-Za-z0-9_]+)?$/) { unsafe = 1; return }
             if (t in val) { val[t] = SOH; cnt[t] = 1 }
         }
@@ -743,12 +791,13 @@ _aur_recipe_hook_references() {
             }
         }
     }
-    # makepkg reads install= lines of package functions, with pkgname set to the package.
+    # makepkg reads install= and changelog= lines of package functions, with pkgname set to
+    # the package.
     function package_body(stmt,    n, i, k, piece, w) {
         n = split_cmds(stmt, ppieces)
         for (i = 1; i <= n; i++) {
             piece = strip_keywords(ppieces[i])
-            if (!match(piece, /^install\+?=/) || substr(piece, RLENGTH + 1, 1) == "(") continue
+            if (!match(piece, /^(install|changelog)\+?=/) || substr(piece, RLENGTH + 1, 1) == "(") continue
             w = first_word(substr(piece, RLENGTH + 1))
             if (fn != "package") add_install(w, substr(fn, 9))
             else if (!npkg) add_install(w, SOH)

@@ -133,7 +133,7 @@ aurgen aur-deploy
 - Regenerates .SRCINFO from the PKGBUILD before copying, so a hand-edited PKGBUILD is published with matching metadata. A dry run leaves the files in `aur/` unchanged
 - Deploys the package named by `aur/.SRCINFO` `pkgbase` (else `pkgname`)
 - Checks if AUR repository exists (initializes if missing)
-- Copies PKGBUILD, .SRCINFO, and, when `install=` names a file in `aur/`, that install file, then each file in `aur/` that `aur_integration.extra_files` or `package.local_sources` lists (a missing one stops the deploy, `--dry-run` included; a name dropped from the list stays in the clone)
+- Copies PKGBUILD, .SRCINFO, and, when `install=` names a file in `aur/`, that install file, then each file in `aur/` that `aur_integration.extra_files` or `package.local_sources` lists (a missing one stops the deploy, `--dry-run` included; a name dropped from the list stays in the clone unless `aur_integration.prune_extra_files: true`, which removes it with `git rm` in the same commit)
 - Commits with the configured message (`{version}` is `[epoch:]pkgver-pkgrel` from `.SRCINFO`, with `epoch:` only when the package sets one)
 - When `auto_push` is true (the generated default), pushes with `git push origin HEAD:master`
 - When `auto_push` is false, the commit stays in the local clone. `aurgen aur-push` performs the push
@@ -212,7 +212,7 @@ aurgen --json aur-status   # Machine-readable JSON status on stdout
 - Shows git working directory status, with modified paths indented
 - Reports remote branch status
 - Shows current AUR integration configuration
-- Prints `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)` when both `.SRCINFO` files have those fields. With equal versions it also compares `.SRCINFO`, the `install=` scriptlet and the `PKGBUILD`, and prints `(deploy pending; ...)` naming the first one that differs, for example `(deploy pending; PKGBUILD differs)`. A file listed in `aur_integration.extra_files` or `package.local_sources` that differs from the clone or is missing prints `(deploy pending; extra file <name> differs or is missing)` whatever the versions
+- Prints `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)` when both `.SRCINFO` files have those fields. With equal versions it also compares `.SRCINFO`, the `install=` scriptlet and the `PKGBUILD`, and prints `(deploy pending; ...)` naming the first one that differs, for example `(deploy pending; PKGBUILD differs)`. A file listed in `aur_integration.extra_files` or `package.local_sources` that differs from the clone or is missing prints `(deploy pending; extra file <name> differs or is missing)` whatever the versions. With `aur_integration.prune_extra_files: true`, a tracked clone file that deploy would prune prints `(deploy pending; dropped extra file <name> will be deleted)`, and `Prune Extra Files:` shows the setting
 - Prints `AUR web:` from the AUR RPC even when there is no local clone (`not published` or `unavailable`; omitted without `curl` and `jq`). A numeric `OutOfDate` appends ` (flagged out of date since YYYY-MM-DD)`; a null `Maintainer` appends ` (orphaned)`
 - With `package.source: release` (the default), when `aur/.SRCINFO` provides `pkgver` and `remote.origin.url` points to GitHub, probes the release tag named in the `/releases/download/<tag>/` URL of the `.SRCINFO` source (falling back to the local `v<pkgver>` or `<pkgver>` tag when no such URL exists) for `<pkgname>-<pkgver>.tar.gz` and its `.sig`/`.asc` signature via `gh release view` / `curl -I` and prints `GitHub release: <tag> (tarball: <state>, signature: <state>)` (and `"github_release"` in `--json`, with `"present"`, `"missing"`, or `"unknown"` when offline) without changing exit codes
 - Prints `Index lock:` when the clone has a leftover `.git/index.lock` and `Push URL:` when its push URL is the anonymous `https://` URL (`"index_lock"` and `"https_push_url"` in `--json`); neither changes the exit code
@@ -715,6 +715,8 @@ aur_integration:
   # keywords: [cli, packaging]
   # Files in aur/ committed beside PKGBUILD and .SRCINFO; track them with git add -f.
   # extra_files: [fix.patch]
+  # git rm files dropped from extra_files or package.local_sources on deploy.
+  # prune_extra_files: false
   validate_before_push: true
 ```
 

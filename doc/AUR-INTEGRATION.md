@@ -35,6 +35,9 @@ aur_integration:
   # named in source=. Plain file names only; track them with git add -f, since the
   # generated aur/.gitignore ignores the rest of aur/.
   # extra_files: [fix.patch]
+  # true lets each deploy git rm a tracked file in the AUR clone that extra_files,
+  # package.local_sources and .SRCINFO no longer name (dotfiles are never pruned).
+  # prune_extra_files: false
   # Validate AUR repository before pushing
   validate_before_push: true
 ```
@@ -52,6 +55,7 @@ aur_integration:
 | `validate_before_push` | `true` | Validate repository before pushing to AUR |
 | `keywords` | (empty) | AUR search keywords, as a flow list `[a, b]` or a space- or comma-separated value. Words are lowercased and de-duplicated; each must match `[a-z0-9][a-z0-9._+-]*`. When set, a successful push runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>` (with `ssh_key` applied as for `help`). Empty or absent leaves the AUR keywords alone. See [AUR keywords](#aur-keywords) |
 | `extra_files` | (empty) | Files in `aur/` that `aur-deploy` commits beside PKGBUILD, `.SRCINFO` and the install scriptlet, as a flow list `[a, b]` or a space- or comma-separated value. Each must be a plain file name matching `[A-Za-z0-9][A-Za-z0-9._+-]*` other than `PKGBUILD`. See [Extra files](#extra-files) |
+| `prune_extra_files` | `false` | `true` or `false`. When `true`, `aur-deploy` runs `git rm` on each tracked root file of the clone that is no longer named: not `PKGBUILD`, not a dotfile, not an `install=`, `changelog=` or local `source=` entry of the incoming `.SRCINFO`, and not in `extra_files` or `package.local_sources`. See [Extra files](#extra-files) |
 
 Deploy stops before copying if the name or email is still empty.
 
@@ -342,7 +346,7 @@ aur_integration:
 
 A file that `source=` should list, such as a patch applied in `prepare()`, belongs in `package.local_sources` instead: generation then writes it into `source=` with its `b2sums=` entry, and deploy, `--verify-build`, `aur-status` and `doctor` handle it as an extra file, so it is not listed twice (see [PKGBUILD-GENERATION.md](PKGBUILD-GENERATION.md#package-section)). `doctor` names the key in a failure (`listed in package.local_sources`).
 
-A name dropped from the list is not deleted from the clone: remove it there with `git rm` and commit. The generated `aur/.gitignore` ignores everything in `aur/` except the config, so track the files in the project with `git add -f aur/<name>`.
+By default a name dropped from the list is not deleted from the clone: remove it there with `git rm` and commit. With `aur_integration.prune_extra_files: true`, the deploy does that itself, the way it deletes a stale `*.install` scriptlet: a tracked root file of the clone that is not `PKGBUILD`, not a dotfile (`.gitignore`, `.nvchecker.toml` stay), not named by the incoming `.SRCINFO` as `install=`, `changelog=` or a local `source=` entry, and not listed in `extra_files` or `package.local_sources` is removed with `git rm` in the same commit. `--dry-run aur-deploy` prints `deleted file: <name>` and changes nothing, `aur-status` reports `deploy pending; dropped extra file <name> will be deleted` (exit 3) and `--diff` prints `Diff (<name>): pending deletion from AUR clone`. An assume-unchanged or skip-worktree flag on the file stops the deploy, and a failed commit restores it. Any value other than `true` or `false` is a config error. The generated `aur/.gitignore` ignores everything in `aur/` except the config, so track the files in the project with `git add -f aur/<name>`.
 
 ### AUR keywords
 

@@ -112,6 +112,7 @@ _config_show_effective() {
         read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
         _config_print_list keywords "${aur_keywords[@]+"${aur_keywords[@]}"}"
         _config_print_list extra_files "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"
+        _config_print_scalar prune_extra_files "$AUR_PRUNE_EXTRA_FILES"
     } | sed 's/^/  /'
 }
 
@@ -189,8 +190,9 @@ _config_print_effective_json() {
         _config_json_array "${excl_arr[@]+"${excl_arr[@]}"}"
         printf '}'
     done
-    local auto_push_bool="false" validate_push_bool="false"
+    local auto_push_bool="false" validate_push_bool="false" prune_extra_bool="false"
     [[ "${AUR_AUTO_PUSH:-}" == "true" ]] && auto_push_bool="true"
+    [[ "${AUR_PRUNE_EXTRA_FILES:-}" == "true" ]] && prune_extra_bool="true"
     [[ "${AUR_VALIDATE_BEFORE_PUSH:-}" == "true" ]] && validate_push_bool="true"
     printf '], "aur_integration": {'
     printf '"aur_repo_dir": %s, ' "$(_aurgen_json_nullable_string "${AUR_REPO_DIR:-}")"
@@ -204,6 +206,7 @@ _config_print_effective_json() {
     read -ra aur_keywords <<< "${AUR_KEYWORDS:-}"
     printf '"keywords": '; _config_json_array "${aur_keywords[@]+"${aur_keywords[@]}"}"
     printf ', "extra_files": '; _config_json_array "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"
+    printf ', "prune_extra_files": %s' "$prune_extra_bool"
     printf '}}\n'
 }
 

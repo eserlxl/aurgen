@@ -169,6 +169,7 @@ aur_integration:
   auto_push: false
   validate_before_push: true
   commit_message: Update to version {version}
+  prune_extra_files: false
 EOF
 
 if ! cmp -s "$tmp/effective.out" "$tmp/effective.want"; then
@@ -368,6 +369,7 @@ assert aur["git_user_name"] is None, aur
 assert aur["git_user_email"] is None, aur
 assert aur["keywords"] == [], aur
 assert aur["extra_files"] == [], aur
+assert aur["prune_extra_files"] is False, aur
 ' "$tmp/eff-json-show.out" || {
     echo "--json config show effective validation failed"
     cat "$tmp/eff-json-show.out"
@@ -400,6 +402,7 @@ assert d["aur_integration"]["auto_push"] is True
 assert d["aur_integration"]["validate_before_push"] is True
 assert d["aur_integration"]["keywords"] == []
 assert d["aur_integration"]["extra_files"] == []
+assert d["aur_integration"]["prune_extra_files"] is False
 ' "$tmp/eff-empty.out" || {
     echo "--json config show effective default validation failed"
     cat "$tmp/eff-empty.out"

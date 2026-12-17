@@ -29,6 +29,8 @@ AUR_VALIDATE_BEFORE_PUSH=""
 AUR_KEYWORDS=""
 # Flat file names in AUR_DIR that each deploy commits beside PKGBUILD and .SRCINFO.
 AUR_EXTRA_FILES=()
+# true lets deploy git rm tracked files that no longer back .SRCINFO or the configured lists.
+AUR_PRUNE_EXTRA_FILES="false"
 # True only after push_to_aur succeeds; aur-deploy must not claim a push otherwise.
 AUR_PUSH_SUCCEEDED="false"
 # True only after this deploy created a commit; --json reports it as committed.
@@ -102,6 +104,7 @@ load_aur_integration_config() {
     AUR_VALIDATE_BEFORE_PUSH="true"
     AUR_KEYWORDS=""
     AUR_EXTRA_FILES=()
+    AUR_PRUNE_EXTRA_FILES="false"
 
     # Try to load from aur directory
     if [[ -f "$aur_config_file" ]]; then
@@ -124,7 +127,7 @@ parse_aur_integration_config() {
     local key=""
     local value=""
     local LC_ALL=C
-    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push, keywords, extra_files"
+    local known_keys="aur_repo_dir, auto_push, commit_message, git_user_name, git_user_email, ssh_key, validate_before_push, keywords, extra_files, prune_extra_files"
     
     while IFS= read -r line || [[ -n "$line" ]]; do
         # Skip comments and empty lines
@@ -153,7 +156,7 @@ parse_aur_integration_config() {
             key="$(_yaml_trim "${BASH_REMATCH[1]}")"
             value="$(_yaml_trim "$(_yaml_unquote "$(_yaml_trim "${BASH_REMATCH[2]}")")")"
             case "$key" in
-                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|keywords|extra_files|backup_existing) ;;
+                aur_repo_dir|auto_push|commit_message|git_user_name|git_user_email|ssh_key|validate_before_push|keywords|extra_files|prune_extra_files|backup_existing) ;;
                 *)
                     err "[aur-integration] Unknown aur_integration key '$key'; known keys: $known_keys"
                     return 1
@@ -162,7 +165,7 @@ parse_aur_integration_config() {
             # An empty value keeps the default: an empty aur_repo_dir would put clones under /.
             [[ -n "$value" ]] || continue
             case "$key" in
-                auto_push|validate_before_push)
+                auto_push|validate_before_push|prune_extra_files)
                     value="${value,,}"
                     case "$value" in
                         true|false) ;;
@@ -192,6 +195,7 @@ parse_aur_integration_config() {
                 validate_before_push) AUR_VALIDATE_BEFORE_PUSH="$value" ;;
                 keywords) _aur_parse_keywords "$value" || return 1 ;;
                 extra_files) _aur_parse_extra_files "$value" || return 1 ;;
+                prune_extra_files) AUR_PRUNE_EXTRA_FILES="$value" ;;
                 backup_existing) ;;
             esac
         fi
@@ -1323,6 +1327,11 @@ _aur_deploy_to_repo() {
     local -a stale_files=()
     mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "${install_files[0]:-}" "$srcinfo_src" -z)
     wait "$!" || return 1  # mapfile only reports whether it read the list.
+    # prune_extra_files: dropped extra files too. Names already listed are passed as kept.
+    local -a pruned_files=()
+    mapfile -d '' -t pruned_files < <(aur_pruned_extra_files "$aur_repo_path" "$srcinfo_src" "${install_files[@]}" "${extra_files[@]}" "${stale_files[@]}")
+    wait "$!" || return 1
+    stale_files+=("${pruned_files[@]}")
     _aur_keep_staged_files stale_files "${extra_files[@]}"
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
@@ -1415,7 +1424,8 @@ _aur_deploy_to_repo() {
         log "[aur-integration] Copied PKGBUILD and .SRCINFO to AUR repository"
     fi
 
-    # A renamed or dropped install= file stays in the clone until it is removed.
+    # A renamed or dropped install= file (or, with prune_extra_files, a dropped extra
+    # file) stays in the clone until it is removed.
     for stale in "${stale_files[@]}"; do
         if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" rm -q -- "$stale"; then
             _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
