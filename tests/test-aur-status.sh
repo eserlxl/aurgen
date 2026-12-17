@@ -771,9 +771,88 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["package"] == "diffpkg"
 assert d["repo_exists"] is False
+assert d["repo_access_error"] is None
 assert d["behind_count"] is None
 assert d["pending"] is False
 PY
+
+# A symlink or a non-clone entry at the clone location is refused, not reported as missing.
+mkdir -p "$tmp/diff-clone-elsewhere"
+for blocker in symlink file dir broken-git; do
+    rm -rf "$diff_clone"
+    case "$blocker" in
+        symlink) ln -s "$tmp/diff-clone-elsewhere" "$diff_clone"; expected_err='Refusing to use the symlinked AUR clone' ;;
+        file) printf 'x\n' >| "$diff_clone"; expected_err='A non-clone entry blocks the AUR clone location' ;;
+        dir) mkdir -p "$diff_clone"; expected_err='A non-clone entry blocks the AUR clone location' ;;
+        broken-git) mkdir -p "$diff_clone/.git"; expected_err='A non-clone entry blocks the AUR clone location' ;;
+    esac
+    for json_flag in "" --json; do
+        blk_rc=0
+        (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" ${json_flag:+"$json_flag"} aur-status) \
+            >|"$tmp/blocked.out" 2>|"$tmp/blocked.err" || blk_rc=$?
+        if (( blk_rc != 1 )) || ! grep -F -q "$expected_err" "$tmp/blocked.err" \
+            || grep -F -q 'does not exist' "$tmp/blocked.out" || grep -F -q 'repo_exists' "$tmp/blocked.out"; then
+            echo "$blocker clone target ${json_flag:-text} aur-status exited $blk_rc instead of 1 with the refusal"
+            cat "$tmp/blocked.out" "$tmp/blocked.err"
+            exit 1
+        fi
+    done
+done
+
+# A clone git cannot read (another owner, no permission) is not a collision: aur-status keeps
+# the AUR web and GitHub report, names the access problem, and exits 0 as for a missing clone.
+owner_bin="$tmp/owner-bin"
+mkdir -p "$owner_bin"
+real_git=$(command -v git)
+cat >| "$owner_bin/git" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+    [[ "\$arg" == "$diff_clone"* ]] && export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x "$owner_bin/git"
+access_cases=(owner)
+(( EUID != 0 )) && access_cases+=(perm)
+for access in "${access_cases[@]}"; do
+    rm -rf "$diff_clone"
+    git init -q -b main "$diff_clone"
+    access_path="$stub:$PATH"
+    case "$access" in
+        owner) access_path="$owner_bin:$access_path"; expected_access='owned by another user' ;;
+        perm) chmod 000 "$diff_clone/.git"; expected_access='permission denied on' ;;
+    esac
+    acc_rc=0
+    (cd "$diff_proj" && PATH="$access_path" "$ROOT/bin/aurgen" aur-status) \
+        >|"$tmp/access.out" 2>|"$tmp/access.err" || acc_rc=$?
+    if (( acc_rc != 0 )) || ! grep -F -q "Status: Repository is not accessible (" "$tmp/access.out" \
+        || ! grep -F -q "$expected_access" "$tmp/access.out" || ! grep -F -q 'AUR web: ' "$tmp/access.out" \
+        || grep -F -q 'non-clone entry' "$tmp/access.err" || grep -F -q 'does not exist' "$tmp/access.out"; then
+        chmod 755 "$diff_clone/.git"
+        echo "$access-inaccessible clone text aur-status exited $acc_rc without the remote report"
+        cat "$tmp/access.out" "$tmp/access.err"
+        exit 1
+    fi
+    acc_rc=0
+    (cd "$diff_proj" && PATH="$access_path" "$ROOT/bin/aurgen" --json aur-status) \
+        >|"$tmp/access-json.out" 2>|"$tmp/access-json.err" || acc_rc=$?
+    if (( acc_rc != 0 )) || ! python3 - "$tmp/access-json.out" "$expected_access" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["repo_exists"] is False
+assert sys.argv[2] in (d["repo_access_error"] or "")
+assert d["aur_web"] is not None
+assert d["pending"] is False
+PY
+    then
+        chmod 755 "$diff_clone/.git"
+        echo "$access-inaccessible clone --json aur-status exited $acc_rc without the remote report"
+        cat "$tmp/access-json.out" "$tmp/access-json.err"
+        exit 1
+    fi
+    chmod 755 "$diff_clone/.git"
+done
+rm -rf "$diff_clone"
 
 # A read-only mode must not source an untrusted aur/PKGBUILD or write packaging files.
 for ro_mode in aur-status doctor; do

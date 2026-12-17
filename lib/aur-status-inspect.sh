@@ -427,10 +427,37 @@ _aur_st_inspect_deployment() {
     AUR_ST_RC=3
 }
 
+# Print why git cannot read the existing clone at <path> (ownership or permissions).
+# Fails when the entry is a confirmed non-clone: a file, or a directory without a usable .git.
+_aur_st_clone_access_problem() {
+    local path="$1" git_err
+    [[ -d "$path" ]] || return 1
+    if [[ ! -r "$path" || ! -x "$path" ]]; then
+        printf '%s' "permission denied on $path"
+        return 0
+    fi
+    [[ -e "$path/.git" ]] || return 1
+    if [[ ! -r "$path/.git" || ( -d "$path/.git" && ! -x "$path/.git" ) ]]; then
+        printf '%s' "permission denied on $path/.git"
+        return 0
+    fi
+    git_err=$(LC_ALL=C _aur_clone_git "$path" rev-parse --git-dir 2>&1 >/dev/null) && return 1
+    case "$git_err" in
+        *"dubious ownership"*)
+            printf '%s' "git refuses a clone owned by another user; add it to safe.directory"
+            return 0 ;;
+        *"ermission denied"*)
+            printf '%s' "permission denied inside $path/.git"
+            return 0 ;;
+    esac
+    return 1
+}
+
 _aur_inspect_status() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
     AUR_ST_REPO_EXISTS=0
+    AUR_ST_REPO_ACCESS=""
     AUR_ST_REPO_PATH="$aur_repo_path"
     AUR_ST_GIT_STATUS=""
     AUR_ST_REMOTE_STATUS=""
@@ -457,7 +484,22 @@ _aur_inspect_status() {
     AUR_ST_HTTPS_PUSH_URL=""
     AUR_ST_RC=0
 
+    # A symlink or a non-clone entry is a target that aur-deploy and aur-push refuse, not a
+    # missing clone: return 2 so callers do not report "does not exist" with nothing pending.
+    if ! _aur_validate_clone_target "$pkgname"; then
+        AUR_ST_RC=2
+        return 2
+    fi
     if ! check_aur_repo_exists "$pkgname"; then
+        if [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
+            # A clone git cannot read (another owner, no permission) still gets the remote report.
+            AUR_ST_REPO_ACCESS=$(_aur_st_clone_access_problem "$aur_repo_path") || AUR_ST_REPO_ACCESS=""
+            if [[ -z "$AUR_ST_REPO_ACCESS" ]]; then
+                err "[aur-status] A non-clone entry blocks the AUR clone location at $aur_repo_path; move or remove it, or run 'aurgen aur-init' to reinitialize"
+                AUR_ST_RC=2
+                return 2
+            fi
+        fi
         AUR_ST_RC=1
         _aur_st_fetch_web "$pkgname"
         _aur_st_fetch_github "$pkgname"
@@ -584,6 +626,7 @@ _aur_print_status_json() {
     printf '"package": "%s", ' "$(_aurgen_json_escape "$pkgname")"
     printf '"repo_exists": %s, ' "$repo_exists"
     printf '"repo_path": "%s", ' "$(_aurgen_json_escape "$AUR_ST_REPO_PATH")"
+    printf '"repo_access_error": %s, ' "$(_aurgen_json_nullable_string "${AUR_ST_REPO_ACCESS:-}")"
     printf '"git_clean": %s, ' "$git_clean"
     printf '"modified_files": %s, ' "$modified_json"
     printf '"remote_status": %s, ' "$remote_json"
@@ -620,12 +663,14 @@ _aur_print_status_json() {
 }
 
 # Get AUR repository status.
-# Returns 1 when the clone is missing, 3 when a deploy or push is pending, and 0 otherwise.
+# Returns 1 when the clone is missing, 2 when its location is refused (symlink or non-clone
+# entry), 3 when a deploy or push is pending, and 0 otherwise.
 # Usage: get_aur_status <pkgname>
 get_aur_status() {
     local pkgname="$1"
     local status=0
     _aur_inspect_status "$pkgname" || status=$?
+    (( status == 2 )) && return 2
 
     if (( ${AURGEN_JSON:-0} )); then
         _aur_print_status_json "$pkgname" 0
@@ -634,7 +679,11 @@ get_aur_status() {
 
     echo "=== AUR Repository Status: $pkgname ==="
     if (( AUR_ST_REPO_EXISTS == 0 )); then
-        echo "Status: Repository does not exist"
+        if [[ -n "${AUR_ST_REPO_ACCESS:-}" ]]; then
+            echo "Status: Repository is not accessible ($AUR_ST_REPO_ACCESS)"
+        else
+            echo "Status: Repository does not exist"
+        fi
         echo "Path: $AUR_ST_REPO_PATH"
         if [[ -n "$AUR_ST_AUR_WEB" ]]; then
             echo "AUR web: $AUR_ST_AUR_WEB"

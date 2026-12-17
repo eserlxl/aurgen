@@ -38,6 +38,10 @@ mode_aur_status() {
     local rc=0
     if (( ${AURGEN_JSON:-0} )); then
         _aur_inspect_status "$aur_name" || rc=$?
+        if [[ "$rc" -eq 2 ]]; then
+            # Refused clone location: the error is already on stderr.
+            return 1
+        fi
         if [[ "$rc" -eq 1 ]]; then
             rc=0
         fi
@@ -48,6 +52,10 @@ mode_aur_status() {
     # Get AUR repository status. A missing clone is not an error; a pending
     # deploy or push is returned after the configuration block.
     get_aur_status "$aur_name" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        # Refused clone location (symlink or non-clone entry): the error is already on stderr.
+        return 1
+    fi
     if [[ "$rc" -eq 1 ]]; then
         # Repository doesn't exist, which is not an error for status check
         echo ""
