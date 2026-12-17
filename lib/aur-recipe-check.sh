@@ -225,50 +225,90 @@ _aur_srcinfo_local_source() {
     fi
 }
 
-# Follow a repo-relative path through <tree> (a commit, or :0 for the index) as makepkg's
-# -f test follows it in a checkout: the entry must be a regular file, or a symlink whose
-# chain of in-tree targets ends at one. Entries in the caller's _aur_planned map (path ->
+# Follow a relative path through <tree> (a commit, or :0 for the index) as makepkg's -f test
+# follows it in a checkout: components resolve left to right, so a symlink, also one to a
+# directory, is expanded relative to its resolved parent before a later .. applies to it,
+# and the path must end at a regular file. Entries in the caller's _aur_planned map (path ->
 # missing|blob) override the tree. Stores the blob id, empty for a planned file. With a
-# paths-var, appends each in-tree path the chain visits, the start path included.
-# Returns 1 when the path is not a file there, 2 when the clone cannot be read.
+# paths-var, appends each in-tree symlink the walk expands and the path it ends at. Never
+# reads the maintainer's checkout. Returns 1 when the path is not a file there (absolute,
+# above the root, dangling, or more than 40 symlinks deep), 2 when the clone cannot be read.
 # Usage: _aur_tree_file <repo> <tree> <path> <blob-var> [paths-var]
 _aur_tree_file() {
-    local LC_ALL=C repo="$1" tree="$2" path="$3" hops=0 line mode type oid target dir
+    local LC_ALL=C repo="$1" tree="$2" rest="$3" hops=0 prefix="" path name more line mode type oid target count
     local -n _blob="$4"
     if [[ -n "${5:-}" ]]; then
         local -n _aur_chain_paths="$5"
     else
         local -a _aur_chain_paths=()
     fi
+    local -
+    set -o pipefail
     _blob=""
-    while (( hops++ < 40 )); do
-        _aur_chain_paths+=("$path")
+    # A newline would split the batch-check spec, so only its first line would be checked.
+    [[ "$rest" != /* && "$rest" != *$'\n'* ]] || return 1
+    while [[ -n "$rest" ]]; do
+        name="${rest%%/*}"
+        more=0
+        if [[ "$rest" == */* ]]; then
+            rest="${rest#*/}"
+            more=1
+        else
+            rest=""
+        fi
+        case "$name" in
+            ''|.) continue ;;
+            ..)
+                [[ -n "$prefix" ]] || return 1
+                if [[ "$prefix" == */* ]]; then prefix="${prefix%/*}"; else prefix=""; fi
+                continue
+                ;;
+        esac
+        path="${prefix:+$prefix/}$name"
+        (( more )) || _aur_chain_paths+=("$path")
+        # A planned file is a regular file, never a directory a later component could enter.
         case "${_aur_planned[$path]-}" in
-            blob) return 0 ;;
+            blob) return "$more" ;;
             missing) return 1 ;;
         esac
         aur_is_clone_root "$repo" || return 2
         line=$(_aur_clone_git "$repo" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$tree:$path") || return 2
-        read -r mode type oid <<< "$line"
-        [[ "$type" == blob ]] || return 1
-        case "$mode" in
-            100644|100755)
+        if [[ "$line" =~ ^([0-7]{6})\ ([a-z]+)\ ([0-9a-f]+)$ ]]; then
+            mode="${BASH_REMATCH[1]}" type="${BASH_REMATCH[2]}" oid="${BASH_REMATCH[3]}"
+        elif [[ "$tree" == :0 ]]; then
+            # The index holds no tree entries: a directory there is a prefix of tracked paths.
+            count=$(_aur_clone_git "$repo" ls-files -z -- ":(top,literal)$path/" | wc -c) || return 2
+            (( count )) || return 1
+            mode=040000 type=tree oid=""
+        else
+            return 1
+        fi
+        case "$mode $type" in
+            '100644 blob'|'100755 blob')
+                (( ! more )) || return 1
                 _blob="$oid"
                 return 0
                 ;;
-            120000) ;;
+            '040000 tree')
+                # Ending at a directory (a trailing /, . or ..) is not a file either.
+                prefix="$path"
+                continue
+                ;;
+            '120000 blob') ;;
             *) return 1 ;;
         esac
+        (( more )) && _aur_chain_paths+=("$path")
+        (( ++hops <= 40 )) || return 1
         # The sentinel keeps trailing newlines, which command substitution would strip.
         target=$(_aur_clone_git "$repo" cat-file blob "$oid" && printf x) || return 2
         target="${target%x}"
-        # A newline would split the next batch-check spec, so only its first line would be checked.
         [[ -n "$target" && "$target" != /* && "$target" != *$'\n'* ]] || return 1
-        dir=.
-        [[ "$path" != */* ]] || dir="${path%/*}"
-        # Lexical: the target is looked up in the tree, never in the maintainer's checkout.
-        path=$(realpath -ms --relative-to="$repo" -- "$repo/$dir/$target") || return 2
-        [[ "$path" != . && "$path" != .. && "$path" != ../* ]] || return 1
+        # The target replaces the link's own component; prefix stays its parent directory.
+        if (( more )); then
+            rest="$target/$rest"
+        else
+            rest="$target"
+        fi
     done
     return 1
 }
@@ -297,18 +337,18 @@ aur_validate_local_sources() {
             # Split packages declare their own hooks; makepkg tests each path from the build directory.
             value="${BASH_REMATCH[2]}"
             [[ -n "$value" ]] || continue
-            path=..
-            if [[ "$value" != /* ]]; then
-                path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
-            fi
+            # An absolute hook path is outside the clone; leaving path empty rejects it.
+            path=""
+            [[ "$value" == /* ]] || path="$value"
         elif (( in_base )) && _aur_srcinfo_local_source "$line" value; then
             # makepkg looks the name up as $startdir/<name>, even when it starts with a slash.
-            path=$(realpath -ms --relative-to="$repo" -- "$repo/$value") || return 1
+            path="${value#"${value%%[!/]*}"}"
         else
             continue
         fi
         status=1
-        if [[ -n "$value" && "$path" != . && "$path" != .. && "$path" != ../* ]]; then
+        # The raw path goes to the walk: a lexical .. would skip a symlinked directory.
+        if [[ -n "$path" ]]; then
             _aur_tree_file "$repo" "$tree" "$path" blob && continue
             status=$?
         fi
@@ -412,10 +452,10 @@ aur_stale_install_files() {
             fi
             [[ -n "$value" ]] || continue
             start=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
-            [[ "$start" != . && "$start" != .. && "$start" != ../* ]] || continue
             chain=()
             status=0
-            _aur_tree_file "$aur_repo_path" :0 "$start" blob chain || status=$?
+            # The walk gets the raw path: a lexical .. would skip a symlinked directory.
+            _aur_tree_file "$aur_repo_path" :0 "${value#"${value%%[!/]*}"}" blob chain || status=$?
             if (( status == 2 )); then
                 err "[aur-integration] Cannot follow $value in the AUR clone at $aur_repo_path"
                 return 1
@@ -508,10 +548,11 @@ aur_pruned_extra_files() {
         [[ -n "$value" ]] || continue
         name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
         keep_names["$name"]=1
-        [[ "$follow" == 1 && "$name" != . && "$name" != .. && "$name" != ../* ]] || continue
+        [[ "$follow" == 1 ]] || continue
         chain=()
         status=0
-        _aur_tree_file "$aur_repo_path" :0 "$name" blob chain || status=$?
+        # The walk gets the raw path: a lexical .. would skip a symlinked directory.
+        _aur_tree_file "$aur_repo_path" :0 "${value#"${value%%[!/]*}"}" blob chain || status=$?
         if (( status == 2 )); then
             err "[aur-integration] Cannot follow $value in the AUR clone at $aur_repo_path"
             return 1

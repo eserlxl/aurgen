@@ -460,6 +460,70 @@ grep -Fq '.SRCINFO names src.patch, but declares no pkgname' "$tmp/inst-base.out
 export FAKE_SRCINFO="$tmp/inst.srcinfo"
 cp "$tmp/inst.srcinfo" "$repo/aur/.SRCINFO"
 
+# A path through a tracked directory symlink resolves as makepkg's checkout resolves it,
+# component by component: source dir.patch -> patches/fix.patch with patches -> v2/inner,
+# changelog docs/CHANGES with docs -> share/docs, and changelog uplink/../up.log with
+# uplink -> v2/inner, whose .. leaves the link target (v2/up.log; a lexical .. would look
+# for a root up.log and never visit uplink). The directory links stay out of the deletion
+# lists, deploy and aur-push accept the recipe, and an unreferenced directory link is
+# still pruned.
+mkdir -p "$clone/v2/inner" "$clone/share/docs"
+printf 'fix\n' > "$clone/v2/inner/fix.patch"
+printf 'up\n' > "$clone/v2/up.log"
+printf 'changes\n' > "$clone/share/docs/CHANGES"
+ln -s v2/inner "$clone/patches"
+ln -s patches/fix.patch "$clone/dir.patch"
+ln -s share/docs "$clone/docs"
+ln -s v2/inner "$clone/uplink"
+ln -s v2 "$clone/orphan.dir"
+git -C "$clone" add v2 share patches dir.patch docs uplink orphan.dir
+git -C "$clone" commit -q -m 'Add symlinked directories'
+[[ ! -e "$clone/up.log" && ! -e "$clone/share/CHANGELOG.md" ]] || fail "the fixture holds a file the .. cases must not find"
+{
+    srcinfo_with fix.patch alias.patch src.patch dir.patch | sed 's/^\tarch = any$/&\n\tchangelog = NEWS/'
+    printf '\tchangelog = HISTORY\n\npkgname = demopkg-docs\n\tchangelog = docs/CHANGES\n'
+    printf '\npkgname = demopkg-up\n\tchangelog = uplink/../up.log\n'
+} > "$tmp/dir.srcinfo"
+export FAKE_SRCINFO="$tmp/dir.srcinfo"
+cp "$tmp/dir.srcinfo" "$repo/aur/.SRCINFO"
+write_config 'extra_files: [fix.patch]' 'prune_extra_files: true'
+for args in '' --diff; do
+    expect_status "dir-status${args:+-diff}" 3 ${args:+"$args"}
+    grep -Eq '(patches|docs|dir\.patch|uplink|v2|share)( will be deleted|\): pending deletion)' "$tmp/dir-status${args:+-diff}.out" \
+        && fail "aur-status promised to delete a link a directory-symlink path keeps" "dir-status${args:+-diff}"
+done
+grep -Fq 'dropped extra file orphan.dir will be deleted' "$tmp/dir-status.out" \
+    || fail "aur-status did not report the unreferenced orphan.dir link" dir-status
+run dir-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with directory-symlink paths failed" dir-dry
+[[ "$(grep '^deleted file: ' "$tmp/dir-dry.out")" == 'deleted file: orphan.dir' ]] \
+    || fail "--dry-run aur-deploy did not preview exactly orphan.dir" dir-dry
+run dir-deploy aur-deploy || fail "aur-deploy with directory-symlink paths failed" dir-deploy
+name_for_fail=dir-deploy expect_tree PKGBUILD .SRCINFO .gitignore .gitmodules .nvchecker.toml fix.patch vendor \
+    alias.patch sub real.patch NEWS CHANGELOG.md vendor.install shared.install real.install HISTORY src.patch \
+    v2 share patches dir.patch docs uplink
+[[ "$(git -C "$upstream" ls-tree master patches docs dir.patch uplink | cut -d' ' -f1)" == $'120000\n120000\n120000\n120000' ]] \
+    || fail "the pushed tree lost a directory link" dir-deploy
+# aur-push checks the commit it publishes, where the walk reads tree entries.
+run dir-push --dry-run aur-push || fail "--dry-run aur-push with directory-symlink paths failed" dir-push
+# A .. after a link leaves its target (docs/../CHANGELOG.md is share/CHANGELOG.md, absent,
+# though a lexical .. finds the root CHANGELOG.md); a path climbing above the root, ending
+# at a directory, or naming a file as a directory is refused too.
+for bad in 'docs/../CHANGELOG.md' 'patches/../../../up.log' 'docs' 'patches/fix.patch/'; do
+    sed "s|^\tchangelog = uplink/\.\./up\.log\$|\tchangelog = $bad|" "$tmp/dir.srcinfo" > "$tmp/bad.srcinfo"
+    grep -Fxq "	changelog = $bad" "$tmp/bad.srcinfo" || fail "the bad fixture does not name $bad"
+    export FAKE_SRCINFO="$tmp/bad.srcinfo"
+    cp "$tmp/bad.srcinfo" "$repo/aur/.SRCINFO"
+    head_before=$(head_of "$clone")
+    if run dir-bad aur-deploy; then
+        fail "aur-deploy accepted changelog = $bad" dir-bad
+    fi
+    grep -Fq ".SRCINFO names $bad, a local file the AUR build cannot fetch" "$tmp/dir-bad.out" "$tmp/dir-bad.err" \
+        || fail "aur-deploy did not name changelog = $bad" dir-bad
+    [[ "$(head_of "$clone")" == "$head_before" ]] || fail "a refused deploy of changelog = $bad committed" dir-bad
+done
+export FAKE_SRCINFO="$tmp/dir.srcinfo"
+cp "$tmp/dir.srcinfo" "$repo/aur/.SRCINFO"
+
 if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
 else
