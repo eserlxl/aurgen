@@ -628,4 +628,59 @@ GIT_TEMPLATE_DIR="$tmp/git-template" git init -q "$tmp/template-control" || fail
 [[ ! -e "$tmp/template-fixture/.git/hooks/post-commit" ]] \
     || fail "a fixture repository copied a hook from the inherited GIT_TEMPLATE_DIR"
 
+# Pull and rollback live in the aur-clone-sync.sh leaf, which refuses direct execution and
+# which aur-integration.sh sources from LIB_INSTALL_DIR, else from beside itself. A copy of
+# aur-integration.sh alone keeps the functions an earlier source defined, and fails without them.
+bash "$ROOT/lib/aur-clone-sync.sh" >/dev/null 2>&1 && fail "executing aur-clone-sync.sh directly succeeded"
+clone_sync_fns="pull_from_aur aur_pull_if_present _aur_with_pull_lock _aur_pull_command
+    _aur_pull_preview_command _aur_preview_unfetched_pull _aur_fetch_publish_ref
+    _aur_verify_fetch_origin _aur_verify_fetch_origin_untraced _aur_pull_repo rollback_aur_repo
+    _aur_rollback_ignored_collisions _aur_rollback_repo"
+# Prints <function> <defining file> for each pull and rollback function.
+# Usage: clone_sync_origins <lib-install-dir> <aur-integration.sh to source> [file sourced first]
+clone_sync_origins() {
+    LIB_INSTALL_DIR="$1" FNS="$clone_sync_fns" bash -c '
+        shopt -s extdebug
+        if [[ -n "${3:-}" ]]; then source "$3" || exit 1; fi
+        LIB_INSTALL_DIR="$1"
+        source "$2" || exit 1
+        for fn in $FNS; do
+            declare -F "$fn" >/dev/null || { echo "$fn missing"; exit 1; }
+            set -- $(declare -F "$fn")
+            echo "$1 $3"
+        done' _ "$1" "$2" "${3:-}"
+}
+expect_clone_sync_from() {
+    local origins="$1" want="$2" fn
+    for fn in $clone_sync_fns; do
+        grep -qxF "$fn $want" <<<"$origins" || fail "$fn was not defined by $want: $origins"
+    done
+}
+origins=$(clone_sync_origins "$ROOT/lib" "$ROOT/lib/aur-integration.sh") \
+    || fail "sourcing aur-integration.sh under LIB_INSTALL_DIR failed: $origins"
+expect_clone_sync_from "$origins" "$ROOT/lib/aur-clone-sync.sh"
+# A LIB_INSTALL_DIR that lacks only aur-clone-sync.sh falls back to the leaves beside the library.
+mkdir -p "$tmp/partial-lib"
+cp "$ROOT/lib/aur-recipe-check.sh" "$ROOT/lib/aur-status-inspect.sh" "$tmp/partial-lib/"
+origins=$(clone_sync_origins "$tmp/partial-lib" "$ROOT/lib/aur-integration.sh") \
+    || fail "sourcing aur-integration.sh with a partial LIB_INSTALL_DIR failed: $origins"
+expect_clone_sync_from "$origins" "$ROOT/lib/aur-clone-sync.sh"
+mkdir -p "$tmp/layered-lib"
+cp "$ROOT/lib/aur-integration.sh" "$tmp/layered-lib/"
+origins=$(clone_sync_origins "" "$tmp/layered-lib/aur-integration.sh" "$ROOT/lib/aur-integration.sh") \
+    || fail "a layered aur-integration.sh copy lost the pull and rollback functions: $origins"
+expect_clone_sync_from "$origins" "$ROOT/lib/aur-clone-sync.sh"
+if origins=$(clone_sync_origins "" "$tmp/layered-lib/aur-integration.sh" 2>&1); then
+    fail "an aur-integration.sh copy without its leaves loaded: $origins"
+fi
+grep -qF 'aur-clone-sync.sh' <<<"$origins" || fail "the missing-leaf error did not name aur-clone-sync.sh: $origins"
+# The other two leaves defined earlier do not stand in for a missing aur-clone-sync.sh.
+printf 'source %q\nsource %q\n' "$ROOT/lib/aur-recipe-check.sh" "$ROOT/lib/aur-status-inspect.sh" \
+    > "$tmp/two-leaves.sh"
+if origins=$(clone_sync_origins "" "$tmp/layered-lib/aur-integration.sh" "$tmp/two-leaves.sh" 2>&1); then
+    fail "an aur-integration.sh copy loaded without the pull and rollback functions: $origins"
+fi
+grep -qF 'aur-clone-sync.sh not found' <<<"$origins" \
+    || fail "sourcing a copy without the pull and rollback functions did not refuse: $origins"
+
 echo "PASS test-aur-pull.sh"
