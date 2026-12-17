@@ -218,6 +218,34 @@ expect "toml: inline list in another section" 0 "$(printf '%s\n' inline-a inline
     _toml_extract "$t" project requires list
 expect "toml: empty list" 0 "" _toml_extract "$t" project keywords list
 expect "toml: scalar after a multi-line list" 0 setuptools.build_meta _toml_extract "$t" build-system build-backend scalar
+t="$(toml quoted-headers \
+    '[project]' \
+    'name = "demo"' \
+    '[tool.hatch.envs."py3.12"]  # quoted key' \
+    'description = "hatch env"' \
+    'dependencies = ["pytest"]' \
+    '[project.entry-points."sphinx.html_themes"]' \
+    'description = "entry point"' \
+    "[[tool.hatch.envs.'all'.matrix]]" \
+    'dependencies = ["coverage"]' \
+    '[ project . urls ]' \
+    'Homepage = "https://example.com"' \
+    '[package]' \
+    'description = "crate"' \
+    "[target.'cfg(unix)'.dependencies]" \
+    'description = "unix"')"
+expect "toml: quoted table header ends [project] for scalars" 0 "" _toml_extract "$t" project description scalar
+expect "toml: quoted table header ends [project] for lists" 0 "" _toml_extract "$t" project dependencies list
+expect "toml: [project] before quoted headers still extracts" 0 demo _toml_extract "$t" project name scalar
+expect "toml: spaced dotted header names its section" 0 https://example.com \
+    _toml_extract "$t" project.urls Homepage scalar
+expect "toml: [package] before a quoted header keeps its own key" 0 crate _toml_extract "$t" package description scalar
+t="$(toml cargo-quoted \
+    '[package]' \
+    'name = "demo"' \
+    "[target.'cfg(unix)'.dependencies]" \
+    'description = "unix"')"
+expect "toml: quoted Cargo target header ends [package]" 0 "" _toml_extract "$t" package description scalar
 
 # --- pyproject_readme_path ---
 expect "readme: no pyproject.toml" 0 "" pyproject_readme_path "$tmp/roots/none"

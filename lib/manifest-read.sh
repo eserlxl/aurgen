@@ -150,6 +150,26 @@ _toml_extract() {
             gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", s)
             return s
         }
+        # Table header text with the trailing comment and the whitespace outside
+        # quoted keys removed, so quoted or spaced headers still name a section.
+        function header_name(t,    out, j, ch, q, e) {
+            out = ""; q = ""; e = 0
+            for (j = 1; j <= length(t); j++) {
+                ch = substr(t, j, 1)
+                if (q != "") {
+                    out = out ch
+                    if (e) e = 0
+                    else if (q == dq && ch == "\\") e = 1
+                    else if (ch == q) q = ""
+                    continue
+                }
+                if (ch == "#") break
+                if (ch == " " || ch == "\t") continue
+                if (ch == dq || ch == sq) q = ch
+                out = out ch
+            }
+            return out
+        }
         function emit_item(val) {
             if (!cap) return
             if (kind == "scalar") {
@@ -172,26 +192,19 @@ _toml_extract() {
             if (in_ml == "" && bracket_depth == 0 && !in_dq && !in_sq) {
                 trimmed = trim(line)
                 if (trimmed == "" || substr(trimmed, 1, 1) == "#") next
+                # Every table header ends the previous section, including headers
+                # with quoted keys or spaces that never match a requested section.
                 if (substr(trimmed, 1, 2) == "[[") {
-                    hdr = trimmed
-                    sub(/#.*$/, "", hdr)
-                    hdr = trim(hdr)
-                    if (hdr ~ /^\[\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]\]$/) {
-                        section = hdr
-                        cap = 0
-                    }
+                    section = header_name(trimmed)
+                    cap = 0
                     next
                 }
                 if (substr(trimmed, 1, 1) == "[") {
-                    hdr = trimmed
-                    sub(/#.*$/, "", hdr)
-                    hdr = trim(hdr)
-                    if (hdr ~ /^\[[ \t]*[A-Za-z0-9_.-]+[ \t]*\]$/) {
-                        sub(/^\[[ \t]*/, "", hdr)
-                        sub(/[ \t]*\]$/, "", hdr)
-                        section = hdr
-                        cap = 0
-                    }
+                    hdr = header_name(trimmed)
+                    sub(/^\[/, "", hdr)
+                    sub(/\]$/, "", hdr)
+                    section = hdr
+                    cap = 0
                     next
                 }
                 pos = index(line, "=")
