@@ -152,9 +152,50 @@ if ( mode_aur_push ) >"$tmp/div.out" 2>"$tmp/div.err"; then
     fail "aur-push pushed from a diverged clone"
 fi
 grep -Fq "has diverged from origin" "$tmp/div.err" || fail "a diverged clone was not reported" "$tmp/div.err"
-grep -Fq "aurgen aur-deploy --rollback" "$tmp/div.err" || fail "the diverged clone hint does not name the rollback" "$tmp/div.err"
+grep -Fq "run aurgen aur-deploy --rollback to drop the local commits" "$tmp/div.err" || fail "the diverged clone hint does not name the rollback" "$tmp/div.err"
+grep -Fq "re-run aurgen aur --deploy" "$tmp/div.err" || fail "the diverged clone hint does not name the re-run" "$tmp/div.err"
+if grep -Fq -- '--package' "$tmp/div.err"; then
+    fail "the diverged clone hint named --package without one given" "$tmp/div.err"
+fi
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$before" ]] || fail "the diverged clone's HEAD changed"
 [[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "the diverged push reached origin"
+
+# aur-push --package demo while aur/.SRCINFO names demo-git: the hints keep --package, or the
+# printed rollback would reset the demo-git clone instead.
+cp -- "$SRCINFO" "$tmp/srcinfo.saved"
+printf 'pkgbase = demo-git\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo-git\n' > "$SRCINFO"
+if ( PKGNAME=demo-git AURGEN_AUR_PACKAGE=demo mode_aur_push ) >"$tmp/div-pkg.out" 2>"$tmp/div-pkg.err"; then
+    fail "aur-push --package pushed from a diverged clone"
+fi
+grep -Fq "run aurgen aur-deploy --rollback --package demo to drop the local commits" "$tmp/div-pkg.err" \
+    || fail "the diverged sibling hint dropped --package from the rollback" "$tmp/div-pkg.err"
+grep -Fq "re-run aurgen aur --deploy" "$tmp/div-pkg.err" || fail "the diverged sibling hint named the wrong re-run" "$tmp/div-pkg.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$before" ]] || fail "the diverged sibling push changed HEAD"
+[[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "the diverged sibling push reached origin"
+printf '# dirty\n' >> "$clone/PKGBUILD"
+if ( PKGNAME=demo-git AURGEN_AUR_PACKAGE=demo mode_aur_push ) >"$tmp/dirty-pkg.out" 2>"$tmp/dirty-pkg.err"; then
+    fail "aur-push --package pushed from a dirty clone"
+fi
+grep -Fq "then re-run aurgen aur-push --package demo" "$tmp/dirty-pkg.err" \
+    || fail "the dirty sibling hint dropped --package from the retry" "$tmp/dirty-pkg.err"
+cp -- "$tmp/srcinfo.saved" "$SRCINFO"
+if ( mode_aur_push ) >/dev/null 2>"$tmp/dirty.err"; then
+    fail "aur-push pushed from a dirty clone"
+fi
+grep -Fq "then re-run aurgen aur-push" "$tmp/dirty.err" || fail "the dirty clone hint does not name the retry" "$tmp/dirty.err"
+if grep -Fq -- '--package' "$tmp/dirty.err"; then
+    fail "the dirty clone hint named --package without one given" "$tmp/dirty.err"
+fi
+git -C "$clone" checkout -q -- PKGBUILD
+
+# A -git sibling re-runs git mode, and -c keeps the config in every command.
+# shellcheck source=../lib/aur-integration.sh
+source "$ROOT/lib/aur-integration.sh"
+( AURGEN_AUR_PACKAGE=demo-git AURGEN_CONFIG_FILE="$tmp/my conf.yaml" _aur_report_push_divergence "$tmp/aur/demo-git" origin demo-git ) 2>"$tmp/div-git.err"
+cfg_cmd="aurgen -c $(printf '%q' "$tmp/my conf.yaml")"
+grep -Fq "run $cfg_cmd aur-deploy --rollback --package demo-git to drop the local commits" "$tmp/div-git.err" \
+    || fail "the -git divergence hint lost -c or --package" "$tmp/div-git.err"
+grep -Fq "re-run $cfg_cmd git --deploy" "$tmp/div-git.err" || fail "the -git divergence hint did not re-run git mode" "$tmp/div-git.err"
 
 # The real fetch made the remote tip available for a conclusive preview.
 state=$(clone_state)
@@ -166,15 +207,20 @@ grep -Fq 'has diverged from origin' "$tmp/known.err" || fail "preview did not re
 
 # deploy_to_aur names the rollback for the same diverged clone, not a pull that would abort.
 export PKGBUILD="$tmp/proj/aur/PKGBUILD"
-# shellcheck source=../lib/aur-integration.sh
-source "$ROOT/lib/aur-integration.sh"
 load_aur_integration_config >/dev/null 2>&1 || fail "load_aur_integration_config failed"
 printf 'pkgname=demo\npkgver=1.0.0\npkgrel=1\n' > "$PKGBUILD"
 if ( deploy_to_aur demo ) >"$tmp/dep-div.out" 2>"$tmp/dep-div.err"; then
     fail "deploy_to_aur ran on a diverged clone"
 fi
 grep -Fq "has diverged from origin" "$tmp/dep-div.err" || fail "deploy_to_aur did not report the diverged clone" "$tmp/dep-div.err"
-grep -Fq "aurgen aur-deploy --rollback" "$tmp/dep-div.err" || fail "deploy_to_aur did not name the rollback" "$tmp/dep-div.err"
+grep -Fq "run aurgen aur-deploy --rollback, then" "$tmp/dep-div.err" || fail "deploy_to_aur did not name the rollback" "$tmp/dep-div.err"
+# With a configured package the deploy pins its clone: aur/.SRCINFO may still name the sibling.
+if ( PKGNAME=demo-git deploy_to_aur demo ) >"$tmp/dep-div-pkg.out" 2>"$tmp/dep-div-pkg.err"; then
+    fail "deploy_to_aur ran on a diverged sibling clone"
+fi
+grep -Fq "run aurgen aur-deploy --rollback --package demo, then" "$tmp/dep-div-pkg.err" \
+    || fail "deploy_to_aur did not pin the sibling clone in the rollback" "$tmp/dep-div-pkg.err"
+grep -Fq "re-run aurgen aur --deploy" "$tmp/dep-div-pkg.err" || fail "deploy_to_aur named the wrong re-run" "$tmp/dep-div-pkg.err"
 
 # A known remote tip can still have missing parents in a shallow clone.
 git -C "$clone" fetch -q --depth=1 origin

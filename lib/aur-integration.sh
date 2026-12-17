@@ -1042,18 +1042,20 @@ _aur_check_deploy_destination() {
 # Refuse a clone that is behind origin or has diverged from it, naming the command that fixes it.
 # Usage: _aur_check_deploy_upstream <aur_repo_path> <pkgname> [fetch|read-only]
 _aur_check_deploy_upstream() {
-    local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0
+    local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0 next
     aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" "${3:-fetch}" || status=$?
     (( status == 0 )) && return 0
     (( status == 1 )) || return 1
+    next=$(aurgen_next_cmd)
     # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
     [[ "$pkgname" == *-git ]] && rerun_mode=git
     # With commits of its own the clone has diverged: a pull --ff-only would abort.
     own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
     if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
-        err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run aurgen $rerun_mode --deploy"
+        # aur/.SRCINFO can still name the sibling here, so the rollback pins this clone.
+        err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$(_aur_sibling_package_option "$pkgname"), then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
     else
-        err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run aurgen $rerun_mode --deploy"
+        err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run $next $rerun_mode --deploy"
     fi
     return 1
 }
@@ -1200,17 +1202,25 @@ _aur_commit() {
     _aur_clone_git "$repo" commit -m "$message"
 }
 
+# Print ' --package <pkgname>' when <pkgname> is a sibling of the configured package, so a
+# command a deploy names acts on that clone even while aur/.SRCINFO names the other one.
+# Usage: _aur_sibling_package_option <pkgname>
+_aur_sibling_package_option() {
+    local base="${PKGNAME:-}"
+    base="${base%-git}"
+    if [[ -n "$base" && ( "$1" == "$base" || "$1" == "$base-git" ) ]]; then
+        printf ' --package %q' "$1"
+    fi
+}
+
 # A deploy whose push failed leaves its commit in the clone: name the retry, and the
 # rollback with what it discards and when it refuses. --package pins the failed clone
 # when it is a sibling of the configured package; any other clone comes from aur/.SRCINFO.
 # Usage: _aur_push_failed <pkgname> <clone-path>
 _aur_push_failed() {
-    local pkgname="$1" repo="$2" next select="" base="${PKGNAME:-}" upstream=""
+    local pkgname="$1" repo="$2" next select="" upstream=""
     next=$(aurgen_next_cmd)
-    base="${base%-git}"
-    if [[ -n "$base" && ( "$pkgname" == "$base" || "$pkgname" == "$base-git" ) ]]; then
-        select=" --package $(printf '%q' "$pkgname")"
-    fi
+    select=$(_aur_sibling_package_option "$pkgname")
     err "[aur-integration] Failed to push to AUR"
     err "[aur-integration] The commit stays in $repo; run '$next aur-push$select' to retry"
     if [[ -z "$select" ]]; then
@@ -1539,7 +1549,7 @@ aur_push_preconditions() {
 
     local repo_status
     if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
-        err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes in $aur_repo_path, then re-run aurgen aur-push"
+        err "[aur-integration] AUR clone $aur_repo_path has uncommitted changes, or git status failed there; commit or discard the changes in $aur_repo_path, then re-run $(_aur_pull_command "$pkgname" aur-push)"
         return 1
     fi
 
@@ -1579,14 +1589,19 @@ aur_push_preconditions() {
     _commit="$commit"
 }
 
+# The rollback keeps the --package the push selected, so it resets the clone this run
+# inspected and not the one aur/.SRCINFO names; the re-run regenerates <pkgname>'s flavour.
+# Usage: _aur_report_push_divergence <repo> <remote> <pkgname>
 _aur_report_push_divergence() {
-    local repo="$1" remote="$2"
-    err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run aurgen aur-deploy --rollback to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and re-run aurgen aur --deploy"
+    local repo="$1" remote="$2" pkgname="$3" rerun_mode=aur
+    [[ "$pkgname" == *-git ]] && rerun_mode=git
+    err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and re-run $(aurgen_next_cmd) $rerun_mode --deploy"
 }
 
 # Count commits ahead of origin's advertised master using only local history.
+# Usage: _aur_preview_push_count <repo> <ahead-var> <pkgname>
 _aur_preview_push_count() {
-    local repo="$1" remote=origin ref=refs/heads/master refs tip counts behind
+    local repo="$1" remote=origin ref=refs/heads/master refs tip counts behind pkgname="$3"
     local -n _ahead="$2"
 
     local -a git_cmd=(_aur_clone_git "$repo")
@@ -1607,7 +1622,7 @@ _aur_preview_push_count() {
         (( behind == 0 || _ahead == 0 )) && return 0
         # Missing parents in a shallow clone can look like divergence.
         if [[ "$(_aur_clone_git "$repo" rev-parse --is-shallow-repository)" == false ]]; then
-            _aur_report_push_divergence "$repo" "$remote"
+            _aur_report_push_divergence "$repo" "$remote" "$pkgname"
             return 1
         fi
     fi
@@ -1657,7 +1672,7 @@ _aur_push_to_repo() {
     aur_push_preconditions "$pkgname" pinned_commit || return 1
     if [[ -n "${2:-}" ]]; then
         if (( ${dry_run:-0} )); then
-            _aur_preview_push_count "$aur_repo_path" ahead || return 1
+            _aur_preview_push_count "$aur_repo_path" ahead "$pkgname" || return 1
             if (( ahead )); then
                 skip_message="[aur-push] (dry run) Would push $ahead commit(s) from $aur_repo_path to AUR"
             else
@@ -1668,7 +1683,7 @@ _aur_push_to_repo() {
         fi
         aur_upstream_contained "$aur_repo_path" || {
             if (( $? == 1 )); then
-                _aur_report_push_divergence "$aur_repo_path" origin
+                _aur_report_push_divergence "$aur_repo_path" origin "$pkgname"
             fi
             return 1
         }
