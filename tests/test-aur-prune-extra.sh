@@ -9,7 +9,8 @@
 # aur_integration.prune_extra_files: with the key true, a file dropped from
 # aur_integration.extra_files or package.local_sources is reported by aur-status, previewed
 # by --dry-run aur-deploy and removed by aur-deploy; dotfiles, files .SRCINFO still names and
-# flagged index entries are never pruned, and a failed commit rolls the removal back. With the
+# flagged index entries are never pruned, top-level submodules (gitlinks) and the ignored
+# files inside them survive, and a failed commit rolls the removal back. With the
 # key unset or false, dropped files stay in the clone. A non-boolean value is refused.
 
 set -uo pipefail
@@ -187,8 +188,31 @@ PY
 run eff-on-text config show effective || fail "config show effective failed" eff-on-text
 grep -Fxq '  prune_extra_files: true' "$tmp/eff-on-text.out" || fail "config show effective did not show prune_extra_files" eff-on-text
 
+# A tracked top-level submodule is never pruned: git rm would remove its checkout and the
+# ignored local files inside it, which a rollback cannot restore.
+subsrc="$tmp/subsrc"
+git init -q -b master "$subsrc"
+printf '*.local\n' > "$subsrc/.gitignore"
+printf 'vendored\n' > "$subsrc/README"
+git -C "$subsrc" add .gitignore README
+git -C "$subsrc" -c user.email=t@example.com -c user.name=t commit -q -m 'Add vendored tree'
+git -C "$clone" submodule add -q "$subsrc" vendor >/dev/null 2>&1 || fail "could not add the vendor submodule"
+git -C "$clone" commit -q -m 'Add vendor submodule'
+printf 'local secret\n' > "$clone/vendor/secret.local"
+[[ "$(git -C "$clone" ls-files -s vendor | cut -d' ' -f1)" == 160000 ]] || fail "vendor is not a gitlink in the clone"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "the vendor submodule left the clone dirty"
+# Usage: expect_vendor <name>; the submodule checkout and its ignored file are intact.
+expect_vendor() {
+    [[ -f "$clone/vendor/README" && -f "$clone/vendor/secret.local" ]] \
+        || fail "$1 removed the vendor submodule checkout or its ignored file" "$1"
+    [[ "$(git -C "$clone" ls-files -s vendor | cut -d' ' -f1)" == 160000 ]] || fail "$1 dropped the vendor gitlink" "$1"
+    grep -Fq 'vendor' "$tmp/$1.out" && fail "$1 reported the vendor submodule" "$1"
+    return 0
+}
+
 head_before=$(head_of "$clone")
 expect_status on-status 3
+expect_vendor on-status
 grep -Fq 'dropped extra file notes.txt will be deleted' "$tmp/on-status.out" \
     || fail "aur-status did not report the dropped notes.txt" on-status
 grep -Fq 'dropped extra file local.patch will be deleted' "$tmp/on-status.out" \
@@ -237,6 +261,7 @@ run on-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with prune_extra_f
 [[ "$(head_of "$clone")" == "$head_before" ]] || fail "--dry-run aur-deploy committed" on-dry
 [[ -f "$clone/notes.txt" && -f "$clone/local.patch" ]] || fail "--dry-run aur-deploy removed a file" on-dry
 [[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "--dry-run aur-deploy left the clone dirty" on-dry
+expect_vendor on-dry
 
 # A file .SRCINFO still names as a local source is never pruned.
 export FAKE_SRCINFO="$tmp/notes.srcinfo"
@@ -269,6 +294,7 @@ grep -Fq 'Failed to commit changes' "$tmp/hook.out" "$tmp/hook.err" || fail "aur
 [[ "$(head_of "$clone")" == "$head_before" ]] || fail "a failed commit moved HEAD" hook
 [[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "a failed commit left the clone dirty" hook
 [[ -f "$clone/notes.txt" && -f "$clone/local.patch" ]] || fail "a failed commit did not restore the pruned files" hook
+expect_vendor hook
 rm -f "$clone/.git/hooks/pre-commit"
 
 # The deploy removes both, keeps the dotfiles, and a stale *.install is deleted once.
@@ -279,9 +305,11 @@ run old-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with a stale old.
 [[ "$(grep -Fxc 'deleted file: old.install' "$tmp/old-dry.out")" == 1 ]] \
     || fail "--dry-run aur-deploy did not list old.install for deletion exactly once" old-dry
 run prune aur-deploy || fail "aur-deploy with prune_extra_files failed" prune
-name_for_fail=prune expect_tree PKGBUILD .SRCINFO .gitignore .nvchecker.toml fix.patch
+name_for_fail=prune expect_tree PKGBUILD .SRCINFO .gitignore .gitmodules .nvchecker.toml fix.patch vendor
 [[ ! -e "$clone/notes.txt" && ! -e "$clone/local.patch" ]] || fail "aur-deploy left a pruned file in the work tree" prune
+expect_vendor prune
 expect_status prune-status 0
+expect_vendor prune-status
 
 if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
