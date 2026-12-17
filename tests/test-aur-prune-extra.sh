@@ -341,6 +341,44 @@ grep -Fq 'dropped extra file orphan.link will be deleted' "$tmp/link-status.out"
     || fail "aur-status did not report the unreferenced orphan.link" link-status
 grep -Eq '(real\.patch|CHANGELOG\.md|alias\.patch|NEWS) will be deleted' "$tmp/link-status.out" \
     && fail "aur-status promised to delete a file a .SRCINFO symlink chain keeps" link-status
+
+# A PKGBUILD edited before .SRCINFO was regenerated may name a tracked symlink: deploy
+# regenerates the metadata and keeps the whole chain, so aur-status holds back the link and
+# every candidate it reaches (alias.patch -> sub/fwd -> real.patch, NEWS -> CHANGELOG.md),
+# while the unrelated drop.txt and orphan.link are still promised.
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+cp "$tmp/patch.srcinfo" "$repo/aur/.SRCINFO"
+printf 'pkgname=demopkg\npkgver=1.0.0\npkgrel=1\narch=(any)\nchangelog=NEWS\nsource=()\nsource+=(alias.patch)\npackage() { :; }\n' \
+    > "$repo/aur/PKGBUILD"
+head_before=$(head_of "$clone")
+for args in '' --diff; do
+    tag="chain-edit${args:+-diff}"
+    expect_status "$tag" 3 ${args:+"$args"}
+    for name in alias.patch real.patch NEWS CHANGELOG.md; do
+        grep -Fq "dropped extra file $name is not in .SRCINFO, but PKGBUILD may use it" "$tmp/$tag.out" \
+            || fail "aur-status ${args:-} did not hold back $name, which an edited PKGBUILD keeps through a symlink" "$tag"
+    done
+    grep -Eq '(alias\.patch|real\.patch|NEWS|CHANGELOG\.md) will be deleted' "$tmp/$tag.out" \
+        && fail "aur-status ${args:-} promised to delete a file an edited PKGBUILD keeps through a symlink" "$tag"
+    for name in drop.txt orphan.link; do
+        grep -Fq "dropped extra file $name will be deleted" "$tmp/$tag.out" \
+            || fail "aur-status ${args:-} stopped promising to delete the unrelated $name" "$tag"
+    done
+    [[ -n "$args" ]] || continue
+    for name in alias.patch real.patch NEWS CHANGELOG.md; do
+        grep -Fxq "Diff ($name): pending deletion from AUR clone" "$tmp/$tag.out" \
+            && fail "aur-status --diff listed $name for deletion" "$tag"
+        grep -Fxq "Diff ($name): not in .SRCINFO, but PKGBUILD may use it; regenerate .SRCINFO to see whether deploy deletes it" "$tmp/$tag.out" \
+            || fail "aur-status --diff did not list $name as a deletion candidate" "$tag"
+    done
+    grep -Fxq 'Diff (drop.txt): pending deletion from AUR clone' "$tmp/$tag.out" \
+        || fail "aur-status --diff stopped listing drop.txt for deletion" "$tag"
+done
+[[ "$(head_of "$clone")" == "$head_before" && -z "$(git -C "$clone" status --porcelain)" ]] \
+    || fail "aur-status changed the clone" chain-edit
+cp "$tmp/PKGBUILD.orig" "$repo/aur/PKGBUILD"
+export FAKE_SRCINFO="$tmp/link.srcinfo"
+cp "$tmp/link.srcinfo" "$repo/aur/.SRCINFO"
 run link-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with symlinked sources failed" link-dry
 [[ "$(grep '^deleted file: ' "$tmp/link-dry.out" | sort)" == $'deleted file: drop.txt\ndeleted file: orphan.link' ]] \
     || fail "--dry-run aur-deploy did not preview exactly drop.txt and orphan.link" link-dry

@@ -361,6 +361,32 @@ _aur_st_inspect_deployment() {
         for i in "${recipe_uses[@]}"; do
             unconfirmed["$i"]=1
         done
+        # A matched tracked symlink keeps its whole chain once deploy regenerates .SRCINFO,
+        # so every candidate the walk visits is unconfirmed too. Nothing is planned here:
+        # the walk reads the index as it is.
+        # shellcheck disable=SC2034 # Filled through _aur_tree_file's nameref; only the chain matters here.
+        local blob status link
+        local -a chain=()
+        local -A stale_index=() _aur_planned=()
+        for i in "${!AUR_ST_STALE_FILES[@]}"; do
+            stale_index["${AUR_ST_STALE_FILES[i]}"]=$((i + 1))
+        done
+        for i in "${recipe_uses[@]}"; do
+            [[ -n "${AUR_ST_STALE_FILES[i - 1]+set}" ]] || continue
+            chain=()
+            status=0
+            _aur_tree_file "$repo" :0 "${AUR_ST_STALE_FILES[i - 1]}" blob chain || status=$?
+            if (( status == 2 )); then
+                # The clone cannot be read, so no deletion can be promised.
+                for link in "${stale_index[@]}"; do
+                    unconfirmed["$link"]=1
+                done
+                break
+            fi
+            for link in "${chain[@]}"; do
+                [[ -z "${stale_index[$link]:-}" ]] || unconfirmed["${stale_index[$link]}"]=1
+            done
+        done
     fi
     for i in "${!AUR_ST_STALE_FILES[@]}"; do
         name="$(printf '%q' "${AUR_ST_STALE_FILES[i]}")"
