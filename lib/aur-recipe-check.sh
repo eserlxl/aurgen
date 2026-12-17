@@ -228,14 +228,21 @@ _aur_srcinfo_local_source() {
 # Follow a repo-relative path through <tree> (a commit, or :0 for the index) as makepkg's
 # -f test follows it in a checkout: the entry must be a regular file, or a symlink whose
 # chain of in-tree targets ends at one. Entries in the caller's _aur_planned map (path ->
-# missing|blob) override the tree. Stores the blob id, empty for a planned file.
+# missing|blob) override the tree. Stores the blob id, empty for a planned file. With a
+# paths-var, appends each in-tree path the chain visits, the start path included.
 # Returns 1 when the path is not a file there, 2 when the clone cannot be read.
-# Usage: _aur_tree_file <repo> <tree> <path> <blob-var>
+# Usage: _aur_tree_file <repo> <tree> <path> <blob-var> [paths-var]
 _aur_tree_file() {
     local LC_ALL=C repo="$1" tree="$2" path="$3" hops=0 line mode type oid target dir
     local -n _blob="$4"
+    if [[ -n "${5:-}" ]]; then
+        local -n _aur_chain_paths="$5"
+    else
+        local -a _aur_chain_paths=()
+    fi
     _blob=""
     while (( hops++ < 40 )); do
+        _aur_chain_paths+=("$path")
         case "${_aur_planned[$path]-}" in
             blob) return 0 ;;
             missing) return 1 ;;
@@ -436,15 +443,35 @@ aur_pruned_extra_files() {
         "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         [[ -z "$name" ]] || keep_names["$name"]=1
     done
+    # A tracked symlink keeps every in-tree path of its chain, as aur_validate_local_sources
+    # follows it in the index. Nothing is planned here: the walk reads the index as it is.
+    # shellcheck disable=SC2034 # Filled through _aur_tree_file's nameref; only the chain matters here.
+    local blob status follow
+    local -a chain=()
+    local -A _aur_planned=()
     while IFS= read -r line || [[ -n "$line" ]]; do
+        follow=1
         if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
             value="${BASH_REMATCH[2]}"
+            # makepkg tests an absolute hook path as is, never inside the clone.
+            [[ "$value" != /* ]] || follow=0
         elif ! _aur_srcinfo_local_source "$line" value; then
             continue
         fi
         [[ -n "$value" ]] || continue
         name=$(realpath -ms --relative-to="$aur_repo_path" -- "$aur_repo_path/$value") || return 1
         keep_names["$name"]=1
+        [[ "$follow" == 1 && "$name" != . && "$name" != .. && "$name" != ../* ]] || continue
+        chain=()
+        status=0
+        _aur_tree_file "$aur_repo_path" :0 "$name" blob chain || status=$?
+        if (( status == 2 )); then
+            err "[aur-integration] Cannot follow $value in the AUR clone at $aur_repo_path"
+            return 1
+        fi
+        for name in "${chain[@]}"; do
+            keep_names["$name"]=1
+        done
     done < "$srcinfo" || return 1
     # List index entries with their mode: a gitlink (mode 160000) is a submodule checkout,
     # which git rm would remove along with ignored local files inside it, so it is never

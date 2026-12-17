@@ -311,6 +311,38 @@ expect_vendor prune
 expect_status prune-status 0
 expect_vendor prune-status
 
+# A tracked symlink .SRCINFO names keeps every file of its chain, as the local-source check
+# follows it in the index, also through a subdirectory link (alias.patch -> sub/fwd ->
+# ../real.patch); an unreferenced symlink and a dropped regular file are still pruned.
+mkdir -p "$clone/sub"
+printf 'real\n' > "$clone/real.patch"
+printf 'changes\n' > "$clone/CHANGELOG.md"
+printf 'dropped\n' > "$clone/drop.txt"
+ln -s sub/fwd "$clone/alias.patch"
+ln -s ../real.patch "$clone/sub/fwd"
+ln -s CHANGELOG.md "$clone/NEWS"
+ln -s real.patch "$clone/orphan.link"
+git -C "$clone" add real.patch CHANGELOG.md drop.txt alias.patch sub/fwd NEWS orphan.link
+git -C "$clone" commit -q -m 'Add symlinked sources'
+srcinfo_with fix.patch alias.patch | sed 's/^\tarch = any$/&\n\tchangelog = NEWS/' > "$tmp/link.srcinfo"
+export FAKE_SRCINFO="$tmp/link.srcinfo"
+cp "$tmp/link.srcinfo" "$repo/aur/.SRCINFO"
+expect_status link-status 3
+grep -Fq 'dropped extra file drop.txt will be deleted' "$tmp/link-status.out" \
+    || fail "aur-status did not report the dropped drop.txt" link-status
+grep -Fq 'dropped extra file orphan.link will be deleted' "$tmp/link-status.out" \
+    || fail "aur-status did not report the unreferenced orphan.link" link-status
+grep -Eq '(real\.patch|CHANGELOG\.md|alias\.patch|NEWS) will be deleted' "$tmp/link-status.out" \
+    && fail "aur-status promised to delete a file a .SRCINFO symlink chain keeps" link-status
+run link-dry --dry-run aur-deploy || fail "--dry-run aur-deploy with symlinked sources failed" link-dry
+[[ "$(grep '^deleted file: ' "$tmp/link-dry.out" | sort)" == $'deleted file: drop.txt\ndeleted file: orphan.link' ]] \
+    || fail "--dry-run aur-deploy did not preview exactly drop.txt and orphan.link" link-dry
+run link-deploy aur-deploy || fail "aur-deploy with symlinked sources failed" link-deploy
+name_for_fail=link-deploy expect_tree PKGBUILD .SRCINFO .gitignore .gitmodules .nvchecker.toml fix.patch vendor \
+    alias.patch sub real.patch NEWS CHANGELOG.md
+[[ "$(git -C "$upstream" ls-tree master sub/fwd NEWS alias.patch | cut -d' ' -f1)" == $'120000\n120000\n120000' ]] \
+    || fail "the pushed tree lost a symlink of the kept chains" link-deploy
+
 if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
 else
