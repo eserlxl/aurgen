@@ -18,7 +18,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-prune-extra.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-prune-extra.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
 export XDG_CACHE_HOME="$tmp/cache"
@@ -315,6 +315,21 @@ if [[ -f "$ROOT/doc/AUR.md" ]]; then
     grep -Fq -- '- **`prune_extra_files`**' "$ROOT/doc/AUR.md" || fail "doc/AUR.md does not name prune_extra_files"
 else
     printf 'SKIP: doc/AUR.md absent (trimmed source tree), prune_extra_files doc row not run\n'
+fi
+
+# A failing mktemp stops this file before it builds a fixture path from an empty tmp:
+# the mkdir probe logs any call, which would otherwise create $tmp/bin as /bin and write
+# the command stubs there. The probes are functions, so they also run when the temp
+# mount is noexec.
+if ! fixture_mktemp_probe_child; then
+    if fixture_probe_failing_mktemp "$ROOT/tests/test-aur-prune-extra.sh" "$tmp/probe.log" >"$tmp/probe.out" 2>&1; then
+        fail "test-aur-prune-extra.sh succeeded although mktemp failed" probe
+    fi
+    grep -q '^mktemp ' "$tmp/probe.log" || fail "the failing mktemp probe never ran" probe
+    if grep -q '^mkdir ' "$tmp/probe.log"; then
+        cat "$tmp/probe.log"
+        fail "test-aur-prune-extra.sh created directories after mktemp failed" probe
+    fi
 fi
 
 echo "PASS: aur_integration.prune_extra_files status, dry run, deploy, refusals and rollback"
