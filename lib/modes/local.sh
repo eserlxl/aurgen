@@ -16,9 +16,15 @@ fi
 
 init_error_trap
 
-if ! declare -F aurgen_write_artifact >/dev/null; then
-    # shellcheck source=/dev/null
-    source "$(dirname -- "${BASH_SOURCE[0]}")/aur.sh" || return 1
+if ! declare -F aurgen_write_artifact >/dev/null || ! declare -F aurgen_select_archive_files >/dev/null; then
+    _local_archive_dir="${LIB_INSTALL_DIR:-}"
+    if [[ -z "$_local_archive_dir" || ! -f "$_local_archive_dir/aur-archive.sh" ]]; then
+        _local_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+    fi
+    # shellcheck source=../aur-archive.sh
+    # shellcheck disable=SC1091
+    . "$_local_archive_dir/aur-archive.sh" || return 1
+    unset _local_archive_dir
 fi
 
 _local_write_tarball() (

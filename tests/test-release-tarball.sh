@@ -96,6 +96,36 @@ if [[ "$(cat "$extract/café.txt")" != "cafe" ]]; then
     fail "extracted non-ASCII path is not the tagged content" "$extract/café.txt"
 fi
 
+# lib/aur-archive.sh is a leaf: it refuses direct execution, loads without mode_aur or
+# the recipe verifier, and finds project-metadata.sh beside itself under every
+# LIB_INSTALL_DIR state, producing the same bytes as the tarball built through aur.sh.
+if bash "$ROOT/lib/aur-archive.sh" >/dev/null 2>&1; then
+    fail "executing lib/aur-archive.sh directly should fail"
+fi
+mkdir -p "$tmp/nolib"
+for lib_state in unset "$ROOT/lib" "$tmp/nolib"; do
+    leaf_out="$tmp/leaf-${lib_state//\//_}.tar.gz"
+    leaf_err="$tmp/leaf-${lib_state//\//_}.err"
+    leaf_env=(env -u LIB_INSTALL_DIR)
+    [[ "$lib_state" == unset ]] || leaf_env+=("LIB_INSTALL_DIR=$lib_state")
+    if ! "${leaf_env[@]}" bash -c '
+            set -u
+            source "$1/lib/helpers.sh" || exit 1
+            source "$1/lib/aur-archive.sh" || exit 1
+            for fn in aurgen_write_artifact aur_create_tarball _aur_load_source_filter \
+                aurgen_select_archive_files _aur_paths_fit_argv _aur_build_archive_exclusions _aur_write_tarball; do
+                declare -F "$fn" >/dev/null || { echo "missing $fn"; exit 1; }
+            done
+            for fn in mode_aur aur_save_install_baseline _aur_make_check_dir filter_pkgbuild_sources; do
+                if declare -F "$fn" >/dev/null; then echo "unexpected $fn"; exit 1; fi
+            done
+            aur_create_tarball v1.0.0 "$2"
+        ' _ "$ROOT" "$leaf_out" > "$leaf_err" 2>&1; then
+        fail "standalone lib/aur-archive.sh failed with LIB_INSTALL_DIR=${lib_state}" "$leaf_err"
+    fi
+    cmp -s "$out1" "$leaf_out" || fail "standalone lib/aur-archive.sh tarball differs with LIB_INSTALL_DIR=${lib_state}"
+done
+
 (
     dest="$tmp/failed-archives"
     mkdir "$dest"

@@ -61,6 +61,26 @@ source "$ROOT/lib/helpers.sh"
 # shellcheck source=../lib/modes/local.sh
 source "$ROOT/lib/modes/local.sh"
 
+# local.sh takes its archive helpers from the lib/aur-archive.sh leaf, never from the
+# aur release mode, under every LIB_INSTALL_DIR state.
+mkdir -p "$tmp/nolib"
+for lib_state in current unset "$ROOT/lib" "$tmp/nolib"; do
+    if [[ "$lib_state" != current ]]; then
+        leaf_env=(env -u LIB_INSTALL_DIR)
+        [[ "$lib_state" == unset ]] || leaf_env+=("LIB_INSTALL_DIR=$lib_state")
+        if ! "${leaf_env[@]}" bash -c '
+                source "$1/lib/colors.sh" && source "$1/lib/helpers.sh" && source "$1/lib/modes/local.sh" || exit 1
+                declare -F aurgen_write_artifact aurgen_select_archive_files >/dev/null || exit 1
+                ! declare -F mode_aur >/dev/null && ! declare -F _aur_make_check_dir >/dev/null
+            ' _ "$ROOT" > "$tmp/leaf.err" 2>&1; then
+            fail "sourcing local.sh alone with LIB_INSTALL_DIR=${lib_state} should load only the archive leaf: $(<"$tmp/leaf.err")"
+        fi
+    elif ! declare -F aurgen_write_artifact aurgen_select_archive_files >/dev/null ||
+        declare -F mode_aur >/dev/null; then
+        fail "sourcing local.sh should load the archive leaf without mode_aur"
+    fi
+done
+
 filter_pkgbuild_sources() { cat; }
 
 write_pkgbuild0() {
