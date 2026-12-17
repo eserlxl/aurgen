@@ -310,6 +310,63 @@ if [[ "$(cat "$tmp/dataonly-kept.out")" != "data:usr/share/demo:644" ]]; then
     exit 1
 fi
 
+# A loaded config with package: only has no copy rules. get_copy_directories
+# must not take the empty rules for "nothing loaded" and reload the defaults
+# from the absent aur/aurgen.install.yaml (a dry run reads the import preview
+# under aur/dry-run/). A no-argument load reads that staged preview, as the
+# real run reads the config its import writes; with neither file present the
+# eight defaults still apply.
+mkdir -p "$tmp/pkgonly/aur/dry-run"
+cat > "$tmp/pkgonly/aur/dry-run/aurgen.install.yaml" <<'EOF'
+package:
+  name: demo
+EOF
+if ! (
+    export AUR_DIR="$tmp/pkgonly/aur"
+    export AURGEN_ERROR_LOG="$tmp/err-pkgonly.log"
+    export DEBUG_LEVEL=0
+    export color_enabled=0
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    # shellcheck source=../lib/config.sh
+    source "$ROOT/lib/config.sh"
+    load_aurgen_config "$AUR_DIR/dry-run/aurgen.install.yaml" || exit 1
+    get_copy_directories >"$tmp/pkgonly-path.out" || exit 1
+    get_copy_directories --install-vars >"$tmp/pkgonly-vars.out" || exit 1
+    # shellcheck disable=SC2034 # read by load_aurgen_config
+    AURGEN_IMPORT_PREVIEW_CONFIG="$AUR_DIR/dry-run/aurgen.install.yaml"
+    load_aurgen_config || exit 1
+    get_copy_directories >"$tmp/pkgonly-preview.out" || exit 1
+    unset AURGEN_IMPORT_PREVIEW_CONFIG
+    load_aurgen_config || exit 1
+    get_copy_directories
+) >"$tmp/pkgonly-defaults.out" 2>"$tmp/pkgonly.err"; then
+    echo "a package:-only config failed to load"
+    cat "$tmp/pkgonly.err"
+    exit 1
+fi
+if [[ -s "$tmp/pkgonly-path.out" ]]; then
+    echo "get_copy_directories restored the default copy rules after a package:-only config was loaded"
+    cat "$tmp/pkgonly-path.out"
+    exit 1
+fi
+if [[ "$(cat "$tmp/pkgonly-vars.out")" != "" ]]; then
+    echo "get_copy_directories --install-vars emitted copy rules for a package:-only config"
+    cat "$tmp/pkgonly-vars.out"
+    exit 1
+fi
+if [[ -s "$tmp/pkgonly-preview.out" ]]; then
+    echo "load_aurgen_config ignored the staged import preview and loaded the default copy rules"
+    cat "$tmp/pkgonly-preview.out"
+    exit 1
+fi
+if [[ "$(wc -l < "$tmp/pkgonly-defaults.out")" -ne 8 ]]; then
+    echo "a missing config no longer falls back to the eight default copy rules"
+    cat "$tmp/pkgonly-defaults.out"
+    cat "$tmp/pkgonly.err"
+    exit 1
+fi
+
 # ../x is not the last section, so the in-loop save must refuse it.
 mkdir -p "$tmp/dotdot/aur"
 cat > "$tmp/dotdot/aur/aurgen.install.yaml" <<'EOF'

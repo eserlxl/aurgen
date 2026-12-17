@@ -46,6 +46,10 @@ COPY_RULES_OPT=""
 COPY_RULES_EXTRA=()
 # All copy rules in config order, using the same entry format.
 COPY_RULES_ORDERED=()
+# 1 once load_aurgen_config or parse_yaml_config has completed. A loaded
+# config may define no copy rules at all, so empty rules alone do not mean
+# that nothing was loaded.
+AURGEN_CONFIG_LOADED=0
 
 # Package metadata from a top-level package: section. Empty when the section is absent.
 PKG_NAME=""
@@ -440,7 +444,14 @@ aurgen_config_file() {
 # Usage: load_aurgen_config [config_file]
 load_aurgen_config() {
     local aur_config_file="${1:-$(aurgen_config_file)}"
+    # A dry run that staged the first-run import reads it, as the real run
+    # reads the config its import writes. An explicit or saved config wins.
+    if [[ -z "${1:-}" && -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$aur_config_file" &&
+          -n "${AURGEN_IMPORT_PREVIEW_CONFIG:-}" && -f "$AURGEN_IMPORT_PREVIEW_CONFIG" ]]; then
+        aur_config_file="$AURGEN_IMPORT_PREVIEW_CONFIG"
+    fi
 
+    AURGEN_CONFIG_LOADED=0
     _reset_package_vars
 
     # Initialize with defaults
@@ -487,6 +498,7 @@ load_aurgen_config() {
         # Parse YAML configuration
         parse_yaml_config "$aur_config_file" || return 1
     fi
+    AURGEN_CONFIG_LOADED=1
 }
 
 # Store an additional copy rule.
@@ -586,6 +598,7 @@ parse_yaml_config() {
     local pkg_known_keys="name, description, url, epoch, gpg_key, install, check, source, git_branch, install_messages, arch, depends, optdepends, makedepends, checkdepends, conflicts, groups, provides, replaces, options, backup, install_vars, build_vars, cmake_args, meson_args, keep, exclude, license, post_package, prepare, build, local_sources"
     local copy_known_keys="source, destination, permissions, exclude"
 
+    AURGEN_CONFIG_LOADED=0
     _reset_package_vars
 
     # shellcheck disable=SC2094 # _config_invalid_line only prints the file name
@@ -834,6 +847,7 @@ parse_yaml_config() {
     if [[ "$in_package" -eq 0 && "$in_aur" -eq 0 && -n "$current_section" ]]; then
         _save_copy_section "$current_section" "$source_dir" "$dest_dir" "$permissions" "$excludes" || return 1
     fi
+    AURGEN_CONFIG_LOADED=1
 }
 
 # Write a configuration file from the shared template.
@@ -1388,10 +1402,14 @@ validate_config() {
 # Usage: get_copy_directories [--install-vars]
 get_copy_directories() {
     # Callers read stdout as copy rules, so every diagnostic goes to stderr.
-    # Load configuration if not already loaded. Extra rules count: a file that
-    # only names a directory such as data/ must not be replaced by the defaults.
+    # Load configuration if not already loaded. A loaded config with no copy
+    # rules (package: only) keeps none; reloading would restore the defaults.
+    # Rules set in memory without a load count too, extra rules included: a
+    # caller that only names a directory such as data/ keeps just that rule.
     local -a caller_install_vars=()
-    if [[ -z "$COPY_RULES_BIN$COPY_RULES_LIB$COPY_RULES_ETC$COPY_RULES_SHARE$COPY_RULES_INCLUDE$COPY_RULES_LOCAL$COPY_RULES_VAR$COPY_RULES_OPT" && ${#COPY_RULES_EXTRA[@]} -eq 0 ]]; then
+    if [[ "${AURGEN_CONFIG_LOADED:-0}" != 1 &&
+          -z "$COPY_RULES_BIN$COPY_RULES_LIB$COPY_RULES_ETC$COPY_RULES_SHARE$COPY_RULES_INCLUDE$COPY_RULES_LOCAL$COPY_RULES_VAR$COPY_RULES_OPT" &&
+          ${#COPY_RULES_EXTRA[@]} -eq 0 ]]; then
         # A direct caller can supply make assignments before loading any copy rules.
         if [[ "${1:-}" == --install-vars ]] && (( ${#PKG_INSTALL_VARS[@]} )); then
             validate_config >&2 || return 1

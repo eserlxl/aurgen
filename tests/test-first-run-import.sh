@@ -519,3 +519,90 @@ if (( sandbox )); then
     [[ ! -e "$aurdeploy/aur/aurgen.install.yaml" ]] || fail "the aur-deploy preview wrote aur/aurgen.install.yaml"
     [[ -f "$aurdeploy/aur/dry-run/aurgen.install.yaml" ]] || fail "the aur-deploy preview did not stage the import in aur/dry-run"
 fi
+
+# A package:-only config has no copy rules. A preview that reads the staged
+# config must generate the package() the real run generates from the written
+# one, without the eight default copy rules or their copy_tree() helper.
+# Usage: make_cmake_repo <dir>
+make_cmake_repo() {
+    mkdir -p "$1/aur" || exit 1
+    printf '%s\n' 'cmake_minimum_required(VERSION 3.10)' 'project(tmpcleaner C)' \
+        'add_executable(tmpcleaner main.c)' 'install(TARGETS tmpcleaner DESTINATION bin)' > "$1/CMakeLists.txt" || exit 1
+    printf '%s\n' 'int main(void) { return 0; }' > "$1/main.c" || exit 1
+    git -C "$1" init -q -b master || exit 1
+    git -C "$1" config user.email "t@example.com" || exit 1
+    git -C "$1" config user.name "t" || exit 1
+    git -C "$1" config commit.gpgsign false || exit 1
+    git -C "$1" remote add origin "https://github.com/eserlxl/tmpCleaner.git" || exit 1
+    git -C "$1" add -A || exit 1
+    git -C "$1" commit -q -m init || exit 1
+}
+package_fn() { sed -n '/^package() {$/,/^}$/p' "$1"; }
+# Usage: expect_cmake_previews <dir> <pkgname> <copy rules: 0|1> <setup command...>
+# Runs the setup before each preview, then checks both previews against the
+# package() in <dir>/aur/PKGBUILD.0 that a later real run must write. With
+# copy rules 0 the staged config has none, so no copy_tree() may appear.
+expect_cmake_previews() {
+    local dir="$1" name="$2" copy_rules="$3" mode
+    shift 3
+    for mode in git aur; do
+        "$@" || exit 1
+        (cd "$dir" && "$ROOT/bin/aurgen" -n --dry-run "$mode") >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+            fail "aurgen --dry-run $mode failed on a CMake project"
+        [[ ! -e "$dir/aur/aurgen.install.yaml" ]] || fail "the $mode preview wrote aur/aurgen.install.yaml"
+        grep -qx "pkgname=$name" "$dir/aur/dry-run/PKGBUILD.0" ||
+            fail "the $mode preview did not read the staged config" "$dir/aur/dry-run/PKGBUILD.0"
+        if (( ! copy_rules )) && grep -Fq copy_tree "$dir/aur/dry-run/PKGBUILD.0"; then
+            fail "the $mode preview restored the default copy rules for a package:-only config" "$dir/aur/dry-run/PKGBUILD.0"
+        fi
+        package_fn "$dir/aur/dry-run/PKGBUILD.0" >| "$tmp/cmake-$mode.package" || exit 1
+        [[ -s "$tmp/cmake-$mode.package" ]] || fail "the $mode preview has no package()" "$dir/aur/dry-run/PKGBUILD.0"
+    done
+}
+# Usage: expect_cmake_real_run <dir> <copy rules: 0|1>
+expect_cmake_real_run() {
+    local dir="$1" copy_rules="$2" mode
+    (cd "$dir" && "$ROOT/bin/aurgen" -n git) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+        fail "aurgen git failed on a CMake project"
+    [[ -f "$dir/aur/aurgen.install.yaml" ]] || fail "aurgen git left no aur/aurgen.install.yaml"
+    if (( ! copy_rules )) && grep -Fq copy_tree "$dir/aur/PKGBUILD.0"; then
+        fail "the real run generated copy rules for a package:-only config" "$dir/aur/PKGBUILD.0"
+    fi
+    package_fn "$dir/aur/PKGBUILD.0" >| "$tmp/cmake-real.package" || exit 1
+    for mode in git aur; do
+        cmp -s "$tmp/cmake-real.package" "$tmp/cmake-$mode.package" ||
+            fail "the $mode preview's package() differs from the real run's" "$tmp/cmake-$mode.package"
+    done
+}
+
+# A package:-only config a maintainer left in aur/dry-run carries no import
+# tag, so the preview adopts it; the real run reads the same file from aur/.
+cmkprev="$tmp/cmake-preview"
+make_cmake_repo "$cmkprev"
+printf '%s\n' 'package:' '  name: cmake-preview' >| "$tmp/cmake-preview.yaml" || exit 1
+stage_cmake_preview() {
+    rm -rf -- "$cmkprev/aur/dry-run" && mkdir -p "$cmkprev/aur/dry-run" &&
+        cp "$tmp/cmake-preview.yaml" "$cmkprev/aur/dry-run/aurgen.install.yaml"
+}
+expect_cmake_previews "$cmkprev" cmake-preview 0 stage_cmake_preview
+rm -rf -- "$cmkprev/aur/dry-run" || exit 1
+cp "$tmp/cmake-preview.yaml" "$cmkprev/aur/aurgen.install.yaml" || exit 1
+expect_cmake_real_run "$cmkprev" 0
+
+if (( sandbox )); then
+    # The first-run import of an unimported hand-written recipe appends its
+    # package: section to the default template, eight copy rules included.
+    # The preview stages that config under aur/dry-run and must still match
+    # the package() of the real run, which writes it to aur/.
+    # The recipe's check() is dropped: its make test would fail the aur
+    # preview, since this CMake repo has no Makefile.
+    cmkhand="$tmp/cmake-hand"
+    mkdir -p "$cmkhand/aur" || exit 1
+    sed '/^check() {$/,/^}$/d' "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" >| "$cmkhand/aur/PKGBUILD" || exit 1
+    ! grep -q 'make test' "$cmkhand/aur/PKGBUILD" || fail "the CMake recipe still runs make test" "$cmkhand/aur/PKGBUILD"
+    cp "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install" "$cmkhand/aur/" || exit 1
+    make_cmake_repo "$cmkhand"
+    clear_cmake_hand_preview() { rm -rf -- "$cmkhand/aur/dry-run"; }
+    expect_cmake_previews "$cmkhand" linux-tmpcleaner 1 clear_cmake_hand_preview
+    expect_cmake_real_run "$cmkhand" 1
+fi
