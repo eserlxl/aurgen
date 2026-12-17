@@ -214,11 +214,13 @@ for owner in fork team; do
 done
 git -C "$tag_repo" tag -a v1.0.0 -m v1.0.0 || exit 1
 git -C "$tag_repo" push -q origin refs/tags/v1.0.0 || exit 1
-check_remote_tag() {
+run_tag_lib() {
     (
         cd "$tag_repo" || exit 1
         export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tag_repo" REPO_NAME=tool PKGNAME=tool GH_USER="$1"
         export AURGEN_LOG="$tmp/tag.log" AURGEN_ERROR_LOG="$tmp/tag-error.log" color_enabled=0
+        # The recipe rows below are archive recipes; release rows pass PKG_SOURCE=release.
+        export PKG_SOURCE="${PKG_SOURCE:-archive}"
         # shellcheck source=../lib/colors.sh
         source "$ROOT/lib/colors.sh"
         init_colors
@@ -226,8 +228,12 @@ check_remote_tag() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
-        aur_require_remote_tag "${2:-v1.0.0}"
+        shift
+        "$@"
     ) >"$tmp/tag.out" 2>"$tmp/tag.err"
+}
+check_remote_tag() {
+    run_tag_lib "$1" aur_require_remote_tag "${2:-v1.0.0}"
 }
 check_remote_tag fork || fail "the origin owner's tag check failed" "$tmp/tag.err"
 if check_remote_tag team; then
@@ -265,6 +271,26 @@ PKGBUILD0="$tmp/recipe-team/PKGBUILD.0" AURGEN_PUSH_TAG=1 check_remote_tag team 
 remote_has_tag team v1.2.0 || fail "AURGEN_PUSH_TAG=1 did not push v1.2.0 to team for a recipe on team/tool" "$tmp/tag.err"
 if remote_has_tag fork v1.2.0; then
     fail "AURGEN_PUSH_TAG=1 pushed v1.2.0 to origin for a recipe that downloads from team/tool" "$tmp/tag.err"
+fi
+# package.source=release creates the release on GH_USER's repository while its generated
+# PKGBUILD.0 names only the local tarball, so --push-tag previews and pushes there, not to origin.
+mkdir -p "$tmp/recipe-release" || exit 1
+# shellcheck disable=SC2016 # makepkg variables stay literal in the recipe
+{
+    printf '%s\n' 'pkgname=tool' 'pkgver=1.0.0' 'pkgrel=1' "url='https://github.com/fork/tool'"
+    printf '%s\n' 'source=("$pkgname-$pkgver.tar.gz")'
+} > "$tmp/recipe-release/PKGBUILD.0" || exit 1
+git -C "$tag_repo" tag -a v1.3.0 -m v1.3.0 || exit 1
+PKG_SOURCE=release PKGBUILD0="$tmp/recipe-release/PKGBUILD.0" dry_run=1 run_tag_lib team aur_check_push_tag v1.3.0 \
+    || fail "dry-run aur_check_push_tag failed for a release recipe under GH_USER" "$tmp/tag.err"
+grep -Fq '[aur] (dry run) Would push tag v1.3.0 to https://github.com/team/tool' "$tmp/tag.out" "$tmp/tag.err" \
+    || fail "the release dry-run push preview should name the GH_USER repository" "$tmp/tag.err"
+remote_has_tag team v1.3.0 && fail "the dry-run push preview pushed v1.3.0" "$tmp/tag.err"
+PKG_SOURCE=release PKGBUILD0="$tmp/recipe-release/PKGBUILD.0" AURGEN_PUSH_TAG=1 check_remote_tag team v1.3.0 \
+    || fail "AURGEN_PUSH_TAG=1 failed for a release recipe under GH_USER" "$tmp/tag.err"
+remote_has_tag team v1.3.0 || fail "AURGEN_PUSH_TAG=1 did not push v1.3.0 to team for a release recipe" "$tmp/tag.err"
+if remote_has_tag fork v1.3.0; then
+    fail "AURGEN_PUSH_TAG=1 pushed v1.3.0 to origin while the release is created on team/tool" "$tmp/tag.err"
 fi
 git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
 check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"

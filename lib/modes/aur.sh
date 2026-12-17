@@ -524,14 +524,17 @@ _aur_recipe_names_repo() {
 # downloads from GH_USER's repository when it overrides the origin owner, so the tag has to
 # be there, not only on origin. A PKGBUILD.0 whose source stays elsewhere (a hand-written
 # recipe on $url is never regenerated) keeps origin; without a readable PKGBUILD.0 the
-# override applies. Sets the git remote argument and the name messages show.
+# override applies. package.source=release always publishes to and downloads from
+# GH_USER's repository, whatever its PKGBUILD.0 holds (a bare local tarball until mode_aur
+# rewrites it), so it keeps the override. Sets the git remote argument and the name
+# messages show.
 # Usage: _aur_tag_remote remote_var name_var
 _aur_tag_remote() {
     local -n _tag_remote="$1" _tag_remote_name="$2"
     local override_url="" names_rc=0
     _aur_load_source_filter || return 1
     override_url=$(aurgen_owner_override_url) || return 1
-    if [[ -n "$override_url" ]]; then
+    if [[ -n "$override_url" && "$(pkg_source_mode)" != release ]]; then
         _aur_recipe_names_repo "${PKGBUILD0:-}" "$override_url" || names_rc=$?
         (( names_rc != 1 )) || override_url=""
     fi
