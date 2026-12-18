@@ -842,3 +842,27 @@ expect_eq "${#PKG_PREPARE[@]}" "2" "mid-word quote PKG_PREPARE count"
 expect_eq "${PKG_PREPARE[0]}" "sed -i 's/a,b/c/' x" "mid-word quote PKG_PREPARE[0]"
 expect_eq "${#PKG_POST_PACKAGE[@]}" "2" "mid-word quote PKG_POST_PACKAGE count"
 expect_eq "${PKG_POST_PACKAGE[0]}" 'echo "a,b" >"$pkgdir/x"' "mid-word quote PKG_POST_PACKAGE[0]"
+
+# An unclosed apostrophe in an unquoted flow item is a character: the comment after
+# the list still drops and the list still splits. A mid-item double-quoted part keeps
+# its comma, and an escaped apostrophe in shell code opens no quote.
+cat > "$tmp/apos/aurgen.install.yaml" <<'YAML'
+package:
+  name: demo
+  optdepends: [foo: '90s audio, bar: extra] # comment
+  checkdepends: [tool: "a, b", other: c]
+  post_package: [echo don\'t, echo ok]
+  prepare:
+    - echo 'a # b' # trailing
+YAML
+load_aurgen_config || fail "load unclosed-apostrophe flow lists failed"
+expect_eq "${#PKG_OPTDEPENDS[@]}" "2" "unclosed apostrophe flow list item count"
+expect_eq "${PKG_OPTDEPENDS[0]}" "foo: '90s audio" "unclosed apostrophe flow list item"
+expect_eq "${PKG_OPTDEPENDS[1]}" "bar: extra" "item after unclosed apostrophe, comment stripped"
+expect_eq "${#PKG_CHECKDEPENDS[@]}" "2" "mid-item double quote flow list item count"
+expect_eq "${PKG_CHECKDEPENDS[0]}" 'tool: "a, b"' "mid-item double quote keeps its comma"
+expect_eq "${PKG_CHECKDEPENDS[1]}" 'other: c' "item after mid-item double quote"
+expect_eq "${#PKG_POST_PACKAGE[@]}" "2" "escaped apostrophe PKG_POST_PACKAGE count"
+expect_eq "${PKG_POST_PACKAGE[0]}" "echo don\\'t" "escaped apostrophe PKG_POST_PACKAGE[0]"
+expect_eq "${PKG_POST_PACKAGE[1]}" 'echo ok' "escaped apostrophe PKG_POST_PACKAGE[1]"
+expect_eq "${PKG_PREPARE[0]}" "echo 'a # b'" "quoted shell # survives comment stripping"

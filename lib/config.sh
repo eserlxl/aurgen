@@ -151,6 +151,9 @@ _yaml_unquote_whole() {
 
 # Drop a trailing comment the way YAML does: a # outside quotes that follows
 # whitespace. A quote opens only at the start of a token, so don't stays a word.
+# An apostrophe opens a quote only when a closing one follows on the line, so the
+# unclosed one in "foo: '90s audio" stays a character and a later comment still drops,
+# while shell code such as echo 'a # b' keeps its quoted #.
 _yaml_strip_comment() {
     local s="$1" out="" c q="" prev=" " i
     for (( i = 0; i < ${#s}; i++ )); do
@@ -168,7 +171,7 @@ _yaml_strip_comment() {
             continue
         elif [[ -n "$q" ]]; then
             [[ "$c" == "$q" ]] && q=""
-        elif [[ ( "$c" == '"' || "$c" == "'" ) && "$prev" =~ [[:space:]:,\[\-] ]]; then
+        elif [[ ( "$c" == '"' || ( "$c" == "'" && "${s:i+1}" == *\'* ) ) && "$prev" =~ [[:space:]:,\[\-] ]]; then
             q="$c"
         elif [[ "$c" == '#' && "$prev" =~ [[:space:]] ]]; then
             break
@@ -362,18 +365,21 @@ _pkg_add() {
 
 # Split on commas that sit outside single or double quotes.
 # A quote toggles until its match, so a comma inside an item stays put.
-# Like _yaml_strip_comment, a quote opens only at the start of an item, so the
-# apostrophe in "the user's browser" stays a character and the next comma splits.
+# An apostrophe opens a quote only at the start of an item, so the one in
+# "the user's browser" stays a character and the next comma splits; a double
+# quote opens anywhere, so tool: "a, b" is one item.
 # With a third argument "shell", any quote opens, as shell code quotes mid-word
-# (make LDFLAGS="-Wl,-O1" is one line).
+# (make LDFLAGS="-Wl,-O1" is one line), and a backslash outside quotes escapes
+# the next character (echo don\'t opens no quote).
 _yaml_split_commas() {
     local -n _split_out="$1"
     local s="$2" mode="${3:-}" cur="" c q="" i
     _split_out=()
     for (( i = 0; i < ${#s}; i++ )); do
         c="${s:i:1}"
-        if [[ "$q" == '"' && "$c" == "\\" ]]; then
+        if [[ "$c" == "\\" && ( "$q" == '"' || ( -z "$q" && "$mode" == shell ) ) ]]; then
             # \" and \\ stay inside a double-quoted item; _yaml_dq_decode undoes them later.
+            # Shell code keeps an escape outside quotes as written.
             cur+="${s:i:2}"
             i=$((i + 1))
         elif [[ "$q" == "'" && "$c" == "'" && "${s:i+1:1}" == "'" ]]; then
@@ -383,7 +389,7 @@ _yaml_split_commas() {
         elif [[ -n "$q" ]]; then
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
-        elif [[ ( "$c" == '"' || "$c" == "'" ) && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ]]; then
+        elif [[ "$c" == '"' || ( "$c" == "'" && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ) ]]; then
             q="$c"
             cur+="$c"
         elif [[ "$c" == ',' ]]; then
