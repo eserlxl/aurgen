@@ -477,6 +477,36 @@ run_aur "$tmp/fallback-hook.err" || { cat "$tmp/fallback-hook.err"; fail "aur ru
 got=$(pkgrel_of "$PKGBUILD")
 [[ "$got" == 10 ]] || fail "a missing hook baseline should bump pkgrel 9 to 10, got $got"
 
+# A local run's bare tarball or a git run's -git recipe left in aur/ is not an earlier
+# aur release: a preview or offline aur run at the same pkgver starts at pkgrel 1.
+write_pkgbuild "$PKGBUILD0" 1.0.0 1
+rm -f "$AUR_DIR/demo.install" "$AUR_DIR/PKGBUILD.prev"
+# shellcheck disable=SC2016 # the source lines hold makepkg variables
+local_recipe_source='source=("$pkgname-$pkgver.tar.gz")'
+git_recipe_source='source=("git+https://github.com/example/demo.git")'
+for other_mode in local git; do
+    for other_dry in 1 0; do
+        write_pkgbuild "$PKGBUILD" 1.0.0 1
+        if [[ "$other_mode" == local ]]; then
+            sed -i "s|^source=.*|${local_recipe_source}|" "$PKGBUILD"
+        else
+            sed -i -e 's/^pkgname=.*/pkgname=demo-git/' -e "s|^source=.*|${git_recipe_source}|" "$PKGBUILD"
+        fi
+        rm -f "$AUR_DIR/PKGBUILD.prev"
+        dry_run="$other_dry" run_aur "$tmp/other-mode.err" || { cat "$tmp/other-mode.err"; fail "aur run over a $other_mode recipe failed"; }
+        got=$(pkgrel_of "$PKGBUILD") || exit 1
+        [[ "$got" == 1 ]] || fail "a $other_mode recipe (dry_run=$other_dry) should give pkgrel 1, got $got"
+        grep -F -q "Ignoring $PKGBUILD for pkgrel" "$tmp/aur.out" || fail "ignoring the $other_mode recipe was not logged"
+    done
+done
+# An earlier aur recipe in the same place is still read.
+write_pkgbuild "$PKGBUILD" 1.0.0 3
+printf '%s\n' "groups=('previous-build')" >> "$PKGBUILD"
+dry_run=1 run_aur "$tmp/aur-recipe.err" || { cat "$tmp/aur-recipe.err"; fail "aur run over an aur recipe failed"; }
+got=$(pkgrel_of "$PKGBUILD") || exit 1
+[[ "$got" == 4 ]] || fail "an earlier aur recipe at pkgrel 3 should bump to 4, got $got"
+grep -F -q "Ignoring" "$tmp/aur.out" && fail "an earlier aur recipe was ignored"
+
 # Lock lifetime and contention checks across aur, local, and git modes
 (
     set -euo pipefail

@@ -1051,6 +1051,26 @@ _aur_prepare_archive_source() {
     fi
 }
 
+# True when <pkgbuild> can be an earlier aur recipe of this package: its pkgname is PKGNAME
+# (a git run writes <name>-git) and a source= entry is a remote URL (a local run lists only
+# its bare tarball). Another mode's recipe says nothing about the published pkgrel. A
+# source= the parser cannot read (a hand edit) is kept, as before this check.
+# Usage: _aur_fallback_is_aur_recipe pkgbuild
+_aur_fallback_is_aur_recipe() {
+    local pkgbuild="$1" name_line name entries varname entry
+    name_line=$(awk '/^[[:space:]]*pkgname[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$pkgbuild")
+    name=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$name_line")")")
+    [[ -z "${PKGNAME:-}" || "$name" == "$PKGNAME" ]] || return 1
+    # Expanded entries: an archive recipe names its URL through $url.
+    entries=$(_aur_pkgbuild_source_entries "$pkgbuild" "${PKGNAME:-}" "${PKGVER:-}" 2>/dev/null) || return 0
+    while IFS=$'\t' read -r varname entry; do
+        # The leading url line is the homepage, not a source entry.
+        [[ -n "$varname" && "$varname" != url ]] || continue
+        [[ "$entry" == *://* ]] && return 0
+    done <<< "$entries"
+    return 1
+}
+
 # Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
 # published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
@@ -1094,7 +1114,9 @@ _aur_resolve_published_version() {
             # .prev is its own earlier preview and must not bump pkgrel again.
             published="$out/PKGBUILD.prev"
         fi
-        if [[ -s "$published" ]]; then
+        if [[ -s "$published" ]] && ! _aur_fallback_is_aur_recipe "$published"; then
+            log "[aur] Ignoring $published for pkgrel: a local or git run left it, not an aur run of ${PKGNAME:-this package}."
+        elif [[ -s "$published" ]]; then
             local old_pkgver_line old_pkgrel_line
             old_pkgver_line=$(awk '/^[[:space:]]*pkgver[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
             OLD_PKGVER=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgver_line")")")
