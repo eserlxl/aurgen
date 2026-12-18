@@ -13,7 +13,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-recipes.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-recipes.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"

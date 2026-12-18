@@ -11,7 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-package-name.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-package-name.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 unset RELEASE AURGEN_LIB_DIR dry_run
 export TMPDIR="$tmp" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"

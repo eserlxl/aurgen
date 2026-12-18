@@ -11,7 +11,7 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-cli.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-cli.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 fail() {

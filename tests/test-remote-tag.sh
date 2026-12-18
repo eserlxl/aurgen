@@ -10,7 +10,7 @@
 set -uo pipefail
 
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-remote-tag.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-remote-tag.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config"
 # shellcheck source=fixture-env.sh

@@ -16,7 +16,7 @@ if [[ ! -f "$ROOT/scripts/bump-version.sh" ]]; then
 fi
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-bump.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-bump.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 export HOME="$tmp/home"

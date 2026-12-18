@@ -15,7 +15,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-init-next.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-init-next.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'chmod -R u+w "$tmp" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 export LC_ALL=C

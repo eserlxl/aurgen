@@ -11,7 +11,7 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-doctor.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-doctor.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 ks_pid=""
 cleanup() {
     if [[ -n "$ks_pid" ]]; then

@@ -20,7 +20,7 @@ SCRIPT="$(realpath -- "$0")"
 ROOT="$(dirname "$(dirname "$SCRIPT")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-json.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-json.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state" GNUPGHOME="$tmp/gnupg"
 export TMPDIR="$tmp" XDG_CACHE_HOME="$tmp/cache"

@@ -144,7 +144,7 @@ if output="$(bash "$tmp/no-fixture-env/run.sh" </dev/null 2>&1)" \
 fi
 
 # The scanners below share this awk prelude. open_heredoc sets doc to the delimiter of the
-# here-document a line opens, and dash for <<-. A << inside a single-quoted, double-quoted or
+# here-document a line opens, and dash for <<-, and leaves the line without its comment in code. A << inside a single-quoted, double-quoted or
 # $'...' string is text, not a redirection, so the copy it matches masks each < in quoted
 # text; a $( ) inside double quotes is code again. The stack of open strings and parentheses
 # (n, ctx) lasts across the lines of a file, so a string spanning lines stays text until it
@@ -185,6 +185,7 @@ function code_only(s,    out, i, c, t) {
 }
 function open_heredoc(s) {
     s = code_only(s)
+    code = s
     if (match(s, /<<-?[[:space:]]*["']?[A-Za-z_][A-Za-z0-9_]*["']?/) && substr(s, RSTART - 1, 1) != "<") {
         doc = substr(s, RSTART, RLENGTH)
         dash = doc ~ /^<<-/
@@ -616,6 +617,100 @@ if ! grep -q '^mktemp ' "$tmp/mktemp-probe/probe.log" || ! grep -q '^mkdir ' "$t
 fi
 
 offenders="$(fixture_env_unsourced "$tests_dir"/test-*.sh)"
+if [[ -n "$offenders" ]]; then
+    printf '%s\n' "$offenders" >&2
+    exit 1
+fi
+
+# A test file without set -e whose scratch mktemp fails would go on with an empty tmp, so
+# "$tmp/bin" means /bin and its stubs replace the host's tools. Print each top-level
+# tmp="$(mktemp ...)" assignment (one at the start of a line) that neither ends its command
+# with || exit nor follows a set -e still in force; an if ! tmp=... form is checked by its if.
+# Indented calls are nested in a function or block. Comments and here-document bodies are not
+# commands; backslash-continued lines count as one.
+unchecked_scratch_mktemp() {
+    awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
+FNR == 1 { file = FILENAME; errexit = 0; doc = ""; buf = "" }
+doc != "" {
+    body = $0
+    if (dash) sub(/^\t+/, "", body)
+    if (body == doc) doc = ""
+    next
+}
+!in_string() && /^[[:space:]]*#/ { next }
+{
+    if (buf == "") start = FNR
+    if (sub(/\\$/, "")) { buf = buf $0 " "; next }
+    line = buf $0; buf = ""
+    top = !in_string()
+    open_heredoc(line)
+}
+!top { next }
+code ~ /^set[[:space:]]+(-[[:alnum:]]*e|-o[[:space:]]+errexit)/ { errexit = 1 }
+code ~ /^set[[:space:]]+(\+[[:alnum:]]*e|\+o[[:space:]]+errexit)/ { errexit = 0 }
+!errexit && code ~ /^tmp="?\$\(mktemp[[:space:])]/ {
+    unquoted = code
+    gsub(/"[^"]*"|'[^']*'/, "", unquoted)
+    if (unquoted ~ /\|\|[[:space:]]*exit([[:space:];]|$)/) next
+    printf "%s:%d: scratch mktemp is unchecked, so a failure leaves tmp empty\n", file, start
+}
+AWK
+}
+
+mkdir "$tmp/mktemp-scan"
+cat > "$tmp/mktemp-scan/test-unguarded.sh" <<'EOF'
+ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-x.XXXXXX")"
+tmp="$(mktemp -d)" # || exit 1
+tmp="$(mktemp -d)" && echo "|| exit 1"
+EOF
+cat > "$tmp/mktemp-scan/test-guarded.sh" <<'EOF'
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-x.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
+tmp="$(mktemp -d)" || exit 1
+tmp="$(mktemp -d)" \
+    && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
+if ! tmp="$(mktemp -d)" || [[ -z "$tmp" || ! -d "$tmp" ]]; then
+    exit 1
+fi
+make_dir() {
+    tmp="$(mktemp -d "$base/x.XXXXXX")" && break
+}
+cat > stub <<'STUB'
+tmp="$(mktemp -d)"
+STUB
+# tmp="$(mktemp -d)"
+split_dir="$(mktemp -d "$tmp/split.XXXXXX")"
+EOF
+cat > "$tmp/mktemp-scan/test-errexit.sh" <<'EOF'
+set -euo pipefail
+tmp="$(mktemp -d)"
+set +e
+tmp="$(mktemp -d)"
+set -o errexit
+tmp="$(mktemp -d)"
+EOF
+cat > "$tmp/mktemp-scan/test-late-errexit.sh" <<'EOF'
+set -uo pipefail
+tmp="$(mktemp -d)"
+set -e
+EOF
+multiline_fixture > "$tmp/mktemp-scan/test-multiline.sh" <<'EOF'
+tmp="$(mktemp -d)"
+EOF
+expected="$tmp/mktemp-scan/test-unguarded.sh:2: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-unguarded.sh:3: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-unguarded.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-errexit.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-late-errexit.sh:2: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-multiline.sh:23: scratch mktemp is unchecked, so a failure leaves tmp empty"
+actual="$(unchecked_scratch_mktemp "$tmp/mktemp-scan/test-unguarded.sh" "$tmp/mktemp-scan/test-guarded.sh" \
+    "$tmp/mktemp-scan/test-errexit.sh" "$tmp/mktemp-scan/test-late-errexit.sh" "$tmp/mktemp-scan/test-multiline.sh")"
+if [[ "$actual" != "$expected" ]]; then
+    printf 'The scratch-mktemp check reported the wrong files.\nExpected:\n%s\nGot:\n%s\n' "$expected" "$actual" >&2
+    exit 1
+fi
+
+offenders="$(unchecked_scratch_mktemp "$tests_dir"/test-*.sh)"
 if [[ -n "$offenders" ]]; then
     printf '%s\n' "$offenders" >&2
     exit 1
