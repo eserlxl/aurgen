@@ -701,14 +701,27 @@ pkgbuild0_input_stamp() {
 # Goal a bare `make` would run. .DEFAULT_GOAL wins; otherwise the first rule
 # target that does not start with "." and contains neither % nor =.
 # Make is not executed: an install-only Makefile must not be run in build().
+# Lines inside `define ... endef` bodies are text, never rules or .DEFAULT_GOAL.
 makefile_default_goal() {
     local LC_ALL=C
     local file="$1"
     local line target default_goal="" first_goal=""
+    local define_depth=0
     [[ -f "$file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         [[ "$line" == $'\t'* ]] && continue
+        if (( define_depth > 0 )); then
+            # As in GNU Make, a body line nests or ends the block only when its
+            # first word is a bare `define` or `endef`; prefixes do not count.
+            line="${line#"${line%%[![:blank:]]*}"}"
+            if [[ "$line" =~ ^define([[:blank:]]|$) ]]; then
+                define_depth=$((define_depth + 1))
+            elif [[ "$line" =~ ^endef([[:blank:]]|$) ]]; then
+                define_depth=$((define_depth - 1))
+            fi
+            continue
+        fi
         line="${line%%#*}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
@@ -716,6 +729,11 @@ makefile_default_goal() {
         while [[ "$line" =~ ^(export|override|private)[[:space:]]+(.*)$ ]]; do
             line="${BASH_REMATCH[2]}"
         done
+        # `define NAME [op]` opens a block; `define := x` assigns a variable named define.
+        if [[ "$line" =~ ^define([[:space:]]|$) && ! "$line" =~ ^define[[:space:]]*[:?+!]*= ]]; then
+            define_depth=1
+            continue
+        fi
         if [[ "$line" =~ ^\.DEFAULT_GOAL[[:space:]]*[:?+!]*=[[:space:]]*([^[:space:]]+) ]]; then
             default_goal="${BASH_REMATCH[1]}"
             continue

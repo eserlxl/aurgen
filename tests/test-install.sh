@@ -302,3 +302,38 @@ EOF
 else
     printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale INSTALL_DIR and UNITDIR rows not run\n'
 fi
+
+# define ... endef bodies are text: a `Usage: make install` line must not become the default goal.
+repo="$(new_repo make-define)"
+cat > "$repo/Makefile" <<'EOF'
+PREFIX ?= /usr
+export define HELP_TEXT
+Usage: make install
+	tabbed: line
+define INNER
+endef
+inner: still in the outer body
+.DEFAULT_GOAL := inner
+override define NOT_NESTED
+endef
+install:
+	@true
+EOF
+run_gen "$repo" || fail "generation failed for a Makefile with define ... endef" "$tmp/gen.err"
+grep -F -q '# No build steps required' "$repo/aur/PKGBUILD.0" || fail "makefile_default_goal read a define body line as the default goal" "$repo/aur/PKGBUILD.0"
+(
+    export LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err.log"
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
+    goal="$(makefile_default_goal "$repo/Makefile")"
+    [[ "$goal" == install ]] || fail "define body: expected install, got '$goal'"
+    printf 'define HELP\nUsage: make install\nendef\nall:\n\t@true\ninstall: all\n\t@true\n' > "$tmp/define-all.mk"
+    goal="$(makefile_default_goal "$tmp/define-all.mk")"
+    [[ "$goal" == all ]] || fail "all after define ... endef: expected all, got '$goal'"
+    printf 'define := x\nUsage: x\n' > "$tmp/define-var.mk"
+    goal="$(makefile_default_goal "$tmp/define-var.mk")"
+    [[ "$goal" == Usage ]] || fail "define := assignment opened a block: got '$goal'"
+) || exit 1
+printf 'define HELP\nUsage: make install\nendef\nall:\n\t@true\ninstall: all\n\t@true\n' > "$repo/Makefile"
+run_gen "$repo" || fail "generation failed for a define ... endef Makefile with all" "$tmp/gen.err"
+grep -Eq '^    make$' "$repo/aur/PKGBUILD.0" || fail "all after define ... endef did not emit make in build()" "$repo/aur/PKGBUILD.0"
