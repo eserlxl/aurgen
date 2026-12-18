@@ -199,6 +199,30 @@ for blocked_prev in PKGBUILD.prev .SRCINFO.prev; do
 done
 rm -rf -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
 
+# mode_clean and bin/aurgen call cleanup inside an '|| exit 1' list, where errexit is off:
+# every removal that fails must still fail cleanup, so packaging and clean stop there.
+for blocked in PKGBUILD PKGBUILD.git .SRCINFO example-1.0-1-any.pkg.tar.zst \
+    keep-recipe:PKGBUILD.git dry-run:a-stale.install; do
+    blocked_out="$AUR_DIR" blocked_arg=""
+    case "$blocked" in
+        keep-recipe:*) blocked_arg=keep-recipe ;;
+        dry-run:*) blocked_out="$AUR_DIR/dry-run" ;;
+    esac
+    blocked_name="${blocked#*:}"
+    mkdir -p -- "$blocked_out/$blocked_name"
+    # A later scriptlet that does go must not hide the earlier failure.
+    [[ "$blocked" != dry-run:* ]] || : >| "$blocked_out/z.install"
+    blocked_status=0
+    ( set -e; OUT_DIR="$blocked_out" cleanup "" "$blocked_arg" || exit 1 ) >/dev/null 2>&1 || blocked_status=$?
+    if (( blocked_status == 0 )); then
+        echo "cleanup succeeded when $blocked_out/$blocked_name could not be removed ($blocked)"
+        exit 1
+    fi
+    rm -rf -- "${blocked_out:?}/$blocked_name" "$blocked_out/z.install"
+done
+rmdir -- "$AUR_DIR/dry-run"
+rm -f -- "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
+
 # cleanup settles which release files go before it touches anything: with a candidate
 # tarball and an invalid or unreadable aur_integration.extra_files it refuses and leaves
 # the recipe, its .prev snapshots and legacy test reports as they were, also under

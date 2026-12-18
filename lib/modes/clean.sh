@@ -285,7 +285,7 @@ cleanup() {
         fi
     fi
     if [[ "$keep_recipe" == keep-recipe ]]; then
-        rm -f -- "$out/PKGBUILD.git"
+        rm -f -- "$out/PKGBUILD.git" || return 1
     else
         if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
             if [[ -f "$out/PKGBUILD" ]]; then
@@ -295,7 +295,7 @@ cleanup() {
                 _aurgen_replace_file_from "$out/.SRCINFO" "$out/.SRCINFO.prev" || return 1
             fi
         fi
-        rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO"
+        rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO" || return 1
     fi
     # Remove the generated tarballs and signatures; maintainer files of the same name stay.
     if (( ${#release_files[@]} )); then
@@ -315,7 +315,7 @@ cleanup() {
             if [[ -n "$keep_install" && "${f##*/}" == "$keep_install" ]]; then
                 continue
             fi
-            rm -f -- "$f"
+            rm -f -- "$f" || return 1
         done
     fi
 }
