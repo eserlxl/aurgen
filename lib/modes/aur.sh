@@ -867,6 +867,8 @@ _aur_verify_signed_tag() {
 
 # One tag for the asset check, the upload, and the source URL. Prefer v$PKGVER when that
 # git tag or release exists, so creating a release never adds a second, unprefixed tag.
+# A concrete local tag selected for the archive (bare $PKGVER) keeps its own name: a remote
+# v$PKGVER release may point at another commit, and its name would publish this archive there.
 # Dynamic scope contract with mode_aur: reads PKGVER, PROJECT_ROOT, GH_USER, repo_name; sets RELEASE_TAG.
 _aur_resolve_release_tag() {
     local selected_ref="${1:-}"
@@ -875,6 +877,9 @@ _aur_resolve_release_tag() {
         RELEASE_TAG="v${PKGVER}"
     elif [[ -z "$selected_ref" ]] && git -C "$PROJECT_ROOT" rev-parse -q --verify "refs/tags/v${PKGVER}" > /dev/null 2>&1; then
         RELEASE_TAG="v${PKGVER}"
+    elif [[ -n "$selected_ref" && "$selected_ref" != HEAD ]]; then
+        # The archive came from local tag $selected_ref; never switch to a remote release.
+        :
     elif [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
         # Offline dry run (test, golden): the tag comes from local git only.
         :

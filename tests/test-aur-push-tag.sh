@@ -231,6 +231,41 @@ AURGEN_PUSH_TAG_CLI=1 DRY=0 run_lib _aur_prepare_release_archive || fail "--push
 grep -F -q "Would push" "$tmp/lib.out" "$tmp/lib.err" && fail "a real release archive printed the dry-run preview" "$tmp/lib.out"
 ! remote_has_tag "$bare" v1.0.0 || fail "the release archive pushed before gh login and the recipe check"
 
+# A local bare tag keeps its name even when a remote v-prefixed release exists on another
+# commit; archiving from HEAD still adopts that remote release.
+prepare_and_report() {
+    _aur_prepare_release_archive || return 1
+    printf 'tag=%s\nurl=%s\n' "$RELEASE_TAG" "$TARBALL_URL"
+}
+bare_tag_repo="$tmp/bare-tag-repo"
+new_repo "$bare_tag_repo" || exit 1
+git -C "$bare_tag_repo" tag -a 1.0.0 -m 'release 1.0.0' || exit 1
+bare_tag_commit=$(git -C "$bare_tag_repo" rev-parse 'refs/tags/1.0.0^{commit}') || exit 1
+for push_cli in 0 1; do
+    for dry in 0 1; do
+        reset_remote || exit 1
+        mkdir -p "$GH_STATE/v1.0.0/assets" || exit 1
+        : > "$tmp/tarball.log"
+        repo="$bare_tag_repo" AURGEN_PUSH_TAG_CLI="$push_cli" DRY="$dry" run_lib prepare_and_report \
+            || fail "bare-tag release archive failed (--push-tag=$push_cli dry=$dry)" "$tmp/lib.err"
+        label="(--push-tag=$push_cli dry=$dry)"
+        grep -Fxq "tarball $bare_tag_commit" "$tmp/tarball.log" || fail "bare-tag archive did not use tag 1.0.0 $label" "$tmp/tarball.log"
+        grep -Fxq "tag=1.0.0" "$tmp/lib.out" || fail "bare tag 1.0.0 switched to the remote v1.0.0 release $label" "$tmp/lib.out"
+        grep -Fxq "url=https://github.com/example/demo/releases/download/1.0.0/demo-1.0.0.tar.gz" "$tmp/lib.out" \
+            || fail "TARBALL_URL does not name release 1.0.0 $label" "$tmp/lib.out"
+        if [[ "$push_cli" == 1 && "$dry" == 1 ]]; then
+            grep -F -q "(dry run) Would push tag 1.0.0 to origin" "$tmp/lib.out" \
+                || fail "--push-tag dry run did not preview the bare tag" "$tmp/lib.out"
+        fi
+    done
+done
+reset_remote || exit 1
+mkdir -p "$GH_STATE/v3.0.0/assets" || exit 1
+repo="$bare_tag_repo" PKGVER=3.0.0 DRY=0 run_lib prepare_and_report || fail "HEAD release archive failed" "$tmp/lib.err"
+grep -Fxq "tag=v3.0.0" "$tmp/lib.out" || fail "a HEAD archive lost the remote v3.0.0 release" "$tmp/lib.out"
+grep -Fxq "url=https://github.com/example/demo/releases/download/v3.0.0/demo-3.0.0.tar.gz" "$tmp/lib.out" \
+    || fail "TARBALL_URL does not name release v3.0.0" "$tmp/lib.out"
+
 # --- bin/aurgen ----------------------------------------------------------------------
 
 usage_out="$("$ROOT/bin/aurgen" --usage 2>&1)" || fail "--usage failed"
