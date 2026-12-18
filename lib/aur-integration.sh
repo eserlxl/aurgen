@@ -1125,6 +1125,16 @@ _aur_deploy_preflight() {
     fi
 }
 
+# Usage: _aur_preview_is_binary <file>
+# True when the file holds bytes grep -I does not read as text (a NUL). An empty file is text, and
+# an unreadable one is not binary, so the caller's diff reports the read error.
+_aur_preview_is_binary() {
+    local status=0
+    [[ -s "$1" ]] || return 1
+    LC_ALL=C grep -Iq -e '' -- "$1" 2>/dev/null || status=$?
+    (( status == 1 ))
+}
+
 # Publish the completed inode without writing through a clone file or its hard links.
 _aur_copy_clone_artifact() (
     local src="$1" dest="$2" tracked="$3" staged
@@ -1424,6 +1434,14 @@ _aur_deploy_to_repo() {
             if [[ ! -f "$preview_dest" ]]; then
                 printf 'new file: %s\n' "$preview_name"
                 preview_dest=/dev/null
+            elif cmp -s -- "$preview_dest" "$preview_src"; then
+                continue
+            fi
+            # diff exits 2 for binary files that differ, the same status as a real error.
+            # A read error is left to diff below, which reports it.
+            if _aur_preview_is_binary "$preview_src" || _aur_preview_is_binary "$preview_dest"; then
+                printf 'binary file %s differs\n' "$preview_name"
+                continue
             fi
             preview_status=0
             diff -u --label "a/$preview_name" --label "b/$preview_name" -- "$preview_dest" "$preview_src" || preview_status=$?

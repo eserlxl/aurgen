@@ -274,6 +274,41 @@ rm -f "$repo/aur/demopkg.install"
 export FAKE_SRCINFO="$tmp/patch.srcinfo"
 write_config 'extra_files: [fix.patch]'
 
+# A binary extra file is previewed by name, not failed as a diff error: new, changed, unchanged.
+# Usage: binary_dry <name>; runs --dry-run aur-deploy and checks the clone is left as it was.
+binary_dry() {
+    local before status_before
+    before=$(head_of "$clone")
+    status_before=$(git -C "$clone" status --porcelain --ignored)
+    run "$1" --dry-run aur-deploy || fail "--dry-run aur-deploy with a binary extra file failed" "$1"
+    grep -Fq 'diff failed' "$tmp/$1.err" "$tmp/$1.out" && fail "--dry-run aur-deploy reported diff failed for a binary file" "$1"
+    [[ "$(head_of "$clone")" == "$before" ]] || fail "--dry-run aur-deploy with a binary extra file committed" "$1"
+    [[ "$(git -C "$clone" status --porcelain --ignored)" == "$status_before" ]] \
+        || fail "--dry-run aur-deploy with a binary extra file changed the clone worktree" "$1"
+}
+printf 'icon\0v1\n' > "$repo/aur/icon.bin"
+write_config 'extra_files: [fix.patch, icon.bin]'
+binary_dry bin-new
+grep -Fxq 'new file: icon.bin' "$tmp/bin-new.out" || fail "--dry-run aur-deploy did not print new file: icon.bin" bin-new
+grep -Fxq 'binary file icon.bin differs' "$tmp/bin-new.out" || fail "--dry-run aur-deploy did not report the new binary icon.bin" bin-new
+[[ ! -e "$clone/icon.bin" ]] || fail "--dry-run aur-deploy copied icon.bin" bin-new
+
+printf 'icon\0v0\n' > "$clone/icon.bin"
+if ! { git -C "$clone" add icon.bin && git -C "$clone" commit -q -m 'Add icon.bin' \
+    && git -C "$clone" push -q origin master; } 2>"$tmp/icon-push.err"; then
+    fail "could not publish icon.bin to the AUR remote" icon-push
+fi
+binary_dry bin-changed
+grep -Fxq 'binary file icon.bin differs' "$tmp/bin-changed.out" || fail "--dry-run aur-deploy did not report the changed binary icon.bin" bin-changed
+grep -Fq 'new file: icon.bin' "$tmp/bin-changed.out" && fail "--dry-run aur-deploy called the tracked icon.bin new" bin-changed
+cmp -s "$clone/icon.bin" <(printf 'icon\0v0\n') || fail "--dry-run aur-deploy changed the clone's icon.bin" bin-changed
+
+cp "$clone/icon.bin" "$repo/aur/icon.bin"
+binary_dry bin-same
+grep -Fq 'icon.bin' "$tmp/bin-same.out" && fail "--dry-run aur-deploy previewed an unchanged binary icon.bin" bin-same
+rm -f "$repo/aur/icon.bin"
+write_config 'extra_files: [fix.patch]'
+
 # Effective configuration reports the list in both forms.
 write_config 'extra_files: fix.patch, LICENSE fix.patch'
 run eff-json --json config show effective || fail "--json config show effective failed" eff-json
