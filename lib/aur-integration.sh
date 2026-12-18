@@ -947,10 +947,12 @@ _aur_check_push_destination() {
     aur_verify_push_destination "$aur_repo_path" "$pkgname"
 }
 
-# Compare with origin's fetched master, or the cached ref when offline.
+# Compare with origin's fetched master, or the cached ref when a fetch fails. read-only compares
+# with the tip origin serves now and sets AUR_UPSTREAM_TIP to it; an origin it cannot query fails.
 _aur_upstream_status() {
     local repo="$1" push_enabled="$2" fetch_mode="${3:-fetch}" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
     local -a git_cmd=(_aur_clone_git "$repo")
+    AUR_UPSTREAM_TIP=""
     aur_apply_ssh_key git_cmd
     if [[ "$fetch_mode" == read-only ]]; then
         # Look the tip up without writing FETCH_HEAD, refs or objects to the clone.
@@ -958,17 +960,25 @@ _aur_upstream_status() {
         if refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
             tip=$(awk -F '\t' '$2 == "refs/heads/master" { print $1; exit }' <<< "$refs") || return 2
         else
-            warn "[aur-integration] Cannot reach origin from $repo; checking against the last fetched state"
+            remotes=$(_aur_clone_git "$repo" remote) || return 2
+            # The cached origin/master can lag origin, so it cannot stand in for an unreachable one.
+            # A clone without origin falls through: a commit-only deploy needs no remote.
+            if [[ $'\n'"$remotes"$'\n' == *$'\n'origin$'\n'* ]]; then
+                err "[aur-integration] Cannot query origin from $repo; check its origin URL and the AUR SSH access, then retry"
+                return 2
+            fi
         fi
         if [[ -n "$tip" ]]; then
             if _aur_clone_git "$repo" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+                AUR_UPSTREAM_TIP="$tip"
                 _aur_clone_git "$repo" merge-base --is-ancestor "$tip" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
                 return $?
             fi
-            # A complete clone holds every ancestor of HEAD, so an unknown tip is a commit it lacks.
-            # A shallow clone can miss old commits, so ancestry stays unverified there.
+            # A complete clone holds every ancestor of HEAD, so an unknown tip is a commit it lacks;
+            # without its objects, behind cannot be told from diverged. A shallow clone can miss
+            # old commits, so ancestry stays unverified there.
             [[ "$(_aur_clone_git "$repo" rev-parse --is-shallow-repository 2>/dev/null)" == false ]] || return 2
-            return 1
+            return 3
         fi
     elif ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
@@ -1011,12 +1021,13 @@ _aur_upstream_status() {
 }
 
 # Return 0 to proceed, 1 for a non-ancestor, and 2 when ancestry cannot be verified.
-# read-only compares with origin's current master without fetching into the clone.
+# read-only compares with origin's current master without fetching into the clone, and
+# returns 3 when that tip is a commit the clone has not fetched.
 # Usage: aur_upstream_contained <repo> [push-enabled [fetch|read-only]]
 aur_upstream_contained() {
     local status=0
     _aur_upstream_status "$1" "${2:-true}" "${3:-fetch}" || status=$?
-    if (( status > 1 )); then
+    if (( status == 2 || status > 3 )); then
         err "[aur-integration] Cannot verify ancestry in $1. Check the upstream ref and Git objects before retrying."
         return 2
     fi
@@ -1045,12 +1056,28 @@ _aur_check_deploy_upstream() {
     local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0 next
     aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" "${3:-fetch}" || status=$?
     (( status == 0 )) && return 0
-    (( status == 1 )) || return 1
+    (( status == 1 || status == 3 )) || return 1
     next=$(aurgen_next_cmd)
     # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
     [[ "$pkgname" == *-git ]] && rerun_mode=git
-    # With commits of its own the clone has diverged: a pull --ff-only would abort.
-    own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
+    if (( status == 3 )); then
+        # origin's tip is not in the clone. A HEAD the last fetched origin/master contains is
+        # only behind, since the AUR refuses non-fast-forward pushes; otherwise the clone may
+        # have been pushed without refreshing origin/master, so divergence stays unproven.
+        if own_commits="$(aur_publish_ahead_count "$aur_repo_path")" && [[ "$own_commits" == 0 ]]; then
+            err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run $next $rerun_mode --deploy"
+        else
+            err "[aur-integration] origin has commits not yet fetched into AUR clone $aur_repo_path, and the clone has commits the last fetched origin/master lacks, so the check cannot tell a fast-forward from a divergence; run $next aur-pull$(_aur_sibling_package_option "$pkgname"), which fetches them and refuses a diverged clone without changing it, then re-run $next $rerun_mode --deploy"
+        fi
+        return 1
+    fi
+    # With commits of its own the clone has diverged: a pull --ff-only would abort. Both commits
+    # are in the clone here; a read-only check counts against the tip origin serves now.
+    if [[ -n "${AUR_UPSTREAM_TIP:-}" ]]; then
+        own_commits="$(_aur_clone_git "$aur_repo_path" rev-list --count "${AUR_UPSTREAM_TIP}..HEAD" 2>/dev/null)" || own_commits=0
+    else
+        own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
+    fi
     if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
         # aur/.SRCINFO can still name the sibling here, so the rollback pins this clone.
         err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$(_aur_sibling_package_option "$pkgname"), then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
@@ -1100,7 +1127,8 @@ aur_deploy_preflight() {
     # shellcheck disable=SC2034 # Filled through a nameref; only the resolution check matters here.
     local -A extra_sources=()
     _aur_extra_sources extra_names extra_sources || return 1
-    _aur_with_clone_lock --read-only _aur_deploy_preflight "$1"
+    # Ancestry checks in a partial clone must not fetch missing objects into it.
+    GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_deploy_preflight "$1"
 }
 
 _aur_deploy_preflight() {

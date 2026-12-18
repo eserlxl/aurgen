@@ -380,14 +380,40 @@ deploy_refused behind "AUR clone $clone is behind origin"
 run behind-dry "$repo_main" -- --strict --dry-run --deploy aur || fail "--strict --dry-run --deploy aur fetched or refused a behind clone" behind-dry
 git -C "$clone" pull -q --ff-only || exit 1
 
-# Diverged: a local commit and an upstream commit the clone lacks.
+# Behind, with HEAD pushed earlier and the cached origin/master left one commit back: the
+# unfetched tip cannot prove a divergence, so no rollback (which discards commits) is suggested.
+upstream_commit pushed-earlier
+git -C "$clone" pull -q --ff-only || exit 1
+git -C "$clone" update-ref refs/remotes/origin/master HEAD~1 || exit 1
+upstream_commit stale-cache
+fetch_before=$(fetch_state)
+deploy_refused stale-cache "cannot tell a fast-forward from a divergence; run aurgen aur-pull"
+if grep -Fq -e '--rollback' -e 'has diverged' "$tmp/stale-cache.err"; then
+    fail "stale-cache: a behind clone was diagnosed as diverged" stale-cache
+fi
+[[ "$(fetch_state)" == "$fetch_before" ]] || fail "stale-cache: the strict preflight fetched into the AUR clone" stale-cache
+run stale-cache-dry "$repo_main" -- --strict --dry-run --deploy aur \
+    || fail "--strict --dry-run --deploy aur refused a clone with a stale origin/master" stale-cache-dry
+[[ "$(fetch_state)" == "$fetch_before" ]] || fail "stale-cache-dry: the dry run fetched into the AUR clone" stale-cache-dry
+git -C "$clone" pull -q --ff-only || exit 1
+
+# An unreachable origin fails the check: the cached origin/master cannot stand in for it.
+git -C "$clone" remote set-url origin "$tmp/missing-upstream.git"
+fetch_before=$(fetch_state)
+deploy_refused unreachable "Cannot query origin from $clone"
+[[ "$(fetch_state)" == "$fetch_before" ]] || fail "unreachable: the strict preflight changed the clone's fetch state" unreachable
+run unreachable-dry "$repo_main" -- --strict --dry-run --deploy aur \
+    || fail "--strict --dry-run --deploy aur queried an unreachable origin" unreachable-dry
+git -C "$clone" remote set-url origin "$upstream"
+
+# Diverged: a local commit and a fetched upstream commit the clone lacks.
 printf 'local\n' >> "$clone/README"
 git -C "$clone" commit -q -am local
 upstream_commit diverged
+git -C "$clone" fetch -q origin || exit 1
 fetch_before=$(fetch_state)
 deploy_refused diverged "AUR clone $clone has diverged from origin"
 [[ "$(fetch_state)" == "$fetch_before" ]] || fail "diverged: the strict preflight fetched into the AUR clone" diverged
-git -C "$clone" fetch -q origin || exit 1
 git -C "$clone" reset -q --hard origin/master
 
 # A ready clone: the strict deploy uploads, then commits to the clone.
