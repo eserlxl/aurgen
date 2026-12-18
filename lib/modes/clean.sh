@@ -61,6 +61,56 @@ _aurgen_replace_file_from() {
     fi
 }
 
+# Print aur_integration.extra_files, one name per line, without changing the caller's AUR_* settings.
+_aurgen_configured_extra_files() (
+    if ! declare -F load_aur_integration_config >/dev/null 2>&1; then
+        # A LIB_INSTALL_DIR without the leaf (a test stub directory) falls back to this library's own.
+        local lib_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$lib_dir" || ! -f "$lib_dir/aur-integration.sh" ]]; then
+            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")/.."
+        fi
+        # shellcheck source=../aur-integration.sh
+        # shellcheck disable=SC1091
+        . "$lib_dir/aur-integration.sh" || exit 1
+    fi
+    # Silence the defaults notice; on failure run it again so its error reaches stderr.
+    if ! load_aur_integration_config >/dev/null 2>&1; then
+        load_aur_integration_config >&2
+        exit 1
+    fi
+    if (( ${#AUR_EXTRA_FILES[@]} )); then
+        printf '%s\n' "${AUR_EXTRA_FILES[@]}"
+    fi
+)
+
+# Set the named array to the release tarballs and signatures in <dir> that aurgen
+# generates: <pkgname>-*.tar.gz and its .sig/.asc. package.local_sources and
+# aur_integration.extra_files are maintainer files kept in aur/ under names that
+# can match that pattern, so they are left out. cleanup deletes exactly this set
+# and bin/aurgen moves exactly this set into the recovery directory first.
+# Usage: aurgen_release_files <dir> <array name>
+aurgen_release_files() {
+    local dir="$1" f name extra_list
+    local -n _release_files="$2"
+    local -A maintainer=()
+    _release_files=()
+    extra_list=$(_aurgen_configured_extra_files) || {
+        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
+        return 1
+    }
+    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        maintainer[$name]=1
+    done
+    while IFS= read -r name; do
+        [[ -z "$name" ]] || maintainer[$name]=1
+    done <<<"$extra_list"
+    for f in "$dir/${PKGNAME}-"*.tar.gz "$dir/${PKGNAME}-"*.tar.gz.sig "$dir/${PKGNAME}-"*.tar.gz.asc; do
+        [[ -e "$f" || -L "$f" ]] || continue
+        [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
+        _release_files+=("$f")
+    done
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -95,10 +145,12 @@ cleanup() {
         fi
         rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO"
     fi
-    # Remove any generated tarballs and signatures
-    rm -f "$out/${PKGNAME}-"*.tar.gz
-    rm -f "$out/${PKGNAME}-"*.tar.gz.sig
-    rm -f "$out/${PKGNAME}-"*.tar.gz.asc
+    # Remove the generated tarballs and signatures; maintainer files of the same name stay.
+    local -a release_files=()
+    aurgen_release_files "$out" release_files || return 1
+    if (( ${#release_files[@]} )); then
+        rm -f -- "${release_files[@]}" || return 1
+    fi
     # Remove any generated package files
     rm -f "$out"/*.pkg.tar.*
     if [[ "$out" == "$AUR_DIR/dry-run" ]]; then

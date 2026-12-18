@@ -1005,15 +1005,19 @@ case "$MODE" in
                 _AURGEN_HAD_SRCINFO=1
             fi
             # cleanup deletes these; a failed run gets them back, a successful one replaces them.
-            for _aurgen_f in "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.sig "${OUT_DIR:-$AUR_DIR}/${PKGNAME}-"*.tar.gz.asc; do
+            # The same list leaves package.local_sources and aur_integration.extra_files in place.
+            _aurgen_release=()
+            aurgen_release_files "${OUT_DIR:-$AUR_DIR}" _aurgen_release || exit 1
+            for _aurgen_f in "${_aurgen_release[@]+"${_aurgen_release[@]}"}"; do
                 if [[ -f "$_aurgen_f" ]]; then
                     mv -- "$_aurgen_f" "$_AURGEN_RECOVERY_DIR/assets/" || exit 1
                 fi
             done
-            unset _aurgen_f
+            unset _aurgen_f _aurgen_release
             _AURGEN_CLEANUP_STARTED=1
         fi
-        cleanup
+        # cleanup names its own error (an unreadable aur_integration refuses the delete).
+        cleanup || exit 1
         ;;
 esac
 

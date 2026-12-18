@@ -478,4 +478,38 @@ run clean clean || fail "clean failed" clean
 [[ ! -e "$repo/aur/dry-run/note.txt" ]] || fail "clean kept aur/dry-run/note.txt" clean
 [[ -f "$repo/aur/note.txt" ]] || fail "clean removed aur/note.txt" clean
 
+# A local source or extra file named like a release tarball (<pkgname>-*.tar.gz) is maintainer
+# data: clean and a real run keep it, while an earlier generated release tarball still goes.
+data_name=linux-tmpcleaner-data.tar.gz extra_name=linux-tmpcleaner-extra.tar.gz
+printf 'local source data\n' > "$repo/aur/$data_name"
+printf 'extra file data\n' > "$repo/aur/$extra_name"
+data_sum=$(b2 "$repo/aur/$data_name")
+extra_sum=$(b2 "$repo/aur/$extra_name")
+write_config "local_sources: [$data_name]"
+printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
+stale_release() {
+    printf 'old release\n' > "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz"
+    printf 'sig\n' > "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz.sig"
+}
+check_kept() {
+    [[ -f "$repo/aur/$data_name" && "$(b2 "$repo/aur/$data_name")" == "$data_sum" ]] \
+        || fail "$1 removed or changed the local source aur/$data_name" "$2"
+    [[ -f "$repo/aur/$extra_name" && "$(b2 "$repo/aur/$extra_name")" == "$extra_sum" ]] \
+        || fail "$1 removed or changed the extra file aur/$extra_name" "$2"
+    [[ ! -e "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" && ! -e "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz.sig" ]] \
+        || fail "$1 kept the earlier generated release tarball" "$2"
+}
+stale_release
+run clean-tarball clean || fail "clean with tarball-named local sources failed" clean-tarball
+check_kept clean clean-tarball
+stale_release
+: > "$BUILD_LOG"
+run local-tarball --build-only local || fail "local with a tarball-named local source failed" local-tarball
+check_kept local local-tarball
+pkg="$repo/aur/PKGBUILD"
+expect_line "$pkg" "source=(\"linux-tmpcleaner-9.8.7.tar.gz\" '$data_name')" "local with a tarball-named local source"
+grep -Eq "^b2sums=\('[0-9a-f]{128}' '$data_sum'\)$" "$pkg" || fail "local did not pin the $data_name b2sum" "$pkg"
+grep -q "^staged=.* $data_name " "$BUILD_LOG" || fail "local build did not see $data_name beside the PKGBUILD" "$BUILD_LOG"
+[[ -f "$repo/aur/linux-tmpcleaner-9.8.7.tar.gz" ]] || fail "local did not write its release tarball" local-tarball
+
 echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"
