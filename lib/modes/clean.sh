@@ -76,7 +76,8 @@ _aurgen_replace_file_from() {
 # Set the named array to the release tarballs and signatures in <dir> that aurgen
 # generates: <pkgname>-*.tar.gz and its .sig/.asc. package.local_sources and
 # aur_integration.extra_files are maintainer files kept in aur/ under names that
-# can match that pattern, so they are left out. cleanup deletes exactly this set
+# can match that pattern, so they are left out, together with every file in <dir>
+# a configured symlink passes through on its way to its target. cleanup deletes exactly this set
 # and bin/aurgen moves exactly this set into the recovery directory first.
 # Usage: aurgen_release_files <dir> <array name>
 aurgen_release_files() {
@@ -88,10 +89,42 @@ aurgen_release_files() {
         err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
         return 1
     }
+    _clean_protect_symlink_chains "$dir" maintainer
     for f in "$dir/${PKGNAME}-"*.tar.gz "$dir/${PKGNAME}-"*.tar.gz.sig "$dir/${PKGNAME}-"*.tar.gz.asc; do
         [[ -e "$f" || -L "$f" ]] || continue
         [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
         _release_files+=("$f")
+    done
+}
+
+# Add to the named maintainer set every file directly in <dir> that a configured
+# maintainer symlink passes through: each intermediate link and the final target.
+# Removing any of them would leave the configured entry dangling, and nothing backs
+# them up. The walk is bounded, so a symlink cycle cannot hang cleanup; a broken or
+# external link simply ends it, and later validation still reports the entry.
+# Usage: _clean_protect_symlink_chains <dir> <assoc name>
+# shellcheck disable=SC2004 # _chain_maintainer names an associative array; keys are file names
+_clean_protect_symlink_chains() {
+    local dir="$1" physical name path link parent base hops
+    local -n _chain_maintainer="$2"
+    local -a names=("${!_chain_maintainer[@]}")
+    physical=$(realpath -e -- "$dir" 2>/dev/null) || return 0
+    for name in "${names[@]+"${names[@]}"}"; do
+        path="$dir/$name"
+        for (( hops = 0; hops < 40; hops++ )); do
+            [[ -L "$path" ]] || break
+            link=$(readlink -- "$path") || break
+            # A relative target resolves against the physical directory holding the link.
+            parent=$(realpath -e -- "${path%/*}" 2>/dev/null) || break
+            [[ "$link" == /* ]] || link="${parent%/}/$link"
+            path="$link"
+            base="${path##*/}"
+            [[ -n "$base" && "$base" != . && "$base" != .. ]] || break
+            parent=$(realpath -e -- "${path%/*}" 2>/dev/null) || break
+            if [[ "$parent" == "$physical" && -z "${_chain_maintainer[$base]:-}" ]]; then
+                _chain_maintainer[$base]="${_chain_maintainer[$name]}"
+            fi
+        done
     done
 }
 
@@ -101,7 +134,7 @@ aurgen_release_files() {
 # up, so both stay.
 # Usage: _clean_built_packages <dir> <array name>
 _clean_built_packages() {
-    local dir="$1" f name kept
+    local dir="$1" f
     local -n _built_packages="$2"
     local -A maintainer=()
     _built_packages=()
@@ -109,17 +142,11 @@ _clean_built_packages() {
         err "[aurgen] Could not read aur_integration.extra_files; refusing to remove built packages from $dir."
         return 1
     }
+    _clean_protect_symlink_chains "$dir" maintainer
     for f in "$dir"/*.pkg.tar.*; do
         [[ -e "$f" || -L "$f" ]] || continue
         [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
-        kept=0
-        for name in "${!maintainer[@]}"; do
-            if [[ -L "$dir/$name" && "$f" -ef "$dir/$name" ]]; then
-                kept=1
-                break
-            fi
-        done
-        (( kept )) || _built_packages+=("$f")
+        _built_packages+=("$f")
     done
 }
 

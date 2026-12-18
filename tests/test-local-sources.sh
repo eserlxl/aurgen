@@ -620,4 +620,45 @@ check_packages_kept git-packages 1 --build-only git
 rm -f -- "$repo/aur/$pkg_data" "$repo/aur/$pkg_extra" "$repo/aur/$pkg_target" "$repo/aur/linked.txt"
 write_config
 
+# A configured symlink can resolve to a release-named file in aur/, directly or through an
+# intermediate release-named link: clean and a real run keep the link, every hop and the
+# target, while an earlier generated release tarball still goes. A symlink cycle does not hang.
+vendor=linux-tmpcleaner-vendor.tar.gz hop=linux-tmpcleaner-hop.tar.gz ext_vendor=linux-tmpcleaner-extvendor.tar.gz
+printf 'vendored source\n' > "$repo/aur/$vendor"
+printf 'vendored extra\n' > "$repo/aur/$ext_vendor"
+vendor_sum=$(b2 "$repo/aur/$vendor")
+ext_vendor_sum=$(b2 "$repo/aur/$ext_vendor")
+ln -s "$vendor" "$repo/aur/$hop"
+ln -s "$hop" "$repo/aur/current.tar.gz"
+ln -s "../aur/$ext_vendor" "$repo/aur/extra-current.tar.gz"
+ln -s linux-tmpcleaner-loop-b.tar.gz "$repo/aur/linux-tmpcleaner-loop-a.tar.gz"
+ln -s linux-tmpcleaner-loop-a.tar.gz "$repo/aur/linux-tmpcleaner-loop-b.tar.gz"
+# Usage: check_chain_kept <case> <aurgen args...>
+check_chain_kept() {
+    local case="$1"
+    shift
+    stale_release
+    run "$case" "$@" || fail "$* with a configured symlink chain failed" "$case"
+    [[ -L "$repo/aur/current.tar.gz" && -L "$repo/aur/$hop" && -f "$repo/aur/$vendor" ]] \
+        || fail "$* removed the local source symlink, its hop $hop or its target $vendor" "$case"
+    [[ "$(b2 "$repo/aur/current.tar.gz")" == "$vendor_sum" ]] \
+        || fail "$* changed the local source symlink target $vendor" "$case"
+    [[ -L "$repo/aur/extra-current.tar.gz" && "$(b2 "$repo/aur/$ext_vendor")" == "$ext_vendor_sum" ]] \
+        || fail "$* removed or changed the extra file symlink target $ext_vendor" "$case"
+    [[ ! -e "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" && ! -e "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz.sig" ]] \
+        || fail "$* kept the earlier generated release tarball beside a symlink chain" "$case"
+}
+write_config 'local_sources: [current.tar.gz]'
+printf '  extra_files: [extra-current.tar.gz]\n' >> "$repo/aur/aurgen.install.yaml"
+check_chain_kept clean-chain clean
+check_chain_kept local-chain --build-only local
+# A cycle among configured names ends the walk; clean neither hangs nor fails on it.
+write_config 'local_sources: [current.tar.gz]'
+printf '  extra_files: [extra-current.tar.gz, linux-tmpcleaner-loop-a.tar.gz]\n' >> "$repo/aur/aurgen.install.yaml"
+timeout 60 bash -c 'cd "$1" && "$2/bin/aurgen" -n clean' _ "$repo" "$ROOT" >|"$tmp/clean-loop.out" 2>|"$tmp/clean-loop.err" \
+    || fail "clean with a configured symlink cycle failed or hung" clean-loop
+rm -f -- "$repo/aur/$vendor" "$repo/aur/$ext_vendor" "$repo/aur/$hop" "$repo/aur/current.tar.gz" \
+    "$repo/aur/extra-current.tar.gz" "$repo/aur/linux-tmpcleaner-loop-a.tar.gz" "$repo/aur/linux-tmpcleaner-loop-b.tar.gz"
+write_config
+
 echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"
