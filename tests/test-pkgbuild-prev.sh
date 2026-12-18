@@ -199,6 +199,61 @@ for blocked_prev in PKGBUILD.prev .SRCINFO.prev; do
 done
 rm -rf -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev" "$AUR_DIR/.SRCINFO.prev"
 
+# cleanup settles which release files go before it touches anything: with a candidate
+# tarball and an invalid or unreadable aur_integration.extra_files it refuses and leaves
+# the recipe, its .prev snapshots and legacy test reports as they were, also under
+# AURGEN_KEEP_PREV=1 and in the dry-run directory, where no recovery directory backs them up.
+guarded_names=(PKGBUILD PKGBUILD.git .SRCINFO PKGBUILD.prev .SRCINFO.prev)
+mkdir -p -- "$AUR_DIR/dry-run"
+for bad_kind in invalid unreadable; do
+    # root reads a mode-000 file, so the unreadable case cannot fail there.
+    [[ "$bad_kind" == unreadable && "$(id -u)" == 0 ]] && continue
+    for bad_case in direct keep-prev dry-run; do
+        bad_out="$AUR_DIR"
+        [[ "$bad_case" == dry-run ]] && bad_out="$AUR_DIR/dry-run"
+        if [[ "$bad_kind" == invalid ]]; then
+            printf 'aur_integration:\n  extra_files: [../escape.tar.gz]\n' >| "$AUR_DIR/aurgen.install.yaml"
+        else
+            printf 'aur_integration:\n  extra_files: [notes.txt]\n' >| "$AUR_DIR/aurgen.install.yaml"
+            chmod 000 "$AUR_DIR/aurgen.install.yaml"
+        fi
+        for name in "${guarded_names[@]}"; do
+            printf 'guarded %s\n' "$name" >| "$bad_out/$name"
+        done
+        printf 'earlier tarball\n' >| "$bad_out/example-0.0.1.tar.gz"
+        printf 'legacy report\n' >| "$TEST_DIR/test-aur-1.log"
+        if (
+            # bin/aurgen loads the YAML helpers that parsing aur_integration relies on.
+            # shellcheck source=../lib/config.sh
+            . "$ROOT/lib/config.sh" || exit 0
+            [[ "$bad_case" != keep-prev ]] || export AURGEN_KEEP_PREV=1
+            [[ "$bad_case" != dry-run ]] || export OUT_DIR="$bad_out"
+            cleanup
+        ) >"$tmp/bad-cleanup.out" 2>&1 ||
+            ! grep -Fq 'Could not read aur_integration.extra_files' "$tmp/bad-cleanup.out"; then
+            echo "cleanup ($bad_case) did not refuse $bad_kind aur_integration.extra_files"
+            cat "$tmp/bad-cleanup.out"
+            exit 1
+        fi
+        chmod 644 "$AUR_DIR/aurgen.install.yaml"
+        for name in "${guarded_names[@]}"; do
+            if [[ -L "$bad_out/$name" ]] || ! cmp -s "$bad_out/$name" <(printf 'guarded %s\n' "$name"); then
+                echo "cleanup ($bad_case) changed $bad_out/$name before refusing $bad_kind aur_integration.extra_files"
+                cat "$tmp/bad-cleanup.out"
+                exit 1
+            fi
+        done
+        if ! cmp -s "$bad_out/example-0.0.1.tar.gz" <(printf 'earlier tarball\n') ||
+            ! cmp -s "$TEST_DIR/test-aur-1.log" <(printf 'legacy report\n'); then
+            echo "cleanup ($bad_case) removed a release file or legacy report before refusing $bad_kind aur_integration.extra_files"
+            exit 1
+        fi
+        rm -f -- "${guarded_names[@]/#/$bad_out/}" "$bad_out/example-0.0.1.tar.gz"
+    done
+done
+rm -f -- "$AUR_DIR/aurgen.install.yaml" "$TEST_DIR/test-aur-1.log"
+rmdir -- "$AUR_DIR/dry-run"
+
 mkdir -p "$AUR_DIR/dry-run"
 printf 'source scriptlet\n' >| "$AUR_DIR/x.install"
 printf 'stale scriptlet\n' >| "$AUR_DIR/dry-run/x.install"
