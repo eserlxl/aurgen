@@ -419,6 +419,12 @@ aur_require_published_tarball_matches() {
     fi
 }
 
+# aurgen_write_artifact writer: copy <source> into the staged <destination>.
+# Usage: _aur_copy_file <destination> <source>
+_aur_copy_file() {
+    cp -f -- "$2" "$1"
+}
+
 aur_verify_published_assets() {
     local asset_dir="${out:-${OUT_DIR:-$AUR_DIR}}"
     set_signature_ext
@@ -449,8 +455,10 @@ aur_verify_published_assets() {
         exit 1
     fi
     # Users download the published signature, so its bytes are the ones updpkgsums must hash;
-    # the local one was made again this run and differs.
-    if ! cp -f -- "$tmp_dir/$sig_file" "$asset_dir/$sig_file"; then
+    # the local one was made again this run and differs. Replace it atomically, and
+    # never over a maintainer file of the same name.
+    if ! aurgen_check_release_collisions aur "$TARBALL" loaded ||
+        ! aurgen_write_artifact "$asset_dir/$sig_file" _aur_copy_file "$tmp_dir/$sig_file"; then
         rm -r -- "$tmp_dir"
         return 1
     fi
@@ -886,6 +894,9 @@ _aur_sign_tarball() {
 # Dynamic scope contract with mode_aur: reads out, repo_name, TARBALL;
 # sets RELEASE_COMMIT, RELEASE_TAG and TARBALL_URL in mode_aur.
 _aur_prepare_release_archive() {
+    # A maintainer file named like the tarball or its signature survives cleanup; never write
+    # over it. mode_aur has already loaded aur_integration.extra_files.
+    aurgen_check_release_collisions aur "$TARBALL" loaded || return 1
     cd "$PROJECT_ROOT" || return 1
     select_gpg_key --release || return 1
     local ref_oid="" git_ref_label="HEAD" COMMIT_EPOCH=""

@@ -327,6 +327,36 @@ run_aur "$repo" 0 && fail "a local source outside the project was accepted" aur
 grep -Fq "package.local_sources entry must resolve to a regular file within the project: $repo/aur/link.patch" "$tmp/aur.err" \
     || fail "a local source outside the project was not refused" aur
 
+# A release whose tarball or signature name is a local source or extra file stops before
+# it writes either, real run or dry run, and the maintainer file keeps its bytes.
+repo="$(new_repo collide)"
+git -C "$repo" tag -a v1.0.0 -m v1.0.0
+for collide in 'testpkg-1.0.0.tar.gz local_sources' 'testpkg-1.0.0.tar.gz.sig extra_files' \
+    'testpkg-1.0.0.tar.gz.asc local_sources' 'testpkg-1.0.0.tar.gz extra_files'; do
+    read -r name key <<<"$collide"
+    for dry in 0 1; do
+        printf 'maintainer %s\n' "$name" > "$repo/aur/$name"
+        maintainer_sum=$(b2 "$repo/aur/$name")
+        if [[ "$key" == local_sources ]]; then
+            write_kind_config "$repo" release "local_sources: [$name]"
+        else
+            write_kind_config "$repo" release
+            printf 'aur_integration:\n  extra_files: [%s]\n' "$name" >> "$repo/aur/aurgen.install.yaml"
+        fi
+        run_aur "$repo" "$dry" && fail "aur (dry=$dry) accepted a $key entry named like the release file $name" aur
+        grep -Fq "$name is listed in $(
+            [[ "$key" == local_sources ]] && printf package.local_sources || printf aur_integration.extra_files
+        )" "$tmp/aur.err" || fail "aur (dry=$dry) did not name the colliding $key entry $name" aur
+        [[ "$(b2 "$repo/aur/$name")" == "$maintainer_sum" ]] || fail "aur (dry=$dry) overwrote aur/$name" aur
+        for f in testpkg-1.0.0.tar.gz testpkg-1.0.0.tar.gz.sig testpkg-1.0.0.tar.gz.asc; do
+            [[ "$f" == "$name" || ! -e "$repo/aur/$f" ]] || fail "aur (dry=$dry) wrote aur/$f despite the collision" aur
+            [[ ! -e "$repo/aur/dry-run/$f" ]] || fail "aur (dry=$dry) wrote aur/dry-run/$f despite the collision" aur
+        done
+        [[ ! -e "$repo/aur/PKGBUILD" ]] || fail "aur (dry=$dry) wrote aur/PKGBUILD despite the collision" aur
+        rm -f -- "$repo/aur/$name"
+    done
+done
+
 # --- Part 2: the CLI on a fixture project (local, git, deploy, status, doctor, clean) ------
 
 repo="$tmp/src"
@@ -511,5 +541,41 @@ expect_line "$pkg" "source=(\"linux-tmpcleaner-9.8.7.tar.gz\" '$data_name')" "lo
 grep -Eq "^b2sums=\('[0-9a-f]{128}' '$data_sum'\)$" "$pkg" || fail "local did not pin the $data_name b2sum" "$pkg"
 grep -q "^staged=.* $data_name " "$BUILD_LOG" || fail "local build did not see $data_name beside the PKGBUILD" "$BUILD_LOG"
 [[ -f "$repo/aur/linux-tmpcleaner-9.8.7.tar.gz" ]] || fail "local did not write its release tarball" local-tarball
+
+# A local source or extra file named exactly like this release's tarball or its signature
+# would be overwritten, and cleanup and recovery both keep it, so local and aur refuse the
+# run before writing anything: the maintainer file and the previous recipe stay as they were.
+release_tarball=linux-tmpcleaner-9.8.7.tar.gz
+pkgbuild_sum=$(b2 "$repo/aur/PKGBUILD")
+srcinfo_sum=$(b2 "$repo/aur/.SRCINFO")
+# Usage: check_collision <case> <name> <key> <aurgen args...>
+check_collision() {
+    local case="$1" name="$2" key="$3" maintainer_sum
+    shift 3
+    rm -f -- "$repo/aur/$release_tarball" "$repo/aur/$release_tarball.sig" "$repo/aur/$release_tarball.asc"
+    printf 'maintainer file %s\n' "$name" > "$repo/aur/$name"
+    maintainer_sum=$(b2 "$repo/aur/$name")
+    if [[ "$key" == local_sources ]]; then
+        write_config "local_sources: [$name]"
+    else
+        write_config
+        printf '  extra_files: [%s]\n' "$name" >> "$repo/aur/aurgen.install.yaml"
+    fi
+    run "$case" "$@" && fail "$* accepted a $key entry named like the release file $name" "$case"
+    grep -Fq "$name is listed in " "$tmp/$case.err" \
+        || fail "$* did not name the colliding $key entry $name" "$case"
+    [[ -f "$repo/aur/$name" && "$(b2 "$repo/aur/$name")" == "$maintainer_sum" ]] \
+        || fail "$* overwrote the maintainer file aur/$name" "$case"
+    [[ -f "$repo/aur/PKGBUILD" && "$(b2 "$repo/aur/PKGBUILD")" == "$pkgbuild_sum" ]] \
+        || fail "$* did not restore aur/PKGBUILD" "$case"
+    [[ -f "$repo/aur/.SRCINFO" && "$(b2 "$repo/aur/.SRCINFO")" == "$srcinfo_sum" ]] \
+        || fail "$* did not restore aur/.SRCINFO" "$case"
+    rm -f -- "$repo/aur/$name"
+}
+check_collision local-collide "$release_tarball" local_sources --build-only local
+check_collision local-collide-dry "$release_tarball" local_sources --dry-run local
+check_collision local-collide-extra "$release_tarball.sig" extra_files --build-only local
+check_collision local-collide-asc "$release_tarball.asc" local_sources --build-only local
+write_config
 
 echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"

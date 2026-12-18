@@ -86,7 +86,9 @@ mode_local() {
     extract_pkgbuild_data || exit 1
     
     declare -r TARBALL="${PKGNAME}-${PKGVER}.tar.gz"
-    
+    # A maintainer file of the tarball's name survives cleanup; never write over it.
+    aurgen_check_release_collisions local "$TARBALL" || exit 1
+
     # Create tarball for local mode (similar to aur mode but without GPG signing)
     cd "$PROJECT_ROOT" || exit 1
     

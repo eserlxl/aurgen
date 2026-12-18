@@ -16,6 +16,18 @@ fi
 
 init_error_trap
 
+# The maintainer file names (package.local_sources, aur_integration.extra_files) live in a leaf library.
+if ! declare -F _aurgen_maintainer_files >/dev/null; then
+    _clean_archive_dir="${LIB_INSTALL_DIR:-}"
+    if [[ -z "$_clean_archive_dir" || ! -f "$_clean_archive_dir/aur-archive.sh" ]]; then
+        _clean_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+    fi
+    # shellcheck source=../aur-archive.sh
+    # shellcheck disable=SC1091
+    . "$_clean_archive_dir/aur-archive.sh" || return 1
+    unset _clean_archive_dir
+fi
+
 _aurgen_validate_physical_dirs() {
     local dir physical requested
     for dir in "$@"; do
@@ -61,28 +73,6 @@ _aurgen_replace_file_from() {
     fi
 }
 
-# Print aur_integration.extra_files, one name per line, without changing the caller's AUR_* settings.
-_aurgen_configured_extra_files() (
-    if ! declare -F load_aur_integration_config >/dev/null 2>&1; then
-        # A LIB_INSTALL_DIR without the leaf (a test stub directory) falls back to this library's own.
-        local lib_dir="${LIB_INSTALL_DIR:-}"
-        if [[ -z "$lib_dir" || ! -f "$lib_dir/aur-integration.sh" ]]; then
-            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")/.."
-        fi
-        # shellcheck source=../aur-integration.sh
-        # shellcheck disable=SC1091
-        . "$lib_dir/aur-integration.sh" || exit 1
-    fi
-    # Silence the defaults notice; on failure run it again so its error reaches stderr.
-    if ! load_aur_integration_config >/dev/null 2>&1; then
-        load_aur_integration_config >&2
-        exit 1
-    fi
-    if (( ${#AUR_EXTRA_FILES[@]} )); then
-        printf '%s\n' "${AUR_EXTRA_FILES[@]}"
-    fi
-)
-
 # Set the named array to the release tarballs and signatures in <dir> that aurgen
 # generates: <pkgname>-*.tar.gz and its .sig/.asc. package.local_sources and
 # aur_integration.extra_files are maintainer files kept in aur/ under names that
@@ -90,20 +80,14 @@ _aurgen_configured_extra_files() (
 # and bin/aurgen moves exactly this set into the recovery directory first.
 # Usage: aurgen_release_files <dir> <array name>
 aurgen_release_files() {
-    local dir="$1" f name extra_list
+    local dir="$1" f
     local -n _release_files="$2"
     local -A maintainer=()
     _release_files=()
-    extra_list=$(_aurgen_configured_extra_files) || {
+    _aurgen_maintainer_files maintainer || {
         err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
         return 1
     }
-    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
-        maintainer[$name]=1
-    done
-    while IFS= read -r name; do
-        [[ -z "$name" ]] || maintainer[$name]=1
-    done <<<"$extra_list"
     for f in "$dir/${PKGNAME}-"*.tar.gz "$dir/${PKGNAME}-"*.tar.gz.sig "$dir/${PKGNAME}-"*.tar.gz.asc; do
         [[ -e "$f" || -L "$f" ]] || continue
         [[ -n "${maintainer[${f##*/}]:-}" ]] && continue

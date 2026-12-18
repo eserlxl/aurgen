@@ -6,8 +6,9 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 
-# Archive creation and source selection: the staged artifact writer, the tracked-file
-# selector shared by aur and local mode, and the release tarball builder. A leaf
+# Archive creation and source selection: the staged artifact writer, the maintainer
+# file names a release must not overwrite, the tracked-file selector shared by aur and
+# local mode, and the release tarball builder. A leaf
 # library sourced by lib/modes/aur.sh and lib/modes/local.sh; it reads the caller's
 # dynamic scope (PROJECT_ROOT, ARCHIVE_MTIME, AURGEN_ERROR_LOG) and never publishes anything.
 
@@ -35,6 +36,72 @@ aurgen_write_artifact() {
         declare -ga _AURGEN_RUN_ARTIFACTS
         _AURGEN_RUN_ARTIFACTS+=("$destination")
     fi
+}
+
+# Print aur_integration.extra_files, one name per line, without changing the caller's AUR_* settings.
+_aurgen_configured_extra_files() (
+    if ! declare -F load_aur_integration_config >/dev/null 2>&1; then
+        # A LIB_INSTALL_DIR without the leaf (a test stub directory) falls back to this library's own.
+        local lib_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$lib_dir" || ! -f "$lib_dir/aur-integration.sh" ]]; then
+            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+        fi
+        # shellcheck source=aur-integration.sh
+        # shellcheck disable=SC1091
+        . "$lib_dir/aur-integration.sh" || exit 1
+    fi
+    # Silence the defaults notice; on failure run it again so its error reaches stderr.
+    if ! load_aur_integration_config >/dev/null 2>&1; then
+        load_aur_integration_config >&2
+        exit 1
+    fi
+    if (( ${#AUR_EXTRA_FILES[@]} )); then
+        printf '%s\n' "${AUR_EXTRA_FILES[@]}"
+    fi
+)
+
+# Fill the named associative array with the maintainer files kept in aur/, each name
+# mapped to the key that lists it: package.local_sources or aur_integration.extra_files.
+# With 'loaded', the extra files come from the AUR_EXTRA_FILES that mode_aur already
+# loaded instead of a fresh read of aur_integration.
+# Usage: _aurgen_maintainer_files <assoc name> [loaded]
+# shellcheck disable=SC2004 # _maintainer names an associative array; $name is a key, not arithmetic
+_aurgen_maintainer_files() {
+    local name extra_list=""
+    local -n _maintainer="$1"
+    _maintainer=()
+    if [[ "${2:-}" == loaded ]]; then
+        for name in "${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}"; do
+            extra_list+="$name"$'\n'
+        done
+    else
+        extra_list=$(_aurgen_configured_extra_files) || return 1
+    fi
+    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        _maintainer[$name]=package.local_sources
+    done
+    while IFS= read -r name; do
+        [[ -z "$name" || -n "${_maintainer[$name]:-}" ]] || _maintainer[$name]=aur_integration.extra_files
+    done <<<"$extra_list"
+}
+
+# Refuse a release whose tarball name, or a detached signature name aurgen writes for
+# it (.sig or .asc), is configured as a maintainer file: cleanup and failure recovery
+# keep that file, so writing the release artifact would overwrite it for good.
+# Usage: aurgen_check_release_collisions <mode> <tarball name> [loaded]
+aurgen_check_release_collisions() {
+    local mode="$1" tarball="$2" name
+    local -A maintainer=()
+    _aurgen_maintainer_files maintainer "${3:-}" || {
+        err "[$mode] Could not read aur_integration.extra_files; refusing to write release files."
+        return 1
+    }
+    for name in "$tarball" "$tarball.sig" "$tarball.asc"; do
+        if [[ -n "${maintainer[$name]:-}" ]]; then
+            err "[$mode] $name is listed in ${maintainer[$name]}, but aurgen writes a release file of that name; rename the file in aur/ and its ${maintainer[$name]} entry."
+            return 1
+        fi
+    done
 }
 
 # Flat archive of one git ref. A release build() does not cd into a prefix directory,
