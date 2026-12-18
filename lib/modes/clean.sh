@@ -95,6 +95,34 @@ aurgen_release_files() {
     done
 }
 
+# Set the named array to the built packages in <dir> (*.pkg.tar.*) that cleanup removes.
+# A maintainer file can be named like a package, and so can a file in <dir> that a
+# maintainer symlink resolves through; neither is a build output, and nothing backs them
+# up, so both stay.
+# Usage: _clean_built_packages <dir> <array name>
+_clean_built_packages() {
+    local dir="$1" f name kept
+    local -n _built_packages="$2"
+    local -A maintainer=()
+    _built_packages=()
+    _aurgen_maintainer_files maintainer || {
+        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove built packages from $dir."
+        return 1
+    }
+    for f in "$dir"/*.pkg.tar.*; do
+        [[ -e "$f" || -L "$f" ]] || continue
+        [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
+        kept=0
+        for name in "${!maintainer[@]}"; do
+            if [[ -L "$dir/$name" && "$f" -ef "$dir/$name" ]]; then
+                kept=1
+                break
+            fi
+        done
+        (( kept )) || _built_packages+=("$f")
+    done
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -135,8 +163,12 @@ cleanup() {
     if (( ${#release_files[@]} )); then
         rm -f -- "${release_files[@]}" || return 1
     fi
-    # Remove any generated package files
-    rm -f "$out"/*.pkg.tar.*
+    # Remove the built packages; maintainer files named like one stay.
+    local -a built_packages=()
+    _clean_built_packages "$out" built_packages || return 1
+    if (( ${#built_packages[@]} )); then
+        rm -f -- "${built_packages[@]}" || return 1
+    fi
     if [[ "$out" == "$AUR_DIR/dry-run" ]]; then
         # aurgen_init already wrote this run's scriptlet next to the dry-run PKGBUILD.0;
         # keep the one it names and drop only stale copies.

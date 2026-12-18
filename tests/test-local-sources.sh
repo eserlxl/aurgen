@@ -10,7 +10,8 @@
 # source, with a pinned b2sum (SKIP under --dry-run), in local, aur (release, archive,
 # signed-tag) and git modes; deploy and --verify-build stage it without extra_files, aur-status
 # reports an edit, doctor refuses a missing or escaping file, config validate refuses bad names,
-# and clean drops only the dry-run copy. Without the key the generated recipes are unchanged.
+# and clean drops only the dry-run copy. Maintainer files named like release tarballs or built
+# packages survive every run's cleanup. Without the key the generated recipes are unchanged.
 
 set -uo pipefail
 
@@ -576,6 +577,47 @@ check_collision local-collide "$release_tarball" local_sources --build-only loca
 check_collision local-collide-dry "$release_tarball" local_sources --dry-run local
 check_collision local-collide-extra "$release_tarball.sig" extra_files --build-only local
 check_collision local-collide-asc "$release_tarball.asc" local_sources --build-only local
+write_config
+
+# A local source or extra file named like a built package (*.pkg.tar.*), and a package-named
+# file that a local source symlink resolves to, are maintainer data too: no run's cleanup
+# backs them up, so each mode keeps them while an earlier built package and its .sig go.
+pkg_data=demo-data.pkg.tar.gz pkg_extra=fixture.pkg.tar.zst pkg_target=linked.pkg.tar.zst
+built=linux-tmpcleaner-9.8.6-1-any.pkg.tar.zst
+for name in "$pkg_data" "$pkg_extra" "$pkg_target"; do
+    printf 'maintainer file %s\n' "$name" > "$repo/aur/$name"
+done
+ln -s "$pkg_target" "$repo/aur/linked.txt"
+pkg_data_sum=$(b2 "$repo/aur/$pkg_data")
+pkg_extra_sum=$(b2 "$repo/aur/$pkg_extra")
+pkg_target_sum=$(b2 "$repo/aur/$pkg_target")
+write_config "local_sources: [$pkg_data, linked.txt]"
+printf '  extra_files: [%s]\n' "$pkg_extra" >> "$repo/aur/aurgen.install.yaml"
+# Usage: check_packages_kept <case> <must-pass 0|1> <aurgen args...>
+check_packages_kept() {
+    local case="$1" must_pass="$2"
+    shift 2
+    printf 'built package\n' > "$repo/aur/$built"
+    printf 'sig\n' > "$repo/aur/$built.sig"
+    if ! run "$case" "$@"; then
+        (( must_pass )) && fail "$* with package-named maintainer files failed" "$case"
+        grep -Fq "Running in \"${*: -1}\" mode" "$tmp/$case.out" || fail "$* stopped before its cleanup" "$case"
+    fi
+    [[ -f "$repo/aur/$pkg_data" && "$(b2 "$repo/aur/$pkg_data")" == "$pkg_data_sum" ]] \
+        || fail "$* removed or changed the local source aur/$pkg_data" "$case"
+    [[ -f "$repo/aur/$pkg_extra" && "$(b2 "$repo/aur/$pkg_extra")" == "$pkg_extra_sum" ]] \
+        || fail "$* removed or changed the extra file aur/$pkg_extra" "$case"
+    [[ -L "$repo/aur/linked.txt" && -f "$repo/aur/$pkg_target" && "$(b2 "$repo/aur/$pkg_target")" == "$pkg_target_sum" ]] \
+        || fail "$* removed or changed the local source symlink target aur/$pkg_target" "$case"
+    [[ ! -e "$repo/aur/$built" && ! -e "$repo/aur/$built.sig" ]] \
+        || fail "$* kept the earlier built package $built" "$case"
+}
+check_packages_kept clean-packages 1 clean
+check_packages_kept local-packages 1 --build-only local
+# Offline, aur stops at the origin tag check, after the cleanup every mode runs first.
+check_packages_kept aur-packages 0 --build-only aur
+check_packages_kept git-packages 1 --build-only git
+rm -f -- "$repo/aur/$pkg_data" "$repo/aur/$pkg_extra" "$repo/aur/$pkg_target" "$repo/aur/linked.txt"
 write_config
 
 echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"
