@@ -296,6 +296,19 @@ fi
 cmp -s "$dual_skip_src/COPYING-CUSTOM" "$dual_skip_pkg/usr/share/licenses/testpkg/COPYING-CUSTOM" || fail "package() should install COPYING-CUSTOM" "$dual_skip_repo/aur/PKGBUILD.0"
 cmp -s "$dual_skip_src/LICENSE-MIT" "$dual_skip_pkg/usr/share/licenses/testpkg/LICENSE-MIT" || fail "package() should install LICENSE-MIT" "$dual_skip_repo/aur/PKGBUILD.0"
 
+# The guide's package() section must describe the license installation above:
+# recognized-file priority and the LICENSE-*/COPYING-*/LICENCE-* fallback.
+generation_doc="$ROOT/doc/PKGBUILD-GENERATION.md"
+if [[ -f "$generation_doc" ]]; then
+    package_doc="$(awk '/^### /{in_section = ($0 == "### package")} in_section' "$generation_doc")"
+    [[ -n "$package_doc" ]] || fail "doc/PKGBUILD-GENERATION.md has no ### package section"
+    [[ "$package_doc" != *'always installs the first of'* ]] || fail "doc/PKGBUILD-GENERATION.md ### package still says package() always installs the first existing license name"
+    [[ "$package_doc" == *'recognized is installed'* ]] || fail "doc/PKGBUILD-GENERATION.md ### package should say the first recognized license file is installed"
+    [[ "$package_doc" == *'first existing one is installed'* ]] || fail "doc/PKGBUILD-GENERATION.md ### package should document the first-existing fallback"
+    [[ "$package_doc" == *'`LICENSE-*`, `COPYING-*`, or `LICENCE-*`'* && "$package_doc" == *'under its own name'* ]] ||
+        fail "doc/PKGBUILD-GENERATION.md ### package should document the LICENSE-*/COPYING-*/LICENCE-* fallback"
+fi
+
 override_repo="$(new_repo override)"
 cat > "$override_repo/aur/aurgen.install.yaml" <<'EOF'
 package:
