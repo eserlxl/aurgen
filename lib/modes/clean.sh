@@ -28,6 +28,28 @@ if ! declare -F _aurgen_maintainer_files >/dev/null; then
     unset _clean_archive_dir
 fi
 
+# Print aur_integration.extra_files, one name per line, without changing the caller's AUR_* settings.
+# Cleanup and the release collision check need that list alone, so this replaces the
+# aur-archive.sh reader, which loads and validates the whole aur_integration section: a bad
+# deploy-only value (auto_push, ssh_key, keywords) must not stop local or git runs. The modes
+# that deploy still validate every key through load_aur_integration_config.
+_aurgen_configured_extra_files() (
+    if ! declare -F load_aur_extra_files_config >/dev/null 2>&1; then
+        # A LIB_INSTALL_DIR without the leaf (a test stub directory) falls back to this library's own.
+        local lib_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$lib_dir" || ! -f "$lib_dir/aur-integration.sh" ]]; then
+            lib_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+        fi
+        # shellcheck source=../aur-integration.sh
+        # shellcheck disable=SC1091
+        . "$lib_dir/aur-integration.sh" || exit 1
+    fi
+    load_aur_extra_files_config >/dev/null || exit 1
+    if (( ${#AUR_EXTRA_FILES[@]} )); then
+        printf '%s\n' "${AUR_EXTRA_FILES[@]}"
+    fi
+)
+
 _aurgen_validate_physical_dirs() {
     local dir physical requested
     for dir in "$@"; do
@@ -84,16 +106,17 @@ aurgen_release_files() {
     local dir="$1" f
     local -n _release_files="$2"
     local -A maintainer=()
-    _release_files=()
-    _aurgen_maintainer_files maintainer || {
-        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
-        return 1
-    }
     local -a candidates=()
+    _release_files=()
+    # With nothing to remove, the maintainer lists are not read at all.
     for f in "$dir/${PKGNAME}-"*.tar.gz "$dir/${PKGNAME}-"*.tar.gz.sig "$dir/${PKGNAME}-"*.tar.gz.asc; do
         [[ -e "$f" || -L "$f" ]] && candidates+=("$f")
     done
     (( ${#candidates[@]} )) || return 0
+    _aurgen_maintainer_files maintainer || {
+        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
+        return 1
+    }
     _clean_default_maintainer_files "$dir" maintainer || {
         err "[aurgen] Could not read the maintainer files in $AUR_DIR/aurgen.install.yaml; refusing to remove release files from $dir."
         return 1
@@ -237,16 +260,16 @@ _clean_built_packages() {
     local dir="$1" f
     local -n _built_packages="$2"
     local -A maintainer=()
-    _built_packages=()
-    _aurgen_maintainer_files maintainer || {
-        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove built packages from $dir."
-        return 1
-    }
     local -a candidates=()
+    _built_packages=()
     for f in "$dir"/*.pkg.tar.*; do
         [[ -e "$f" || -L "$f" ]] && candidates+=("$f")
     done
     (( ${#candidates[@]} )) || return 0
+    _aurgen_maintainer_files maintainer || {
+        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove built packages from $dir."
+        return 1
+    }
     _clean_default_maintainer_files "$dir" maintainer || {
         err "[aurgen] Could not read the maintainer files in $AUR_DIR/aurgen.install.yaml; refusing to remove built packages from $dir."
         return 1

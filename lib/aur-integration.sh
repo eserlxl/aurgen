@@ -109,7 +109,9 @@ _aur_check_tilde() {
     fi
 }
 
-load_aur_integration_config() {
+# Print the config file the aur_integration settings are read from.
+# Usage: _aur_integration_config_path
+_aur_integration_config_path() {
     local aur_config_file
     if declare -F aurgen_config_file >/dev/null 2>&1; then
         aur_config_file="$(aurgen_config_file)"
@@ -124,7 +126,30 @@ load_aur_integration_config() {
     else
         aur_config_file="$AUR_DIR/aurgen.install.yaml"
     fi
-    
+    printf '%s\n' "$aur_config_file"
+}
+
+# Set AUR_EXTRA_FILES from aur_integration.extra_files alone, leaving every other AUR_*
+# setting as it is. Cleanup and the release collision check need only that list, so a
+# bad deploy-only value (auto_push, ssh_key, keywords) must not block local or git runs;
+# the section's structure, its key names and extra_files itself are still checked.
+# Usage: load_aur_extra_files_config
+load_aur_extra_files_config() {
+    local aur_config_file
+    aur_config_file="$(_aur_integration_config_path)" || return 1
+    AUR_EXTRA_FILES=()
+    [[ -f "$aur_config_file" ]] || return 0
+    if [[ ! -r "$aur_config_file" ]]; then
+        err "[aur-integration] AUR configuration file is not readable: $aur_config_file"
+        return 1
+    fi
+    parse_aur_integration_config "$aur_config_file" extra_files
+}
+
+load_aur_integration_config() {
+    local aur_config_file
+    aur_config_file="$(_aur_integration_config_path)" || return 1
+
     # Initialize with defaults
     # XDG data, not cache: the clones hold commits waiting to be pushed, and every user can write it.
     AUR_REPO_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur"
@@ -151,10 +176,11 @@ load_aur_integration_config() {
     fi
 }
 
-# Parse AUR integration configuration from YAML
-# Usage: parse_aur_integration_config <config_file>
+# Parse AUR integration configuration from YAML. With <only key>, every line is still
+# checked for structure and a known key name, but only that key's value is read.
+# Usage: parse_aur_integration_config <config_file> [only key]
 parse_aur_integration_config() {
-    local config_file="$1"
+    local config_file="$1" only="${2:-}"
     local in_aur_section=0
     local key=""
     local value=""
@@ -196,6 +222,7 @@ parse_aur_integration_config() {
             esac
             # An empty value keeps the default: an empty aur_repo_dir would put clones under /.
             [[ -n "$value" ]] || continue
+            [[ -z "$only" || "$key" == "$only" ]] || continue
             case "$key" in
                 auto_push|validate_before_push|prune_extra_files)
                     value="${value,,}"
@@ -235,7 +262,8 @@ parse_aur_integration_config() {
             esac
         fi
     done < "$config_file"
-    
+    [[ -z "$only" ]] || return 0
+
     debug "[aur-integration] Loaded configuration:"
     debug "[aur-integration]   AUR_REPO_DIR: $AUR_REPO_DIR"
     debug "[aur-integration]   AUR_AUTO_PUSH: $AUR_AUTO_PUSH"

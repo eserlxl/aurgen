@@ -591,6 +591,76 @@ rm -f -- "$repo/aur/$pkg_named" "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" "$repo
 write_config "local_sources: [$data_name]"
 printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
 
+# local and git read only aur_integration.extra_files: a bad deploy-only setting blocks
+# neither, with or without release files to clean up, while config validate still refuses
+# it. A bad extra_files value refuses the cleanup once a release file is there to remove,
+# and with nothing to remove the maintainer lists are not read at all.
+clear_outputs() {
+    rm -f -- "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz.sig" \
+        "$repo/aur/linux-tmpcleaner-9.8.7.tar.gz" "$repo/aur/linux-tmpcleaner-9.8.7.tar.gz.sig" "$repo/aur/"*.pkg.tar.*
+    rm -rf -- "$repo/aur/dry-run"
+}
+# The maintainer files are named like release tarballs, so an empty aur/ holds neither.
+# Usage: run_without_release_files <case> <extra_files value> <aur_integration line> <aurgen args...>
+run_without_release_files() {
+    local case="$1" extra="$2" line="$3" rc
+    shift 3
+    clear_outputs
+    mkdir -p "$tmp/held" || exit 1
+    mv -- "$repo/aur/$data_name" "$repo/aur/$extra_name" "$tmp/held/" || exit 1
+    write_config
+    printf '  extra_files: [%s]\n  %s\n' "$extra" "$line" >> "$repo/aur/aurgen.install.yaml"
+    run "$case" "$@"
+    rc=$?
+    mv -- "$tmp/held/$data_name" "$tmp/held/$extra_name" "$repo/aur/" || exit 1
+    clear_outputs
+    return "$rc"
+}
+for bad in 'auto_push: maybe' 'ssh_key: ~other/.ssh/aur' 'keywords: [bad;word]'; do
+    for args in '--build-only local' '--dry-run local' 'git' '--dry-run git'; do
+        read -ra argv <<<"$args"
+        run_without_release_files bad-deploy-empty "$extra_name" "$bad" "${argv[@]}" \
+            || fail "$args with aur_integration $bad and no release files failed" bad-deploy-empty
+        write_config "local_sources: [$data_name]"
+        printf '  extra_files: [%s]\n  %s\n' "$extra_name" "$bad" >> "$repo/aur/aurgen.install.yaml"
+        stale_release
+        if [[ "$args" == --dry-run* ]]; then
+            # A dry run cleans aur/dry-run, so its stale release goes there.
+            mkdir -p "$repo/aur/dry-run" || exit 1
+            printf 'old release\n' > "$repo/aur/dry-run/linux-tmpcleaner-9.8.6.tar.gz"
+        fi
+        run bad-deploy-stale "${argv[@]}" || fail "$args with aur_integration $bad beside a stale release failed" bad-deploy-stale
+        if [[ "$args" == --dry-run* ]]; then
+            [[ ! -e "$repo/aur/dry-run/linux-tmpcleaner-9.8.6.tar.gz" ]] \
+                || fail "$args with aur_integration $bad kept the stale dry-run release" bad-deploy-stale
+        else
+            check_kept "$args with aur_integration $bad" bad-deploy-stale
+        fi
+        [[ -f "$repo/aur/$data_name" && "$(b2 "$repo/aur/$data_name")" == "$data_sum" ]] \
+            || fail "$args with aur_integration $bad changed the local source aur/$data_name" bad-deploy-stale
+        [[ -f "$repo/aur/$extra_name" && "$(b2 "$repo/aur/$extra_name")" == "$extra_sum" ]] \
+            || fail "$args with aur_integration $bad changed the extra file aur/$extra_name" bad-deploy-stale
+        clear_outputs
+    done
+    run bad-deploy-validate config validate && fail "config validate accepted aur_integration $bad" bad-deploy-validate
+done
+run_without_release_files bad-extra-empty ../escape.tar.gz 'auto_push: true' --build-only git \
+    || fail "git with a bad extra_files value and no release files failed" bad-extra-empty
+write_config "local_sources: [$data_name]"
+printf '  extra_files: [../escape.tar.gz]\n' >> "$repo/aur/aurgen.install.yaml"
+for args in '--build-only local' '--build-only git'; do
+    read -ra argv <<<"$args"
+    stale_release
+    run bad-extra-stale "${argv[@]}" && fail "$args removed release files with a bad extra_files value" bad-extra-stale
+    grep -Fq 'Invalid configuration value for extra_files: ../escape.tar.gz' "$tmp/bad-extra-stale.err" \
+        || fail "$args did not name the bad extra_files value" bad-extra-stale
+    [[ -f "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" && -f "$repo/aur/$extra_name" ]] \
+        || fail "$args removed files despite a bad extra_files value" bad-extra-stale
+    clear_outputs
+done
+write_config "local_sources: [$data_name]"
+printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
+
 # A local source or extra file named exactly like this release's tarball or its signature
 # would be overwritten, and cleanup and recovery both keep it, so local and aur refuse the
 # run before writing anything: the maintainer file and the previous recipe stay as they were.
