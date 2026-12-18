@@ -9,7 +9,7 @@
 | `aurgen aur-push` | Push a deployed clone to AUR | After `aur-deploy` with `auto_push: false` |
 | `aurgen aur-status` | Check AUR repository status | Monitor health |
 | `aurgen --deploy aur` | Prepare the release and deploy in one step (also `--deploy git`) | One-step release |
-| `aurgen aur-deploy --rollback` | Destructive: resets every unpushed commit to origin's master, discards uncommitted changes and deletes untracked files in the AUR clone (preview with `--dry-run`; pass `--package <name>` for the sibling clone) | Recover a diverged clone |
+| `aurgen aur-deploy --rollback` | Destructive: resets every unpushed commit to origin's master, discards uncommitted changes and deletes untracked files in the AUR clone (preview with `--dry-run`; pass `--package <name>` for the sibling clone and the failed run's `-c <file>`) | Recover a diverged clone |
 | `aurgen --diff aur-status` | Show unified diffs against the AUR clone | Review before deploy |
 | `aurgen --json aur-status` | JSON status on stdout; exit `3` when something is pending | Scheduled checks |
 | `aurgen --json aur` | JSON release result on stdout (not with `--deploy`) | CI release step |

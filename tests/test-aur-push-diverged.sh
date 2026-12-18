@@ -343,6 +343,18 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     grep -Fq -- '--untracked-files=no' <<< "$entry" \
         || fail "$integ AUR clone has uncommitted changes does not say only tracked changes trigger it"
 
+    # A -c config can set its own aur_repo_dir, so a recovery command without the failed run's
+    # -c resolves the default config's clone, and a rollback resets and cleans that one instead.
+    common=$(doc_section "$integ" "### Common Issues")
+    common_intro=$(awk '/^\*\*/ { exit } { print }' <<< "$common")
+    grep -Fq -- 'needs the `-c <file>` of the run that failed' <<< "$common_intro" \
+        || fail "$integ ### Common Issues does not say recovery commands need the failed run's -c <file>"
+    for want in '`aurgen [-c <file>] --dry-run aur-deploy --rollback --package <name>`' \
+        '`aurgen [-c <file>] aur-deploy --rollback --package <name>`'; do
+        grep -Fq -- "$want" <<< "$entry" || fail "$integ AUR clone has uncommitted changes does not say: $want"
+    done
+    grep -Fq -- '-c <file>' <<< "$row" || fail "$quick aur-deploy --rollback row does not keep -c <file>"
+
     # After a deploy refusal the next step stays a redeploy (auto_push: false keeps its review);
     # committing must not be chained straight into an aur-push that publishes every pending commit.
     commit_line=$(grep -E '^- Either commit the changes manually' <<< "$entry")
