@@ -625,15 +625,18 @@ fi
 # A test file without set -e whose scratch mktemp fails would go on with an empty tmp, so
 # "$tmp/bin" means /bin and its stubs replace the host's tools; a nested scratch dir left
 # empty turns "$dir/x" into /x the same way. Print each name="$(mktemp ...)" assignment that
-# starts its command line and does not end it with || exit, || return or && break (a retry
-# loop); an if ! name=... form is checked by its if. Only a top-level tmp= (at column 0) may
+# starts its command line and does not end it with || exit or && break (a retry loop), or
+# with || return inside a function body; an if ! name=... form is checked by its if. Outside
+# a function, return fails with status 1 and the file goes on with the empty name, so there it
+# is no guard. A name() { or function name { line opens a body and a } at its indentation
+# closes it; a one-line body closes on its own line. Only a top-level tmp= (at column 0) may
 # instead rely on a set -e still in force: an indented assignment sits in a function or block
 # whose caller can switch errexit off (an if condition, a $( )), so it needs its own guard
 # whatever the file's errexit state, and so does any other name. Comments and here-document
 # bodies are not commands; backslash-continued lines count as one.
 unchecked_scratch_mktemp() {
     awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
-FNR == 1 { file = FILENAME; errexit = 0; doc = ""; buf = "" }
+FNR == 1 { file = FILENAME; errexit = 0; doc = ""; buf = ""; in_fn = 0 }
 doc != "" {
     body = $0
     if (dash) sub(/^\t+/, "", body)
@@ -649,13 +652,23 @@ doc != "" {
     open_heredoc(line)
 }
 !top { next }
+{
+    indent = code
+    sub(/[^[:space:]].*/, "", indent)
+}
+in_fn && indent == fn_indent && code ~ /^[[:space:]]*\}/ { in_fn = 0; next }
+!in_fn && code ~ /^[[:space:]]*(function[[:space:]]+[A-Za-z_][-A-Za-z0-9_:.]*[[:space:]]*(\(\))?|[A-Za-z_][-A-Za-z0-9_:.]*[[:space:]]*\(\))[[:space:]]*\{([[:space:]]|$)/ {
+    if (code !~ /\}[[:space:];]*$/) { in_fn = 1; fn_indent = indent }
+    next
+}
 code ~ /^set[[:space:]]+(-[[:alnum:]]*e|-o[[:space:]]+errexit)/ { errexit = 1 }
 code ~ /^set[[:space:]]+(\+[[:alnum:]]*e|\+o[[:space:]]+errexit)/ { errexit = 0 }
 code ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="?\$\(mktemp[[:space:])]/ {
     if (errexit && code ~ /^tmp=/) next
     unquoted = code
     gsub(/"[^"]*"|'[^']*'/, "", unquoted)
-    if (unquoted ~ /(\|\|[[:space:]]*(exit|return)|&&[[:space:]]*break)([[:space:];]|$)/) next
+    if (unquoted ~ /(\|\|[[:space:]]*exit|&&[[:space:]]*break)([[:space:];]|$)/) next
+    if (in_fn && unquoted ~ /\|\|[[:space:]]*return([[:space:];]|$)/) next
     name = code
     sub(/^[[:space:]]*/, "", name)
     sub(/=.*/, "", name)
@@ -673,6 +686,11 @@ tmp="$(mktemp -d)" && echo "|| exit 1"
 split_dir="$(mktemp -d "$tmp/split.XXXXXX")"
 for x in a b; do
     AUR_DIR="$(mktemp -d "$tmp/x.XXXXXX")" && echo "&& break"
+done
+gh() { :; }
+dir="$(mktemp -d "$tmp/top.XXXXXX")" || return 1
+for x in a b; do
+    dir="$(mktemp -d "$tmp/loop.XXXXXX")" || return 1
 done
 EOF
 cat > "$tmp/mktemp-scan/test-guarded.sh" <<'EOF'
@@ -724,6 +742,8 @@ $tmp/mktemp-scan/test-unguarded.sh:3: scratch mktemp is unchecked, so a failure 
 $tmp/mktemp-scan/test-unguarded.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-unguarded.sh:5: scratch mktemp is unchecked, so a failure leaves split_dir empty
 $tmp/mktemp-scan/test-unguarded.sh:7: scratch mktemp is unchecked, so a failure leaves AUR_DIR empty
+$tmp/mktemp-scan/test-unguarded.sh:10: scratch mktemp is unchecked, so a failure leaves dir empty
+$tmp/mktemp-scan/test-unguarded.sh:12: scratch mktemp is unchecked, so a failure leaves dir empty
 $tmp/mktemp-scan/test-errexit.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-errexit.sh:7: scratch mktemp is unchecked, so a failure leaves split_dir empty
 $tmp/mktemp-scan/test-errexit.sh:9: scratch mktemp is unchecked, so a failure leaves dest empty
