@@ -159,7 +159,7 @@ aurgen aur-push
 - Loads the AUR integration configuration the same way `aur-deploy` does
 - Uses the package in `aur/.SRCINFO` (`pkgbase`, else `pkgname`), or the sibling clone `--package` names
 - Exits non-zero when that clone does not exist
-- Counts commits ahead of the upstream (`@{u}`, or `origin/master` when no upstream is set)
+- Counts commits ahead of `origin/master` (always `origin`'s `master`, whatever the local branch tracks, since the push goes to `HEAD:master`); a clone with a local `HEAD` and no `origin/master` counts as ahead
 - Exits 0 without pushing when nothing is ahead
 - With `--dry-run`, prints how many commits it would push and pushes nothing
 - Otherwise validates when `validate_before_push` is true, applies the configured SSH key, and pushes with `git push origin HEAD:master`
@@ -217,7 +217,7 @@ aurgen --json aur-status   # Machine-readable JSON status on stdout
 - With `package.source: release` (the default), when `aur/.SRCINFO` provides `pkgver` and `remote.origin.url` points to GitHub, probes the release tag named in the `/releases/download/<tag>/` URL of the `.SRCINFO` source (falling back to the local `v<pkgver>` or `<pkgver>` tag when no such URL exists) for `<pkgname>-<pkgver>.tar.gz` and its `.sig`/`.asc` signature via `gh release view` / `curl -I` and prints `GitHub release: <tag> (tarball: <state>, signature: <state>)` (and `"github_release"` in `--json`, with `"present"`, `"missing"`, or `"unknown"` when offline) without changing exit codes
 - Prints `Index lock:` when the clone has a leftover `.git/index.lock` and `Push URL:` when its push URL is the anonymous `https://` URL (`"index_lock"` and `"https_push_url"` in `--json`); neither changes the exit code
 - Prints `Operation: <op> in progress; run git -C <path> <op> --abort ...` when a rebase, `git am`, merge, cherry-pick or revert stopped in the clone (`"git_operation"` in `--json`, otherwise `null`); it does not change the exit code. `aur-deploy --rollback` cannot end a rebase or `git am`; for a merge, cherry-pick or revert on the branch it clears the operation but also discards unpushed commits
-- Exits 0 when the clone matches the generated files or when no clone exists (a clone that is only behind its upstream also exits 0 and prints a `Behind:` line; if diverged with unpushed commits, it prints a diverged `Behind:` line naming `aurgen aur-deploy --rollback` and exits 3), and exits 3 when a deploy is pending, a newer project version is not packaged yet (a `Release:` line; `release_pending` in `--json`), or the clone has commits ahead of its upstream (`@{u}`, or `origin/master` when no upstream is set; a first commit to an empty AUR repo counts as ahead)
+- Exits 0 when the clone matches the generated files or when no clone exists (a clone that is only behind its upstream also exits 0 and prints a `Behind:` line; if diverged with unpushed commits, it prints a diverged `Behind:` line naming `aurgen aur-deploy --rollback` and exits 3), and exits 3 when a deploy is pending, a newer project version is not packaged yet (a `Release:` line; `release_pending` in `--json`), or the clone has commits ahead of `origin/master` (the commits `aur-push` would publish, whatever the local branch tracks; `@{u}` is used only when `origin/master` has not been fetched; a first commit to an empty AUR repo counts as ahead)
 
 **Use case:** Check the health of your AUR repository
 

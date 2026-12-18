@@ -231,4 +231,41 @@ fi
 grep -Fqi 'cannot verify ancestry' "$tmp/shallow.err" || fail "shallow preview did not report incomplete history" "$tmp/shallow.err"
 [[ "$(clone_state)" == "$state" ]] || fail "shallow preview changed the clone"
 
+# The docs must name origin/master, not @{u}, as what aur-deploy, aur-push and aur-status
+# compare HEAD against; only --rollback requires @{u}.
+# Usage: doc_section <file> <heading line>
+doc_section() {
+    awk -v h="$2" '
+        $0 == h { level = index($0, " "); on = 1; print; next }
+        on && /^#+ / && index($0, " ") <= level { exit }
+        on { print }
+    ' "$1"
+}
+if [[ -d "$ROOT/doc" ]]; then
+    integ="$ROOT/doc/AUR-INTEGRATION.md" usage="$ROOT/doc/USAGE.md"
+    for doc in "$integ" "$usage"; do
+        for stale in '`origin/master` when no upstream is set' 'ahead of its upstream' 'ahead of the upstream' \
+            'ahead of its tracked upstream' 'behind the branch it tracks'; do
+            if grep -Fq -- "$stale" "$doc"; then
+                fail "$doc still says HEAD is compared against @{u} first: $stale"
+            fi
+        done
+    done
+    for spec in "$integ|### \`aurgen aur-deploy\`|behind \`origin/master\`" \
+        "$integ|### \`aurgen aur-push\`|ahead of \`origin/master\`" \
+        "$integ|### \`aurgen aur-status\`|ahead of \`origin/master\`" \
+        "$integ|### Dry Run Support|Nothing ahead of \`origin/master\`" \
+        "$usage|#### \`aur-push\`|ahead of \`origin/master\`" \
+        "$usage|#### \`aur-status\`|ahead of \`origin/master\`" \
+        "$integ|### \`aurgen aur-status\`|\`@{u}\` is used only when \`origin/master\` has not been fetched" \
+        "$usage|#### \`aur-status\`|\`@{u}\` is used only when \`origin/master\` has not been fetched" \
+        "$integ|### \`aurgen aur-deploy\`|no valid \`@{u}\` tracking branch" \
+        "$usage|#### \`--rollback\`|no valid \`@{u}\` tracking ref"; do
+        IFS='|' read -r doc heading want <<< "$spec"
+        section=$(doc_section "$doc" "$heading")
+        [[ -n "$section" ]] || fail "$doc has no section $heading"
+        grep -Fq -- "$want" <<< "$section" || fail "$doc section $heading does not say: $want"
+    done
+fi
+
 echo "PASS test-aur-push-diverged.sh"
