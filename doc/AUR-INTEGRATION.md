@@ -375,7 +375,7 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 
 `aurgen --dry-run aur-deploy` prints a per-file diff, each root `*.install` file that would be removed, and the commit message. Nothing is copied, committed, or pushed.
 
-`auto_push: false` still copies and commits in the local clone. The push is the step it skips. `aurgen aur-push` pushes that clone: validation when `validate_before_push` is enabled, the configured SSH key, and `git push origin HEAD:master`. A pending real push fetches origin and refuses a clone that has diverged (unpushed commits on a base origin has moved past), naming `aurgen aur-deploy --rollback` and `git pull --ff-only` as the way back. Nothing ahead of `origin/master` (always `origin`'s `master`, whatever the local branch tracks) exits 0 without pushing. A missing clone exits non-zero. A tracked file changed in the clone but not committed also stops the push, since validation reads the files and the push sends `HEAD`: commit the change in the clone and rerun `aurgen aur-push`, or discard it there (`git -C <path> checkout -- <file>` or `aurgen aur-deploy --rollback`) before rerunning `aurgen aur-deploy`, which refuses a clone with uncommitted changes.
+`auto_push: false` still copies and commits in the local clone. The push is the step it skips. `aurgen aur-push` pushes that clone: validation when `validate_before_push` is enabled, the configured SSH key, and `git push origin HEAD:master`. A pending real push fetches origin and refuses a clone that has diverged (unpushed commits on a base origin has moved past), naming `aurgen aur-deploy --rollback` and `git pull --ff-only` as the way back. Nothing ahead of `origin/master` (always `origin`'s `master`, whatever the local branch tracks) exits 0 without pushing. A missing clone exits non-zero. A tracked file changed in the clone but not committed also stops the push, since validation reads the files and the push sends `HEAD`: commit the change in the clone and rerun `aurgen aur-push` (keeping any `--package <name>` the refusal names), or discard it there (`git -C <path> restore --source=HEAD --staged --worktree -- <file>`, which drops a staged and an unstaged edit of that file and keeps unpushed commits and untracked files) before rerunning `aurgen aur-deploy`, which refuses a clone with uncommitted changes.
 
 ## Troubleshooting
 
@@ -407,17 +407,18 @@ A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-
 
 **AUR clone has uncommitted changes**
 - Error: `[aur-integration] AUR clone <path> has uncommitted changes, or git status failed there; commit or discard the changes there before deploying` (or `commit or discard the changes in <path>, then re-run aurgen aur-push`)
-- The local clone has uncommitted changes or untracked files
+- Only tracked changes trigger it, staged or not: the check runs `git status --porcelain --untracked-files=no`, so an untracked file (such as a patch that is not added yet) does not
+- The error names the refused clone; after `aurgen --package <name> aur-push` the retry it prints keeps `--package <name>`
 - If `aurgen aur-status` prints an `Operation:` line, a rebase or merge stopped on a conflict: run the `git -C <path> <op> --abort` (or `--continue`) it names first. `--rollback` cannot end a rebase or `git am`; it does clear a merge, cherry-pick or revert on the branch, together with the unpushed commits
-- Either commit the changes manually (`git -C <aur_repo_dir>/<package> commit -am "..."`), or run `aurgen aur-deploy --rollback` to discard uncommitted changes and delete untracked files
-- Preview with `aurgen --dry-run aur-deploy --rollback` before executing
+- Either commit the changes manually (`git -C <aur_repo_dir>/<package> commit -am "..."`), or discard one edited file with `git -C <aur_repo_dir>/<package> restore --source=HEAD --staged --worktree -- <file>`, which drops its staged and unstaged edits and keeps unpushed commits and untracked files
+- `aurgen aur-deploy --rollback` is a separate, destructive step, not a way to discard one edit: it resets every unpushed commit to origin's master (including a deploy commit `auto_push: false` left for review and any commit made by hand in the clone), discards all uncommitted changes and deletes untracked files (`git clean -fd`). Without `--package` it picks the clone that `aur/.SRCINFO` names, which can be the sibling clone, so pass `--package <name>` for the clone the error named. Preview it first with `aurgen --dry-run aur-deploy --rollback --package <name>`
 - Then redeploy with `aurgen --deploy aur` or `aurgen --deploy git` to match the package, or run `aurgen aur-push` if you committed
 
 **.SRCINFO is out of date**
 - Error: `[aur-integration] .SRCINFO is out of date; run (cd <path> && makepkg --printsrcinfo >| .SRCINFO)`
 - Occurs during pre-push validation when `.SRCINFO` does not match `makepkg --printsrcinfo`
 - Running the printed hint `(cd <aur_repo_dir>/<package> && makepkg --printsrcinfo >| .SRCINFO)` regenerates the file, but leaves the clone dirty with uncommitted changes
-- To proceed: commit the regenerated file (`git -C <aur_repo_dir>/<package> commit -am "Update .SRCINFO"`) and retry pushing with `aurgen aur-push`, or discard it (`git -C <aur_repo_dir>/<package> checkout -- .SRCINFO` or `aurgen aur-deploy --rollback`) and redeploy with `aurgen --deploy aur` or `aurgen --deploy git`
+- To proceed: commit the regenerated file (`git -C <aur_repo_dir>/<package> commit -am "Update .SRCINFO"`) and retry pushing with `aurgen aur-push`, or discard it: `git -C <aur_repo_dir>/<package> restore --worktree -- .SRCINFO` drops only the unstaged regeneration and keeps a staged `.SRCINFO` update (commit that one, since a staged change is refused too), while `git -C <aur_repo_dir>/<package> restore --source=HEAD --staged --worktree -- .SRCINFO` drops both; then redeploy with `aurgen --deploy aur` or `aurgen --deploy git`
 
 **Permission Denied**
 - Ensure you have write access to the AUR repository directory

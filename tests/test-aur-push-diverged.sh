@@ -283,4 +283,107 @@ if [[ -f "$integ" ]]; then
     done
 fi
 
+# Discarding one edit must not drop unpushed commits or untracked files, nor reset another
+# clone: the rollback (reset --hard, clean -fd, clone from aur/.SRCINFO) is not that, and
+# checkout -- <file> keeps a staged edit, so the next push or deploy is refused again.
+quick="$ROOT/doc/AUR-QUICK-REFERENCE.md"
+if [[ -f "$integ" && -f "$quick" ]]; then
+    dry=$(doc_section "$integ" "### Dry Run Support")
+    dirty_advice=${dry#*A tracked file changed in the clone}
+    [[ "$dirty_advice" != "$dry" ]] || fail "$integ ### Dry Run Support has no dirty-clone advice"
+    srcinfo_entry=$(awk '$0 == "**.SRCINFO is out of date**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    [[ -n "$srcinfo_entry" ]] || fail "$integ has no .SRCINFO is out of date entry"
+    for advice in "$dirty_advice" "$srcinfo_entry"; do
+        if grep -Fq -e 'aur-deploy --rollback' -e 'checkout -- ' <<< "$advice"; then
+            fail "$integ still offers the rollback or checkout -- to discard a single edit: $advice"
+        fi
+        grep -Fq 'restore --source=HEAD --staged --worktree' <<< "$advice" \
+            || fail "$integ does not discard a single edit with restore --source=HEAD --staged --worktree: $advice"
+    done
+
+    # Run the documented command on a clone with a staged and an unstaged PKGBUILD edit,
+    # one unpushed commit and one untracked file.
+    documented=$(grep -o '`git -C <path> restore [^`]*`' <<< "$dirty_advice" | head -n 1)
+    documented=${documented//\`/}
+    [[ -n "$documented" ]] || fail "$integ ### Dry Run Support has no git -C <path> restore command"
+    read -ra restore_cmd <<< "$documented"
+    fixture="$tmp/restore-clone"
+    git init -q --bare -b master "$tmp/restore-up.git"
+    git clone -q "$tmp/restore-up.git" "$fixture" 2>/dev/null
+    printf 'pkgname=demo\n' > "$fixture/PKGBUILD"
+    git -C "$fixture" add PKGBUILD && commit_in "$fixture" init
+    git -C "$fixture" push -q origin HEAD:master
+    printf '# unpushed\n' >> "$fixture/PKGBUILD"
+    git -C "$fixture" add PKGBUILD && commit_in "$fixture" unpushed
+    unpushed=$(git -C "$fixture" rev-parse HEAD)
+    printf '# staged\n' >> "$fixture/PKGBUILD"
+    git -C "$fixture" add PKGBUILD
+    printf '# unstaged\n' >> "$fixture/PKGBUILD"
+    printf 'patch\n' > "$fixture/fix.patch"
+    for i in "${!restore_cmd[@]}"; do
+        case "${restore_cmd[i]}" in
+            '<path>') restore_cmd[i]=$fixture ;;
+            '<file>') restore_cmd[i]=PKGBUILD ;;
+        esac
+    done
+    "${restore_cmd[@]}" 2>"$tmp/restore.err" || fail "the documented discard command failed: ${restore_cmd[*]}" "$tmp/restore.err"
+    [[ -z "$(git -C "$fixture" status --porcelain --untracked-files=no)" ]] \
+        || fail "the documented discard command left tracked changes: ${restore_cmd[*]}"
+    [[ "$(git -C "$fixture" rev-parse HEAD)" == "$unpushed" ]] || fail "the documented discard command dropped the unpushed commit"
+    [[ -f "$fixture/fix.patch" ]] || fail "the documented discard command deleted an untracked file"
+
+    entry=$(awk '$0 == "**AUR clone has uncommitted changes**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    row=$(grep -F '| `aurgen aur-deploy --rollback` |' "$quick")
+    [[ -n "$entry" ]] || fail "$integ has no AUR clone has uncommitted changes entry"
+    [[ -n "$row" ]] || fail "$quick has no aur-deploy --rollback row"
+    for want in 'resets every unpushed commit' 'deletes untracked files' '--package <name>' '--dry-run'; do
+        grep -Fq -- "$want" <<< "$entry" || fail "$integ AUR clone has uncommitted changes does not say: $want"
+        grep -Fq -- "$want" <<< "$row" || fail "$quick aur-deploy --rollback row does not say: $want"
+    done
+    grep -Fq -- '--untracked-files=no' <<< "$entry" \
+        || fail "$integ AUR clone has uncommitted changes does not say only tracked changes trigger it"
+
+    # After a deploy refusal the next step stays a redeploy (auto_push: false keeps its review);
+    # committing must not be chained straight into an aur-push that publishes every pending commit.
+    commit_line=$(grep -E '^- Either commit the changes manually' <<< "$entry")
+    [[ -n "$commit_line" ]] || fail "$integ AUR clone has uncommitted changes no longer offers a manual commit"
+    if grep -Fq 'aurgen aur-push' <<< "$commit_line"; then
+        fail "$integ AUR clone has uncommitted changes chains the manual commit into aurgen aur-push"
+    fi
+    grep -Fq -- '- Then redeploy with `aurgen --deploy aur` or `aurgen --deploy git`' <<< "$entry" \
+        || fail "$integ AUR clone has uncommitted changes no longer redeploys after resolving the clone"
+
+    # The .SRCINFO entry keeps a way to drop only an unstaged regeneration while a staged
+    # .SRCINFO update survives, next to the HEAD restore that drops both.
+    keep_staged="" drop_both=""
+    while IFS= read -r documented; do
+        documented=${documented//\`/}
+        case "$documented" in
+            *--staged*) drop_both=$documented ;;
+            *'restore --worktree -- .SRCINFO') keep_staged=$documented ;;
+        esac
+    done < <(grep -o '`git -C <aur_repo_dir>/<package> restore [^`]*`' <<< "$srcinfo_entry")
+    [[ -n "$keep_staged" ]] || fail "$integ .SRCINFO is out of date has no restore --worktree -- .SRCINFO for an unstaged regeneration"
+    [[ -n "$drop_both" ]] || fail "$integ .SRCINFO is out of date has no HEAD restore that drops both versions"
+    srcinfo_fixture="$tmp/srcinfo-clone"
+    git init -q -b master "$srcinfo_fixture"
+    printf 'pkgbase = demo\n' > "$srcinfo_fixture/.SRCINFO"
+    git -C "$srcinfo_fixture" add .SRCINFO && commit_in "$srcinfo_fixture" init
+    printf '# staged update\n' >> "$srcinfo_fixture/.SRCINFO"
+    git -C "$srcinfo_fixture" add .SRCINFO
+    staged_blob=$(git -C "$srcinfo_fixture" rev-parse :.SRCINFO)
+    printf '# experimental regeneration\n' >> "$srcinfo_fixture/.SRCINFO"
+    read -ra srcinfo_cmd <<< "${keep_staged//<aur_repo_dir>\/<package>/$srcinfo_fixture}"
+    "${srcinfo_cmd[@]}" 2>"$tmp/srcinfo.err" || fail "the documented command failed: ${srcinfo_cmd[*]}" "$tmp/srcinfo.err"
+    [[ -z "$(git -C "$srcinfo_fixture" diff --name-only)" ]] \
+        || fail "the documented command kept the unstaged .SRCINFO regeneration: ${srcinfo_cmd[*]}"
+    [[ "$(git -C "$srcinfo_fixture" rev-parse :.SRCINFO)" == "$staged_blob" ]] \
+        || fail "the documented command dropped the staged .SRCINFO update: ${srcinfo_cmd[*]}"
+    printf '# experimental regeneration\n' >> "$srcinfo_fixture/.SRCINFO"
+    read -ra srcinfo_cmd <<< "${drop_both//<aur_repo_dir>\/<package>/$srcinfo_fixture}"
+    "${srcinfo_cmd[@]}" 2>"$tmp/srcinfo.err" || fail "the documented command failed: ${srcinfo_cmd[*]}" "$tmp/srcinfo.err"
+    [[ -z "$(git -C "$srcinfo_fixture" status --porcelain --untracked-files=no)" ]] \
+        || fail "the documented command left a .SRCINFO change: ${srcinfo_cmd[*]}"
+fi
+
 echo "PASS test-aur-push-diverged.sh"
