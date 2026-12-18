@@ -587,3 +587,30 @@ if awk -F '\t' 'NR > 1 && $3 == 7 { found = 1 } END { exit !found }' "$GH_STATE/
     fail "the differing tarball is still listed on the release" "$GH_STATE/v1.0.0.assets"
 fi
 
+# doc/AUR.md must describe what aur_upload_assets does when the tarball is published without
+# its signature: the overwrite prompt still runs, and a declined overwrite verifies the
+# published tarball with cmp before only the missing signature is uploaded.
+if [[ -f "$ROOT/doc/AUR.md" ]]; then
+    gh_section="$(awk '
+        /^### / { in_section = ($0 == "### GitHub CLI Integration"); next }
+        in_section
+    ' "$ROOT/doc/AUR.md")"
+    [[ -n "$gh_section" ]] || fail "doc/AUR.md has no GitHub CLI Integration section"
+    grep -F -q -- 'uploaded without asking' <<<"$gh_section" \
+        && fail "doc/AUR.md still says a missing signature is uploaded without asking"
+    sig_bullet="$(grep -F -- '- When the tarball is on the release but its signature is not' <<<"$gh_section")"
+    [[ -n "$sig_bullet" ]] || fail "doc/AUR.md does not describe a release missing only its signature"
+    for phrase in '`[y/N]`, default no' '`--overwrite-assets` / `AURGEN_OVERWRITE_ASSETS=1`' \
+        'replaces both the tarball and the signature' 'using `cmp`' 'a mismatch stops the run' \
+        'only the missing signature is uploaded' '`Uploaded to existing GitHub release <tag>.`'; do
+        grep -F -q -- "$phrase" <<<"$sig_bullet" \
+            || fail "doc/AUR.md missing-signature bullet does not say: $phrase"
+    done
+    # The cmp check must come before the signature-only upload.
+    [[ "${sig_bullet%%only the missing signature is uploaded*}" == *'using `cmp`'* ]] \
+        || fail "doc/AUR.md does not put the cmp check before the signature-only upload"
+    grep -F -q -- '- When the release has the signature but not the tarball, the run stops unless overwrite is confirmed' <<<"$gh_section" \
+        || fail "doc/AUR.md does not say a signature without its tarball stops unless overwrite is confirmed"
+else
+    printf 'SKIP: doc/AUR.md absent (trimmed source tree), missing-signature doc row not run\n'
+fi
