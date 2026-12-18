@@ -147,6 +147,71 @@ if ! (
     exit 1
 fi
 
+# POSIX classes outside [[ ]], ANSI-C quotes and quotes nested in "${...}" leave the
+# test and quote state balanced, so later commands, pipes and case arms stay visible.
+cat >| "$tmp/quote-state.sh" <<'EOF'
+x=${x//[[:space:]]/}
+printf x | jq .
+y=${y//[[ ]/_}
+printf y | jq .
+case "$1" in [[:digit:]]*) curl -s u ;; esac
+case "$1" in
+    [[:alpha:]]*) gzip a ;;
+    [[:digit:]]) (xz a) ;;
+esac
+msg=$'Don\'t forget'
+jq .
+val="${var//"'"/}"
+curl u
+val="${a:-"${b:-$(tar xf a)}"}" n="${#arr[@]}"; jq .
+msg=$'it\'s'; cat <<END
+wget is only text here
+END
+val="${var//"'"/}"; cat <<END
+wget is only text here
+END
+if [[ $x =~ [[:space:]](gzip|(tar|xz)) ]]; then curl u; fi
+EOF
+
+if ! (
+    # shellcheck source=../lib/detect-deps.sh
+    source "$ROOT/lib/detect-deps.sh" || exit 1
+    cmds="$(_shell_commands "$tmp/quote-state.sh")" || exit 1
+    printf '%s\n' "$cmds"
+    [[ "$cmds" == $'printf\njq\nprintf\njq\ncurl\ngzip\nxz\njq\ncurl\ntar\njq\ncat\ncat\ncurl' ]] || exit 1
+    exit 0
+) >|"$tmp/src-quote-state.out" 2>|"$tmp/src-quote-state.err"; then
+    echo "POSIX classes, ANSI-C quotes or quotes inside \"\${...}\" corrupted the scanner state"
+    cat "$tmp/src-quote-state.out"
+    cat "$tmp/src-quote-state.err"
+    exit 1
+fi
+
+# A [[ test after a case pattern or after several keywords still hides its regex
+# alternation, so the middle alternatives never come out as commands.
+cat >| "$tmp/test-after-keywords.sh" <<'EOF'
+case "$1" in
+    -m|--mode) [[ "$2" =~ ^(curl|wget|aria2c)$ ]] || jq . ;;
+    a) if [[ $1 =~ (gzip|xz|zstd) ]]; then tar xf a; fi ;;
+esac
+for f in *; do if [[ $f =~ (jpg|png|gif) ]]; then convert "$f"; fi; done
+if true; then :; else if [[ $x =~ (bzip2|lz4|lzop) ]]; then curl u; fi; fi
+EOF
+
+if ! (
+    # shellcheck source=../lib/detect-deps.sh
+    source "$ROOT/lib/detect-deps.sh" || exit 1
+    cmds="$(_shell_commands "$tmp/test-after-keywords.sh")" || exit 1
+    printf '%s\n' "$cmds"
+    [[ "$cmds" == $'jq\ntar\nconvert\ntrue\ncurl' ]] || exit 1
+    exit 0
+) >|"$tmp/src-test-after-keywords.out" 2>|"$tmp/src-test-after-keywords.err"; then
+    echo "A [[ test after a case pattern or several keywords leaked its regex alternation"
+    cat "$tmp/src-test-after-keywords.out"
+    cat "$tmp/src-test-after-keywords.err"
+    exit 1
+fi
+
 # Test operands hide regex separators, but substitution and pipeline bodies run.
 cat >| "$tmp/test-substitutions.sh" <<'EOF'
 [[ $(printf x | jq .) =~ (gzip|tar|xz) ]]

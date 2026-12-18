@@ -93,6 +93,7 @@ _shell_visible_line() {
     local len=${#line}
     local case_subshell
     local subshell_open='(^|;|\|\||\||&&|\(|!|\{)[[:space:]]*((if|elif|while|until|then|else|do)[[:space:]]+)?(![[:space:]]+)?$'
+    local test_open='(^|[;&|(){!`])[[:space:]]*((if|elif|while|until|then|else|do)[[:space:]]+)*(![[:space:]]+)?$'
     local pattern_close='\)[[:space:]]*$'
     local case_subshell_open='(^|;|[[:space:]]in)[[:space:]]*$'
     local quoted_path="^(['\"])(/[A-Za-z0-9._+/-]+)\\1([[:space:];|&()<>\`]|$)"
@@ -113,7 +114,10 @@ _shell_visible_line() {
         fi
         if (( _sq )); then
             # Inside single quotes a backslash is literal; only ' ends the string.
-            if [[ "$c" == "'" ]]; then
+            # Inside $'...' (_sq=2) a backslash escapes the next character, \' included.
+            if (( _sq == 2 )) && [[ "$c" == "\\" ]]; then
+                i=$((i + 1))
+            elif [[ "$c" == "'" ]]; then
                 _sq=0
             fi
             continue
@@ -147,6 +151,33 @@ _shell_visible_line() {
                 out+='`'
                 _shell_push_frame "${_frame_refs[@]}" b 0 0
                 _dq=0
+            elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+                # "${var//"'"/}": quotes inside the expansion pair up on their own.
+                i=$((i + 1))
+                _shell_push_frame "${_frame_refs[@]}" e 1 0
+                _dq=0
+            fi
+            continue
+        fi
+        # Inside an e frame, a ${...} opened in double quotes, the text is data and a '
+        # is literal. A " opens a nested string, ${ nests, and the closing } resumes
+        # the outer double quotes. $( and backticks fall through and still run.
+        # shellcheck disable=SC2016 # literal $( text
+        if (( ${#_kind[@]} && ! _arith[-1] )) && [[ "${_kind[-1]}" == e ]] \
+            && [[ "$c" != '`' && "${line:i:2}" != '$(' ]]; then
+            if [[ "$c" == "\\" ]]; then
+                i=$((i + 1))
+            elif [[ "$c" == '"' ]]; then
+                _dq=1
+            elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+                _depth[-1]=$((_depth[-1] + 1))
+                i=$((i + 1))
+            elif [[ "$c" == '}' ]]; then
+                _depth[-1]=$((_depth[-1] - 1))
+                if (( ! _depth[-1] )); then
+                    _shell_pop_frame "${_frame_refs[@]}"
+                    _dq=1
+                fi
             fi
             continue
         fi
@@ -179,7 +210,11 @@ _shell_visible_line() {
             i=$((i + 1))
             continue
         fi
-        if [[ "${line:i:2}" == '[[' ]]; then
+        # Only a [[ command word opens a test: ${x//[[:space:]]/} and a [[:digit:]]) case
+        # pattern are brackets, and their ]] never closes a test.
+        if [[ "${line:i:2}" == '[[' ]] \
+            && { (( i + 2 == len )) || [[ "${line:i+2:1}" == [[:space:]] ]]; } \
+            && [[ "${line:0:i}" =~ $test_open ]]; then
             _test[-1]=1
         elif [[ "${line:i:2}" == ']]' ]] \
             && { (( i == 0 )) || [[ "${line:i-1:1}" == [[:space:]] ]]; }; then
@@ -298,6 +333,12 @@ _shell_visible_line() {
         fi
         if [[ "$c" == "'" ]]; then
             _sq=1
+            continue
+        fi
+        # $'...' is ANSI-C quoting: _sq=2 lets a backslash escape the closing quote.
+        if [[ "$c" == '$' && "${line:i+1:1}" == "'" ]]; then
+            _sq=2
+            i=$((i + 1))
             continue
         fi
         if [[ "$c" == '"' ]]; then
@@ -495,6 +536,11 @@ _shell_queue_heredocs() {
             continue
         fi
         if (( sq )); then
+            # sq=2 is $'...', where a backslash escapes the next character.
+            if (( sq == 2 )) && [[ "$c" == "\\" ]]; then
+                i=$((i + 2))
+                continue
+            fi
             [[ "$c" == "'" ]] && sq=0
             i=$((i + 1))
             continue
@@ -510,6 +556,34 @@ _shell_queue_heredocs() {
             elif [[ "$c" == '$' && "${line:i+1:1}" == '(' && "${line:i+2:1}" != '(' ]]; then
                 subst+=(1)
                 dq=0
+                i=$((i + 2))
+                continue
+            elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+                subst+=(2)
+                dq=0
+                i=$((i + 2))
+                continue
+            fi
+            i=$((i + 1))
+            continue
+        fi
+        # Inside ${...} opened in double quotes (2) or nested in one (3), a ' is literal,
+        # a " opens a nested string and } closes the expansion.
+        if (( ${#subst[@]} )) && (( subst[-1] >= 2 )); then
+            if [[ "$c" == "\\" ]]; then
+                i=$((i + 2))
+                continue
+            elif [[ "$c" == '"' ]]; then
+                dq=1
+            elif [[ "$c" == '}' ]]; then
+                (( subst[-1] == 2 )) && dq=1
+                unset 'subst[-1]'
+            elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+                subst+=(3)
+                i=$((i + 2))
+                continue
+            elif [[ "$c" == '$' && "${line:i+1:1}" == '(' ]]; then
+                subst+=(0)
                 i=$((i + 2))
                 continue
             fi
@@ -532,6 +606,11 @@ _shell_queue_heredocs() {
         if [[ "$c" == "'" ]]; then
             sq=1
             i=$((i + 1))
+            continue
+        fi
+        if [[ "$c" == '$' && "${line:i+1:1}" == "'" ]]; then
+            sq=2
+            i=$((i + 2))
             continue
         fi
         if [[ "$c" == '"' ]]; then
