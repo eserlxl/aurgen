@@ -367,7 +367,8 @@ _pkg_add() {
 # A quote toggles until its match, so a comma inside an item stays put.
 # An apostrophe opens a quote only at the start of an item, so the one in
 # "the user's browser" stays a character and the next comma splits; a double
-# quote opens anywhere, so tool: "a, b" is one item.
+# quote opens at the start of an item or after whitespace or :, so tool: "a, b"
+# is one item while the inch mark in mpv: for 27" monitors stays a character.
 # With a third argument "shell", any quote opens, as shell code quotes mid-word
 # (make LDFLAGS="-Wl,-O1" is one line), and a backslash outside quotes escapes
 # the next character (echo don\'t opens no quote).
@@ -389,7 +390,8 @@ _yaml_split_commas() {
         elif [[ -n "$q" ]]; then
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
-        elif [[ "$c" == '"' || ( "$c" == "'" && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ) ]]; then
+        elif [[ ( "$c" == '"' || "$c" == "'" ) && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ]] \
+            || [[ "$c" == '"' && "${cur: -1}" =~ [[:space:]:] ]]; then
             q="$c"
             cur+="$c"
         elif [[ "$c" == ',' ]]; then

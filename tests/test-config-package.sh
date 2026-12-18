@@ -866,3 +866,15 @@ expect_eq "${#PKG_POST_PACKAGE[@]}" "2" "escaped apostrophe PKG_POST_PACKAGE cou
 expect_eq "${PKG_POST_PACKAGE[0]}" "echo don\\'t" "escaped apostrophe PKG_POST_PACKAGE[0]"
 expect_eq "${PKG_POST_PACKAGE[1]}" 'echo ok' "escaped apostrophe PKG_POST_PACKAGE[1]"
 expect_eq "${PKG_PREPARE[0]}" "echo 'a # b'" "quoted shell # survives comment stripping"
+
+# A double quote inside a word (an inch mark) is a character, not an opening quote,
+# so the comma after it still splits the flow list.
+cat > "$tmp/apos/aurgen.install.yaml" <<'YAML'
+package:
+  name: demo
+  optdepends: [mpv: for 27" monitors, vlc]
+YAML
+load_aurgen_config || fail "load mid-word double quote flow list failed"
+expect_eq "${#PKG_OPTDEPENDS[@]}" "2" "mid-word double quote flow list item count"
+expect_eq "${PKG_OPTDEPENDS[0]}" 'mpv: for 27" monitors' "mid-word double quote stays a character"
+expect_eq "${PKG_OPTDEPENDS[1]}" 'vlc' "item after mid-word double quote"
