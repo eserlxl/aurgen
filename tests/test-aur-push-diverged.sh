@@ -268,4 +268,19 @@ if [[ -d "$ROOT/doc" ]]; then
     done
 fi
 
+# aur-deploy refuses a clone with uncommitted tracked changes (_aur_check_deploy_clean), so the
+# dirty-clone advice must commit-and-push or discard first, never just rerun aur-deploy.
+integ="$ROOT/doc/AUR-INTEGRATION.md"
+if [[ -f "$integ" ]]; then
+    section=$(doc_section "$integ" "### Dry Run Support")
+    [[ -n "$section" ]] || fail "$integ has no section ### Dry Run Support"
+    if grep -Eq -- 'commit the change or rerun `aurgen aur-deploy`|or (re)?run `aurgen aur-deploy`[.]' <<< "$section"; then
+        fail "$integ ### Dry Run Support still offers a bare aur-deploy rerun for a dirty clone"
+    fi
+    for want in 'commit the change in the clone and rerun `aurgen aur-push`' \
+        'discard it there' 'before rerunning `aurgen aur-deploy`'; do
+        grep -Fq -- "$want" <<< "$section" || fail "$integ ### Dry Run Support does not say: $want"
+    done
+fi
+
 echo "PASS test-aur-push-diverged.sh"
