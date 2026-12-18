@@ -384,6 +384,20 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     "${srcinfo_cmd[@]}" 2>"$tmp/srcinfo.err" || fail "the documented command failed: ${srcinfo_cmd[*]}" "$tmp/srcinfo.err"
     [[ -z "$(git -C "$srcinfo_fixture" status --porcelain --untracked-files=no)" ]] \
         || fail "the documented command left a .SRCINFO change: ${srcinfo_cmd[*]}"
+
+    # The error names no retry, so the entry's retry must keep the refused clone's selection: a bare
+    # aur-push acts on the clone aur/.SRCINFO names, which after `--package <name>-git aur-push` is
+    # the release clone (Nothing to push, exit 0) or a sibling commit published instead.
+    retry_line=$(grep -E '^- To proceed: commit the regenerated file' <<< "$srcinfo_entry")
+    [[ -n "$retry_line" ]] || fail "$integ .SRCINFO is out of date no longer says how to proceed after regenerating"
+    if grep -Fq '`aurgen aur-push`' <<< "$retry_line"; then
+        fail "$integ .SRCINFO is out of date retries with a bare aurgen aur-push: $retry_line"
+    fi
+    for want in 'the same command that failed' '`aurgen [-c <file>] aur-push [--package <name>]`' \
+        'keeping `--package <name>`'; do
+        grep -Fq -- "$want" <<< "$retry_line" \
+            || fail "$integ .SRCINFO is out of date retry does not say: $want"
+    done
 fi
 
 echo "PASS test-aur-push-diverged.sh"
