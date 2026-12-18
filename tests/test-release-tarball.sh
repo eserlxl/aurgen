@@ -854,3 +854,77 @@ grep -Fq 'Failed to resolve commit for HEAD' "$tmp/unborn.err" \
         || fail "kept doc gitlink refusal should name doc" "$tmp/gitlink-keep-doc.err"
     [[ ! -e "$tmp/gitlink-keep-doc.tar.gz" ]] || fail "refused doc gitlink left a tarball behind"
 ) || exit 1
+
+# doc/AUR.md must say that a selected submodule is refused, not silently omitted, and how to exclude it.
+if [[ -f "$ROOT/doc/AUR.md" ]]; then
+    tarball_section="$(awk '
+        /^#+ / { in_section = ($0 == "### Tarball Creation"); next }
+        in_section
+    ' "$ROOT/doc/AUR.md")"
+    [[ -n "$tarball_section" ]] || fail "doc/AUR.md has no Tarball Creation section"
+    grep -F -q -- "only the main repository's files" <<<"$tarball_section" \
+        && fail "doc/AUR.md still says submodules are silently left out of the tarball"
+    submodule_bullet="$(grep -F -- '- **Submodules:**' <<<"$tarball_section")"
+    [[ -n "$submodule_bullet" ]] || fail "doc/AUR.md Tarball Creation has no submodule note"
+    for phrase in 'does not silently omit them' '`local` mode and `aur` mode' 'refuse to build or accept the archive' \
+        'Cannot archive selected submodule "<path>".' '`package.exclude: [<path>/]`' '`tests/` is not one of them'; do
+        grep -F -q -- "$phrase" <<<"$submodule_bullet" \
+            || fail "doc/AUR.md submodule note does not say: $phrase"
+    done
+
+    # Every directory the note names as a built-in excluded directory must really drop a
+    # submodule under it, and a submodule under tests/ (bats, googletest) must still be refused.
+    example_list="$(sed -n 's/.*built-in excluded directory (such as \([^)]*\)).*/\1/p' <<<"$submodule_bullet")"
+    [[ -n "$example_list" ]] || fail "doc/AUR.md submodule note names no built-in excluded directory example"
+    example_dirs=()
+    while IFS= read -r example_dir; do
+        example_dirs+=("$example_dir")
+    done < <(grep -o -- '`[^`]*/`' <<<"$example_list" | tr -d '`')
+    (( ${#example_dirs[@]} > 0 )) || fail "doc/AUR.md submodule note example has no directory: $example_list"
+    (
+        doc_repo="$tmp/gitlink-doc-dirs"
+        mkdir -p "$doc_repo"
+        git -C "$doc_repo" init -q
+        git -C "$doc_repo" config user.email "t@example.com"
+        git -C "$doc_repo" config user.name "t"
+        git -C "$doc_repo" config commit.gpgsign false
+        git -C "$doc_repo" config tag.gpgsign false
+        printf 'payload\n' > "$doc_repo/src.txt"
+        git -C "$doc_repo" add src.txt
+        git -C "$doc_repo" commit -q -m base
+        sub_oid=$(git -C "$doc_repo" rev-parse HEAD)
+        for example_dir in "${example_dirs[@]}"; do
+            git -C "$doc_repo" update-index --add --cacheinfo "160000,${sub_oid},${example_dir}sub"
+        done
+        git -C "$doc_repo" commit -q -m documented-dirs
+        git -C "$doc_repo" tag v1.0.0
+        git -C "$doc_repo" update-index --add --cacheinfo "160000,${sub_oid},tests/bats"
+        git -C "$doc_repo" commit -q -m tests-submodule
+        git -C "$doc_repo" tag v2.0.0
+
+        export PROJECT_ROOT="$doc_repo"
+        export ARCHIVE_MTIME="--mtime=@1700000000"
+        # shellcheck source=../lib/project-metadata.sh
+        source "$ROOT/lib/project-metadata.sh"
+        set +e
+        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+        PKG_KEEP=()
+        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+        PKG_EXCLUDE=()
+
+        aur_create_tarball v1.0.0 "$tmp/gitlink-doc-dirs.tar.gz" 2>"$tmp/gitlink-doc-dirs.err" \
+            || fail "submodules under documented built-in excluded directories (${example_dirs[*]}) were refused" \
+                "$tmp/gitlink-doc-dirs.err"
+        [[ "$(tar -tzf "$tmp/gitlink-doc-dirs.tar.gz")" == "src.txt" ]] \
+            || fail "unexpected tarball listing for documented built-in excluded directories"
+
+        if aur_create_tarball v2.0.0 "$tmp/gitlink-tests.tar.gz" 2>"$tmp/gitlink-tests.err"; then
+            fail "submodule under tests/ was silently left out"
+        fi
+        grep -Fxq -- '[aur] Cannot archive selected submodule "tests/bats".' "$tmp/gitlink-tests.err" \
+            || fail "tests/ submodule refusal should name tests/bats" "$tmp/gitlink-tests.err"
+        [[ ! -e "$tmp/gitlink-tests.tar.gz" ]] || fail "refused tests/ submodule left a tarball behind"
+    ) || exit 1
+else
+    printf 'SKIP: doc/AUR.md absent (trimmed source tree), submodule doc row not run\n'
+fi
