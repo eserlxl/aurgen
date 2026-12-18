@@ -133,7 +133,7 @@ aurgen aur-deploy
 - Regenerates .SRCINFO from the PKGBUILD before copying, so a hand-edited PKGBUILD is published with matching metadata. A dry run leaves the files in `aur/` unchanged
 - Deploys the package named by `aur/.SRCINFO` `pkgbase` (else `pkgname`)
 - Checks if AUR repository exists (initializes if missing)
-- Copies PKGBUILD, .SRCINFO, and, when `install=` names a file in `aur/`, that install file, then each file in `aur/` that `aur_integration.extra_files` or `package.local_sources` lists (a missing one stops the deploy, `--dry-run` included; a name dropped from the list stays in the clone unless `aur_integration.prune_extra_files: true`, which removes it with `git rm` in the same commit)
+- Copies PKGBUILD, .SRCINFO, and, when `install=` names a file in `aur/`, that install file, then each file in `aur/` that `aur_integration.extra_files` or `package.local_sources` lists (a missing one stops the deploy, `--dry-run` included; a name dropped from the list stays in the clone unless `aur_integration.prune_extra_files: true`, which removes it with `git rm` in the same commit; a dropped root `*.install` file that `.SRCINFO` does not name as `install=`, `changelog=` or a local `source=` entry is still deleted with `git rm` even when `prune_extra_files` is `false`)
 - Commits with the configured message (`{version}` is `[epoch:]pkgver-pkgrel` from `.SRCINFO`, with `epoch:` only when the package sets one)
 - When `auto_push` is true (the generated default), pushes with `git push origin HEAD:master`
 - When `auto_push` is false, the commit stays in the local clone. `aurgen aur-push` performs the push

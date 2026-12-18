@@ -317,15 +317,26 @@ if [[ -f "$ROOT/doc/USAGE.md" ]]; then
     block="$(_doc_block "$ROOT/doc/USAGE.md" '#### `doctor`' '^#### ')"
     grep -Fq -- '`AUR extra files`' <<<"$block" \
         || fail "doc/USAGE.md doctor section does not name the AUR extra files check"
+    # A dropped extra file stays by default, but a dropped root *.install file is still
+    # removed as a stale install scriptlet with prune_extra_files: false.
+    block="$(_doc_block "$ROOT/doc/USAGE.md" '#### `aur-deploy`' '^#### ')"
+    grep -Fq -- 'a name dropped from the list stays in the clone unless' <<<"$block" \
+        || fail "doc/USAGE.md aur-deploy section does not say a dropped extra file stays by default"
+    grep -Eq -- '`\*\.install` file .*still deleted .*even when `prune_extra_files` is `false`' <<<"$block" \
+        || fail "doc/USAGE.md aur-deploy section does not say a dropped *.install file is still deleted"
 else
-    printf 'SKIP: doc/USAGE.md absent (trimmed source tree), doctor extra files doc row not run\n'
+    printf 'SKIP: doc/USAGE.md absent (trimmed source tree), doctor and aur-deploy extra files doc rows not run\n'
 fi
 if [[ -f "$ROOT/doc/AUR-INTEGRATION.md" ]]; then
     block="$(_doc_block "$ROOT/doc/AUR-INTEGRATION.md" '### Extra files' '^##')"
     grep -Fq -- '`aurgen doctor`' <<<"$block" \
         || fail "doc/AUR-INTEGRATION.md Extra files section does not mention aurgen doctor"
+    grep -Fq -- 'By default a name dropped from the list is not deleted from the clone' <<<"$block" \
+        || fail "doc/AUR-INTEGRATION.md Extra files section does not say a dropped extra file stays by default"
+    grep -Eq -- '`\*\.install` file .*still deleted .*even when `prune_extra_files` is `false`' <<<"$block" \
+        || fail "doc/AUR-INTEGRATION.md Extra files section does not say a dropped *.install file is still deleted"
 else
-    printf 'SKIP: doc/AUR-INTEGRATION.md absent (trimmed source tree), Extra files doc row not run\n'
+    printf 'SKIP: doc/AUR-INTEGRATION.md absent (trimmed source tree), Extra files doc rows not run\n'
 fi
 
 echo "PASS: aur_integration.extra_files deploy, dry run, status and refusals"
