@@ -400,3 +400,32 @@ if [[ -d "$ROOT/doc" ]]; then
 else
     printf 'SKIP: doc/ absent (exported source tree), lock-file guide row not run\n'
 fi
+
+# 7. Guide rows: doc/AUR.md must describe the generated Rust, Node.js and Go
+# recipes (jq + .aurgen-cargo-executable, npm pack, go list), not the old ones.
+if [[ -f "$ROOT/doc/AUR.md" ]]; then
+    recipe_errors=""
+    rust_row=$(grep -F -- '- **Rust**: `build()`' "$ROOT/doc/AUR.md" || true)
+    node_row=$(grep -F -- '- **Node.js**: `build()`' "$ROOT/doc/AUR.md" || true)
+    go_row=$(grep -F -- '- **Go**: `build()`' "$ROOT/doc/AUR.md" || true)
+    cargo_row=$(grep -F -- '- `Cargo.toml` → ' "$ROOT/doc/AUR.md" || true)
+    [[ "$rust_row" == *'`jq`'* && "$rust_row" == *'.aurgen-cargo-executable'* &&
+        "$rust_row" != *'target/release/'* ]] ||
+        recipe_errors+="Rust row lacks jq/.aurgen-cargo-executable: $rust_row"$'\n'
+    [[ "$rust_row" == *'adds `jq` to `makedepends` whenever Rust is the selected build system'* ]] ||
+        recipe_errors+="Rust row does not say the Rust recipe adds jq: $rust_row"$'\n'
+    # Detection reports rust alone for Cargo.toml; jq comes from the recipe.
+    [[ "$cargo_row" == '- `Cargo.toml` → `rust`' ]] ||
+        recipe_errors+="Cargo.toml detection row is not plain rust: $cargo_row"$'\n'
+    [[ "$node_row" == *'`npm pack'* && "$node_row" == *'--include-workspace-root'* &&
+        "$node_row" != *'--prefix "$pkgdir/usr" .`'* ]] ||
+        recipe_errors+="Node.js row lacks npm pack: $node_row"$'\n'
+    [[ "$go_row" == *'`go list`'* && "$go_row" != *'go build -o "${pkgname%-git}" .`'* ]] ||
+        recipe_errors+="Go row lacks go list: $go_row"$'\n'
+    if [[ -n "$recipe_errors" ]]; then
+        printf 'doc/AUR.md describes stale Rust/Node.js/Go recipes:\n%s' "$recipe_errors"
+        exit 1
+    fi
+else
+    printf 'SKIP: doc/AUR.md absent (exported source tree), recipe guide rows not run\n'
+fi
