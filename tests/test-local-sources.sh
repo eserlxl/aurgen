@@ -543,6 +543,54 @@ grep -Eq "^b2sums=\('[0-9a-f]{128}' '$data_sum'\)$" "$pkg" || fail "local did no
 grep -q "^staged=.* $data_name " "$BUILD_LOG" || fail "local build did not see $data_name beside the PKGBUILD" "$BUILD_LOG"
 [[ -f "$repo/aur/linux-tmpcleaner-9.8.7.tar.gz" ]] || fail "local did not write its release tarball" local-tarball
 
+# Maintainer files stay in aur/ whichever config a run selects: with -c naming an alternate
+# config that omits them, clean and a real run still keep the names the default
+# aur/aurgen.install.yaml lists, and still remove the generated release tarballs.
+pkg_named=linux-tmpcleaner-data.pkg.tar.gz
+printf 'package-named local source\n' > "$repo/aur/$pkg_named"
+pkg_named_sum=$(b2 "$repo/aur/$pkg_named")
+write_config "local_sources: [$data_name, $pkg_named]"
+printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
+cat "$tmp/base.yaml" "$tmp/aur.yaml" > "$tmp/alt.yaml"
+# Usage: check_alt_kept <case> <aurgen args...>
+check_alt_kept() {
+    local case="$1"
+    shift
+    stale_release
+    printf 'built package\n' > "$repo/aur/linux-tmpcleaner-9.8.6-1-any.pkg.tar.zst"
+    run "$case" -c "$tmp/alt.yaml" "$@" || fail "-c <alt> $* failed" "$case"
+    check_kept "-c <alt> $*" "$case"
+    [[ -f "$repo/aur/$pkg_named" && "$(b2 "$repo/aur/$pkg_named")" == "$pkg_named_sum" ]] \
+        || fail "-c <alt> $* removed or changed the package-named local source aur/$pkg_named" "$case"
+    [[ ! -e "$repo/aur/linux-tmpcleaner-9.8.6-1-any.pkg.tar.zst" ]] \
+        || fail "-c <alt> $* kept the earlier built package" "$case"
+}
+check_alt_kept clean-alt clean
+check_alt_kept local-alt --build-only local
+# Only those two lists of the default config are read: a part of it the selected config
+# replaces, such as an unfinished copy rule a full load refuses, does not block the run.
+write_config "local_sources:" "  - $data_name" "  - $pkg_named"
+printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
+printf 'unfinished:\n  source: docs\n' >> "$repo/aur/aurgen.install.yaml"
+check_alt_kept clean-alt-partial clean
+check_alt_kept local-alt-partial --build-only local
+# An unreadable maintainer list in the default config fails closed: with release files
+# present, clean refuses before it removes anything, the recipe included.
+printf 'aur_integration:\n  extra_files: [../escape.tar.gz]\n' >> "$repo/aur/aurgen.install.yaml"
+stale_release
+pkgbuild_sum=$(b2 "$repo/aur/PKGBUILD")
+run clean-alt-bad -c "$tmp/alt.yaml" clean && fail "clean -c <alt> ran with an unreadable default config" clean-alt-bad
+grep -Fq "Could not read the maintainer files in $repo/aur/aurgen.install.yaml" "$tmp/clean-alt-bad.err" \
+    || fail "clean -c <alt> did not name the unreadable default config" clean-alt-bad
+[[ -f "$repo/aur/$data_name" && -f "$repo/aur/$extra_name" && -f "$repo/aur/$pkg_named" ]] \
+    || fail "clean -c <alt> removed maintainer files despite an unreadable default config" clean-alt-bad
+[[ -f "$repo/aur/PKGBUILD" && "$(b2 "$repo/aur/PKGBUILD")" == "$pkgbuild_sum" && -f "$repo/aur/.SRCINFO" ]] \
+    || fail "clean -c <alt> removed the recipe before refusing" clean-alt-bad
+[[ -f "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" ]] || fail "clean -c <alt> removed release files before refusing" clean-alt-bad
+rm -f -- "$repo/aur/$pkg_named" "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz" "$repo/aur/linux-tmpcleaner-9.8.6.tar.gz.sig"
+write_config "local_sources: [$data_name]"
+printf '  extra_files: [%s]\n' "$extra_name" >> "$repo/aur/aurgen.install.yaml"
+
 # A local source or extra file named exactly like this release's tarball or its signature
 # would be overwritten, and cleanup and recovery both keep it, so local and aur refuse the
 # run before writing anything: the maintainer file and the previous recipe stay as they were.
