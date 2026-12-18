@@ -223,6 +223,46 @@ run_aurgen "$rel_import_repo" "$tmp/rel-imp.out" "$tmp/rel-imp.err" -c aur/aurge
 grep -Eq "^  name: '?linux-cleaner'?\$" "$rel_import_repo/aur/aurgen.install.yaml" || \
     fail_with "relative -c config init did not import package.name from aur/PKGBUILD" "$rel_import_repo/aur/aurgen.install.yaml"
 
+# 4b2. A PKGBUILD aurgen generated (beside PKGBUILD.0 or its stamp) is not imported:
+# config init writes a tailored starter config and never reaches config_import/bwrap.
+gen_stub="$tmp/gen-stub-bin"
+gen_trace="$tmp/gen-bwrap.log"
+mkdir -p "$gen_stub"
+cat >| "$gen_stub/bwrap" <<EOF
+#!/bin/bash
+printf 'forbidden bwrap %s\n' "\$*" >> "$gen_trace"
+exit 99
+EOF
+chmod +x "$gen_stub/bwrap"
+for marker in PKGBUILD.0 .PKGBUILD.0.stamp; do
+    gen_repo="$tmp/gen-repo-${marker//./_}"
+    mkdir -p "$gen_repo/bin" "$gen_repo/aur"
+    git -C "$gen_repo" init -q -b main
+    git -C "$gen_repo" remote add origin "https://github.com/example/script-init.git"
+    printf '#!/bin/bash\necho ok\n' >| "$gen_repo/bin/script-init"
+    chmod +x "$gen_repo/bin/script-init"
+    printf '2.0.0\n' >| "$gen_repo/VERSION"
+    cp "$ROOT/tests/fixtures/cleaner/hand/PKGBUILD" "$gen_repo/aur/PKGBUILD"
+    cp "$gen_repo/aur/PKGBUILD" "$gen_repo/aur/$marker"
+    : >| "$gen_trace"
+    pkg_before="$(cksum "$gen_repo/aur/PKGBUILD")"
+    (
+        cd "$gen_repo" || exit 1
+        PATH="$gen_stub:$stub:$PATH" "$ROOT/bin/aurgen" -n config init
+    ) >|"$tmp/gen-init.out" 2>|"$tmp/gen-init.err" || \
+        fail_with "config init failed beside a generated aur/PKGBUILD ($marker)" "$tmp/gen-init.out" "$tmp/gen-init.err"
+    [[ ! -s "$gen_trace" ]] || fail_with "config init ran bwrap on a generated aur/PKGBUILD ($marker)" "$gen_trace"
+    if command grep -Fq "importing into" "$tmp/gen-init.out" "$tmp/gen-init.err"; then
+        fail_with "config init imported a generated aur/PKGBUILD ($marker)" "$tmp/gen-init.out" "$tmp/gen-init.err"
+    fi
+    command grep -Fq "Tailored configuration initialized" "$tmp/gen-init.err" || \
+        fail_with "config init did not write a tailored config ($marker)" "$tmp/gen-init.out" "$tmp/gen-init.err"
+    command grep -Fxq "  name: script-init" "$gen_repo/aur/aurgen.install.yaml" || \
+        fail_with "config init did not take package.name from project detection ($marker)" "$gen_repo/aur/aurgen.install.yaml"
+    [[ "$pkg_before" == "$(cksum "$gen_repo/aur/PKGBUILD")" ]] || \
+        fail_with "config init altered the generated aur/PKGBUILD ($marker)"
+done
+
 # 4c. config import ends with the same Next: line, from aur/PKGBUILD or a given path;
 # a failed import (no PKGBUILD, or a package: section already present) prints none.
 cmd_import_repo="$tmp/cmd-import-repo"

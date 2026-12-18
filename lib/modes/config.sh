@@ -949,7 +949,9 @@ mode_config() {
             local abs_cfg abs_default_cfg
             abs_cfg="$(realpath -m -- "$config_file")"
             abs_default_cfg="$(realpath -m -- "$aur_dir/aurgen.install.yaml")"
-            if [[ -f "$aur_dir/PKGBUILD" && "$abs_cfg" == "$abs_default_cfg" ]]; then
+            # Import only a hand-written recipe; a PKGBUILD aurgen generated (it
+            # sits beside PKGBUILD.0 or its stamp) gets a tailored starter config.
+            if [[ "$abs_cfg" == "$abs_default_cfg" ]] && _import_recipe_unimported "$config_file" "$aur_dir"; then
                 log "[config] Found existing $aur_dir/PKGBUILD; importing into $config_file"
                 if ! config_import "$aur_dir/PKGBUILD" "$config_file"; then
                     return 1
