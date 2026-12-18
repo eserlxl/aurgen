@@ -376,8 +376,25 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     if grep -Fq 'aurgen aur-push' <<< "$commit_line"; then
         fail "$integ AUR clone has uncommitted changes chains the manual commit into aurgen aur-push"
     fi
-    grep -Fq -- '- Then redeploy with `aurgen --deploy aur` or `aurgen --deploy git`' <<< "$entry" \
-        || fail "$integ AUR clone has uncommitted changes no longer redeploys after resolving the clone"
+    # Anywhere in the entry, an aur-push without --package acts on the clone aur/.SRCINFO
+    # names, which can be the sibling of the refused clone.
+    while IFS= read -r push_cmd; do
+        [[ "$push_cmd" == *'--package <name>'* ]] \
+            || fail "$integ AUR clone has uncommitted changes offers a bare aur-push: $push_cmd"
+    done < <(grep -oE 'aurgen( \[-c <file>\])? aur-push[^`]*' <<< "$entry")
+    deploy_line=$(grep -E '^- After a deploy refusal' <<< "$entry")
+    [[ -n "$deploy_line" ]] || fail "$integ AUR clone has uncommitted changes has no advice after a deploy refusal"
+    for want in '`aurgen [-c <file>] --deploy aur`' '`aurgen [-c <file>] --deploy git`' '`aurgen [-c <file>] aur-deploy`'; do
+        grep -Fq -- "$want" <<< "$deploy_line" \
+            || fail "$integ AUR clone has uncommitted changes does not rerun the refused deploy: $want"
+    done
+    if grep -Fq 'aur-push' <<< "$deploy_line"; then
+        fail "$integ AUR clone has uncommitted changes follows a deploy refusal with aur-push: $deploy_line"
+    fi
+    push_line=$(grep -E '^- After an `aur-push` refusal' <<< "$entry")
+    [[ -n "$push_line" ]] || fail "$integ AUR clone has uncommitted changes has no advice after an aur-push refusal"
+    grep -Fq -- '`aurgen [-c <file>] aur-push --package <name>`' <<< "$push_line" \
+        || fail "$integ AUR clone has uncommitted changes does not keep -c <file> and --package <name> in the push retry"
 
     # The .SRCINFO entry keeps a way to drop only an unstaged regeneration while a staged
     # .SRCINFO update survives, next to the HEAD restore that drops both.

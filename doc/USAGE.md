@@ -139,6 +139,7 @@ aurgen aur-deploy
 - When `auto_push` is false, the commit stays in the local clone. `aurgen aur-push` performs the push
 - If that commit has nothing new and an earlier commit was never pushed, pushes that commit instead
 - When the push fails, the commit stays in the clone. The error names the clone and the retry, `aurgen aur-push --package <name>`. It also names the rollback preview `aurgen aur-deploy --rollback --dry-run --package <name>` before the real rollback, and says what the real rollback discards (every unpushed commit, uncommitted changes and untracked files). The error keeps `-c <file>` when the run used it. A clone without a valid upstream tracking branch is reported as one the rollback cannot rewind. `--package` is used only for the configured package or its `-git` sibling; for any other package base, the error says `aur/.SRCINFO` must still name the failed clone
+- Refuses a clone with uncommitted changes to tracked files (`... before deploying`). Commit or discard them in the clone, then rerun the same deploy (`aurgen [-c <file>] aur-deploy`, `aurgen [-c <file>] --deploy aur` or `aurgen [-c <file>] --deploy git`), not `aur-push`: a push publishes the hand edit and any commit `auto_push: false` left for review, but not the new release
 - After a successful push, prints the version the AUR website reports (`AUR web: ...`). A package the index has not listed yet says the index can lag a few minutes. A numeric `OutOfDate` appends ` (flagged out of date since YYYY-MM-DD)`; a null `Maintainer` appends ` (orphaned)`
 
 **Requirements:**
@@ -161,6 +162,7 @@ aurgen aur-push
 - Exits non-zero when that clone does not exist
 - Counts commits ahead of `origin/master` (always `origin`'s `master`, whatever the local branch tracks, since the push goes to `HEAD:master`); a clone with a local `HEAD` and no `origin/master` counts as ahead
 - Exits 0 without pushing when nothing is ahead
+- Refuses a clone with uncommitted changes to tracked files and prints the retry, `aurgen [-c <file>] aur-push [--package <name>]`, keeping the `-c <file>` and `--package <name>` of the refused run, so the retry acts on the same clone
 - With `--dry-run`, prints how many commits it would push and pushes nothing
 - Otherwise validates when `validate_before_push` is true, applies the configured SSH key, and pushes with `git push origin HEAD:master`
 - With `aur_integration.keywords` set, runs `ssh aur@aur.archlinux.org set-keywords <pkgbase> <words...>` after the push. With nothing to push it does so only when the AUR RPC lists the package with different keywords; `--dry-run` prints `would set AUR keywords: ...` instead. A failed call is a warning and does not change the exit status
