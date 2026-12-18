@@ -878,3 +878,28 @@ load_aurgen_config || fail "load mid-word double quote flow list failed"
 expect_eq "${#PKG_OPTDEPENDS[@]}" "2" "mid-word double quote flow list item count"
 expect_eq "${PKG_OPTDEPENDS[0]}" 'mpv: for 27" monitors' "mid-word double quote stays a character"
 expect_eq "${PKG_OPTDEPENDS[1]}" 'vlc' "item after mid-word double quote"
+
+# A quote after = opens a quoted part: its comma stays in the flow item and its #
+# survives comment stripping, in flow items and shell code alike.
+cat > "$tmp/apos/aurgen.install.yaml" <<'YAML'
+package:
+  name: demo
+  optdepends: [tool: option="a, b", other]
+  checkdepends: [tool: option="a # b", other] # note
+  prepare: [VAR="a # b" make] # note
+  build:
+    - VAR="a # b" # note
+    - VAR='a # b' # note
+YAML
+load_aurgen_config || fail "load quote-after-equals config failed"
+expect_eq "${#PKG_OPTDEPENDS[@]}" "2" "quote after = flow list item count"
+expect_eq "${PKG_OPTDEPENDS[0]}" 'tool: option="a, b"' "quote after = keeps its comma"
+expect_eq "${PKG_OPTDEPENDS[1]}" 'other' "item after quote after ="
+expect_eq "${#PKG_CHECKDEPENDS[@]}" "2" "quote after = with # flow list item count"
+expect_eq "${PKG_CHECKDEPENDS[0]}" 'tool: option="a # b"' "quote after = keeps its # in a flow item"
+expect_eq "${PKG_CHECKDEPENDS[1]}" 'other' "comment after quote after = flow list stripped"
+expect_eq "${#PKG_PREPARE[@]}" "1" "quote after = PKG_PREPARE count"
+expect_eq "${PKG_PREPARE[0]}" 'VAR="a # b" make' "quote after = keeps its # in a shell flow list"
+expect_eq "${#PKG_BUILD[@]}" "2" "quote after = PKG_BUILD count"
+expect_eq "${PKG_BUILD[0]}" 'VAR="a # b"' "double quote after = keeps its # in shell code"
+expect_eq "${PKG_BUILD[1]}" "VAR='a # b'" "single quote after = keeps its # in shell code"

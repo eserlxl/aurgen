@@ -150,7 +150,8 @@ _yaml_unquote_whole() {
 }
 
 # Drop a trailing comment the way YAML does: a # outside quotes that follows
-# whitespace. A quote opens only at the start of a token, so don't stays a word.
+# whitespace. A quote opens only at the start of a token or after =, so don't
+# stays a word while VAR="a # b" keeps its quoted #.
 # An apostrophe opens a quote only when a closing one follows on the line, so the
 # unclosed one in "foo: '90s audio" stays a character and a later comment still drops,
 # while shell code such as echo 'a # b' keeps its quoted #.
@@ -171,7 +172,7 @@ _yaml_strip_comment() {
             continue
         elif [[ -n "$q" ]]; then
             [[ "$c" == "$q" ]] && q=""
-        elif [[ ( "$c" == '"' || ( "$c" == "'" && "${s:i+1}" == *\'* ) ) && "$prev" =~ [[:space:]:,\[\-] ]]; then
+        elif [[ ( "$c" == '"' || ( "$c" == "'" && "${s:i+1}" == *\'* ) ) && "$prev" =~ [[:space:]:,=\[\-] ]]; then
             q="$c"
         elif [[ "$c" == '#' && "$prev" =~ [[:space:]] ]]; then
             break
@@ -367,8 +368,9 @@ _pkg_add() {
 # A quote toggles until its match, so a comma inside an item stays put.
 # An apostrophe opens a quote only at the start of an item, so the one in
 # "the user's browser" stays a character and the next comma splits; a double
-# quote opens at the start of an item or after whitespace or :, so tool: "a, b"
-# is one item while the inch mark in mpv: for 27" monitors stays a character.
+# quote opens at the start of an item or after whitespace, : or =, so tool: "a, b"
+# and tool: option="a, b" are one item while the inch mark in
+# mpv: for 27" monitors stays a character.
 # With a third argument "shell", any quote opens, as shell code quotes mid-word
 # (make LDFLAGS="-Wl,-O1" is one line), and a backslash outside quotes escapes
 # the next character (echo don\'t opens no quote).
@@ -391,7 +393,7 @@ _yaml_split_commas() {
             cur+="$c"
             [[ "$c" == "$q" ]] && q=""
         elif [[ ( "$c" == '"' || "$c" == "'" ) && ( "$mode" == shell || -z "${cur//[[:space:]]}" ) ]] \
-            || [[ "$c" == '"' && "${cur: -1}" =~ [[:space:]:] ]]; then
+            || [[ "$c" == '"' && "${cur: -1}" =~ [[:space:]:=] ]]; then
             q="$c"
             cur+="$c"
         elif [[ "$c" == ',' ]]; then
