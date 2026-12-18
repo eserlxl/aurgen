@@ -301,8 +301,17 @@ if [[ -f "$integ" && -f "$quick" ]]; then
             || fail "$integ does not discard a single edit with restore --source=HEAD --staged --worktree: $advice"
     done
 
+    # A file written at the path of a staged `git rm` shows as untracked, yet the restore
+    # replaces it with HEAD's copy, so both restore promises must carry that caveat.
+    caveat='a file written at the path of a staged deletion'
+    restore_line=$(grep -E '^- Either commit the changes manually' "$integ")
+    grep -Fq -- "$caveat" <<< "$dirty_advice" \
+        || fail "$integ ### Dry Run Support does not warn: $caveat"
+    grep -Fq -- "$caveat" <<< "$restore_line" \
+        || fail "$integ AUR clone has uncommitted changes does not warn: $caveat"
+
     # Run the documented command on a clone with a staged and an unstaged PKGBUILD edit,
-    # one unpushed commit and one untracked file.
+    # an unstaged edit of another tracked file, one unpushed commit and one untracked file.
     documented=$(grep -o '`git -C <path> restore [^`]*`' <<< "$dirty_advice" | head -n 1)
     documented=${documented//\`/}
     [[ -n "$documented" ]] || fail "$integ ### Dry Run Support has no git -C <path> restore command"
@@ -311,7 +320,8 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     git init -q --bare -b master "$tmp/restore-up.git"
     git clone -q "$tmp/restore-up.git" "$fixture" 2>/dev/null
     printf 'pkgname=demo\n' > "$fixture/PKGBUILD"
-    git -C "$fixture" add PKGBUILD && commit_in "$fixture" init
+    printf 'notes\n' > "$fixture/NOTES"
+    git -C "$fixture" add PKGBUILD NOTES && commit_in "$fixture" init
     git -C "$fixture" push -q origin HEAD:master
     printf '# unpushed\n' >> "$fixture/PKGBUILD"
     git -C "$fixture" add PKGBUILD && commit_in "$fixture" unpushed
@@ -319,6 +329,7 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     printf '# staged\n' >> "$fixture/PKGBUILD"
     git -C "$fixture" add PKGBUILD
     printf '# unstaged\n' >> "$fixture/PKGBUILD"
+    printf '# other edit\n' >> "$fixture/NOTES"
     printf 'patch\n' > "$fixture/fix.patch"
     for i in "${!restore_cmd[@]}"; do
         case "${restore_cmd[i]}" in
@@ -327,8 +338,11 @@ if [[ -f "$integ" && -f "$quick" ]]; then
         esac
     done
     "${restore_cmd[@]}" 2>"$tmp/restore.err" || fail "the documented discard command failed: ${restore_cmd[*]}" "$tmp/restore.err"
-    [[ -z "$(git -C "$fixture" status --porcelain --untracked-files=no)" ]] \
-        || fail "the documented discard command left tracked changes: ${restore_cmd[*]}"
+    [[ -z "$(git -C "$fixture" status --porcelain --untracked-files=no -- PKGBUILD)" ]] \
+        || fail "the documented discard command left PKGBUILD changes: ${restore_cmd[*]}"
+    [[ "$(git -C "$fixture" status --porcelain --untracked-files=no)" == ' M NOTES' ]] \
+        || fail "the documented discard command did not keep the edit of another tracked file: ${restore_cmd[*]}"
+    grep -Fqx '# other edit' "$fixture/NOTES" || fail "the documented discard command dropped the NOTES edit"
     [[ "$(git -C "$fixture" rev-parse HEAD)" == "$unpushed" ]] || fail "the documented discard command dropped the unpushed commit"
     [[ -f "$fixture/fix.patch" ]] || fail "the documented discard command deleted an untracked file"
 
