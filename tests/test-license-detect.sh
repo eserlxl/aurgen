@@ -351,7 +351,7 @@ for license in \
     'GPL-2.0+ WITH Autoconf-exception-2.0' \
     'LicenseRef-custom' \
     'DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2'; do
-    AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")"
+    AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")" || exit 1
     gen_pkgbuild_header t t@example.com testpkg "$license"
     grep -F -x -q "# SPDX-License-Identifier: $license" "$AUR_DIR/PKGBUILD.HEADER" || fail "valid SPDX header license should be preserved: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
     [[ "$(wc -l < "$AUR_DIR/PKGBUILD.HEADER")" -eq 6 ]] || fail "valid SPDX header should remain single-line: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
@@ -383,7 +383,7 @@ for license in \
     $'MIT OR\nApache-2.0' \
     $'MIT\rOR Apache-2.0' \
     $'MIT\n'; do
-    AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")"
+    AUR_DIR="$(mktemp -d "$tmp/header.XXXXXX")" || exit 1
     gen_pkgbuild_header t t@example.com testpkg "$license"
     grep -F -x -q '# SPDX-License-Identifier: Custom' "$AUR_DIR/PKGBUILD.HEADER" || fail "unknown or invalid header license should use Custom: [$license]" "$AUR_DIR/PKGBUILD.HEADER"
     [[ "$(wc -l < "$AUR_DIR/PKGBUILD.HEADER")" -eq 6 ]] || fail "invalid or multiline header license should not add header lines: [$license]" "$AUR_DIR/PKGBUILD.HEADER"

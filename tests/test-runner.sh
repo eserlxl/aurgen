@@ -623,11 +623,14 @@ if [[ -n "$offenders" ]]; then
 fi
 
 # A test file without set -e whose scratch mktemp fails would go on with an empty tmp, so
-# "$tmp/bin" means /bin and its stubs replace the host's tools. Print each top-level
-# tmp="$(mktemp ...)" assignment (one at the start of a line) that neither ends its command
-# with || exit nor follows a set -e still in force; an if ! tmp=... form is checked by its if.
-# Indented calls are nested in a function or block. Comments and here-document bodies are not
-# commands; backslash-continued lines count as one.
+# "$tmp/bin" means /bin and its stubs replace the host's tools; a nested scratch dir left
+# empty turns "$dir/x" into /x the same way. Print each name="$(mktemp ...)" assignment that
+# starts its command line and does not end it with || exit, || return or && break (a retry
+# loop); an if ! name=... form is checked by its if. Only a top-level tmp= (at column 0) may
+# instead rely on a set -e still in force: an indented assignment sits in a function or block
+# whose caller can switch errexit off (an if condition, a $( )), so it needs its own guard
+# whatever the file's errexit state, and so does any other name. Comments and here-document
+# bodies are not commands; backslash-continued lines count as one.
 unchecked_scratch_mktemp() {
     awk -f /dev/fd/3 -f /dev/stdin "$@" 3<<<"$heredoc_awk" <<'AWK'
 FNR == 1 { file = FILENAME; errexit = 0; doc = ""; buf = "" }
@@ -648,11 +651,15 @@ doc != "" {
 !top { next }
 code ~ /^set[[:space:]]+(-[[:alnum:]]*e|-o[[:space:]]+errexit)/ { errexit = 1 }
 code ~ /^set[[:space:]]+(\+[[:alnum:]]*e|\+o[[:space:]]+errexit)/ { errexit = 0 }
-!errexit && code ~ /^tmp="?\$\(mktemp[[:space:])]/ {
+code ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="?\$\(mktemp[[:space:])]/ {
+    if (errexit && code ~ /^tmp=/) next
     unquoted = code
     gsub(/"[^"]*"|'[^']*'/, "", unquoted)
-    if (unquoted ~ /\|\|[[:space:]]*exit([[:space:];]|$)/) next
-    printf "%s:%d: scratch mktemp is unchecked, so a failure leaves tmp empty\n", file, start
+    if (unquoted ~ /(\|\|[[:space:]]*(exit|return)|&&[[:space:]]*break)([[:space:];]|$)/) next
+    name = code
+    sub(/^[[:space:]]*/, "", name)
+    sub(/=.*/, "", name)
+    printf "%s:%d: scratch mktemp is unchecked, so a failure leaves %s empty\n", file, start, name
 }
 AWK
 }
@@ -663,6 +670,10 @@ ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-x.XXXXXX")"
 tmp="$(mktemp -d)" # || exit 1
 tmp="$(mktemp -d)" && echo "|| exit 1"
+split_dir="$(mktemp -d "$tmp/split.XXXXXX")"
+for x in a b; do
+    AUR_DIR="$(mktemp -d "$tmp/x.XXXXXX")" && echo "&& break"
+done
 EOF
 cat > "$tmp/mktemp-scan/test-guarded.sh" <<'EOF'
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-x.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
@@ -679,7 +690,13 @@ cat > stub <<'STUB'
 tmp="$(mktemp -d)"
 STUB
 # tmp="$(mktemp -d)"
-split_dir="$(mktemp -d "$tmp/split.XXXXXX")"
+split_dir="$(mktemp -d "$tmp/split.XXXXXX")" || exit 1
+scratch() {
+    local dir
+    dir="$(mktemp -d "$tmp/scratch.XXXXXX")" || return 1
+    if ! dir="$(mktemp -d "$tmp/scratch.XXXXXX")"; then return 1; fi
+    out="$(mktemp "$dir/out.XXXXXX")" || exit 1
+}
 EOF
 cat > "$tmp/mktemp-scan/test-errexit.sh" <<'EOF'
 set -euo pipefail
@@ -688,6 +705,11 @@ set +e
 tmp="$(mktemp -d)"
 set -o errexit
 tmp="$(mktemp -d)"
+split_dir="$(mktemp -d "$tmp/split.XXXXXX")"
+install_try() {
+    dest="$(mktemp -d "$tmp/installed.XXXXXX")"
+    tmp="$(mktemp -d)"
+}
 EOF
 cat > "$tmp/mktemp-scan/test-late-errexit.sh" <<'EOF'
 set -uo pipefail
@@ -700,7 +722,12 @@ EOF
 expected="$tmp/mktemp-scan/test-unguarded.sh:2: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-unguarded.sh:3: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-unguarded.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-unguarded.sh:5: scratch mktemp is unchecked, so a failure leaves split_dir empty
+$tmp/mktemp-scan/test-unguarded.sh:7: scratch mktemp is unchecked, so a failure leaves AUR_DIR empty
 $tmp/mktemp-scan/test-errexit.sh:4: scratch mktemp is unchecked, so a failure leaves tmp empty
+$tmp/mktemp-scan/test-errexit.sh:7: scratch mktemp is unchecked, so a failure leaves split_dir empty
+$tmp/mktemp-scan/test-errexit.sh:9: scratch mktemp is unchecked, so a failure leaves dest empty
+$tmp/mktemp-scan/test-errexit.sh:10: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-late-errexit.sh:2: scratch mktemp is unchecked, so a failure leaves tmp empty
 $tmp/mktemp-scan/test-multiline.sh:23: scratch mktemp is unchecked, so a failure leaves tmp empty"
 actual="$(unchecked_scratch_mktemp "$tmp/mktemp-scan/test-unguarded.sh" "$tmp/mktemp-scan/test-guarded.sh" \
@@ -728,7 +755,7 @@ rm -f -- "$exported/tests/.shellcheckrc"
 # the file's own ROOT on the tree under test.
 isolated_run() {
     local tree="$1" test_file="$2" runner
-    runner="$(mktemp -d)"
+    runner="$(mktemp -d)" || exit 1
     cp -- "$tests_dir/run.sh" "$tree/tests/fixture-env.sh" "$runner/"
     ln -s -- "$tree/tests/$test_file" "$runner/$test_file"
     PATH="$caller_path" bash "$runner/run.sh" </dev/null 2>&1

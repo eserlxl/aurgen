@@ -1046,7 +1046,7 @@ if ! (
 fi
 
 # A flow list split across lines is refused with a hint naming the cause and the fix.
-split_dir="$(mktemp -d "$tmp/split-flow.XXXXXX")"
+split_dir="$(mktemp -d "$tmp/split-flow.XXXXXX")" || exit 1
 mkdir -p "$split_dir/aur"
 printf 'package:\n  name: demo\n  depends: [a, b,\n    c]\n' > "$split_dir/aur/aurgen.install.yaml"
 if split_err="$(

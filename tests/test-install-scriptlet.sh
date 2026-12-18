@@ -57,7 +57,8 @@ unit_paths=(usr/lib/systemd/system/demo.timer usr/lib/systemd/user/watch.timer
     usr/lib/systemd/system/nested/ignored.timer usr/share/ignored.timer)
 _runtime_try_install() {
     local path
-    _RUNTIME_DEST="$(mktemp -d "$tmp/installed.XXXXXX")"
+    # Called as an if condition, so set -e is off here and a failed mktemp must stop it.
+    _RUNTIME_DEST="$(mktemp -d "$tmp/installed.XXXXXX")" || return 1
     printf 'scan\n' >> "$tmp/scans"
     for path in "${unit_paths[@]}"; do
         mkdir -p "$_RUNTIME_DEST/$(dirname "$path")"
@@ -274,7 +275,7 @@ fi
 # A real run moves the old hook into the recovery dir before regenerating it.
 generate_with_recovery() {
     local recovery
-    recovery="$(mktemp -d "$tmp/recovery-mode.XXXXXX")"
+    recovery="$(mktemp -d "$tmp/recovery-mode.XXXXXX")" || exit 1
     mkdir -p -- "$recovery/assets"
     (umask 022; _AURGEN_RECOVERY_DIR="$recovery" _AURGEN_RUN_ARTIFACTS=(); generate)
     printf '%s\n' "$recovery"
