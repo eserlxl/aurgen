@@ -515,6 +515,12 @@ check_command 'make check-fast' || fail "a matching pattern rule should warn"
 grep -Fq 'pattern rule' "$tmp/run.out" || fail "expected a pattern rule warning"
 check_command 'make "$goal"' || fail "an expanded goal should warn"
 grep -Fq 'dynamic target' "$tmp/run.out" || fail "expected a dynamic target warning"
+# Makefiles or rules supplied on the command line skip verification with a warning, unlike -C.
+for check_cmd in 'make -f other.mk missing' 'make --file=other.mk missing' 'make --makefile other.mk missing' \
+    'make -sE "missing:;@true" missing' 'make --eval=missing: missing'; do
+    check_command "$check_cmd" || fail "'$check_cmd' should warn instead of refusing"
+    grep -Fq 'supplied on the command line' "$tmp/run.out" || fail "'$check_cmd' should warn about command-line makefiles or rules"
+done
 
 repo="$(new_repo dynamic-rule)"
 commit_makefile "$repo" $'CHECKS := integration\n$(CHECKS):\n\t@true\n'
@@ -633,3 +639,17 @@ build_only=1 nocheck=1 run_aur "$repo"
 grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" && fail "--build-only --nocheck should skip the check() target check"
 nocheck=1 run_aur "$repo" && fail "--nocheck without --build-only should still check targets"
 grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" || fail "expected the missing target without --build-only"
+
+# The check guide must match the verifier: -C is checked, command-line makefiles and rules are not.
+guide="$ROOT/doc/PKGBUILD-GENERATION.md"
+if [[ -f "$guide" ]]; then
+    check_section="$(awk '/^### check$/ { on = 1; next } on && /^#/ { exit } on' "$guide")"
+    [[ -n "$check_section" ]] || fail "doc/PKGBUILD-GENERATION.md has no ### check section"
+    if command grep -Eq -- '`-C`[^.]*(is|are) not checked' <<<"$check_section"; then
+        fail "doc/PKGBUILD-GENERATION.md still says make -C lines are not checked"
+    fi
+    command grep -Fq -- 'with `-C` or `--directory`' <<<"$check_section" ||
+        fail "doc/PKGBUILD-GENERATION.md should say make -C and --directory lines are checked"
+    command grep -Fq -- 'on the command line with `-f`, `--file`, `--makefile`, `-E` or `--eval`' <<<"$check_section" ||
+        fail "doc/PKGBUILD-GENERATION.md should list the command-line overrides that skip verification"
+fi
