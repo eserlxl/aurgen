@@ -65,7 +65,8 @@ cat > "$tmp/bin/aur-ssh" <<'EOF'
 #!/bin/bash
 cmd="${*: -1}"
 case "$cmd" in
-    "git-receive-pack '/demo.git'"|"git-upload-pack '/demo.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+    "git-receive-pack '/demo.git'"|"git-upload-pack '/demo.git'"|"git-receive-pack '/demo-alt.git'"|"git-upload-pack '/demo-alt.git'")
+        exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
 esac
 exit 1
 EOF
@@ -268,6 +269,42 @@ grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push --pack
 commit_only_deploy dep-commit-other other "$hint_cfg"
 grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push' to push changes" "$tmp/dep-commit-other.out" \
     || fail "the commit-only deploy hint named --package for a package that is no sibling" "$tmp/dep-commit-other.out"
+
+# A refused deploy keeps the saved aur/.SRCINFO. When the regenerated recipe names a diverged clone
+# that is no sibling of the configured package while the saved one names the -git sibling, a bare
+# rollback would reset the -git clone: the refusal prints no runnable rollback, and both clones stay.
+alt_clone="$tmp/aur/demo-alt"
+cp -a -- "$clone" "$alt_clone"
+git -C "$alt_clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo-alt.git"
+printf 'local work\n' > "$git_clone/notes.local"
+alt_before=$(git -C "$alt_clone" rev-parse HEAD)
+git_before=$(git -C "$git_clone" rev-parse HEAD)
+git_status_before=$(git -C "$git_clone" status --porcelain)
+printf 'pkgbase = demo-git\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo-git\n' > "$tmp/saved-git.srcinfo"
+printf 'pkgbase = demo-alt\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo-alt\n' > "$tmp/alt.srcinfo"
+if ( PKGNAME=demo SRCINFO="$tmp/saved-git.srcinfo" deploy_to_aur demo-alt "$tmp/alt.srcinfo" ) >"$tmp/dep-alt.out" 2>"$tmp/dep-alt.err"; then
+    fail "deploy_to_aur ran on a diverged clone that is no sibling" "$tmp/dep-alt.out"
+fi
+grep -Fq "AUR clone $alt_clone has diverged from origin" "$tmp/dep-alt.err" \
+    || fail "deploy_to_aur did not report the diverged demo-alt clone" "$tmp/dep-alt.err"
+if grep -Fq "aurgen aur-deploy --rollback" "$tmp/dep-alt.err"; then
+    fail "deploy_to_aur printed a rollback that aur/.SRCINFO points at the demo-git clone" "$tmp/dep-alt.err"
+fi
+grep -Fq "aur/.SRCINFO names demo-git, not demo-alt" "$tmp/dep-alt.err" \
+    || fail "deploy_to_aur did not name the clone aur/.SRCINFO selects" "$tmp/dep-alt.err"
+grep -Fq "Regenerate aur/.SRCINFO for demo-alt without --deploy (aurgen aur)" "$tmp/dep-alt.err" \
+    || fail "deploy_to_aur did not explain the metadata selection" "$tmp/dep-alt.err"
+[[ "$(git -C "$alt_clone" rev-parse HEAD)" == "$alt_before" ]] || fail "the refused deploy changed the demo-alt clone"
+[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$git_before" ]] || fail "the refused deploy changed the demo-git clone"
+[[ "$(git -C "$git_clone" status --porcelain)" == "$git_status_before" && -f "$git_clone/notes.local" ]] \
+    || fail "the refused deploy changed the demo-git clone's files"
+# Once aur/.SRCINFO names demo-alt, the bare rollback acts on that clone and is printed again.
+if ( PKGNAME=demo SRCINFO="$tmp/alt.srcinfo" deploy_to_aur demo-alt "$tmp/alt.srcinfo" ) >"$tmp/dep-alt2.out" 2>"$tmp/dep-alt2.err"; then
+    fail "deploy_to_aur ran on a diverged clone that aur/.SRCINFO names" "$tmp/dep-alt2.out"
+fi
+grep -Fq "run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$alt_clone") pull --ff-only" "$tmp/dep-alt2.err" \
+    || fail "deploy_to_aur dropped the rollback for the clone aur/.SRCINFO names" "$tmp/dep-alt2.err"
+rm -f -- "$git_clone/notes.local"
 
 # aur-deploy's own commit-only line: the deploy library is stubbed, so only the mode's text is read.
 # Usage: mode_hint <config file or "">

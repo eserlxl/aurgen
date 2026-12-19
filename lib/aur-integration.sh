@@ -1126,8 +1126,17 @@ _aur_check_deploy_upstream() {
         own_commits="$(aur_publish_ahead_count "$aur_repo_path")" || own_commits=0
     fi
     if [[ "$own_commits" =~ ^[1-9][0-9]*$ ]]; then
-        # aur/.SRCINFO can still name the sibling here, so the rollback pins this clone.
-        err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$(_aur_sibling_package_option "$pkgname"), then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
+        # aur/.SRCINFO can still name the sibling or another package here: the rollback pins this
+        # clone, and is not printed as a command when no selector reaches it.
+        local select saved
+        if select=$(_aur_clone_selector "$pkgname"); then
+            err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$select, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
+        else
+            saved=$(aur_package_name 2>/dev/null) && [[ -n "$saved" ]] || saved="another package"
+            err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks)"
+            err "[aur-integration] aur-deploy --rollback cannot select it now: --package names only a sibling of the configured package, and aur/.SRCINFO names $saved, not $pkgname, so a rollback run now would reset the clone of $saved instead"
+            err "[aur-integration] Regenerate aur/.SRCINFO for $pkgname without --deploy ($next $rerun_mode), check that it names $pkgname, then roll back, git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
+        fi
     else
         err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run $next $rerun_mode --deploy"
     fi
@@ -1379,6 +1388,19 @@ _aur_sibling_package_option() {
     if [[ -n "$base" && ( "$1" == "$base" || "$1" == "$base-git" ) ]]; then
         printf ' --package %q' "$1"
     fi
+}
+
+# Print the selector a printed command needs to act on <pkgname>'s clone (empty when none), or
+# fail when none reaches it: --package takes only a sibling of the configured package, and
+# without it the clone comes from aur/.SRCINFO, which a refused deploy leaves naming another one.
+# Usage: _aur_clone_selector <pkgname>
+_aur_clone_selector() {
+    local select saved
+    select=$(_aur_sibling_package_option "$1")
+    if [[ -z "$select" ]]; then
+        saved=$(aur_package_name 2>/dev/null) && [[ "$saved" == "$1" ]] || return 1
+    fi
+    printf '%s' "$select"
 }
 
 # A deploy whose push failed leaves its commit in the clone: name the retry, and the
