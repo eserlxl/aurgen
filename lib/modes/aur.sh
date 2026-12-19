@@ -1087,7 +1087,14 @@ _aur_resolve_published_version() {
         # A rerun can have an empty .SRCINFO before this run generates package metadata.
         aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
         aur_clone="$AUR_REPO_DIR/$aur_name"
-        if [[ -f "$aur_clone/.SRCINFO" ]]; then
+        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
+            # The offline children of test and golden never take the published version as the
+            # previous one, so a maintainer's AUR clone cannot change their pkgrel. Earlier aurgen
+            # versions read the clone here, so say why an older golden's pkgrel may now differ.
+            if [[ -f "$aur_clone/.SRCINFO" ]]; then
+                log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel; a golden recorded beside it by an earlier aurgen may hold its pkgrel, run aurgen golden once to refresh it."
+            fi
+        elif [[ -f "$aur_clone/.SRCINFO" ]]; then
             OLD_PKGVER=$(aur_srcinfo_field pkgver "$aur_clone/.SRCINFO") || OLD_PKGVER=""
             OLD_PKGREL=$(aur_srcinfo_field pkgrel "$aur_clone/.SRCINFO") || OLD_PKGREL=""
             pkgrel_source="AUR clone $aur_clone/.SRCINFO"
