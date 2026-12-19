@@ -599,6 +599,52 @@ for hide_flag in assume-unchanged skip-worktree; do
     done
 done
 
+# A clean filter that strips local annotations hides them from git diff while
+# the entry stays an ordinary H one: clean must keep the recipe and its
+# snapshots. Byte-identical committed files beside the same filter still go.
+git -C "$track_clone" config filter.strip-local.clean "sed '/^# local/d'" || exit 1
+mkdir -p -- "$track_clone/.git/info" || exit 1
+printf 'PKGBUILD filter=strip-local\n.SRCINFO filter=strip-local\n' >| "$track_clone/.git/info/attributes" || exit 1
+for hidden in PKGBUILD .SRCINFO; do
+    printf 'pkgname=track-demo\n' >| "$track_clone/aur/PKGBUILD"
+    printf 'pkgbase = track-demo\n' >| "$track_clone/aur/.SRCINFO"
+    printf 'pkgname=track-demo-prev\n' >| "$track_clone/aur/PKGBUILD.prev"
+    printf 'pkgbase = track-demo-prev\n' >| "$track_clone/aur/.SRCINFO.prev"
+    printf '# local annotation\n' >> "$track_clone/aur/$hidden"
+    [[ "$(git -C "$track_clone" ls-files -v -- "aur/$hidden")" == "H aur/$hidden" ]] ||
+        { echo "the filtered $hidden is not an ordinary H entry"; exit 1; }
+    git -C "$track_clone" diff --quiet HEAD -- "aur/$hidden" ||
+        { echo "the clean filter did not hide the $hidden annotation from git diff"; exit 1; }
+    (cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-filtered.out" 2>&1 ||
+        { echo "aurgen clean failed on a filtered $hidden"; cat "$tmp/clean-filtered.out"; exit 1; }
+    if [[ "$hidden" == PKGBUILD ]]; then
+        want_pkgbuild='pkgname=track-demo\n# local annotation\n' want_srcinfo='pkgbase = track-demo\n'
+    else
+        want_pkgbuild='pkgname=track-demo\n' want_srcinfo='pkgbase = track-demo\n# local annotation\n'
+    fi
+    # shellcheck disable=SC2059 # the expected contents are printf formats
+    if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf "$want_pkgbuild") ||
+        ! cmp -s "$track_clone/aur/.SRCINFO" <(printf "$want_srcinfo") ||
+        ! cmp -s "$track_clone/aur/PKGBUILD.prev" <(printf 'pkgname=track-demo-prev\n') ||
+        ! cmp -s "$track_clone/aur/.SRCINFO.prev" <(printf 'pkgbase = track-demo-prev\n') ||
+        ! grep -Fq "'aurgen config import'" "$tmp/clean-filtered.out"; then
+        echo "aurgen clean deleted a recipe whose $hidden annotation a clean filter hides from Git"
+        cat "$tmp/clean-filtered.out"
+        exit 1
+    fi
+done
+printf 'pkgname=track-demo\n' >| "$track_clone/aur/PKGBUILD"
+printf 'pkgbase = track-demo\n' >| "$track_clone/aur/.SRCINFO"
+(cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-filtered.out" 2>&1 ||
+    { echo "aurgen clean failed on a filtered, unchanged recipe"; cat "$tmp/clean-filtered.out"; exit 1; }
+if [[ -e "$track_clone/aur/PKGBUILD" || -e "$track_clone/aur/.SRCINFO" ]] || grep -Fq 'config import' "$tmp/clean-filtered.out"; then
+    echo "aurgen clean kept a byte-identical tracked recipe beside a clean filter"
+    cat "$tmp/clean-filtered.out"
+    exit 1
+fi
+rm -f -- "$track_clone/.git/info/attributes" || exit 1
+git -C "$track_clone" config --unset filter.strip-local.clean || exit 1
+
 # In a Git work tree, git diff HEAD succeeds for an untracked file: only the
 # ls-files check stops clean from treating an untracked recipe, or an untracked
 # .SRCINFO beside a tracked unchanged PKGBUILD, as restorable.

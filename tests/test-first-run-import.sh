@@ -473,6 +473,37 @@ for hide_flag in assume-unchanged skip-worktree; do
     done
 done
 
+# A clean filter that strips local annotations hides them from git diff while
+# the entry stays an ordinary H one: generation refuses to replace the recipe.
+# Byte-identical committed files beside the same filter still generate.
+for hidden in PKGBUILD .SRCINFO; do
+    filtered="$tmp/filtered$hidden"
+    make_guard_repo "$filtered"
+    git -C "$filtered" add -f aur/PKGBUILD aur/.SRCINFO aur/aurgen.install.yaml || exit 1
+    git -C "$filtered" commit -q -m recipe || exit 1
+    git -C "$filtered" config filter.strip-local.clean "sed '/^# local/d'" || exit 1
+    mkdir -p -- "$filtered/.git/info" || exit 1
+    printf 'PKGBUILD filter=strip-local\n.SRCINFO filter=strip-local\n' >| "$filtered/.git/info/attributes" || exit 1
+    cp -- "$filtered/aur/$hidden" "$tmp/filtered.want" || exit 1
+    printf '# local annotation\n' >> "$tmp/filtered.want" || exit 1
+    cp -- "$tmp/filtered.want" "$filtered/aur/$hidden" || exit 1
+    [[ "$(git -C "$filtered" ls-files -v -- "aur/$hidden")" == "H aur/$hidden" ]] ||
+        fail "the filtered $hidden is not an ordinary H entry"
+    git -C "$filtered" diff --quiet HEAD -- "aur/$hidden" ||
+        fail "the clean filter did not hide the $hidden annotation from git diff"
+    if (cd "$filtered" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+        fail "aurgen local overwrote a $hidden whose annotation a clean filter hides from Git"
+    fi
+    grep -Fq "config import" "$tmp/git.err" || fail "the clean-filter refusal did not name config import"
+    cmp -s "$tmp/filtered.want" "$filtered/aur/$hidden" ||
+        fail "the clean-filter refusal changed the annotated $hidden" "$filtered/aur/$hidden"
+    [[ ! -e "$filtered/aur/PKGBUILD.0" ]] || fail "the clean-filter refusal wrote aur/PKGBUILD.0"
+done
+git -C "$filtered" show "HEAD:aur/$hidden" >| "$filtered/aur/$hidden" || exit 1
+(cd "$filtered" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+    fail "aurgen local refused a byte-identical recipe beside a clean filter"
+[[ -f "$filtered/aur/PKGBUILD.0" ]] || fail "aurgen local did not generate beside a filtered, unchanged recipe"
+
 if (( sandbox )); then
     # aur-init takes its clone name from the first-run import (linux-tmpcleaner),
     # not from the repository name (tmpcleaner), in the preview as in the real run.

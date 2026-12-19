@@ -38,14 +38,26 @@ _import_recipe_unimported() {
 # untracked file, so ls-files must vouch for it first. An entry marked
 # assume-unchanged or skip-worktree (tag other than H) hides its local edits
 # from git diff, so it never counts as restorable; the flags stay untouched.
-# Read-only queries; outside a work tree the recipe is unrecoverable.
+# A clean filter can drop local bytes before git diff compares them, so the
+# unfiltered file on disk (a symlink's target text) must also hash to the
+# committed blob. Read-only queries; outside a work tree the recipe is
+# unrecoverable.
 _import_recipe_in_git() {
-    local dir="$1" file entry
+    local dir="$1" file entry blob have
     for file in PKGBUILD .SRCINFO; do
         [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
         entry=$(GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files -v --error-unmatch -- "$file" 2>/dev/null) || return 1
         [[ "$entry" == "H $file" ]] || return 1
         GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
+        blob=$(git -C "$dir" rev-parse -q --verify "HEAD:./$file" 2>/dev/null) || return 1
+        if [[ -L "$dir/$file" ]]; then
+            have=$(readlink -- "$dir/$file" && printf x) || return 1
+            have=$(printf '%s' "${have%$'\n'x}" | git -C "$dir" hash-object --no-filters --stdin 2>/dev/null) || return 1
+        else
+            [[ -f "$dir/$file" ]] || return 1
+            have=$(git -C "$dir" hash-object --no-filters -- "$file" 2>/dev/null) || return 1
+        fi
+        [[ -n "$blob" && "$have" == "$blob" ]] || return 1
     done
 }
 
