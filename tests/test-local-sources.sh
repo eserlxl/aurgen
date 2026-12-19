@@ -489,6 +489,31 @@ if ! grep -Fq 'deploy pending' "$tmp/status-edit.out" || ! grep -Fq 'note.txt di
     fail "aur-status did not report the edited local source as deploy pending" status-edit
 fi
 
+# A default aur-deploy regenerates .SRCINFO from the unchanged PKGBUILD, so the edited
+# note.txt no longer matches its pinned b2sum: the deploy names it before copying or pushing.
+clone_head=$(git -C "$clone" rev-parse HEAD)
+upstream_head=$(git -C "$upstream" rev-parse master)
+run deploy-edited aur-deploy && fail "aur-deploy published a local source that no longer matches its b2sum" deploy-edited
+grep -Fq 'Local source note.txt does not match its b2sums entry' "$tmp/deploy-edited.err" \
+    || fail "aur-deploy did not name the mismatched local source" deploy-edited
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$clone_head" && "$(git -C "$upstream" rev-parse master)" == "$upstream_head" ]] \
+    || fail "aur-deploy committed or pushed a mismatched local source" deploy-edited
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-deploy copied files before refusing the mismatched local source" deploy-edited
+# Regenerating the checksums pins the edited bytes and lets the deploy through.
+run git-redeploy --deploy git || fail "git --deploy after regenerating the note.txt b2sum failed" git-redeploy
+expect_line "$repo/aur/PKGBUILD" "b2sums=('SKIP' '$(b2 "$repo/aur/note.txt")')" "git redeploy"
+[[ "$(git -C "$clone" show HEAD:note.txt)" == 'Edited beside the PKGBUILD.' ]] || fail "the redeploy did not commit the edited note.txt" git-redeploy
+[[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "the redeploy did not push" git-redeploy
+# A standalone push checks the committed blob: a hand-made commit that edits only note.txt is refused.
+printf 'Edited in the clone only.\n' > "$clone/note.txt"
+git -C "$clone" commit -q -a -m 'Edit note.txt without its checksum'
+upstream_head=$(git -C "$upstream" rev-parse master)
+run push-edited aur-push && fail "aur-push published a committed local source that no longer matches its b2sum" push-edited
+grep -Fq 'Local source note.txt does not match its b2sums entry' "$tmp/push-edited.err" \
+    || fail "aur-push did not name the mismatched committed local source" push-edited
+[[ "$(git -C "$upstream" rev-parse master)" == "$upstream_head" ]] || fail "aur-push pushed a mismatched local source" push-edited
+git -C "$clone" reset -q --hard "$upstream_head"
+
 # doctor refuses a missing and an escaping local source.
 run doctor-ok doctor
 grep -Eq 'PASS.*AUR extra files.*note\.txt' "$tmp/doctor-ok.out" || fail "doctor did not pass the local source" doctor-ok

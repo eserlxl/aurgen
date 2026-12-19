@@ -184,6 +184,94 @@ else
     printf 'SKIP: tr_TR.UTF-8 unavailable, Turkish-locale source_i686 and b2sums_i686 rows not run\n'
 fi
 
+# aur_validate_local_sources compares each pinned local source with the bytes the published
+# tree holds at its path, position by position within its architecture group. An aliased
+# name, an in-tree link, an intentional local SKIP, a signature and a VCS entry stay accepted.
+sums_repo="$tmp/sums-clone"
+git init -q "$sums_repo"
+git -C "$sums_repo" config user.email t@example.com
+git -C "$sums_repo" config user.name t
+printf 'fix\n' > "$sums_repo/fix.patch"
+printf 'aliased\n' > "$sums_repo/alias.patch"
+printf 'arch\n' > "$sums_repo/arch.patch"
+printf 'notes\n' > "$sums_repo/notes.txt"
+printf 'sig\n' > "$sums_repo/notes.txt.sig"
+ln -s fix.patch "$sums_repo/link.patch"
+git -C "$sums_repo" add -A
+git -C "$sums_repo" commit -q -m init
+sha() { local s; s=$(sha256sum < "$1") && printf '%s\n' "${s%% *}"; }
+b2() { local s; s=$(b2sum < "$1") && printf '%s\n' "${s%% *}"; }
+fix_sha=$(sha "$sums_repo/fix.patch") alias_sha=$(sha "$sums_repo/alias.patch") arch_sha=$(sha "$sums_repo/arch.patch")
+fix_b2=$(b2 "$sums_repo/fix.patch")
+# Usage: sums_srcinfo <fix.patch sha256> <arch.patch sha256> <fix.patch b2>
+sums_srcinfo() {
+    cat <<EOF
+pkgbase = demopkg
+	pkgver = 1.0.0
+	source = https://example.com/demopkg-1.0.0.tar.gz
+	source = fix.patch
+	source = alias.patch::upstream-name.patch
+	source = link.patch
+	source = notes.txt
+	source = notes.txt.sig
+	source = git+https://example.com/demopkg.git
+	sha256sums = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+	sha256sums = $1
+	sha256sums = ${alias_sha^^}
+	sha256sums = $fix_sha
+	sha256sums = SKIP
+	sha256sums = SKIP
+	sha256sums = SKIP
+	b2sums = SKIP
+	b2sums = $3
+	source_x86_64 = arch.patch
+	sha256sums_x86_64 = $2
+
+pkgname = demopkg
+	source = fix.patch
+EOF
+}
+if ! sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2" | aur_validate_local_sources "$sums_repo" HEAD 0 2>"$tmp/sums.err"; then
+    echo "local sources matching their pinned checksums were rejected"
+    cat "$tmp/sums.err"
+    exit 1
+fi
+# Usage: expect_sum_mismatch <case> <message> <tree> <validate args...>; .SRCINFO on stdin.
+expect_sum_mismatch() {
+    local case="$1" message="$2"
+    shift 2
+    if aur_validate_local_sources "$@" 2>"$tmp/sums.err"; then
+        echo "$case was accepted"
+        exit 1
+    fi
+    if ! grep -F -q "$message" "$tmp/sums.err"; then
+        echo "$case did not name the mismatched local source"
+        cat "$tmp/sums.err"
+        exit 1
+    fi
+}
+expect_sum_mismatch "a wrong sha256sums_x86_64 entry" "Local source arch.patch does not match its sha256sums_x86_64 entry" \
+    "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$fix_sha" "$fix_b2")
+expect_sum_mismatch "a wrong b2sums entry beside a matching sha256sums entry" "Local source fix.patch does not match its b2sums entry" \
+    "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$arch_sha" "$(b2 "$sums_repo/alias.patch")")
+# A committed edit no longer matches the digests pinned for the earlier bytes.
+printf 'fix, edited\n' > "$sums_repo/fix.patch"
+git -C "$sums_repo" commit -q -a -m edit
+expect_sum_mismatch "an edited committed patch" "Local source fix.patch does not match its" \
+    "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2")
+# Deploy checks the file it will copy over the index entry, not the index blob.
+printf 'fix\n' > "$tmp/staged-fix.patch"
+if ! sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2" \
+    | aur_validate_local_sources "$sums_repo" :0 0 fix.patch "$tmp/staged-fix.patch" 2>"$tmp/sums.err"; then
+    echo "a staged local source matching its pinned checksums was rejected"
+    cat "$tmp/sums.err"
+    exit 1
+fi
+printf 'fix, staged edit\n' > "$tmp/staged-fix.patch"
+git -C "$sums_repo" reset -q --hard HEAD~1
+expect_sum_mismatch "a staged patch edited after generation" "Local source fix.patch does not match its" \
+    "$sums_repo" :0 0 fix.patch "$tmp/staged-fix.patch" < <(sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2")
+
 # validate_aur_repo must also reject missing pkgbase/pkgname, unpinned download SKIP sums,
 # and missing or syntactically invalid install= scripts while keeping git-less dirs valid.
 (

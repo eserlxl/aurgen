@@ -314,25 +314,43 @@ _aur_tree_file() {
 }
 
 # Read .SRCINFO on stdin. Every local source, install= hook and changelog= file must be a
-# file of the tree the AUR receives. Deploy overlays its planned changes on the index (:0);
-# push checks the commit it will publish.
-# Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file ...]
+# file of the tree the AUR receives. Deploy overlays its planned changes on the index (:0),
+# each added file paired with the file it will copy; push checks the commit it will publish.
+# A pinned checksum of a local source must match the bytes that tree holds at its path.
+# Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file added-source ...]
 aur_validate_local_sources() {
     local LC_ALL=C
-    # shellcheck disable=SC2034 # Filled through _aur_tree_file's nameref; only its status matters here.
-    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1
+    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1 group
     shift 3
-    local -A _aur_planned=()
+    local -A _aur_planned=() planned_sources=() source_counts=() sums=()
+    # Each pinned local source: its arch group, position in that group, label and bytes
+    # (a blob id of the tree, or a file the deploy will copy).
+    local -a local_groups=() local_indexes=() local_labels=() local_blobs=() local_files=() chain=()
     for name in "${@:1:removed_count}"; do
         _aur_planned["$name"]=missing
     done
     shift "$removed_count"
-    for name in "$@"; do
-        _aur_planned["$name"]=blob
+    if (( $# % 2 )); then
+        err "[aur-integration] aur_validate_local_sources needs a source file for every added file"
+        return 1
+    fi
+    while (( $# )); do
+        _aur_planned["$1"]=blob
+        planned_sources["$1"]="$2"
+        shift 2
     done
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && in_base=0
+        group=""
+        if (( in_base )) && [[ "$line" =~ ^[[:space:]]*(ck|md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            # makepkg pairs each checksum array with the source array of the same suffix.
+            sums["${BASH_REMATCH[1]} ${BASH_REMATCH[2]:-_}"]+="${BASH_REMATCH[3]}"$'\n'
+            continue
+        elif (( in_base )) && [[ "$line" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*= ]]; then
+            group="${BASH_REMATCH[1]:-_}"
+            source_counts["$group"]=$(( ${source_counts[$group]:-0} + 1 ))
+        fi
         if [[ "$line" =~ ^[[:space:]]*(install|changelog)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
             # Split packages declare their own hooks; makepkg tests each path from the build directory.
             value="${BASH_REMATCH[2]}"
@@ -347,10 +365,28 @@ aur_validate_local_sources() {
             continue
         fi
         status=1
+        chain=()
         # The raw path goes to the walk: a lexical .. would skip a symlinked directory.
         if [[ -n "$path" ]]; then
-            _aur_tree_file "$repo" "$tree" "$path" blob && continue
-            status=$?
+            if _aur_tree_file "$repo" "$tree" "$path" blob chain; then
+                status=0
+            else
+                status=$?
+            fi
+        fi
+        if (( status == 0 )); then
+            [[ -n "$group" ]] || continue
+            local_groups+=("$group")
+            local_indexes+=($(( source_counts[$group] - 1 )))
+            local_labels+=("$value")
+            local_blobs+=("$blob")
+            # An empty blob id is a planned file; the walk ended at the last path of its chain.
+            if [[ -z "$blob" && ${#chain[@]} -gt 0 ]]; then
+                local_files+=("${planned_sources[${chain[-1]}]:-}")
+            else
+                local_files+=("")
+            fi
+            continue
         fi
         if (( status == 2 )); then
             err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
@@ -358,6 +394,49 @@ aur_validate_local_sources() {
             err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with $(aurgen_next_cmd) aur or $(aurgen_next_cmd) git."
         fi
         return 1
+    done
+
+    _aur_verify_local_checksums || return 1
+    return 0
+}
+
+# Compare the pinned checksums with the bytes of each local source aur_validate_local_sources
+# found; reads its locals. SKIP, and a position the checksum array does not reach, are left to
+# makepkg, as are VCS and remote sources, which are never collected here.
+_aur_verify_local_checksums() {
+    local key algo group array expected actual i
+    local -a values=()
+    local -A computed=()
+    local -
+    set -o pipefail
+    for key in "${!sums[@]}"; do
+        algo="${key% *}" group="${key#* }"
+        array="${algo}sums"
+        [[ "$group" == _ ]] || array+="$group"
+        mapfile -t values <<< "${sums[$key]%$'\n'}"
+        for i in "${!local_groups[@]}"; do
+            [[ "${local_groups[i]}" == "$group" ]] || continue
+            expected="${values[local_indexes[i]]:-}"
+            [[ -n "$expected" && "$expected" != SKIP ]] || continue
+            if [[ -z "${computed["$algo $i"]+set}" ]]; then
+                if [[ -n "${local_blobs[i]}" ]]; then
+                    actual=$(_aur_clone_git "$repo" cat-file blob "${local_blobs[i]}" | "${algo}sum") || actual=""
+                elif [[ -n "${local_files[i]}" ]]; then
+                    actual=$("${algo}sum" < "${local_files[i]}") || actual=""
+                else
+                    actual=""
+                fi
+                if [[ -z "$actual" ]]; then
+                    err "[aur-integration] Cannot compute the ${algo}sum of local source ${local_labels[i]}"
+                    return 1
+                fi
+                computed["$algo $i"]="${actual%% *}"
+            fi
+            if [[ "${expected,,}" != "${computed["$algo $i"]}" ]]; then
+                err "[aur-integration] Local source ${local_labels[i]} does not match its $array entry in .SRCINFO, so the AUR build would fail source verification. Regenerate the checksums with $(aurgen_next_cmd) aur or $(aurgen_next_cmd) git."
+                return 1
+            fi
+        done
     done
     return 0
 }

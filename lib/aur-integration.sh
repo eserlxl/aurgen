@@ -1568,7 +1568,13 @@ _aur_deploy_to_repo() {
     wait "$!" || return 1
     stale_files+=("${pruned_files[@]}")
     _aur_keep_staged_files stale_files "${extra_files[@]}"
-    aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
+    # Each staged name goes with the file it copies, so pinned checksums are checked against those bytes.
+    local -a planned_pairs=()
+    local pair_index
+    for pair_index in "${!stage_files[@]}"; do
+        planned_pairs+=("${stage_files[pair_index]}" "${stage_sources[pair_index]}")
+    done
+    aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${planned_pairs[@]}" < "$srcinfo_src" || return 1
 
     # Check the whole set before diffing or copying.
     local name i
