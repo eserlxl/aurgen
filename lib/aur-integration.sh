@@ -593,7 +593,23 @@ _aur_validate_clone_target() {
     clone_dir=$(realpath -m -- "$AUR_REPO_DIR") || return 1
     clone_dir="${clone_dir%/}/$1"
     project_dir=$(realpath -m -- "${PROJECT_ROOT:-$PWD}") || return 1
+    local contains_project=0 ancestor
     if [[ "$project_dir" == "$clone_dir" || "$project_dir" == "$clone_dir"/* ]]; then
+        contains_project=1
+    elif [[ -e "$clone_dir" && ! ( "${2:-}" == --init && -L "$clone_dir" ) ]]; then
+        # A bind mount shows the same directory under another path: compare filesystem identity.
+        ancestor="$project_dir"
+        while :; do
+            if [[ "$clone_dir" -ef "$ancestor" ]]; then
+                contains_project=1
+                break
+            fi
+            [[ "$ancestor" == / ]] && break
+            ancestor="${ancestor%/*}"
+            ancestor="${ancestor:-/}"
+        done
+    fi
+    if ((contains_project)); then
         err "[aur-integration] Refusing to use $AUR_REPO_DIR/$1 as the AUR clone: it is or contains the project at $project_dir. Set aur_integration.aur_repo_dir in aurgen.install.yaml to another directory."
         return 1
     fi

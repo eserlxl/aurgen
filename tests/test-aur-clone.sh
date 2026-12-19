@@ -1289,4 +1289,93 @@ fi
     fi
 ) || exit 1
 
+# 9) A bind mount shows the checkout under a second path whose string never matches the first.
+# Initialization, rollback and their previews refuse the alias in both directions, as does an
+# alias of the project's parent; nested, sibling and replaceable symlinked clones stay usable.
+(
+    export PATH="$stub:$saved_path"
+    export BIND_ROOT="$tmp/bind" BIND_OUT="$tmp" ROOT
+    bind_project="$BIND_ROOT/real/demo"
+    mkdir -p "$BIND_ROOT/alias" "$BIND_ROOT/real/demo2" || exit 1
+    "$real_git" init -q --bare -b master "$BIND_ROOT/upstream.git" || exit 1
+    "$real_git" init -q -b master "$bind_project" || exit 1
+    "$real_git" -C "$bind_project" config user.email "test@example.com"
+    "$real_git" -C "$bind_project" config user.name "AURGen Test"
+    "$real_git" -C "$bind_project" config commit.gpgsign false
+    printf 'pushed\n' >| "$bind_project/tracked.txt"
+    "$real_git" -C "$bind_project" add tracked.txt || exit 1
+    "$real_git" -C "$bind_project" commit -q -m init || exit 1
+    "$real_git" -C "$bind_project" remote add origin "$BIND_ROOT/upstream.git" || exit 1
+    "$real_git" -C "$bind_project" push -q -u origin master 2>/dev/null || exit 1
+    printf 'unpushed\n' >| "$bind_project/tracked.txt"
+    "$real_git" -C "$bind_project" commit -q -am local || exit 1
+    printf 'tracked edit\n' >| "$bind_project/tracked.txt"
+    printf 'keep\n' >| "$bind_project/sentinel.untracked"
+    mkdir -p "$bind_project/aur" "$bind_project/clones/demo" || exit 1
+    ln -s "$bind_project" "$BIND_ROOT/real/link" || exit 1
+    BIND_HEAD=$("$real_git" -C "$bind_project" rev-parse HEAD) || exit 1
+    BIND_IDS=$(stat -c '%d:%i' -- "$bind_project" "$bind_project/.git") || exit 1
+    export BIND_HEAD BIND_IDS
+    if ! unshare --user --map-root-user --mount --propagation private true 2>/dev/null; then
+        echo "SKIP: bind-mounted clone alias checks need unprivileged user and mount namespaces"
+        exit 0
+    fi
+    bind_script=$(cat << 'EOF'
+set -uo pipefail
+mount --bind "$BIND_ROOT/real" "$BIND_ROOT/alias" || exit 1
+[[ "$BIND_ROOT/alias/demo" -ef "$BIND_ROOT/real/demo" ]] || exit 1
+source "$ROOT/lib/helpers.sh" || exit 1
+source "$ROOT/lib/config.sh" || exit 1
+source "$ROOT/lib/aur-integration.sh" || exit 1
+source "$ROOT/lib/modes/aur-init.sh" || exit 1
+have_tty() { return 0; }
+real="$BIND_ROOT/real/demo"
+export PKGNAME=demo SRCINFO="$BIND_OUT/absent.SRCINFO" SSH_STUB_LOG="$BIND_OUT/bind.ssh" FAIL_AUR_CLONE=0
+bind_intact() {
+    [[ "$("$REAL_GIT" -C "$real" rev-parse HEAD 2>/dev/null)" == "$BIND_HEAD" &&
+        "$(stat -c '%d:%i' -- "$real" "$real/.git" 2>/dev/null)" == "$BIND_IDS" &&
+        "$(cat "$real/tracked.txt" 2>/dev/null)" == "tracked edit" &&
+        -f "$real/sentinel.untracked" && ! -s "$GIT_CLONE_LOG" ]] &&
+        [[ -z "$(find "$BIND_ROOT/real" -maxdepth 1 \( -name '.aur-clone.*' -o -name '.aur-init-backup.*' \) -print)" ]]
+}
+for pair in real:alias alias:real; do
+    export PROJECT_ROOT="$BIND_ROOT/${pair%%:*}/demo"
+    export AUR_DIR="$PROJECT_ROOT/aur"
+    printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n' "$BIND_ROOT/${pair#*:}" >| "$AUR_DIR/aurgen.install.yaml"
+    load_aur_integration_config || exit 1
+    : >| "$GIT_CLONE_LOG"
+    for dry in 0 1; do
+        if (export dry_run="$dry"; mode_aur_init <<< "y") >|"$BIND_OUT/bind-init.out" 2>&1 ||
+            ! grep -Fq 'it is or contains the project' "$BIND_OUT/bind-init.out" || ! bind_intact; then
+            echo "aur-init ($pair, dry_run=$dry) did not refuse a bind-mounted alias of the project"
+            cat "$BIND_OUT/bind-init.out"
+            exit 1
+        fi
+        if dry_run="$dry" rollback_aur_repo demo >|"$BIND_OUT/bind-rb.out" 2>&1 ||
+            ! grep -Fq 'it is or contains the project' "$BIND_OUT/bind-rb.out" || ! bind_intact; then
+            echo "rollback ($pair, dry_run=$dry) did not refuse a bind-mounted alias of the project"
+            cat "$BIND_OUT/bind-rb.out"
+            exit 1
+        fi
+    done
+done
+export PROJECT_ROOT="$real"
+if AUR_REPO_DIR="$BIND_ROOT" _aur_validate_clone_target alias 2>/dev/null ||
+    ! AUR_REPO_DIR="$BIND_ROOT/alias/demo/clones" _aur_validate_clone_target demo ||
+    ! AUR_REPO_DIR="$BIND_ROOT/alias" _aur_validate_clone_target demo2 ||
+    ! AUR_REPO_DIR="$BIND_ROOT/alias" _aur_validate_clone_target link --init; then
+    echo "clone target check misjudged a bind-mounted ancestor, nested, sibling or symlinked clone"
+    exit 1
+fi
+EOF
+)
+    unshare --user --map-root-user --mount --propagation private bash -c "$bind_script" || exit 1
+    if [[ "$("$real_git" -C "$bind_project" rev-parse HEAD)" != "$BIND_HEAD" ||
+        "$(stat -c '%d:%i' -- "$bind_project" "$bind_project/.git")" != "$BIND_IDS" ||
+        "$(cat "$bind_project/tracked.txt")" != "tracked edit" || ! -f "$bind_project/sentinel.untracked" ]]; then
+        echo "the checkout changed after the bind-mounted alias checks"
+        exit 1
+    fi
+) || exit 1
+
 echo "PASS test-aur-clone.sh"
