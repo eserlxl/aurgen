@@ -1035,6 +1035,47 @@ if ! (
     fail "lib/valid-modes.sh unit assertions failed"
 fi
 
+# aurgen_init's mode classes: every mode in VALID_MODES has an expected class here, and the
+# predicates agree with it. Values are "<imports recipe> <generates PKGBUILD.0>".
+if ! (
+    set +u
+    export LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/mode-class.err" color_enabled=0
+    # shellcheck source=../lib/valid-modes.sh
+    source "$ROOT/lib/valid-modes.sh"
+    # shellcheck source=../lib/init.sh
+    source "$ROOT/lib/init.sh"
+    declare -A expected_class=(
+        [local]="1 1" [aur]="1 1" [git]="1 1" [golden]="1 1"
+        [aur-init]="1 0" [aur-deploy]="1 0" [aur-push]="1 0" [aur-pull]="1 0"
+        [lint]="0 0" [clean]="0 0" [config]="0 0" [test]="0 0"
+        [aur-status]="0 0" [doctor]="0 0" [recover]="0 0"
+    )
+    mode_class() {
+        local imports=0 generates=0
+        _init_mode_imports_recipe && imports=1
+        _init_mode_generates_pkgbuild0 && generates=1
+        printf '%s %s' "$imports" "$generates"
+    }
+    for m in "${VALID_MODES[@]}"; do
+        if [[ -z "${expected_class[$m]+x}" ]]; then
+            echo "mode '$m' in VALID_MODES has no expected init class"
+            exit 1
+        fi
+        got="$(AURGEN_MODE="$m" mode_class)"
+        if [[ "$got" != "${expected_class[$m]}" ]]; then
+            echo "mode '$m' init class is '$got', expected '${expected_class[$m]}'"
+            exit 2
+        fi
+    done
+    # Direct aurgen_init callers run without a mode; they and unknown modes import and generate.
+    got="$(unset AURGEN_MODE; mode_class)"
+    [[ "$got" == "1 1" ]] || { echo "unset mode init class is '$got', expected '1 1'"; exit 3; }
+    got="$(AURGEN_MODE=unknown-mode mode_class)"
+    [[ "$got" == "1 1" ]] || { echo "unknown mode init class is '$got', expected '1 1'"; exit 4; }
+) >"$tmp/mode-class.out" 2>&1; then
+    fail "aurgen_init mode classes disagree with the expected table" "$tmp/mode-class.out"
+fi
+
 # The maintained mode lists must follow the tree: every lib/modes/*.sh file has an entry in
 # PROJECT-STRUCTURE.md's Mode Implementations list, and every aur-* mode in VALID_MODES has a
 # row in the quick reference Commands table.

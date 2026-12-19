@@ -63,6 +63,27 @@ _init_needs_aur_dir() {
     _init_config_in_aur_dir "$aur_dir"
 }
 
+# True when the mode may run the first-run import of an existing aur/PKGBUILD.
+# lint, clean, config, test and the read-only modes never import. An unset or unknown mode
+# imports, so a mode missing from this list stays in the importing class and a direct
+# aurgen_init caller (tests) keeps the full run.
+_init_mode_imports_recipe() {
+    case "${AURGEN_MODE:-}" in
+        lint|clean|config|test|aur-status|doctor|recover) return 1 ;;
+    esac
+    return 0
+}
+
+# True when the mode generates PKGBUILD.0 and .gitattributes: the importing modes minus the
+# AUR clone modes, which only read the generated files. Unset or unknown modes generate.
+_init_mode_generates_pkgbuild0() {
+    _init_mode_imports_recipe || return 1
+    case "${AURGEN_MODE:-}" in
+        aur-init|aur-deploy|aur-push|aur-pull) return 1 ;;
+    esac
+    return 0
+}
+
 # True when the selected configuration file lives inside $1 (the default one always does).
 _init_config_in_aur_dir() {
     [[ -z "${AURGEN_CONFIG_FILE:-}" ]] && return 0
@@ -398,10 +419,8 @@ aurgen_init() {
         esac
     fi
     if (( dry_isolated || import_preview || ${dry_run:-0} == 0 )) &&
-        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" &&
-           "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" &&
-           "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" &&
-           "${AURGEN_MODE:-}" != "recover" ]] &&
+        [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" ]] &&
+        _init_mode_imports_recipe &&
         _import_recipe_unimported "$config_file" "$AUR_DIR"; then
         local import_status=0
         if (( template_isolated || import_preview )); then
@@ -513,11 +532,10 @@ aurgen_init() {
     # shellcheck disable=SC2034 # Read by the mode scripts sourced after init
     declare -gr PKGNAME
 
-    # Skip PKGBUILD.0 and GH_USER logic for the modes that never read them: lint, clean,
-    # config, test, aur-status, doctor, recover and the AUR clone modes (aur-init, aur-deploy,
-    # aur-push, aur-pull), so those never write aur/ files or .gitattributes (and for non-isolated dry runs
-    # whose mode reads aur/ directly).
-    if [[ "$config_loaded" -eq 1 && "${AURGEN_MODE:-}" != "lint" && "${AURGEN_MODE:-}" != "clean" && "${AURGEN_MODE:-}" != "config" && "${AURGEN_MODE:-}" != "test" && "${AURGEN_MODE:-}" != "aur-status" && "${AURGEN_MODE:-}" != "doctor" && "${AURGEN_MODE:-}" != "recover" && "${AURGEN_MODE:-}" != "aur-init" && "${AURGEN_MODE:-}" != "aur-deploy" && "${AURGEN_MODE:-}" != "aur-push" && "${AURGEN_MODE:-}" != "aur-pull" ]] && (( dry_isolated || ${dry_run:-0} == 0 )); then
+    # Skip PKGBUILD.0 and GH_USER logic for the modes that never read them (see
+    # _init_mode_generates_pkgbuild0), so those never write aur/ files or .gitattributes (and for
+    # non-isolated dry runs whose mode reads aur/ directly).
+    if [[ "$config_loaded" -eq 1 ]] && _init_mode_generates_pkgbuild0 && (( dry_isolated || ${dry_run:-0} == 0 )); then
         # Source PKGBUILD.0 checker
         # shellcheck source=../lib/check-pkgbuild0.sh
         . "$LIB_INSTALL_DIR/check-pkgbuild0.sh"
