@@ -748,12 +748,12 @@ _doctor_check_signing() {
             fi
             _doctor_emit WARN "AUR clone" "$dirty_msg"
             if (( aur_rollback_hint )); then
-                _doctor_hint "Inspect or reset unpushed clone state with '$(aurgen_next_cmd) aur-deploy --rollback'"
+                _doctor_hint "Inspect or reset unpushed clone state with '$(aurgen_next_cmd) aur-deploy --rollback$(_aur_sibling_package_option "$aur_pkg_name")'"
             fi
         elif [[ "$aur_ahead" =~ ^[0-9]+$ ]] && (( aur_ahead > 0 )); then
             _doctor_emit INFO "AUR clone" "present at $aur_repo_path ($aur_ahead unpushed commit(s))"
             if (( aur_rollback_hint )); then
-                _doctor_hint "Run '$(aurgen_next_cmd) aur-push' to publish or '$(aurgen_next_cmd) aur-deploy --rollback' to revert"
+                _doctor_hint "Run '$(aurgen_next_cmd) aur-push$(_aur_sibling_package_option "$aur_pkg_name")' to publish or '$(aurgen_next_cmd) aur-deploy --rollback$(_aur_sibling_package_option "$aur_pkg_name")' to revert"
             fi
         else
             _doctor_emit PASS "AUR clone" "present at $aur_repo_path"

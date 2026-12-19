@@ -394,7 +394,7 @@ Every `aurgen` command in these recovery steps needs the `-c <file>` of the run 
 - The package name comes from the PKGBUILD
 
 **AUR clone is behind origin**
-- Error: `[aur-integration] AUR clone <path> is behind origin; run git -C <path> pull --ff-only, then re-run aurgen aur --deploy` (or `aurgen git --deploy` for `-git` packages); when unpushed commits also exist, it fails with `[aur-integration] AUR clone <path> has diverged from origin ...; run aurgen aur-deploy --rollback, then git -C <path> pull --ff-only and re-run aurgen <aur|git> --deploy`
+- Error: `[aur-integration] AUR clone <path> is behind origin; run git -C <path> pull --ff-only, then re-run aurgen aur --deploy` (or `aurgen git --deploy` for `-git` packages); when unpushed commits also exist, it fails with `[aur-integration] AUR clone <path> has diverged from origin ...; run aurgen aur-deploy --rollback --package <name>, then git -C <path> pull --ff-only and re-run aurgen <aur|git> --deploy` (with `aurgen -c <file>` when the run used `-c`; `--package` pins the clone when it is the configured package or its `-git` sibling). `aurgen aur-status` and `aurgen doctor` print their rollback and `aur-push` hints with the same `--package`
 - Another machine or a co-maintainer pushed since your last pull
 - Run `git -C <aur_repo_dir>/<package> pull --ff-only` (or `aurgen [-c <file>] aur-deploy --rollback` first if diverged), then `aurgen [-c <file>] --deploy aur` or `aurgen [-c <file>] --deploy git` to match the refused package (aur reads the pkgrel from the updated clone)
 - Or pull and deploy in one command: `aurgen [-c <file>] --pull --deploy aur` or `aurgen [-c <file>] --pull --deploy git`; a diverged clone still needs `aurgen [-c <file>] aur-deploy --rollback` first

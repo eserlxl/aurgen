@@ -571,14 +571,14 @@ grep -Fq "aurgen aur-push" "$tmp/ahead.out" || fail "doctor missing aur-push hin
 grep -Fq "aurgen aur-deploy --rollback" "$tmp/ahead.out" || fail "doctor missing --rollback hint for unpushed commits" "$tmp/ahead.out"
 # Under -c the hints keep the config, %q-quoted, so the rollback run as printed resets this
 # configuration's clone; without -c they stay bare.
-grep -Fq "Run 'aurgen aur-push' to publish or 'aurgen aur-deploy --rollback' to revert" "$tmp/ahead.out" \
+grep -Fq "Run 'aurgen aur-push --package ready-demo' to publish or 'aurgen aur-deploy --rollback --package ready-demo' to revert" "$tmp/ahead.out" \
     || fail "doctor changed the unpushed-commit hint without -c" "$tmp/ahead.out"
 hint_cfg="$tmp/hint cfg\\dir/aurgen.install.yaml"
 mkdir -p -- "${hint_cfg%/*}" || exit 1
 cp -- "$ready_repo/aur/aurgen.install.yaml" "$hint_cfg" || fail "could not copy the -c config"
 hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
 (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$hint_cfg" doctor) >|"$tmp/ahead-cfg.out" 2>|"$tmp/ahead-cfg.err" || true
-grep -Fq "Run '$hint_next aur-push' to publish or '$hint_next aur-deploy --rollback' to revert" "$tmp/ahead-cfg.out" \
+grep -Fq "Run '$hint_next aur-push --package ready-demo' to publish or '$hint_next aur-deploy --rollback --package ready-demo' to revert" "$tmp/ahead-cfg.out" \
     || fail "doctor -c dropped the config from the unpushed-commit hint" "$tmp/ahead-cfg.out"
 if grep -Fq "[FAIL] AUR push URL:" "$tmp/ahead.out"; then
     fail "doctor refused a clone pushing to its AUR repository" "$tmp/ahead.out"
@@ -655,10 +655,10 @@ fi
 grep -Eq '\[WARN\][[:space:]]+AUR clone:[[:space:]]+working tree has uncommitted changes' "$tmp/dirty.out" || fail "doctor missing dirty AUR clone warning" "$tmp/dirty.out"
 grep -Fq "1 unpushed commit(s)" "$tmp/dirty.out" || fail "doctor dirty clone warning omitted unpushed commit count" "$tmp/dirty.out"
 grep -Fq "aurgen aur-deploy --rollback" "$tmp/dirty.out" || fail "doctor missing --rollback hint for dirty clone" "$tmp/dirty.out"
-grep -Fq "Inspect or reset unpushed clone state with 'aurgen aur-deploy --rollback'" "$tmp/dirty.out" \
+grep -Fq "Inspect or reset unpushed clone state with 'aurgen aur-deploy --rollback --package ready-demo'" "$tmp/dirty.out" \
     || fail "doctor changed the dirty clone hint without -c" "$tmp/dirty.out"
 (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$hint_cfg" doctor) >|"$tmp/dirty-cfg.out" 2>|"$tmp/dirty-cfg.err" || true
-grep -Fq "Inspect or reset unpushed clone state with '$hint_next aur-deploy --rollback'" "$tmp/dirty-cfg.out" \
+grep -Fq "Inspect or reset unpushed clone state with '$hint_next aur-deploy --rollback --package ready-demo'" "$tmp/dirty-cfg.out" \
     || fail "doctor -c dropped the config from the dirty clone hint" "$tmp/dirty-cfg.out"
 grep -Eq '\[WARN\][[:space:]]+AUR artifacts:[[:space:]]+aur/PKGBUILD exists without aur/\.SRCINFO' "$tmp/dirty.out" || fail "doctor missing orphaned aur/PKGBUILD warning" "$tmp/dirty.out"
 grep -Fq "# dirty" "$ready_clone/PKGBUILD" || fail "doctor mutated dirty AUR clone"
@@ -774,6 +774,10 @@ if ! (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp
 fi
 grep -Fq "ready-demo-git (1 unpushed commit(s))" "$tmp/git-ahead.out" || fail "doctor did not resolve -git clone via aur/.SRCINFO" "$tmp/git-ahead.out"
 grep -Fq "aurgen aur-deploy --rollback" "$tmp/git-ahead.out" || fail "doctor missing --rollback hint for -git clone" "$tmp/git-ahead.out"
+# aur/.SRCINFO names the sibling, so the hints pin it: run later, they act on this clone even
+# after the recipe is regenerated for the configured package.
+grep -Fq "Run 'aurgen aur-push --package ready-demo-git' to publish or 'aurgen aur-deploy --rollback --package ready-demo-git' to revert" "$tmp/git-ahead.out" \
+    || fail "doctor did not pin the -git clone in the unpushed-commit hint" "$tmp/git-ahead.out"
 
 git -C "$tmp/aur-main" worktree remove "$git_clone"
 mkdir -p "$git_clone/.git"

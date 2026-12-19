@@ -711,7 +711,7 @@ get_aur_status() {
     fi
     if [[ "$AUR_ST_BEHIND_COUNT" =~ ^[0-9]+$ ]] && (( AUR_ST_BEHIND_COUNT > 0 )); then
         if [[ "$AUR_ST_UPSTREAM_AHEAD_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-            echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream and ${AUR_ST_UPSTREAM_AHEAD_COUNT} unpushed: the clone has diverged; run $(aurgen_next_cmd) aur-deploy --rollback, then git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
+            echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream and ${AUR_ST_UPSTREAM_AHEAD_COUNT} unpushed: the clone has diverged; run $(aurgen_next_cmd) aur-deploy --rollback$(_aur_sibling_package_option "$pkgname"), then git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
         else
             echo "Behind: ${AUR_ST_BEHIND_COUNT} commit(s) behind upstream; run git -C $(printf '%q' "$AUR_ST_REPO_PATH") pull --ff-only"
         fi

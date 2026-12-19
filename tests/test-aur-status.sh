@@ -715,7 +715,7 @@ git -C "$diff_clone" commit -q --allow-empty -m 'local ahead'
 div_rc=0
 (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/div-prose.out" 2>|"$tmp/div-prose.err" || div_rc=$?
 (( div_rc == 3 )) || { echo "diverged prose exited $div_rc instead of 3"; cat "$tmp/div-prose.out" "$tmp/div-prose.err"; exit 1; }
-grep -Fq "Behind: 2 commit(s) behind upstream and 1 unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-prose.out" || { echo "diverged prose missing the rollback hint"; cat "$tmp/div-prose.out"; exit 1; }
+grep -Fq "Behind: 2 commit(s) behind upstream and 1 unpushed: the clone has diverged; run aurgen aur-deploy --rollback --package diffpkg, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-prose.out" || { echo "diverged prose missing the rollback hint"; cat "$tmp/div-prose.out"; exit 1; }
 # Under -c the rollback keeps the config, %q-quoted, so it resets this configuration's clone.
 hint_cfg="$tmp/hint cfg\\dir/aurgen.install.yaml"
 mkdir -p -- "${hint_cfg%/*}" && cp -- "$diff_proj/aur/aurgen.install.yaml" "$hint_cfg" || exit 1
@@ -723,7 +723,17 @@ hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
 div_rc=0
 (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -c "$hint_cfg" aur-status) >|"$tmp/div-cfg.out" 2>|"$tmp/div-cfg.err" || div_rc=$?
 (( div_rc == 3 )) || { echo "diverged -c prose exited $div_rc instead of 3"; cat "$tmp/div-cfg.out" "$tmp/div-cfg.err"; exit 1; }
-grep -Fq "the clone has diverged; run $hint_next aur-deploy --rollback, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-cfg.out" || { echo "diverged -c prose dropped the config from the rollback hint"; cat "$tmp/div-cfg.out"; exit 1; }
+grep -Fq "the clone has diverged; run $hint_next aur-deploy --rollback --package diffpkg, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-cfg.out" || { echo "diverged -c prose dropped the config from the rollback hint"; cat "$tmp/div-cfg.out"; exit 1; }
+# A clone that is neither the configured package nor its -git sibling gets no --package, which
+# would refuse it: the rollback keeps picking the clone from aur/.SRCINFO.
+other_cfg="$tmp/other-cfg/aurgen.install.yaml"
+mkdir -p -- "${other_cfg%/*}" && sed 's/^  name: diffpkg$/  name: otherpkg/' "$diff_proj/aur/aurgen.install.yaml" >|"$other_cfg" || exit 1
+grep -Fqx '  name: otherpkg' "$other_cfg" || { echo "test setup: the config did not rename the package"; exit 1; }
+div_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -c "$other_cfg" aur-status) >|"$tmp/div-other.out" 2>|"$tmp/div-other.err" || div_rc=$?
+(( div_rc == 3 )) || { echo "diverged unrelated-clone prose exited $div_rc instead of 3"; cat "$tmp/div-other.out" "$tmp/div-other.err"; exit 1; }
+grep -Fq "the clone has diverged; run aurgen -c $(printf '%q' "$other_cfg") aur-deploy --rollback, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-other.out" \
+    || { echo "diverged prose pinned a clone that is not a sibling of the configured package"; cat "$tmp/div-other.out"; exit 1; }
 
 div_json_rc=0
 (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/div-json.out" 2>|"$tmp/div-json.err" || div_json_rc=$?
