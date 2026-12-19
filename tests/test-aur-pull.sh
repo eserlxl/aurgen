@@ -552,6 +552,45 @@ git -C "$clone" checkout -q -- src/upstream.patch
 rm -f "$clone/stray.txt"
 [[ -z "$(git -C "$clone" status --porcelain)" ]] \
     || fail "the failed-reset check left the clone dirty: $(git -C "$clone" status --porcelain)"
+# A rollback with no unpushed commit resets to HEAD, which overwrites an ignored file HEAD tracks:
+# here the maintainer stops tracking fix.patch with a staged deletion and keeps an edited copy the
+# exclude rule from section 11 ignores. Both modes refuse, online and offline, and name only that
+# file; the copy and the staged deletion survive. Moving the copy aside lets the rollback run.
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$(git -C "$upstream" rev-parse master)" ]] \
+    || fail "the dirty-only rollback check did not start at origin's master"
+git -C "$clone" rm -q --cached fix.patch
+printf 'kept local copy\n' > "$clone/fix.patch"
+for rb_remote in "$upstream" "$tmp/missing-remote.git"; do
+    for rb_dry in 1 0; do
+        rb_out="$tmp/dirty-ignored-rb-${rb_remote##*/}-$rb_dry"
+        if ( AUR_FAKE_REMOTE="$rb_remote" AURGEN_ROLLBACK=1 dry_run=$rb_dry mode_aur_deploy ) >"$rb_out.out" 2>"$rb_out.err"; then
+            fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) accepted a reset over an ignored local file" "$rb_out.out"
+        fi
+        if [[ "$rb_remote" != "$upstream" ]]; then
+            grep -Fq "only uncommitted changes can be rolled back" "$rb_out.out" \
+                || fail "the dirty-only rollback (dry_run=$rb_dry) did not take the offline cleanup path" "$rb_out.out"
+        fi
+        grep -Fq "it would overwrite these ignored local files; move them aside and retry" "$rb_out.err" \
+            || fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) did not explain the refusal" "$rb_out.err"
+        grep -Fxq "  fix.patch" "$rb_out.err" \
+            || fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) did not name fix.patch" "$rb_out.err"
+        if grep -Eq 'pkg\.tar|src' "$rb_out.err"; then
+            fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) named ignored build output HEAD does not track" "$rb_out.err"
+        fi
+        [[ "$(<"$clone/fix.patch")" == "kept local copy" ]] \
+            || fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) replaced the ignored local fix.patch"
+        [[ "$(git -C "$clone" diff --cached --name-status)" == $'D\tfix.patch' ]] \
+            || fail "the dirty-only rollback (dry_run=$rb_dry, remote ${rb_remote##*/}) lost the staged deletion: $(git -C "$clone" diff --cached --name-status)"
+    done
+done
+mv "$clone/fix.patch" "$tmp/fix.patch.kept"
+( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/dirty-ignored-rb-ok.out" 2>"$tmp/dirty-ignored-rb-ok.err" \
+    || fail "the dirty-only rollback failed once the ignored file moved aside" "$tmp/dirty-ignored-rb-ok.err"
+[[ "$(<"$clone/fix.patch")" == "published" ]] || fail "the dirty-only rollback did not restore the committed fix.patch"
+[[ "$(<"$clone/demo-1.0.0-1-any.pkg.tar.zst")" == "built" && "$(<"$clone/src/demo.c")" == "extracted" ]] \
+    || fail "the dirty-only rollback removed ignored build artifacts HEAD does not track"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] \
+    || fail "the dirty-only rollback left the clone dirty: $(git -C "$clone" status --porcelain)"
 
 # 12. origin must name this package's AUR repository after insteadOf rewrites. Anything else is
 # refused before ssh queries it with the AUR key, and embedded credentials stay out of the message.

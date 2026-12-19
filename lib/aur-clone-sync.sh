@@ -339,10 +339,10 @@ rollback_aur_repo() {
     fi
 }
 
-# A rollback's git clean keeps ignored files, but its reset to origin's tip overwrites any ignored
-# file that tip tracks, holds as a directory, or nests under one of its files. Ignored files are
-# listed one by one (traditional mode with -uall), so an ignored directory of build output collides
-# only through a file the tip also tracks, never because the tip adds other files beside it.
+# A rollback's git clean keeps ignored files, but its reset (to origin's tip or to HEAD) overwrites
+# any ignored file the target commit tracks, holds as a directory, or nests under one of its files.
+# Ignored files are listed one by one (traditional mode with -uall), so an ignored directory of build
+# output collides only through a file the target also tracks, never through other files beside it.
 # Usage: _aur_rollback_ignored_collisions <clone> <commit>; prints one colliding path per line.
 _aur_rollback_ignored_collisions() {
     local aur_repo_path="$1" tip="$2" entry meta path parent
@@ -461,17 +461,23 @@ _aur_rollback_repo() (
         return 0
     fi
 
+    # Unpushed commits reset to origin's tip; a dirty-only rollback, offline cleanup included, resets
+    # to HEAD. Either reset overwrites an ignored file its target tracks, such as a local copy kept
+    # after a staged deletion, so both are checked before a preview or a real run goes on.
+    local reset_target="HEAD" reset_label="HEAD"
     if (( ahead_count > 0 )); then
-        local collisions=""
-        if ! collisions=$(_aur_rollback_ignored_collisions "$aur_repo_path" "$tip"); then
-            err "[aur-integration] Failed to check ignored files in $aur_repo_path against $upstream_short"
-            return 1
-        fi
-        if [[ -n "$collisions" ]]; then
-            err "[aur-integration] Refusing to reset $aur_repo_path to $upstream_short: it would overwrite these ignored local files; move them aside and retry:"
-            printf '%s\n' "$collisions" | sed 's/^/  /' >&2
-            return 1
-        fi
+        reset_target="$tip"
+        reset_label="$upstream_short"
+    fi
+    local collisions=""
+    if ! collisions=$(_aur_rollback_ignored_collisions "$aur_repo_path" "$reset_target"); then
+        err "[aur-integration] Failed to check ignored files in $aur_repo_path against $reset_label"
+        return 1
+    fi
+    if [[ -n "$collisions" ]]; then
+        err "[aur-integration] Refusing to reset $aur_repo_path to $reset_label: it would overwrite these ignored local files; move them aside and retry:"
+        printf '%s\n' "$collisions" | sed 's/^/  /' >&2
+        return 1
     fi
 
     : "${dry_run:=0}"
@@ -514,13 +520,13 @@ _aur_rollback_repo() (
 
     if (( ahead_count > 0 )); then
         log "[aur-integration] Resetting $ahead_count unpushed commit(s) to $upstream_short in $aur_repo_path"
-        if ! _aur_clone_git "$aur_repo_path" reset --hard "$tip" >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" reset --hard "$reset_target" >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to reset $aur_repo_path to $upstream_short"
             return 1
         fi
     elif [[ -n "$git_status" ]]; then
         log "[aur-integration] Discarding uncommitted working tree changes in $aur_repo_path"
-        if ! _aur_clone_git "$aur_repo_path" reset --hard HEAD >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" reset --hard "$reset_target" >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to reset working tree in $aur_repo_path"
             return 1
         fi
