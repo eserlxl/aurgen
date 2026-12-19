@@ -1444,6 +1444,10 @@ STUB
     # Other aur-status exit codes are passed through.
     run_sched 1 '{}'
     expect_sched error 1 "aur-status "
+    # The status-output list quotes the diverged Behind: line with the --package option
+    # aur-status appends to its rollback for the configured package or its sibling.
+    grep -Fq 'the clone has diverged; run aurgen aur-deploy --rollback [--package <name>], then git -C <path> pull --ff-only' "$sched_guide" \
+        || { echo "doc/AUR-INTEGRATION.md quotes the diverged Behind: line without [--package <name>]"; exit 1; }
 else
-    printf 'SKIP: doc/AUR-INTEGRATION.md absent (exported source tree), Scheduled Release Check rows not run\n'
+    printf 'SKIP: doc/AUR-INTEGRATION.md absent (exported source tree), Scheduled Release Check and guide quote rows not run\n'
 fi
