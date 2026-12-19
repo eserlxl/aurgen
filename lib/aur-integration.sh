@@ -1134,10 +1134,13 @@ _aur_check_deploy_clean() {
 }
 
 # The override, when set, is the identity; otherwise the clone's config (local, then global)
-# supplies it, and git also takes it from its environment.
+# supplies it, and git also takes it from its environment. git commit needs a committer as well
+# as an author, and GIT_AUTHOR_* alone leaves the committer to git's guess from the host, so git
+# itself must resolve both, with the override applied as _aur_commit applies it.
 # Usage: _aur_check_commit_identity <aur_repo_path>
 _aur_check_commit_identity() {
-    local aur_repo_path="$1" git_name="$AUR_GIT_USER_NAME" git_email="$AUR_GIT_USER_EMAIL"
+    local aur_repo_path="$1" git_name="$AUR_GIT_USER_NAME" git_email="$AUR_GIT_USER_EMAIL" ident
+    local -a overrides=()
     if [[ -z "$git_name" ]]; then
         git_name=$(_aur_clone_git "$aur_repo_path" config user.name 2>/dev/null || true)
     fi
@@ -1146,36 +1149,115 @@ _aur_check_commit_identity() {
     fi
     git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
     git_email="${git_email:-${GIT_AUTHOR_EMAIL:-${GIT_COMMITTER_EMAIL:-${EMAIL:-}}}}"
+    [[ -z "$AUR_GIT_USER_NAME" ]] || overrides+=(-c "user.name=$AUR_GIT_USER_NAME")
+    [[ -z "$AUR_GIT_USER_EMAIL" ]] || overrides+=(-c "user.email=$AUR_GIT_USER_EMAIL")
+    if [[ -n "$git_name" && -n "$git_email" ]]; then
+        for ident in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+            _aur_clone_git "$aur_repo_path" "${overrides[@]}" var "$ident" >/dev/null 2>&1 || {
+                git_name=""
+                break
+            }
+        done
+    fi
     if [[ -z "$git_name" || -z "$git_email" ]]; then
         err "[aur-integration] No git identity for the AUR clone; set aur_integration.git_user_name/git_user_email or run: git -C $(printf '%q' "$aur_repo_path") config user.name ... && git -C $(printf '%q' "$aur_repo_path") config user.email ..."
         return 1
     fi
 }
 
-# Read-only readiness checks for aur --strict --deploy: refuse, before the release is built,
-# signed or uploaded, a clone that the deploy after the upload would refuse. A missing clone
-# passes, since the deploy clones it. Outside a dry run origin's master is looked up with
-# ls-remote to check ancestry; nothing is fetched into the clone (FETCH_HEAD and refs stay).
-# An operation that holds the clone lock fails the check; no lock file is created.
-# Usage: aur_deploy_preflight <pkgname>
-aur_deploy_preflight() {
-    # shellcheck disable=SC2034 # Filled through a nameref; only the resolution check matters here.
-    local -a extra_names=()
-    # shellcheck disable=SC2034 # Filled through a nameref; only the resolution check matters here.
-    local -A extra_sources=()
-    _aur_extra_sources extra_names extra_sources || return 1
-    # Ancestry checks in a partial clone must not fetch missing objects into it.
-    GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_deploy_preflight "$1"
+# A missing clone is cloned into AUR_REPO_DIR, so its nearest existing path must be a writable
+# directory: a regular file there makes the clone path look absent (ENOTDIR) to -e.
+# Usage: _aur_check_clone_parent
+_aur_check_clone_parent() {
+    local dir="$AUR_REPO_DIR"
+    while [[ ! -e "$dir" && ! -L "$dir" ]]; do
+        if [[ "$dir" != */* ]]; then
+            dir=.
+            break
+        fi
+        dir="${dir%/*}"
+        [[ -n "$dir" ]] || dir=/
+    done
+    if [[ ! -d "$dir" || ! -w "$dir" ]]; then
+        err "[aur-integration] Cannot create the AUR clone under $AUR_REPO_DIR: $dir is not a writable directory; fix aur_integration.aur_repo_dir or that path"
+        return 1
+    fi
 }
 
+# Refuse clone files the deploy would copy over: a symlink or non-regular file and, outside a dry
+# run, an untracked file (an ignored one can hold local work too) or an index entry whose
+# assume-unchanged or skip-worktree flag hides local edits. The names after the first
+# <stage-count> (files the deploy removes) get the index check only. Marks every tracked name in
+# <existing-var>. Reads dry_run.
+# Usage: _aur_check_deploy_targets <aur_repo_path> <existing-var> <stage-count> <name>...
+_aur_check_deploy_targets() {
+    local _aur_dt_repo="$1" _aur_dt_count="$3" _aur_dt_entry _aur_dt_name _aur_dt_dest
+    local -n _aur_dt_existing="$2"
+    shift 3
+    if (( ! ${dry_run:-0} )); then
+        local -a _aur_dt_entries=()
+        mapfile -d '' -t _aur_dt_entries < <(
+            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$_aur_dt_repo" ls-files -v -z -- "$@"
+        )
+        wait "$!" || return 1
+        for _aur_dt_entry in "${_aur_dt_entries[@]}"; do
+            _aur_dt_name="${_aur_dt_entry:2}"
+            # H is an ordinary tracked entry. h, S and s can hide local edits from status.
+            if [[ "$_aur_dt_entry" != 'H '* ]]; then
+                err "[aur-integration] Refusing to change $_aur_dt_repo/$_aur_dt_name: check its assume-unchanged or skip-worktree flag"
+                return 1
+            fi
+            _aur_dt_existing["$_aur_dt_name"]=1
+        done
+    fi
+    for _aur_dt_name in "${@:1:_aur_dt_count}"; do
+        _aur_dt_dest="$_aur_dt_repo/$_aur_dt_name"
+        if ! _aur_safe_clone_artifact "$_aur_dt_dest"; then
+            err "[aur-integration] Refusing to use symlink or non-regular file $_aur_dt_dest"
+            return 1
+        fi
+        if (( ! ${dry_run:-0} )) && [[ -e "$_aur_dt_dest" && -z "${_aur_dt_existing[$_aur_dt_name]:-}" ]]; then
+            err "[aur-integration] Refusing to overwrite untracked file $_aur_dt_dest"
+            return 1
+        fi
+    done
+}
+
+# Read-only readiness checks for aur --strict --deploy: refuse, before the release is built,
+# signed or uploaded, a clone that the deploy after the upload would refuse. A missing clone
+# passes when AUR_REPO_DIR can hold it, since the deploy clones it. Outside a dry run origin's
+# master is looked up with ls-remote to check ancestry; nothing is fetched into the clone
+# (FETCH_HEAD and refs stay). An operation that holds the clone lock fails the check; no lock
+# file is created. <pkgbuild> names the install= hooks the deploy stages (default PKGBUILD0).
+# Usage: aur_deploy_preflight <pkgname> [pkgbuild]
+aur_deploy_preflight() {
+    local source_mode=deploy
+    local -a install_files=() extra_names=()
+    # shellcheck disable=SC2034 # Filled through a nameref; only the names matter here.
+    local -A sources=()
+    (( ${dry_run:-0} )) && source_mode=preview
+    # As _aur_deploy_to_repo does: hooks first, so a hook also listed in extra_files resolves as
+    # the hook (a dry run generates it beside the recipe, not in aur/).
+    _aur_install_sources "" "${2:-${PKGBUILD0:-}}" install_files sources "$source_mode" || return 1
+    _aur_extra_sources extra_names sources || return 1
+    # Ancestry checks in a partial clone must not fetch missing objects into it.
+    GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_deploy_preflight "$1" \
+        PKGBUILD .SRCINFO "${install_files[@]}" "${extra_names[@]}"
+}
+
+# Usage: _aur_deploy_preflight <pkgname> <staged-name>...
 _aur_deploy_preflight() {
     local pkgname="$1" aur_repo_path="$AUR_REPO_DIR/$1" op=""
+    # shellcheck disable=SC2034 # Filled through a nameref; only the checks matter here.
+    local -A existing=()
+    shift
     if ! aur_is_clone_root "$aur_repo_path"; then
         if [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
             err "[aur-integration] $aur_repo_path exists but is not the root of a git clone; move/remove it or run '$(aurgen_next_cmd) aur-init' to reinitialize"
             return 1
         fi
-        return 0
+        _aur_check_clone_parent
+        return
     fi
     aur_clone_unlocked "$aur_repo_path" || return 1
     if op=$(aur_clone_operation "$aur_repo_path"); then
@@ -1183,6 +1265,7 @@ _aur_deploy_preflight() {
         return 1
     fi
     _aur_check_deploy_clean "$aur_repo_path" || return 1
+    _aur_check_deploy_targets "$aur_repo_path" existing "$#" "$@" || return 1
     _aur_check_deploy_destination "$aur_repo_path" "$pkgname" || return 1
     _aur_check_commit_identity "$aur_repo_path" || return 1
     if (( ! ${dry_run:-0} )); then
@@ -1455,36 +1538,10 @@ _aur_deploy_to_repo() {
     _aur_keep_staged_files stale_files "${extra_files[@]}"
     aur_validate_local_sources "$aur_repo_path" :0 "${#stale_files[@]}" "${stale_files[@]}" "${stage_files[@]}" < "$srcinfo_src" || return 1
 
-    # Check the whole set before diffing or copying. An ignored file can hold local work too.
-    local name dest entry i
+    # Check the whole set before diffing or copying.
+    local name i
     local -A existing=()
-    if (( ! dry_run )); then
-        local -a index_entries
-        mapfile -d '' -t index_entries < <(
-            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" ls-files -v -z -- "${stage_files[@]}" "${stale_files[@]}"
-        )
-        wait "$!" || return 1
-        for entry in "${index_entries[@]}"; do
-            name="${entry:2}"
-            # H is an ordinary tracked entry. h, S and s can hide local edits from status.
-            if [[ "$entry" != 'H '* ]]; then
-                err "[aur-integration] Refusing to change $aur_repo_path/$name: check its assume-unchanged or skip-worktree flag"
-                return 1
-            fi
-            existing["$name"]=1
-        done
-    fi
-    for name in "${stage_files[@]}"; do
-        dest="$aur_repo_path/$name"
-        if ! _aur_safe_clone_artifact "$dest"; then
-            err "[aur-integration] Refusing to use symlink or non-regular file $dest"
-            return 1
-        fi
-        if (( ! dry_run )) && [[ -e "$dest" && -z "${existing[$name]:-}" ]]; then
-            err "[aur-integration] Refusing to overwrite untracked file $dest"
-            return 1
-        fi
-    done
+    _aur_check_deploy_targets "$aur_repo_path" existing "${#stage_files[@]}" "${stage_files[@]}" "${stale_files[@]}" || return 1
 
     # Preview only. The copy, commit, and push below must not run.
     if (( dry_run )); then

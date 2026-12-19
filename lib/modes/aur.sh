@@ -1355,6 +1355,34 @@ _aur_prepare_recipe() {
     generate_srcinfo
 }
 
+# The AUR clone a deploy of <pkgbuild0> targets: its pkgbase ($pkgname and ${pkgname} expanded),
+# else its first pkgname, as makepkg writes pkgbase into .SRCINFO. PKGNAME stands in when the
+# template names neither as a static word.
+# Usage: _aur_strict_deploy_name <pkgbuild0>
+_aur_strict_deploy_name() {
+    local field line value name="" base=""
+    for field in pkgname pkgbase; do
+        line=$(awk -v field="$field" '$0 ~ "^[[:space:]]*" field "[[:space:]]*=" { sub(/^[^=]*=/, ""); print; exit }' "$1") || return 1
+        value=$(_pkgbuild_trim_ws "$(_pkgbuild_strip_comment "$line")")
+        if [[ "$value" == \(* ]]; then
+            # An array: makepkg defaults pkgbase to its first element.
+            value="${value#\(}"
+            value="${value%\)}"
+            read -r value _ <<< "$value"
+        fi
+        value=$(_pkgbuild_unquote_pair "$value")
+        if [[ "$field" == pkgname ]]; then
+            name="$value"
+        else
+            base="${value//\$\{pkgname\}/$name}"
+            base="${base//\$pkgname/$name}"
+        fi
+    done
+    [[ -n "$base" ]] || base="$name"
+    [[ -n "$base" && "$base" != *[\$\`\"\']* ]] || base="${PKGNAME:-}"
+    printf '%s\n' "$base"
+}
+
 # --strict aur: refuse, before cleanup and before any tarball, signature or GitHub call, what a
 # default run warns about or finds only after the upload: no local tag for PKGVER (the archive
 # would fall back to HEAD), a VERSION bump without its tag (the older tag is packaged again), and
@@ -1390,11 +1418,11 @@ aur_strict_preflight() {
     # shellcheck disable=SC1091
     . "$LIB_INSTALL_DIR/aur-integration.sh" || return 1
     load_aur_integration_config || return 1
-    # cleanup removes .SRCINFO before mode_aur, so the deploy's clone is named after PKGNAME
-    # until this run generates package metadata; a previous run's .SRCINFO does not decide it.
-    aur_name="${PKGNAME:-}"
+    # The deploy names its clone after this run's .SRCINFO, which keeps PKGBUILD.0's pkgbase and
+    # pkgname; a previous run's .SRCINFO does not decide it, and cleanup removes it.
+    aur_name=$(_aur_strict_deploy_name "$PKGBUILD0") || return 1
     _aur_validate_package_name "$aur_name" || return 1
-    aur_deploy_preflight "$aur_name" || {
+    aur_deploy_preflight "$aur_name" "$PKGBUILD0" || {
         err "[aur] --strict --deploy: the AUR clone is not ready; nothing was built, signed or uploaded"
         return 1
     }

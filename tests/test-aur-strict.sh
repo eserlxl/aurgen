@@ -371,6 +371,74 @@ deploy_refused stray-cfg "$stray_msg '$stray_next aur-init' to reinitialize" -c 
 rmdir "$clone"
 mv "$clones/real" "$clone"
 
+# A regular file at aur_repo_dir hides the clone path behind ENOTDIR; it is not a missing clone.
+mv "$clones" "$tmp/aurclones.real"
+printf 'not a directory\n' > "$clones"
+deploy_refused repo-dir-file "Cannot create the AUR clone under $clones: $clones is not a writable directory"
+deploy_refused repo-dir-file-dry "Cannot create the AUR clone under $clones" --dry-run --deploy
+rm -f "$clones"
+mv "$tmp/aurclones.real" "$clones"
+
+# A hand-written PKGBUILD.0 whose pkgbase names a sibling clone: the deploy uses that clone.
+pkgbuild0="$repo_main/aur/PKGBUILD.0"
+cp -p "$pkgbuild0" "$tmp/PKGBUILD.0.saved"
+cp -p "$repo_main/aur/.PKGBUILD.0.stamp" "$tmp/PKGBUILD.0.stamp.saved"
+rm -f "$repo_main/aur/.PKGBUILD.0.stamp"
+sed -i '0,/^pkgname=/s//pkgbase=testpkg-alt\n&/' "$pkgbuild0"
+grep -qx 'pkgbase=testpkg-alt' "$pkgbuild0" || fail "could not plant pkgbase in PKGBUILD.0"
+mkdir "$clones/testpkg-alt"
+deploy_refused pkgbase-sibling "$clones/testpkg-alt exists but is not the root of a git clone"
+rmdir "$clones/testpkg-alt"
+cp -p "$tmp/PKGBUILD.0.saved" "$pkgbuild0"
+cp -p "$tmp/PKGBUILD.0.stamp.saved" "$repo_main/aur/.PKGBUILD.0.stamp"
+
+# Untracked or symlinked files the deploy would copy over. Status ignores untracked files.
+for target in PKGBUILD .SRCINFO; do
+    printf 'local work\n' > "$clone/$target"
+    deploy_refused "untracked-${target#.}" "Refusing to overwrite untracked file $clone/$target"
+    rm -f "$clone/$target"
+done
+ln -s README "$clone/.SRCINFO"
+deploy_refused symlink-target-dry "Refusing to use symlink or non-regular file $clone/.SRCINFO" --dry-run --deploy
+rm -f "$clone/.SRCINFO"
+
+# An author identity alone: git commit also needs a committer. useConfigOnly stops git from
+# guessing one from the host name, as it can on a host with a resolvable domain.
+git -C "$clone" config --unset user.name
+git -C "$clone" config --unset user.email
+git -C "$clone" config user.useConfigOnly true
+before_pkgbuild=$(sha256sum < "$repo_main/aur/PKGBUILD")
+plant_package "$repo_main"
+if run author-only "$repo_main" GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com -- --strict --deploy aur; then
+    fail "--strict --deploy aur passed with only an author identity" author-only
+fi
+expect_refused author-only "No git identity for the AUR clone"
+expect_refused author-only '--strict --deploy: the AUR clone is not ready; nothing was built, signed or uploaded'
+no_release_calls author-only
+[[ "$(sha256sum < "$repo_main/aur/PKGBUILD")" == "$before_pkgbuild" ]] || fail "author-only did not restore aur/PKGBUILD" author-only
+package_kept "$repo_main" author-only
+run author-committer-dry "$repo_main" GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@example.com \
+    GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c@example.com -- --strict --dry-run --deploy aur \
+    || fail "--strict --dry-run --deploy aur refused an author and committer from the environment" author-committer-dry
+git -C "$clone" config --unset user.useConfigOnly
+git -C "$clone" config user.email "test@example.com"
+git -C "$clone" config user.name "AURGen Test"
+
+# A dry run generates an install_messages hook beside its own PKGBUILD.0, not in aur/; listed in
+# extra_files too, it is staged as the hook.
+{
+    printf 'package:\n  name: testpkg\n  description: demo package\n'
+    printf '  install_messages:\n    post_install:\n      - hello\n'
+    printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n  validate_before_push: false\n' "$clones"
+    printf '  extra_files: [testpkg.install]\n'
+} >| "$repo_main/aur/aurgen.install.yaml"
+run hook-extra-dry "$repo_main" -- --strict --dry-run --deploy aur \
+    || fail "--strict --dry-run --deploy aur refused a generated hook listed in extra_files" hook-extra-dry
+[[ -f "$repo_main/aur/dry-run/testpkg.install" && ! -e "$repo_main/aur/testpkg.install" ]] \
+    || fail "hook-extra-dry: the hook was not generated only in aur/dry-run/" hook-extra-dry
+grep -Fq 'new file: testpkg.install' "$tmp/hook-extra-dry.out" || fail "hook-extra-dry: the preview did not stage the hook" hook-extra-dry
+write_config "$repo_main"
+
 # The fetch state of the clone: FETCH_HEAD and the remote-tracking refs.
 fetch_state() {
     cat "$git_dir/FETCH_HEAD" 2>/dev/null
@@ -429,6 +497,22 @@ run ready "$repo_main" -- --strict --deploy aur || fail "--strict --deploy aur f
 grep -Eq '^release (create|upload)' "$GH_LOG" || fail "ready: the release was not uploaded" ready
 [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]] || fail "ready: nothing was committed to the AUR clone" ready
 git -C "$clone" cat-file -e HEAD:PKGBUILD || fail "ready: the clone commit has no PKGBUILD" ready
+
+# A skip-worktree flag on a tracked target can hide local edits from status.
+git -C "$clone" update-index --skip-worktree PKGBUILD || exit 1
+deploy_refused skip-worktree "Refusing to change $clone/PKGBUILD: check its assume-unchanged or skip-worktree flag"
+git -C "$clone" update-index --no-skip-worktree PKGBUILD || exit 1
+
+# A real run resolves the generated hook in aur/ and stages it once, also when extra_files lists it.
+{
+    printf 'package:\n  name: testpkg\n  description: demo package\n'
+    printf '  install_messages:\n    post_install:\n      - hello\n'
+    printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n  validate_before_push: false\n' "$clones"
+    printf '  extra_files: [testpkg.install]\n'
+} >| "$repo_main/aur/aurgen.install.yaml"
+run hook-extra "$repo_main" -- --strict --deploy aur || fail "--strict --deploy aur refused a generated hook listed in extra_files" hook-extra
+git -C "$clone" cat-file -e HEAD:testpkg.install || fail "hook-extra: the clone commit has no install hook" hook-extra
+write_config "$repo_main"
 
 # A clone that does not exist yet passes: the deploy clones it on first publication.
 mv "$clone" "$clones/later"
