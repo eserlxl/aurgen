@@ -1836,6 +1836,30 @@ fi
 grep -Fq "PKGBUILD not found" "$tmp/rb-env-deploy.err" \
     || fail "inherited AURGEN_ROLLBACK=1 triggered rollback path instead of normal deploy check" "$tmp/rb-env-deploy.err"
 
+# The missing-artifact hints of aur-deploy keep -c, %q-quoted: a bare 'aurgen aur' would
+# regenerate from the default config. Without -c they stay bare.
+deploy_cfg="$tmp/deploy cfg/aurgen.install.yaml"
+mkdir -p -- "${deploy_cfg%/*}" || exit 1
+printf 'package:\n  name: rb-env\n' >| "$deploy_cfg"
+deploy_next="aurgen -c $(printf '%q' "$deploy_cfg")"
+# Usage: deploy_artifact_hint <name> <expected line> [-c config]; aur-deploy must fail with the line on stderr.
+deploy_artifact_hint() {
+    local name="$1" expected="$2"
+    shift 2
+    if (cd "$rb_env_repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n "$@" aur-deploy) >|"$tmp/$name.out" 2>|"$tmp/$name.err"; then
+        fail "aur-deploy $* unexpectedly succeeded ($name)" "$tmp/$name.out"
+    fi
+    grep -Fq -- "$expected" "$tmp/$name.err" || fail "aur-deploy $* printed the wrong missing-artifact hint ($name)" "$tmp/$name.err"
+}
+deploy_artifact_hint deploy-nopkgbuild-bare "[aur-deploy] PKGBUILD not found. Run 'aurgen aur' first to generate it."
+deploy_artifact_hint deploy-nopkgbuild-cfg "[aur-deploy] PKGBUILD not found. Run '$deploy_next aur' first to generate it." -c "$deploy_cfg"
+# A default config keeps the bare run from importing the lone PKGBUILD.
+cp -- "$deploy_cfg" "$rb_env_repo/aur/aurgen.install.yaml" || exit 1
+printf 'pkgname=rb-env\n' >| "$rb_env_repo/aur/PKGBUILD"
+deploy_artifact_hint deploy-nosrcinfo-bare "[aur-deploy] .SRCINFO not found. Run 'aurgen aur' first to generate it."
+deploy_artifact_hint deploy-nosrcinfo-cfg "[aur-deploy] .SRCINFO not found. Run '$deploy_next aur' first to generate it." -c "$deploy_cfg"
+rm -f -- "$rb_env_repo/aur/PKGBUILD" "$rb_env_repo/aur/aurgen.install.yaml"
+
 # --overwrite-assets and AURGEN_OVERWRITE_ASSETS preflight checks
 grep -F -q -- "--overwrite-assets" <<< "$usage_out" || fail "--usage missing --overwrite-assets" "$usage_out"
 grep -F -q -- "--overwrite-assets" <<< "$help_out" || fail "--help missing --overwrite-assets" "$help_out"

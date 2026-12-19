@@ -559,6 +559,17 @@ if grep -F -q 'add -- PKGBUILD' "$GIT_ARGV_LOG"; then
     echo "deploy_to_aur staged files despite a SKIP checksum"
     exit 1
 fi
+# The regenerate hint keeps -c, %q-quoted: a bare 'aurgen aur' regenerates from the default config.
+hint_cfg="$tmp/hint cfg/aurgen.install.yaml"
+hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
+grep -F -q 'source https://example.com/demo-1.0.tar.gz; run aurgen aur so the checksum is pinned before deploying' "$tmp/skip.err" \
+    || { echo "SKIP refusal without -c changed its bare aurgen aur hint"; cat "$tmp/skip.err"; exit 1; }
+if AURGEN_CONFIG_FILE="$hint_cfg" dry_run=0 deploy_to_aur "$PKGNAME" >"$tmp/skip-cfg.out" 2>"$tmp/skip-cfg.err"; then
+    echo "deploy_to_aur -c published a SKIP checksum"
+    exit 1
+fi
+grep -F -q "source https://example.com/demo-1.0.tar.gz; run $hint_next aur so the checksum is pinned before deploying" "$tmp/skip-cfg.err" \
+    || { echo "SKIP refusal under -c dropped the config from its aurgen aur hint"; cat "$tmp/skip-cfg.err"; exit 1; }
 
 # A local-mode .SRCINFO names a tarball aur-deploy never copies: nothing is committed.
 printf 'pkgbase = demopkg\n\tsource = demopkg-1.0.tar.gz\n\tb2sums = %s\n' "$(printf 'c%.0s' {1..128})" >| "$SRCINFO"
@@ -572,6 +583,14 @@ if grep -F -q 'add -- PKGBUILD' "$GIT_ARGV_LOG"; then
     echo "deploy_to_aur staged files for a local-mode source"
     exit 1
 fi
+grep -F -q 'Include it in the AUR commit or regenerate with aurgen aur or aurgen git.' "$tmp/localsrc.err" \
+    || { echo "local-source refusal without -c changed its bare regenerate hint"; cat "$tmp/localsrc.err"; exit 1; }
+if AURGEN_CONFIG_FILE="$hint_cfg" dry_run=0 deploy_to_aur "$PKGNAME" >"$tmp/localsrc-cfg.out" 2>"$tmp/localsrc-cfg.err"; then
+    echo "deploy_to_aur -c published a local-mode source"
+    exit 1
+fi
+grep -F -q "Include it in the AUR commit or regenerate with $hint_next aur or $hint_next git." "$tmp/localsrc-cfg.err" \
+    || { echo "local-source refusal under -c dropped the config from its regenerate hint"; cat "$tmp/localsrc-cfg.err"; exit 1; }
 
 # First deploy must see both a patch in the upstream clone and a newly added scriptlet.
 (

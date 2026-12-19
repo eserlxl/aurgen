@@ -661,6 +661,11 @@ grep -Fq "Inspect or reset unpushed clone state with 'aurgen aur-deploy --rollba
 grep -Fq "Inspect or reset unpushed clone state with '$hint_next aur-deploy --rollback --package ready-demo'" "$tmp/dirty-cfg.out" \
     || fail "doctor -c dropped the config from the dirty clone hint" "$tmp/dirty-cfg.out"
 grep -Eq '\[WARN\][[:space:]]+AUR artifacts:[[:space:]]+aur/PKGBUILD exists without aur/\.SRCINFO' "$tmp/dirty.out" || fail "doctor missing orphaned aur/PKGBUILD warning" "$tmp/dirty.out"
+# The regenerate hint keeps -c in all three commands: a bare one regenerates from the default config.
+grep -Fq "Run 'aurgen local', 'aurgen aur', or 'aurgen git' to regenerate complete packaging artifacts" "$tmp/dirty.out" \
+    || fail "doctor changed the incomplete-artifacts hint without -c" "$tmp/dirty.out"
+grep -Fq "Run '$hint_next local', '$hint_next aur', or '$hint_next git' to regenerate complete packaging artifacts" "$tmp/dirty-cfg.out" \
+    || fail "doctor -c dropped the config from the incomplete-artifacts hint" "$tmp/dirty-cfg.out"
 grep -Fq "# dirty" "$ready_clone/PKGBUILD" || fail "doctor mutated dirty AUR clone"
 rm -f "$ready_repo/aur/PKGBUILD"
 if grep -Fq "AUR clone operation:" "$tmp/dirty.out"; then
