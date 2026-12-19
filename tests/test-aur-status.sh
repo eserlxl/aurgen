@@ -806,6 +806,33 @@ for blocker in symlink file dir broken-git; do
         fi
     done
 done
+# The aur-init hint keeps -c, so run as printed it reinitializes the clone location this
+# config's aur_repo_dir names, not the default config's; without -c it stays bare.
+if ! grep -F -q "move or remove it, or run 'aurgen aur-init' to reinitialize" "$tmp/blocked.err"; then
+    echo "aur-status changed the non-clone aur-init hint without -c"
+    cat "$tmp/blocked.err"
+    exit 1
+fi
+diff_alt_clones="$tmp/diff-alt-clones"
+diff_alt_cfg="$tmp/diff alt cfg.yaml"
+mkdir -p "$diff_alt_clones/diffpkg"
+cat >| "$diff_alt_cfg" <<EOF
+package:
+  name: diffpkg
+aur_integration:
+  aur_repo_dir: $diff_alt_clones
+  auto_push: false
+EOF
+blk_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -c "$diff_alt_cfg" aur-status) \
+    >|"$tmp/blocked-cfg.out" 2>|"$tmp/blocked-cfg.err" || blk_rc=$?
+if (( blk_rc != 1 )) \
+    || ! grep -F -q "blocks the AUR clone location at $diff_alt_clones/diffpkg; move or remove it, or run 'aurgen -c $(printf '%q' "$diff_alt_cfg") aur-init' to reinitialize" "$tmp/blocked-cfg.err"; then
+    echo "aur-status -c exited $blk_rc or dropped the config from the non-clone aur-init hint"
+    cat "$tmp/blocked-cfg.out" "$tmp/blocked-cfg.err"
+    exit 1
+fi
+rm -rf "$diff_alt_clones"
 
 # A clone git cannot read (another owner, no permission) is not a collision: aur-status keeps
 # the AUR web and GitHub report, names the access problem, and exits 0 as for a missing clone.

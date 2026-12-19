@@ -212,7 +212,7 @@ _doctor_check_config() {
             [[ -n "$cfg_err" ]] || cfg_err="$cfg_first"
             _doctor_emit FAIL "Configuration" "invalid ($config_file)"
             [[ -n "$cfg_err" ]] && _doctor_hint "$cfg_err"
-            _doctor_hint "Run 'aurgen config validate' for details"
+            _doctor_hint "Run '$(aurgen_next_cmd) config validate' for details"
         fi
     fi
 
@@ -715,15 +715,15 @@ _doctor_check_signing() {
         _doctor_emit INFO "AUR clone" "skipped (invalid package name)"
     elif [[ -L "$aur_repo_path" ]]; then
         _doctor_emit FAIL "AUR clone" "symlink blocks the clone location at $aur_repo_path"
-        _doctor_hint "Run 'aurgen aur-init' to replace the symlink with a clone"
+        _doctor_hint "Run '$(aurgen_next_cmd) aur-init' to replace the symlink with a clone"
     elif [[ ! -e "$aur_repo_path" ]]; then
-        _doctor_emit INFO "AUR clone" "not initialized ($aur_repo_path); run 'aurgen aur-init' before 'aurgen aur-deploy'"
+        _doctor_emit INFO "AUR clone" "not initialized ($aur_repo_path); run '$(aurgen_next_cmd) aur-init' before '$(aurgen_next_cmd) aur-deploy'"
     elif [[ ! -e "$aur_repo_path/.git" && ! -L "$aur_repo_path/.git" ]]; then
         _doctor_emit FAIL "AUR clone" "non-git path blocks clone location: $aur_repo_path"
-        _doctor_hint "Move or remove $aur_repo_path, then run 'aurgen aur-init'"
+        _doctor_hint "Move or remove $aur_repo_path, then run '$(aurgen_next_cmd) aur-init'"
     elif ! aur_is_clone_root "$aur_repo_path"; then
         _doctor_emit FAIL "AUR clone" "broken git repository at $aur_repo_path"
-        _doctor_hint "Reinitialize or inspect $aur_repo_path with 'aurgen aur-init'"
+        _doctor_hint "Reinitialize or inspect $aur_repo_path with '$(aurgen_next_cmd) aur-init'"
     else
         local aur_dirty="" aur_ahead="" aur_op="" aur_rollback_hint=1
         # An interrupted rebase or merge is finished with git's own --abort or --continue. The
@@ -792,7 +792,7 @@ _doctor_check_signing() {
 
     if (( config_ok )) && [[ -f "$AUR_DIR/PKGBUILD" && ! -f "$AUR_DIR/.SRCINFO" ]]; then
         _doctor_emit WARN "AUR artifacts" "aur/PKGBUILD exists without aur/.SRCINFO"
-        _doctor_hint "Run 'aurgen local', 'aurgen aur', or 'aurgen git' to regenerate complete packaging artifacts"
+        _doctor_hint "Run '$(aurgen_next_cmd) local', '$(aurgen_next_cmd) aur', or '$(aurgen_next_cmd) git' to regenerate complete packaging artifacts"
     fi
 }
 

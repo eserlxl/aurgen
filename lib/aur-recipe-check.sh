@@ -355,7 +355,7 @@ aur_validate_local_sources() {
         if (( status == 2 )); then
             err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
         else
-            err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with aurgen aur or aurgen git."
+            err "[aur-integration] .SRCINFO names $value, a local file the AUR build cannot fetch. Include it in the AUR commit or regenerate with $(aurgen_next_cmd) aur or $(aurgen_next_cmd) git."
         fi
         return 1
     done
@@ -405,7 +405,7 @@ aur_srcinfo_checksums_pinned() {
             fname="${src%%::*}"
             if [[ "$value" == SKIP && "$src" =~ ^([^:/]+::)?(https?|ftp):// \
                   && "$fname" != *.sig && "$fname" != *.sign && "$fname" != *.asc ]]; then
-                err "[aur-integration] $key is SKIP for downloaded source $src; run aurgen aur so the checksum is pinned before deploying"
+                err "[aur-integration] $key is SKIP for downloaded source $src; run $(aurgen_next_cmd) aur so the checksum is pinned before deploying"
                 return 1
             fi
             i=$((i + 1))
@@ -430,7 +430,7 @@ aur_stale_install_files() {
         return 0
     fi
     if ! aur_is_clone_root "$aur_repo_path"; then
-        err "[aur-integration] Cannot list tracked install files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run aurgen aur-init."
+        err "[aur-integration] Cannot list tracked install files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run $(aurgen_next_cmd) aur-init."
         return 1
     fi
     local -A keep_names=()
@@ -514,7 +514,7 @@ aur_pruned_extra_files() {
         return 0
     fi
     if ! aur_is_clone_root "$aur_repo_path"; then
-        err "[aur-integration] Cannot list tracked files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run aurgen aur-init."
+        err "[aur-integration] Cannot list tracked files: $aur_repo_path exists but is not a readable AUR clone root. Move it aside or run $(aurgen_next_cmd) aur-init."
         return 1
     fi
     # Without the incoming metadata the keep set is unknown; prune nothing.

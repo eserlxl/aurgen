@@ -158,12 +158,12 @@ _aur_deploy_package() {
     
     # Ensure PKGBUILD and .SRCINFO exist
     if [[ ! -f "$PKGBUILD" ]]; then
-        err "[aur-deploy] PKGBUILD not found. Run 'aurgen aur' first to generate it."
+        err "[aur-deploy] PKGBUILD not found. Run '$(aurgen_next_cmd) aur' first to generate it."
         return 1
     fi
     
     if [[ ! -f "$SRCINFO" ]]; then
-        err "[aur-deploy] .SRCINFO not found. Run 'aurgen aur' first to generate it."
+        err "[aur-deploy] .SRCINFO not found. Run '$(aurgen_next_cmd) aur' first to generate it."
         return 1
     fi
 

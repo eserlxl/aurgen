@@ -40,6 +40,15 @@ AUR_DEPLOY_VERSION=""
 # Verdict of the last aur_probe_ssh call: ok, denied, hostkey, or unreachable.
 AUR_SSH_PROBE=""
 
+# The hints this library and its leaves print name the next command through
+# aurgen_next_cmd from lib/helpers.sh, which keeps a -c config. Loaded without it,
+# they still print a runnable command; sourcing helpers.sh later replaces this.
+if ! declare -F aurgen_next_cmd >/dev/null; then
+    aurgen_next_cmd() {
+        printf 'aurgen'
+    }
+fi
+
 # Static recipe checks, read-only status inspection and clone pull and rollback live
 # in leaf libraries, each looked up on its own in LIB_INSTALL_DIR, then beside this
 # file. A copy of this file sourced from a directory without a leaf (a test stub
@@ -682,7 +691,7 @@ _aur_init_repo() (
         entry_id=$(_aur_entry_identity "$aur_repo_path" "${3:-}") || return 1
         _aur_check_replacement_worktrees "$aur_repo_path" || return 1
     elif [[ -L "$aur_repo_path" || -e "$aur_repo_path" ]]; then
-        err "[aur-integration] Destination already exists at $aur_repo_path; move/remove it or run 'aurgen aur-init' to reinitialize"
+        err "[aur-integration] Destination already exists at $aur_repo_path; move/remove it or run '$(aurgen_next_cmd) aur-init' to reinitialize"
         return 1
     fi
     
@@ -1163,7 +1172,7 @@ _aur_deploy_preflight() {
     local pkgname="$1" aur_repo_path="$AUR_REPO_DIR/$1" op=""
     if ! aur_is_clone_root "$aur_repo_path"; then
         if [[ -e "$aur_repo_path" || -L "$aur_repo_path" ]]; then
-            err "[aur-integration] $aur_repo_path exists but is not the root of a git clone; move/remove it or run 'aurgen aur-init' to reinitialize"
+            err "[aur-integration] $aur_repo_path exists but is not the root of a git clone; move/remove it or run '$(aurgen_next_cmd) aur-init' to reinitialize"
             return 1
         fi
         return 0

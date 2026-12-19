@@ -50,7 +50,7 @@ aur_pull_if_present() {
     fi
     # aur-pull would call this "missing" and name aur-init; the deploy refuses it the same way.
     if ! check_aur_repo_exists "$pkgname"; then
-        err "[aur-pull] $AUR_REPO_DIR/$pkgname exists but is not the root of a git clone; move/remove it or run 'aurgen aur-init' to reinitialize"
+        err "[aur-pull] $AUR_REPO_DIR/$pkgname exists but is not the root of a git clone; move/remove it or run '$(aurgen_next_cmd) aur-init' to reinitialize"
         return 1
     fi
     AURGEN_AUR_PACKAGE="$pkgname" pull_from_aur "$pkgname"

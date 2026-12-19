@@ -361,6 +361,9 @@ if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$bad_cfg" doc
     fail "doctor should exit 1 for invalid config" "$tmp/badcfg.out"
 fi
 grep -Fq "[FAIL] Configuration:" "$tmp/badcfg.out" || fail "missing invalid config FAIL" "$tmp/badcfg.out"
+# The validate hint keeps -c: a bare 'aurgen config validate' checks the default file.
+grep -Fq "Run 'aurgen -c $(printf '%q' "$bad_cfg") config validate' for details" "$tmp/badcfg.out" \
+    || fail "doctor -c dropped the config from the config validate hint" "$tmp/badcfg.out"
 
 # With debug logging on, the hint is still the error line, not the loader's [DEBUG] line.
 epoch_cfg="$tmp/epoch-cfg.yaml"
@@ -506,6 +509,8 @@ if (cd "$min_cfg_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor >"$tmp/b
     fail "doctor should exit non-zero on invalid config"
 fi
 grep -Fq 'skipped (invalid configuration)' "$tmp/badcfg.out" || fail "doctor fell back to phantom copy directories on invalid config" "$tmp/badcfg.out"
+grep -Fq "Run 'aurgen config validate' for details" "$tmp/badcfg.out" \
+    || fail "doctor changed the config validate hint without -c" "$tmp/badcfg.out"
 
 if (cd "$min_cfg_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c does-not-exist.yaml doctor >"$tmp/missc.out" 2>"$tmp/missc.err"); then
     fail "doctor should exit non-zero on missing explicit -c config"
@@ -713,6 +718,45 @@ fi
 grep -Eq '\[FAIL\][[:space:]]+AUR clone:[[:space:]]+non-git path blocks clone location:' "$tmp/collide.out" || fail "doctor missing non-git collision FAIL" "$tmp/collide.out"
 grep -Fq "aurgen aur-init" "$tmp/collide.out" || fail "doctor missing aur-init hint for collision" "$tmp/collide.out"
 [[ -f "$ready_clone/notes.txt" ]] || fail "doctor deleted colliding path contents"
+
+# Every clone-location hint keeps -c: a bare 'aurgen aur-init' would load the default
+# config and initialize its clone, not the one this config's aur_repo_dir names.
+alt_clones="$tmp/alt-clones"
+alt_cfg="$tmp/alt cfg/aurgen.install.yaml"
+alt_clone="$alt_clones/ready-demo"
+mkdir -p -- "${alt_cfg%/*}" "$alt_clones" || exit 1
+{ cat -- "$ready_repo/aur/aurgen.install.yaml"; printf 'aur_integration:\n  aur_repo_dir: %s\n' "$alt_clones"; } >| "$alt_cfg" \
+    || fail "could not write the -c config with its own aur_repo_dir"
+alt_next="aurgen -c $(printf '%q' "$alt_cfg")"
+# Usage: doctor_clone_hint <name> <expected line> [-c config]; runs doctor, the output must hold the line.
+doctor_clone_hint() {
+    local name="$1" expected="$2"
+    shift 2
+    (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n "$@" doctor) >|"$tmp/$name.out" 2>|"$tmp/$name.err" || true
+    grep -Fq -- "$expected" "$tmp/$name.out" || fail "doctor $* printed the wrong aur-init hint ($name)" "$tmp/$name.out"
+}
+doctor_clone_hint alt-missing "not initialized ($alt_clone); run '$alt_next aur-init' before '$alt_next aur-deploy'" -c "$alt_cfg"
+ln -s -- "$tmp" "$alt_clone"
+doctor_clone_hint alt-symlink "Run '$alt_next aur-init' to replace the symlink with a clone" -c "$alt_cfg"
+grep -Fq "symlink blocks the clone location at $alt_clone" "$tmp/alt-symlink.out" \
+    || fail "doctor -c did not check the clone its aur_repo_dir names" "$tmp/alt-symlink.out"
+rm -f -- "$alt_clone"
+mkdir -p -- "$alt_clone"
+doctor_clone_hint alt-collide "Move or remove $alt_clone, then run '$alt_next aur-init'" -c "$alt_cfg"
+mkdir -p -- "$alt_clone/.git"
+printf 'ref: refs/heads/master\n' >| "$alt_clone/.git/HEAD"
+doctor_clone_hint alt-broken "Reinitialize or inspect $alt_clone with '$alt_next aur-init'" -c "$alt_cfg"
+rm -rf -- "$alt_clones"
+# Without -c the same hints stay bare.
+doctor_clone_hint collide-bare "Move or remove $ready_clone, then run 'aurgen aur-init'"
+rm -rf -- "$ready_clone"
+doctor_clone_hint missing-bare "not initialized ($ready_clone); run 'aurgen aur-init' before 'aurgen aur-deploy'"
+ln -s -- "$tmp" "$ready_clone"
+doctor_clone_hint symlink-bare "Run 'aurgen aur-init' to replace the symlink with a clone"
+rm -f -- "$ready_clone"
+mkdir -p -- "$ready_clone/.git"
+printf 'ref: refs/heads/master\n' >| "$ready_clone/.git/HEAD"
+doctor_clone_hint broken-bare "Reinitialize or inspect $ready_clone with 'aurgen aur-init'"
 
 # .SRCINFO pkgbase (-git package) selects the matching linked AUR worktree
 rm -rf "$ready_clone"

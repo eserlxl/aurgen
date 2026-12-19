@@ -495,7 +495,7 @@ _aur_inspect_status() {
             # A clone git cannot read (another owner, no permission) still gets the remote report.
             AUR_ST_REPO_ACCESS=$(_aur_st_clone_access_problem "$aur_repo_path") || AUR_ST_REPO_ACCESS=""
             if [[ -z "$AUR_ST_REPO_ACCESS" ]]; then
-                err "[aur-status] A non-clone entry blocks the AUR clone location at $aur_repo_path; move or remove it, or run 'aurgen aur-init' to reinitialize"
+                err "[aur-status] A non-clone entry blocks the AUR clone location at $aur_repo_path; move or remove it, or run '$(aurgen_next_cmd) aur-init' to reinitialize"
                 AUR_ST_RC=2
                 return 2
             fi
