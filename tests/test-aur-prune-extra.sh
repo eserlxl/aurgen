@@ -463,14 +463,20 @@ for key in 'prune_extra_files: false' 'prune_extra_files: true'; do
     fi
     # install = alias.install keeps hook.install through the symlink (aur-status only:
     # deploy stages every install= hook as a regular file and refuses a symlink there).
+    # The Version line is the clone verdict get_aur_status prints; only a completed report has it.
     cp "$tmp/inst-hook.srcinfo" "$repo/aur/.SRCINFO"
     for args in '' --diff; do
-        run "$tag-hook${args:+-diff}" aur-status ${args:+"$args"}
+        expect_status "$tag-hook${args:+-diff}" 3 ${args:+"$args"}
+        grep -Fxq 'Version: AUR 1.0.0-1, generated 1.0.0-1 (deploy pending; symlink or non-regular file in AUR clone: alias.install)' \
+            "$tmp/$tag-hook${args:+-diff}.out" \
+            || fail "aur-status ($tag-hook${args:+-diff}) did not report the alias.install symlink as its only pending change" "$tag-hook${args:+-diff}"
         expect_kept_install "$tag-hook${args:+-diff}" 'vendor|shared|real|hook'
     done
     cp "$tmp/inst.srcinfo" "$repo/aur/.SRCINFO"
     for args in '' --diff; do
-        run "$tag-status${args:+-diff}" aur-status ${args:+"$args"}
+        expect_status "$tag-status${args:+-diff}" 3 ${args:+"$args"}
+        grep -Fq 'Version: AUR 1.0.0-1, generated 1.0.0-1 (deploy pending; ' "$tmp/$tag-status${args:+-diff}.out" \
+            || fail "aur-status ($tag-status${args:+-diff}) did not report a pending deploy" "$tag-status${args:+-diff}"
         expect_kept_install "$tag-status${args:+-diff}" 'vendor|shared|real'
     done
     grep -Fq 'stale install scriptlet hook.install will be deleted' "$tmp/$tag-status.out" \
