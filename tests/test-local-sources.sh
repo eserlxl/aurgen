@@ -779,4 +779,54 @@ rm -f -- "$repo/aur/$vendor" "$repo/aur/$ext_vendor" "$repo/aur/$hop" "$repo/aur
     "$repo/aur/extra-current.tar.gz" "$repo/aur/linux-tmpcleaner-loop-a.tar.gz" "$repo/aur/linux-tmpcleaner-loop-b.tar.gz"
 write_config
 
+# A release never writes over a file cleanup keeps: the versioned tarball a configured
+# current.tar.gz reaches through a link, a release-named intermediate link, or a release
+# name only the default config lists under -c. local refuses before writing, the file stays
+# byte-for-byte, and an isolated dry-run preview is not blocked by aur/'s maintainer files.
+latest=linux-tmpcleaner-latest.tar.gz
+# Usage: check_kept_collision <case> <message> <kept file> <aurgen args...>
+check_kept_collision() {
+    local case="$1" message="$2" kept="$3" kept_sum kept_type=f
+    shift 3
+    [[ -L "$repo/aur/$kept" ]] && kept_type=L
+    kept_sum=$(b2 "$repo/aur/$kept")
+    run "$case" "$@" && fail "$* wrote over the maintainer file aur/$kept" "$case"
+    grep -Fq "$message" "$tmp/$case.err" || fail "$* did not explain the collision with aur/$kept" "$case"
+    [[ -e "$repo/aur/$kept" && "$(b2 "$repo/aur/$kept")" == "$kept_sum" ]] \
+        || fail "$* removed or changed the maintainer file aur/$kept" "$case"
+    if [[ "$kept_type" == L ]]; then
+        [[ -L "$repo/aur/$kept" ]] || fail "$* replaced the maintainer link aur/$kept" "$case"
+    else
+        [[ -f "$repo/aur/$kept" && ! -L "$repo/aur/$kept" ]] || fail "$* replaced the maintainer file aur/$kept" "$case"
+    fi
+}
+printf 'maintainer copy of the current release\n' > "$repo/aur/$release_tarball"
+ln -s "$release_tarball" "$repo/aur/$latest"
+ln -s "$latest" "$repo/aur/current.tar.gz"
+write_config 'local_sources: [current.tar.gz]'
+check_kept_collision local-chain-target "$release_tarball is a file the maintainer symlink" \
+    "$release_tarball" --build-only local
+rm -f -- "$repo/aur/$release_tarball" "$repo/aur/$latest" "$repo/aur/current.tar.gz"
+printf 'vendored source\n' > "$repo/aur/$vendor"
+ln -s "$vendor" "$repo/aur/$release_tarball.asc"
+ln -s "$release_tarball.asc" "$repo/aur/current.tar.gz"
+check_kept_collision local-chain-hop "$release_tarball.asc is a file the maintainer symlink" \
+    "$release_tarball.asc" --build-only local
+[[ "$(b2 "$repo/aur/current.tar.gz")" == "$vendor_sum" ]] || fail "local changed the target behind aur/$release_tarball.asc" local-chain-hop
+rm -f -- "$repo/aur/$vendor" "$repo/aur/$release_tarball.asc" "$repo/aur/current.tar.gz"
+printf 'maintainer signature\n' > "$repo/aur/$release_tarball.sig"
+write_config
+printf '  extra_files: [%s]\n' "$release_tarball.sig" >> "$repo/aur/aurgen.install.yaml"
+check_kept_collision local-default-only "$release_tarball.sig is listed in aur_integration.extra_files of $repo/aur/aurgen.install.yaml" \
+    "$release_tarball.sig" -c "$tmp/alt.yaml" --build-only local
+run local-default-dry -c "$tmp/alt.yaml" --dry-run local \
+    || fail "-c <alt> --dry-run local refused over a maintainer file outside aur/dry-run" local-default-dry
+[[ -f "$repo/aur/dry-run/$release_tarball" ]] || fail "-c <alt> --dry-run local did not write its preview tarball" local-default-dry
+rm -f -- "$repo/aur/$release_tarball.sig"
+rm -rf -- "$repo/aur/dry-run"
+write_config
+run local-noncollide -c "$tmp/alt.yaml" --build-only local || fail "-c <alt> local without a collision failed" local-noncollide
+[[ -f "$repo/aur/$release_tarball" ]] || fail "-c <alt> local without a collision did not write its tarball" local-noncollide
+write_config
+
 echo "PASS: package.local_sources in source=, checksums, deploy, status, doctor, config and clean"

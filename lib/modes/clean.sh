@@ -99,7 +99,8 @@ _aurgen_replace_file_from() {
 # generates: <pkgname>-*.tar.gz and its .sig/.asc. package.local_sources and
 # aur_integration.extra_files are maintainer files kept in aur/ under names that
 # can match that pattern, so they are left out, together with every file in <dir>
-# a configured symlink passes through on its way to its target. cleanup deletes exactly this set
+# a configured symlink passes through on its way to its target (the set
+# aurgen_protected_maintainer_files in lib/aur-archive.sh builds). cleanup deletes exactly this set
 # and bin/aurgen moves exactly this set into the recovery directory first.
 # Usage: aurgen_release_files <dir> <array name>
 aurgen_release_files() {
@@ -113,141 +114,10 @@ aurgen_release_files() {
         [[ -e "$f" || -L "$f" ]] && candidates+=("$f")
     done
     (( ${#candidates[@]} )) || return 0
-    _aurgen_maintainer_files maintainer || {
-        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove release files from $dir."
-        return 1
-    }
-    _clean_default_maintainer_files "$dir" maintainer || {
-        err "[aurgen] Could not read the maintainer files in $AUR_DIR/aurgen.install.yaml; refusing to remove release files from $dir."
-        return 1
-    }
-    _clean_protect_symlink_chains "$dir" maintainer
+    aurgen_protected_maintainer_files "$dir" maintainer "[aurgen]" "refusing to remove release files from $dir" || return 1
     for f in "${candidates[@]}"; do
         [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
         _release_files+=("$f")
-    done
-}
-
-# Add to the named maintainer set the package.local_sources and aur_integration.extra_files
-# of the project's default aur/aurgen.install.yaml when an alternate config (-c) is active
-# and <dir> is aur/ itself: maintainer files stay in aur/ whichever config a run selects,
-# so a name only the default config lists must survive cleanup too. Only those two lists
-# are read, so the caller's PKG_* and AUR_* settings stay as loaded and a part of the
-# default config the run does not use (an unfinished copy rule) does not block it.
-# Usage: _clean_default_maintainer_files <dir> <assoc name>
-# shellcheck disable=SC2004 # _default_maintainer names an associative array; keys are file names
-_clean_default_maintainer_files() {
-    local dir="$1" default key name listed
-    local -n _default_maintainer="$2"
-    [[ -n "${AURGEN_CONFIG_FILE:-}" && -n "${AUR_DIR:-}" && "$dir" -ef "$AUR_DIR" ]] || return 0
-    default="$AUR_DIR/aurgen.install.yaml"
-    [[ -f "$default" ]] || return 0
-    [[ "$AURGEN_CONFIG_FILE" == "$default" || "$AURGEN_CONFIG_FILE" -ef "$default" ]] && return 0
-    listed=$(_clean_read_maintainer_lists "$default") || return 1
-    while IFS=$'\t' read -r key name; do
-        [[ -z "$name" || -n "${_default_maintainer[$name]:-}" ]] || _default_maintainer[$name]="$key"
-    done <<<"$listed"
-}
-
-# Print the package.local_sources and aur_integration.extra_files entries of <config>, one
-# "<key><TAB><name>" line each, checked by the same rules as a full load. Every other
-# section and key is skipped. Runs in a subshell, so no PKG_* or AUR_* setting changes.
-# Usage: _clean_read_maintainer_lists <config>
-_clean_read_maintainer_lists() (
-    local config="$1" lib_dir line section="" key="" value name
-    local -a extra=()
-    if ! declare -F _pkg_set_inline >/dev/null 2>&1 || ! declare -F _aur_parse_extra_files >/dev/null 2>&1; then
-        lib_dir="${LIB_INSTALL_DIR:-}"
-        if [[ -z "$lib_dir" || ! -f "$lib_dir/config.sh" || ! -f "$lib_dir/aur-integration.sh" ]]; then
-            lib_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
-        fi
-        # shellcheck disable=SC1091
-        . "$lib_dir/config.sh" || exit 1
-        # shellcheck disable=SC1091
-        . "$lib_dir/aur-integration.sh" || exit 1
-    fi
-    local LC_ALL=C
-    if [[ ! -r "$config" ]]; then
-        err "[config] Configuration file is not readable: $config"
-        exit 1
-    fi
-    PKG_LOCAL_SOURCES=()
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" =~ ^[[:space:]]*# ]] && continue
-        line="$(_yaml_strip_comment "$line")"
-        [[ -z "${line//[[:space:]]}" ]] && continue
-        if [[ "$line" != [[:space:]]* ]]; then
-            section=""
-            key=""
-            [[ "$line" =~ ^([a-zA-Z_][a-zA-Z0-9_]*):[[:space:]]*$ ]] && section="${BASH_REMATCH[1]}"
-            continue
-        fi
-        [[ "$section" == package || "$section" == aur_integration ]] || continue
-        # A block-list item belongs to the last key header.
-        if [[ "$line" =~ ^[[:space:]]*-[[:space:]]*(.*)$ ]]; then
-            value="$(_yaml_trim "$(_yaml_unquote "$(_yaml_trim "${BASH_REMATCH[1]}")")")"
-            [[ -n "$value" ]] || continue
-            case "$section:$key" in
-                package:local_sources) _pkg_add local_sources "$value" || exit 1 ;;
-                aur_integration:extra_files)
-                    _aur_parse_extra_files "$value" || exit 1
-                    extra+=("${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}")
-                    ;;
-            esac
-            continue
-        fi
-        if [[ ! "$line" =~ ^[[:space:]]+([^:]+):[[:space:]]*(.*)$ ]]; then
-            key=""
-            continue
-        fi
-        key="$(_yaml_trim "${BASH_REMATCH[1]}")"
-        value="$(_yaml_trim "${BASH_REMATCH[2]}")"
-        case "$section:$key" in
-            package:local_sources) _pkg_set_inline local_sources "$value" || exit 1 ;;
-            aur_integration:extra_files)
-                value="$(_yaml_trim "$(_yaml_unquote "$value")")"
-                [[ -n "$value" ]] || continue
-                _aur_parse_extra_files "$value" || exit 1
-                extra+=("${AUR_EXTRA_FILES[@]+"${AUR_EXTRA_FILES[@]}"}")
-                ;;
-        esac
-    done < "$config" || exit 1
-    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
-        printf 'package.local_sources\t%s\n' "$name"
-    done
-    for name in "${extra[@]+"${extra[@]}"}"; do
-        printf 'aur_integration.extra_files\t%s\n' "$name"
-    done
-)
-
-# Add to the named maintainer set every file directly in <dir> that a configured
-# maintainer symlink passes through: each intermediate link and the final target.
-# Removing any of them would leave the configured entry dangling, and nothing backs
-# them up. The walk is bounded, so a symlink cycle cannot hang cleanup; a broken or
-# external link simply ends it, and later validation still reports the entry.
-# Usage: _clean_protect_symlink_chains <dir> <assoc name>
-# shellcheck disable=SC2004 # _chain_maintainer names an associative array; keys are file names
-_clean_protect_symlink_chains() {
-    local dir="$1" physical name path link parent base hops
-    local -n _chain_maintainer="$2"
-    local -a names=("${!_chain_maintainer[@]}")
-    physical=$(realpath -e -- "$dir" 2>/dev/null) || return 0
-    for name in "${names[@]+"${names[@]}"}"; do
-        path="$dir/$name"
-        for (( hops = 0; hops < 40; hops++ )); do
-            [[ -L "$path" ]] || break
-            link=$(readlink -- "$path") || break
-            # A relative target resolves against the physical directory holding the link.
-            parent=$(realpath -e -- "${path%/*}" 2>/dev/null) || break
-            [[ "$link" == /* ]] || link="${parent%/}/$link"
-            path="$link"
-            base="${path##*/}"
-            [[ -n "$base" && "$base" != . && "$base" != .. ]] || break
-            parent=$(realpath -e -- "${path%/*}" 2>/dev/null) || break
-            if [[ "$parent" == "$physical" && -z "${_chain_maintainer[$base]:-}" ]]; then
-                _chain_maintainer[$base]="${_chain_maintainer[$name]}"
-            fi
-        done
     done
 }
 
@@ -266,15 +136,7 @@ _clean_built_packages() {
         [[ -e "$f" || -L "$f" ]] && candidates+=("$f")
     done
     (( ${#candidates[@]} )) || return 0
-    _aurgen_maintainer_files maintainer || {
-        err "[aurgen] Could not read aur_integration.extra_files; refusing to remove built packages from $dir."
-        return 1
-    }
-    _clean_default_maintainer_files "$dir" maintainer || {
-        err "[aurgen] Could not read the maintainer files in $AUR_DIR/aurgen.install.yaml; refusing to remove built packages from $dir."
-        return 1
-    }
-    _clean_protect_symlink_chains "$dir" maintainer
+    aurgen_protected_maintainer_files "$dir" maintainer "[aurgen]" "refusing to remove built packages from $dir" || return 1
     for f in "${candidates[@]}"; do
         [[ -n "${maintainer[${f##*/}]:-}" ]] && continue
         _built_packages+=("$f")
