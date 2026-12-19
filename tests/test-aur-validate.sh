@@ -518,11 +518,44 @@ EOF
         exit 1
     fi
 
+    # Validation reads the checkout, so it must hold the recipe the pushed commit carries.
+    namcap() { :; }
+    # Usage: expect_validation_refused <label> <error text>
+    expect_validation_refused() {
+        local before
+        before=$(git -C "$origin" rev-parse master) || exit 1
+        if PATH="$tmp/push-stub:$PATH" AUR_VALIDATE_BEFORE_PUSH=true dry_run=0 push_to_aur pushpkg reason >|"$tmp/push.out" 2>|"$tmp/push.err" \
+            || ! grep -Fq -- "$2" "$tmp/push.err"; then
+            echo "validated push did not refuse $1"
+            cat "$tmp/push.err"
+            exit 1
+        fi
+        [[ "$(git -C "$origin" rev-parse master)" == "$before" ]] || { echo "refusing $1 changed origin"; exit 1; }
+    }
+    good_pkgbuild=$(<"$clone/PKGBUILD") || exit 1
+    printf 'pkgname=pushpkg\nbroken() {\n' >| "$clone/PKGBUILD"
+    commit_files 'Broken recipe' PKGBUILD
+    git -C "$clone" update-index --assume-unchanged -- PKGBUILD || exit 1
+    printf '%s\n' "$good_pkgbuild" >| "$clone/PKGBUILD"
+    expect_validation_refused 'an invalid PKGBUILD hidden by an assume-unchanged checkout copy' \
+        "PKGBUILD in $clone does not match a regular file in commit"
+    git -C "$clone" update-index --no-assume-unchanged -- PKGBUILD || exit 1
+    commit_files 'Repair recipe' PKGBUILD
+    git -C "$clone" rm -q --cached -- PKGBUILD || exit 1
+    git -C "$clone" commit -qm 'Untrack recipe' || exit 1
+    [[ -f "$clone/PKGBUILD" ]] || exit 1
+    expect_validation_refused 'a PKGBUILD missing from the commit but present untracked' \
+        "PKGBUILD in $clone does not match a regular file in commit"
+    commit_files 'Track recipe' PKGBUILD
+
     # A commit made after validation must not be what the push publishes.
     validated=$(git -C "$clone" rev-parse HEAD) || exit 1
+    eval "$(declare -f validate_aur_repo | sed '1s/^validate_aur_repo /_aur_real_validate_aur_repo /')"
     if ! (
         AUR_VALIDATE_BEFORE_PUSH=true
+        PATH="$tmp/push-stub:$PATH"
         validate_aur_repo() {
+            _aur_real_validate_aur_repo "$@" || return 1
             printf '# later\n' >> "$clone/PKGBUILD"
             git -C "$clone" commit -qam 'Later commit' >/dev/null
         }

@@ -1893,7 +1893,21 @@ _aur_push_to_repo() {
     return 0
 }
 
-# Validate AUR repository. With a commit, install= hooks are read from that commit.
+# True when <path> in <commit> is a regular-file blob and the checkout file has its exact bytes.
+# Filters are skipped: the AUR receives the blob, not a smudged or cleaned copy.
+# Usage: _aur_checkout_matches_commit <repo> <commit> <path>
+_aur_checkout_matches_commit() {
+    local repo="$1" commit="$2" path="$3" entry mode type oid hash
+    entry=$(_aur_clone_git "$repo" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$commit:$path") || return 1
+    read -r mode type oid <<< "$entry"
+    [[ "$type" == blob && ( "$mode" == 100644 || "$mode" == 100755 ) ]] || return 1
+    [[ -f "$repo/$path" && ! -L "$repo/$path" ]] || return 1
+    hash=$(_aur_clone_git "$repo" hash-object --no-filters -- "$repo/$path") || return 1
+    [[ -n "$hash" && "$hash" == "$oid" ]]
+}
+
+# Validate AUR repository. With a commit, the checkout's PKGBUILD and .SRCINFO must match that
+# commit, and install= hooks are read from it.
 # Usage: validate_aur_repo <pkgname> [commit]
 # Returns: 0 if valid, 1 if invalid
 validate_aur_repo() {
@@ -1902,7 +1916,20 @@ validate_aur_repo() {
     _aur_validate_clone_target "$pkgname" || return 1
 
     log "[aur-integration] Validating AUR repository: $pkgname"
-    
+
+    # The checks below read the checkout. A push publishes the commit, so its recipe files must
+    # be the very blobs the checkout holds: an assume-unchanged or skip-worktree flag hides an
+    # edit from git status, and an untracked copy is not in the commit at all.
+    local recipe_file
+    if [[ -n "$commit" ]]; then
+        for recipe_file in PKGBUILD .SRCINFO; do
+            if ! _aur_checkout_matches_commit "$aur_repo_path" "$commit" "$recipe_file"; then
+                err "[aur-integration] $recipe_file in $aur_repo_path does not match a regular file in commit $commit, which the push publishes; commit or discard the checkout change (git -C $(printf '%q' "$aur_repo_path") ls-files -v lists assume-unchanged files in lowercase)"
+                return 1
+            fi
+        done
+    fi
+
     # Check if required files exist
     if [[ ! -f "$aur_repo_path/PKGBUILD" ]]; then
         err "[aur-integration] PKGBUILD not found in AUR repository"
