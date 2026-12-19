@@ -194,6 +194,26 @@ _aur_verify_fetch_origin_untraced() {
     return 1
 }
 
+# A rollback refreshes origin/master from origin and resets to it once the tracking branch
+# matches. A copied or renamed clone can keep another package's origin, whose master a branch
+# tracking origin/master matches right after that refresh. So an effective fetch URL of origin
+# on the AUR host, after insteadOf rewrites or through an ssh_config alias, must name <pkgname>.
+# An origin off the AUR host, such as a local repository, and one whose URL cannot be read are
+# left to the fetch and the tracking-branch comparison.
+# Usage: _aur_verify_rollback_origin <aur_repo_path> <pkgname>
+_aur_verify_rollback_origin() { _aur_untraced _aur_verify_rollback_origin_untraced "$@"; }
+_aur_verify_rollback_origin_untraced() {
+    local repo="$1" pkgname="$2" url="" shown=""
+    if ! url=$(_aur_clone_git "$repo" remote get-url origin 2>/dev/null) || [[ -z "$url" ]]; then
+        return 0
+    fi
+    _aur_push_url_reaches_aur "$url" "" web-ok || return 0
+    _aur_push_url_reaches_aur "$url" "$pkgname" web-ok && return 0
+    shown=$(_aur_display_push_url "$url")
+    err "[aur-integration] AUR clone $repo fetches from $shown, which is not the AUR repository of $pkgname; refusing history rollback to protect local work; point origin at ssh://aur@aur.archlinux.org/${pkgname}.git and drop any url.*.insteadOf rule that rewrites it"
+    return 1
+}
+
 _aur_pull_repo() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname" label="[aur-pull]"
@@ -387,6 +407,8 @@ _aur_rollback_repo() (
         tip=$(_aur_clone_git "$aur_repo_path" rev-parse --verify --quiet "${upstream}^{commit}" 2>/dev/null) || tip=""
         upstream_commit="$tip"
     else
+        # Checked before origin is queried or fetched, in a preview as in a real rollback.
+        _aur_verify_rollback_origin "$aur_repo_path" "$pkgname" || return 1
         local -a git_cmd=(_aur_clone_git "$aur_repo_path")
         aur_apply_ssh_key git_cmd
         if (( ${dry_run:-0} )); then

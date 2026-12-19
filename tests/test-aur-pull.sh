@@ -646,6 +646,61 @@ git -C "$clone" config --replace-all remote.origin.url "$aur_url"
 other_commit "$other" "# co-maintainer after the mirror pull"
 remote_tip=$(git -C "$upstream" rev-parse master)
 
+# A rollback refuses an origin on the AUR host that names another package before it queries or
+# fetches it: a branch tracking origin/master would match that package's master once the fetch
+# refreshed it, and the reset and clean would drop the local work. A direct URL, an insteadOf
+# rewrite and an ssh_config alias are all refused, in the preview and the real rollback alike.
+printf '# unpushed rollback work\n' >> "$clone/PKGBUILD"
+git -C "$clone" add PKGBUILD && commit_in "$clone" "unpushed rollback work"
+printf '# tracked rollback edit\n' >> "$clone/PKGBUILD"
+printf 'untracked\n' > "$clone/rollback-untracked.txt"
+[[ "$(git -C "$clone" rev-parse --abbrev-ref '@{u}')" == origin/master ]] \
+    || fail "the rollback origin fixture does not track origin/master"
+rollback_state() {
+    clone_state
+    sha256sum "$clone/PKGBUILD" "$clone/rollback-untracked.txt"
+    GIT_OPTIONAL_LOCKS=0 git -C "$clone" status --porcelain
+}
+expect_rollback_origin_refused() {
+    local name="$1" rb_dry before_state
+    for rb_dry in 1 0; do
+        : > "$SSH_LOG"
+        before_state=$(rollback_state)
+        if ( AURGEN_ROLLBACK=1 dry_run=$rb_dry mode_aur_deploy ) >"$tmp/rb-origin-$name-$rb_dry.out" 2>"$tmp/rb-origin-$name-$rb_dry.err"; then
+            fail "the rollback (dry_run=$rb_dry) accepted origin $name" "$tmp/rb-origin-$name-$rb_dry.out"
+        fi
+        grep -Fq "which is not the AUR repository of demo; refusing history rollback" "$tmp/rb-origin-$name-$rb_dry.err" \
+            || fail "the rollback (dry_run=$rb_dry) did not explain the refusal of origin $name" "$tmp/rb-origin-$name-$rb_dry.err"
+        if grep -qv -- '^-G ' "$SSH_LOG"; then
+            fail "the rollback (dry_run=$rb_dry) queried or fetched origin $name" "$SSH_LOG"
+        fi
+        [[ "$(rollback_state)" == "$before_state" ]] \
+            || fail "the rollback (dry_run=$rb_dry) changed refs, the index or files while refusing origin $name"
+    done
+}
+git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo-git.git"
+expect_rollback_origin_refused other-package
+git -C "$clone" remote set-url origin "aur-alias:demo-git.git"
+expect_rollback_origin_refused alias
+git -C "$clone" remote set-url origin "https://aur.archlinux.org/demo-git.git"
+expect_rollback_origin_refused https
+git -C "$clone" remote set-url origin "$aur_url"
+git -C "$clone" config "url.ssh://aur@aur.archlinux.org/demo-git.git.insteadOf" "$aur_url"
+expect_rollback_origin_refused insteadof
+grep -Fq "fetches from ssh://aur@aur.archlinux.org/demo-git.git," "$tmp/rb-origin-insteadof-0.err" \
+    || fail "the rollback refusal did not name the rewritten origin URL" "$tmp/rb-origin-insteadof-0.err"
+git -C "$clone" config --remove-section "url.ssh://aur@aur.archlinux.org/demo-git.git"
+# This package's own origin still rolls back to its master.
+( AURGEN_ROLLBACK=1 dry_run=1 mode_aur_deploy ) >"$tmp/rb-origin-ok-dry.out" 2>"$tmp/rb-origin-ok-dry.err" \
+    || fail "the rollback preview refused this package's origin" "$tmp/rb-origin-ok-dry.err"
+( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/rb-origin-ok.out" 2>"$tmp/rb-origin-ok.err" \
+    || fail "the rollback refused this package's origin" "$tmp/rb-origin-ok.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$remote_tip" ]] || fail "the rollback did not reset to this package's master" "$tmp/rb-origin-ok.err"
+[[ ! -e "$clone/rollback-untracked.txt" && -z "$(git -C "$clone" status --porcelain)" ]] \
+    || fail "the rollback left local changes: $(git -C "$clone" status --porcelain)"
+other_commit "$other" "# co-maintainer after the rollback"
+remote_tip=$(git -C "$upstream" rev-parse master)
+
 # 13. The master fetch ignores the clone's refmaps, tag fetching and pruning settings: it writes
 # origin/master and HEAD only, fetches no remote tag, and prunes no ref or tag it already had.
 git -C "$other" tag remote-tag && git -C "$other" push -q origin remote-tag
@@ -705,7 +760,8 @@ GIT_TEMPLATE_DIR="$tmp/git-template" git init -q "$tmp/template-control" || fail
 bash "$ROOT/lib/aur-clone-sync.sh" >/dev/null 2>&1 && fail "executing aur-clone-sync.sh directly succeeded"
 clone_sync_fns="pull_from_aur aur_pull_if_present _aur_with_pull_lock _aur_pull_command
     _aur_pull_preview_command _aur_preview_unfetched_pull _aur_fetch_publish_ref
-    _aur_verify_fetch_origin _aur_verify_fetch_origin_untraced _aur_pull_repo rollback_aur_repo
+    _aur_verify_fetch_origin _aur_verify_fetch_origin_untraced _aur_verify_rollback_origin
+    _aur_verify_rollback_origin_untraced _aur_pull_repo rollback_aur_repo
     _aur_rollback_ignored_collisions _aur_rollback_repo"
 # Prints <function> <defining file> for each pull and rollback function, or for each
 # function named in ORIGIN_FNS when it is set.
