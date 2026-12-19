@@ -212,6 +212,46 @@ aur_package_name() {
     printf '%s\n' "$name"
 }
 
+# The AUR clone a deploy of <pkgbuild> targets, before any .SRCINFO exists: the pkgbase
+# makepkg --printsrcinfo would write, else its first pkgname. The recipe is sourced as makepkg
+# sources it: a fresh bash in the recipe's directory, makepkg's effective configuration loaded
+# first (makepkg.conf, its .d drop-ins and the user's override, so CARCH is set), extglob off.
+# Names built from variables or expansions (pkgbase=$_name, pkgbase=${pkgname%-bin}) resolve as
+# they do for the deploy. Unlike the rest of this file it runs the recipe's top level, which
+# makepkg runs on the same file later in the run. A recipe that fails to source or names no
+# valid package is refused. <pkgname-var>, when given, receives the first pkgname: the AUR RPC
+# looks a package up by pkgname, not by pkgbase.
+# Usage: aur_recipe_package_base <pkgbuild> <base-var> [pkgname-var]
+aur_recipe_package_base() {
+    local _arpb_pkgbuild="$1" _arpb_out="" _arpb_base="" _arpb_name=""
+    if [[ ! -f "$_arpb_pkgbuild" || ! -r "$_arpb_pkgbuild" ]]; then
+        err "[aur-integration] Cannot read the recipe: $_arpb_pkgbuild"
+        return 1
+    fi
+    # shellcheck disable=SC2016 # expanded by the recipe's shell, not this one
+    if _arpb_out=$(cd -- "$(dirname -- "$_arpb_pkgbuild")" &&
+        env -u BASH_ENV bash --noprofile --norc -c '
+            exec 3>&1 1>/dev/null
+            source "${MAKEPKG_LIBRARY:-/usr/share/makepkg}/util/config.sh" || exit 1
+            load_makepkg_config || exit 1
+            startdir=$PWD
+            shopt -u extglob
+            source "$startdir/$1" || exit 1
+            printf "%s\n%s\n" "${pkgbase:-${pkgname[0]:-}}" "${pkgname[0]:-}" >&3' aurgen-recipe "${_arpb_pkgbuild##*/}" </dev/null); then
+        { IFS= read -r _arpb_base; IFS= read -r _arpb_name; } <<< "$_arpb_out"
+    fi
+    if [[ -z "$_arpb_base" || -z "$_arpb_name" ]]; then
+        err "[aur-integration] Cannot resolve the package base of $_arpb_pkgbuild; check its pkgbase and pkgname"
+        return 1
+    fi
+    _aur_validate_package_name "$_arpb_base" || return 1
+    printf -v "$2" '%s' "$_arpb_base"
+    if [[ -n "${3:-}" ]]; then
+        _aur_validate_package_name "$_arpb_name" || return 1
+        printf -v "$3" '%s' "$_arpb_name"
+    fi
+}
+
 # Store the file name makepkg looks up for a local .SRCINFO source in the build directory:
 # the download name before "::", else the last path component (makepkg's get_filename).
 _aur_srcinfo_local_source() {

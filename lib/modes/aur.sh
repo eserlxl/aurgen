@@ -1079,13 +1079,27 @@ _aur_fallback_is_aur_recipe() {
 # Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
 # published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
-    local pkgrel_source="local fallback" published="" published_version="" aur_name=""
+    local pkgrel_source="local fallback" published="" published_version="" aur_name="" rpc_name=""
     if [[ -f "$LIB_INSTALL_DIR/aur-integration.sh" ]]; then
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/aur-integration.sh"
         load_aur_integration_config || { exec {lock_fd}>&-; return 1; }
-        # A rerun can have an empty .SRCINFO before this run generates package metadata.
-        aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
+        # cleanup removed .SRCINFO (a rerun can leave it empty), so the deploy's clone comes from
+        # the recipe this run publishes, as the strict preflight reads it; the RPC looks up its
+        # first pkgname, which differs from the clone's pkgbase in a recipe like pkgbase=foo,
+        # pkgname=foo-bin. Metadata a direct caller left in place still names the clone. An
+        # offline preview never reads the clone.
+        if [[ -f "${PKGBUILD0:-}" ]] && [[ ( ! -e "${SRCINFO:-}" && ! -L "${SRCINFO:-}" ) ||
+            ( -f "$SRCINFO" && ! -s "$SRCINFO" ) ]]; then
+            if ! aur_recipe_package_base "$PKGBUILD0" aur_name rpc_name; then
+                [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]] || { exec {lock_fd}>&-; return 1; }
+                aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
+                rpc_name="$aur_name"
+            fi
+        else
+            aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
+            rpc_name="$aur_name"
+        fi
         aur_clone="$AUR_REPO_DIR/$aur_name"
         if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
             # The offline children of test and golden never take the published version as the
@@ -1101,14 +1115,14 @@ _aur_resolve_published_version() {
             published_pkgbuild="$aur_clone/PKGBUILD"
         elif [[ -d "$aur_clone" ]]; then
             pkgrel_source="AUR clone $aur_clone (unpublished)"
-        elif [[ "${dry_run:-0}" == 0 ]] && published_version=$(aur_rpc_version "$aur_name"); then
-            pkgrel_source="AUR RPC ($aur_name)"
+        elif [[ "${dry_run:-0}" == 0 ]] && published_version=$(aur_rpc_version "$rpc_name"); then
+            pkgrel_source="AUR RPC ($rpc_name)"
             if [[ -n "$published_version" ]]; then
                 published_version="${published_version#*:}"
                 OLD_PKGVER="${published_version%-*}"
                 OLD_PKGREL="${published_version##*-}"
             else
-                pkgrel_source="AUR RPC ($aur_name, unpublished)"
+                pkgrel_source="AUR RPC ($rpc_name, unpublished)"
             fi
         fi
     fi
@@ -1362,34 +1376,6 @@ _aur_prepare_recipe() {
     generate_srcinfo
 }
 
-# The AUR clone a deploy of <pkgbuild0> targets: its pkgbase ($pkgname and ${pkgname} expanded),
-# else its first pkgname, as makepkg writes pkgbase into .SRCINFO. PKGNAME stands in when the
-# template names neither as a static word.
-# Usage: _aur_strict_deploy_name <pkgbuild0>
-_aur_strict_deploy_name() {
-    local field line value name="" base=""
-    for field in pkgname pkgbase; do
-        line=$(awk -v field="$field" '$0 ~ "^[[:space:]]*" field "[[:space:]]*=" { sub(/^[^=]*=/, ""); print; exit }' "$1") || return 1
-        value=$(_pkgbuild_trim_ws "$(_pkgbuild_strip_comment "$line")")
-        if [[ "$value" == \(* ]]; then
-            # An array: makepkg defaults pkgbase to its first element.
-            value="${value#\(}"
-            value="${value%\)}"
-            read -r value _ <<< "$value"
-        fi
-        value=$(_pkgbuild_unquote_pair "$value")
-        if [[ "$field" == pkgname ]]; then
-            name="$value"
-        else
-            base="${value//\$\{pkgname\}/$name}"
-            base="${base//\$pkgname/$name}"
-        fi
-    done
-    [[ -n "$base" ]] || base="$name"
-    [[ -n "$base" && "$base" != *[\$\`\"\']* ]] || base="${PKGNAME:-}"
-    printf '%s\n' "$base"
-}
-
 # --strict aur: refuse, before cleanup and before any tarball, signature or GitHub call, what a
 # default run warns about or finds only after the upload: no local tag for PKGVER (the archive
 # would fall back to HEAD), a VERSION bump without its tag (the older tag is packaged again), and
@@ -1427,8 +1413,7 @@ aur_strict_preflight() {
     load_aur_integration_config || return 1
     # The deploy names its clone after this run's .SRCINFO, which keeps PKGBUILD.0's pkgbase and
     # pkgname; a previous run's .SRCINFO does not decide it, and cleanup removes it.
-    aur_name=$(_aur_strict_deploy_name "$PKGBUILD0") || return 1
-    _aur_validate_package_name "$aur_name" || return 1
+    aur_recipe_package_base "$PKGBUILD0" aur_name || return 1
     aur_deploy_preflight "$aur_name" "$PKGBUILD0" || {
         err "[aur] --strict --deploy: the AUR clone is not ready; nothing was built, signed or uploaded"
         return 1

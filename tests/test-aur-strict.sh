@@ -388,6 +388,23 @@ sed -i '0,/^pkgname=/s//pkgbase=testpkg-alt\n&/' "$pkgbuild0"
 grep -qx 'pkgbase=testpkg-alt' "$pkgbuild0" || fail "could not plant pkgbase in PKGBUILD.0"
 mkdir "$clones/testpkg-alt"
 deploy_refused pkgbase-sibling "$clones/testpkg-alt exists but is not the root of a git clone"
+# A pkgbase built from a recipe variable or an expansion names the clone makepkg names, not the
+# ready configured one: the refusal still comes before signing or any GitHub call. A
+# multiarchitecture recipe that rejects an unsupported CARCH resolves as well: makepkg sources
+# it with CARCH set from its configuration.
+# shellcheck disable=SC2016 # recipe text, expanded by makepkg
+expr_forms=('_base=testpkg-alt\npkgbase=$_base' 'pkgbase=${pkgname%pkg}pkg-alt'
+    'pkgbase=testpkg-alt\ncase "$CARCH" in x86_64|aarch64|i686|armv7h|riscv64|loong64) ;; *) return 1 ;; esac')
+for i in "${!expr_forms[@]}"; do
+    form="${expr_forms[$i]}"
+    cp -p "$tmp/PKGBUILD.0.saved" "$pkgbuild0"
+    sed -i "0,/^pkgname=.*/s//&\n$form/" "$pkgbuild0"
+    (cd "$repo_main/aur" && makepkg --printsrcinfo -p PKGBUILD.0) >| "$tmp/expr.srcinfo" 2>/dev/null
+    grep -qx 'pkgbase = testpkg-alt' "$tmp/expr.srcinfo" || fail "makepkg does not name testpkg-alt for: $form"
+    label="pkgbase-expr-$i"
+    deploy_refused "$label" "$clones/testpkg-alt exists but is not the root of a git clone"
+    deploy_refused "$label-dry" "$clones/testpkg-alt exists but is not the root of a git clone" --dry-run --deploy
+done
 rmdir "$clones/testpkg-alt"
 cp -p "$tmp/PKGBUILD.0.saved" "$pkgbuild0"
 cp -p "$tmp/PKGBUILD.0.stamp.saved" "$repo_main/aur/.PKGBUILD.0.stamp"

@@ -431,6 +431,24 @@ rm -f "$clone_root/release-demo/.SRCINFO"
 check_published_pkgrel 1 "AUR clone $clone_root/release-demo (unpublished)"
 rmdir "$clone_root/release-demo"
 
+# cleanup removes .SRCINFO before the run: the recipe's own pkgbase, literal or built from
+# its variables, names the clone whose pkgrel the run continues, as it names the deploy's.
+mkdir -p "$clone_root/alt-demo"
+printf 'pkgbase = alt-demo\n\tpkgver = 1.0.0\n\tpkgrel = 7\n' >| "$clone_root/alt-demo/.SRCINFO"
+rm -f "$SRCINFO"
+# shellcheck disable=SC2016 # recipe text, expanded when the recipe is sourced
+for form in 'pkgbase=alt-demo' '_base=alt\npkgbase=${_base}-${pkgname%%-*}'; do
+    write_pkgbuild "$PKGBUILD0" 1.0.0 1
+    sed -i "/^pkgname=/a $form" "$PKGBUILD0"
+    rm -f "$clone_root/alt-demo/PKGBUILD"
+    check_published_pkgrel 8 "AUR clone $clone_root/alt-demo/.SRCINFO"
+    sed 's/^pkgrel=.*/pkgrel=7/' "$PKGBUILD" >| "$clone_root/alt-demo/PKGBUILD"
+    check_published_pkgrel 7 "AUR clone $clone_root/alt-demo/.SRCINFO"
+done
+rm -rf "$clone_root/alt-demo"
+printf 'pkgbase = release-demo\n' >| "$SRCINFO"
+write_pkgbuild "$PKGBUILD0" 1.0.0 1
+
 export AUR_RPC_RESPONSE="$tmp/rpc.json"
 export AUR_RPC_CALLS="$tmp/rpc.calls"
 cat >| "$stub/curl" <<'EOF'
@@ -451,6 +469,22 @@ printf '{"resultcount":1,"results":[{"Version":"1.0.0-4.1"}]}\n' >| "$AUR_RPC_RE
 check_published_pkgrel 5 "AUR RPC (release-demo)"
 write_pkgbuild "$PKGBUILD0" 2.0.0 1
 check_published_pkgrel 1 "AUR RPC (release-demo)"
+write_pkgbuild "$PKGBUILD0" 1.0.0 1
+
+# Without .SRCINFO the clone comes from the recipe's pkgbase, but the RPC looks up its first
+# pkgname: the AUR serves pkgname=demo under pkgbase=release-demo as /info/demo. A
+# multiarchitecture recipe that rejects an unsupported CARCH resolves under makepkg's
+# configuration, as makepkg sources it.
+rm -f "$SRCINFO" "$AUR_RPC_CALLS"
+sed -i '/^pkgname=/a pkgbase=release-demo' "$PKGBUILD0"
+# shellcheck disable=SC2016 # recipe text, expanded when the recipe is sourced
+printf '%s\n' 'case "$CARCH" in' '    x86_64|aarch64|i686|armv7h|riscv64|loong64) ;;' \
+    '    *) echo "unsupported architecture: ${CARCH:-unset}" >&2; return 1 ;;' 'esac' >> "$PKGBUILD0"
+printf '{"resultcount":1,"results":[{"Version":"1.0.0-4"}]}\n' >| "$AUR_RPC_RESPONSE"
+check_published_pkgrel 5 "AUR RPC (demo)"
+grep -F -q 'https://aur.archlinux.org/rpc/v5/info/demo' "$AUR_RPC_CALLS" || fail "RPC did not look up the recipe's pkgname"
+grep -F -q 'info/release-demo' "$AUR_RPC_CALLS" && fail "RPC looked up the pkgbase instead of the pkgname"
+printf 'pkgbase = release-demo\n' >| "$SRCINFO"
 write_pkgbuild "$PKGBUILD0" 1.0.0 1
 
 for response in '{"error":"unavailable"}' 'invalid JSON' '{"resultcount":1,"results":[]}'; do
