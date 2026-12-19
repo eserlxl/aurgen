@@ -481,6 +481,77 @@ mv "$clone/fix.patch" "$tmp/fix.patch.aside"
 git -C "$clone" reset -q --hard "$behind_head"
 ( mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
 [[ "$(<"$clone/fix.patch")" == "published" ]] || fail "aur-pull did not check out the published fix.patch"
+# A rollback that restores an earlier .gitignore keeps a file the current rules ignore: the
+# preview does not list it, and the real run removes only the untracked files the preview listed.
+# The ignore rule comes from an uncommitted edit, then from an unpushed commit.
+printf '*.log\n' > "$other/.gitignore"
+git -C "$other" add .gitignore && commit_in "$other" "add .gitignore" && git -C "$other" push -q origin HEAD:master
+( mode_aur_pull ) >"$tmp/gitignore-pull.out" 2>"$tmp/gitignore-pull.err" || fail "aur-pull failed to fetch the tracked .gitignore" "$tmp/gitignore-pull.err"
+printf 'local\001draft\nwork\n' > "$tmp/draft.patch.expected"
+for rb_case in dirty committed; do
+    # "stray*" is ignored literally; kept as a glob, its name would also keep stray.txt.
+    printf 'draft.patch\nstray[*]\n' >> "$clone/.gitignore"
+    if [[ "$rb_case" == committed ]]; then
+        git -C "$clone" add .gitignore && commit_in "$clone" "ignore draft.patch"
+    fi
+    cp "$tmp/draft.patch.expected" "$clone/draft.patch"
+    printf 'kept\n' > "$clone/stray*"
+    printf 'stray\n' > "$clone/stray.txt"
+    ( AURGEN_ROLLBACK=1 dry_run=1 mode_aur_deploy ) >"$tmp/gi-rb-$rb_case-dry.out" 2>"$tmp/gi-rb-$rb_case-dry.err" \
+        || fail "the rollback preview ($rb_case ignore rule) failed" "$tmp/gi-rb-$rb_case-dry.err"
+    grep -Fq "stray.txt" "$tmp/gi-rb-$rb_case-dry.out" \
+        || fail "the rollback preview ($rb_case ignore rule) did not list the untracked stray.txt" "$tmp/gi-rb-$rb_case-dry.out"
+    if grep -Fq "draft.patch" "$tmp/gi-rb-$rb_case-dry.out" "$tmp/gi-rb-$rb_case-dry.err"; then
+        fail "the rollback preview ($rb_case ignore rule) promised to remove the ignored draft.patch" "$tmp/gi-rb-$rb_case-dry.out"
+    fi
+    ( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/gi-rb-$rb_case.out" 2>"$tmp/gi-rb-$rb_case.err" \
+        || fail "the rollback ($rb_case ignore rule) failed" "$tmp/gi-rb-$rb_case.err"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$(git -C "$upstream" rev-parse master)" ]] \
+        || fail "the rollback ($rb_case ignore rule) did not leave the clone at origin's master"
+    [[ "$(<"$clone/.gitignore")" == '*.log' ]] || fail "the rollback ($rb_case ignore rule) did not restore the published .gitignore"
+    [[ ! -e "$clone/stray.txt" ]] || fail "the rollback ($rb_case ignore rule) left the untracked stray.txt"
+    cmp -s "$tmp/draft.patch.expected" "$clone/draft.patch" \
+        || fail "the rollback ($rb_case ignore rule) removed or altered the ignored draft.patch"
+    [[ "$(<"$clone/stray*")" == kept ]] || fail "the rollback ($rb_case ignore rule) removed the ignored stray*"
+    [[ "$(git -C "$clone" status --porcelain)" == $'?? draft.patch\n?? stray*' ]] \
+        || fail "the rollback ($rb_case ignore rule) left other changes: $(git -C "$clone" status --porcelain)"
+    rm -f "$clone/draft.patch" "$clone/stray*"
+done
+# A local change that drops a published ignore rule exposes nothing either: the reset restores the
+# rule before the clean, so the files it ignores stay. The rule goes in an uncommitted edit, then in
+# an unpushed commit.
+for rb_case in dirty committed; do
+    printf 'built\n' > "$clone/build.log"
+    printf '# no rules\n' > "$clone/.gitignore"
+    if [[ "$rb_case" == committed ]]; then
+        git -C "$clone" add .gitignore && commit_in "$clone" "drop the *.log rule"
+    fi
+    printf 'stray\n' > "$clone/stray.txt"
+    ( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/gi-drop-$rb_case.out" 2>"$tmp/gi-drop-$rb_case.err" \
+        || fail "the rollback ($rb_case dropped rule) failed" "$tmp/gi-drop-$rb_case.err"
+    [[ "$(<"$clone/.gitignore")" == '*.log' ]] || fail "the rollback ($rb_case dropped rule) did not restore the published .gitignore"
+    [[ "$(<"$clone/build.log")" == built ]] || fail "the rollback ($rb_case dropped rule) removed build.log, ignored by the restored rule"
+    [[ ! -e "$clone/stray.txt" ]] || fail "the rollback ($rb_case dropped rule) left the untracked stray.txt"
+    rm -f "$clone/build.log"
+done
+# A reset that fails removes no untracked file: the clean runs only after a successful reset.
+printf 'local edit\n' >> "$clone/src/upstream.patch"
+printf 'stray\n' > "$clone/stray.txt"
+chmod 0555 "$clone/src"
+if [[ -w "$clone/src" ]]; then
+    echo "SKIP failed-reset rollback check: the read-only directory stays writable for this user"
+elif ( AURGEN_ROLLBACK=1 mode_aur_deploy ) >"$tmp/rb-reset-fail.out" 2>"$tmp/rb-reset-fail.err"; then
+    fail "the rollback succeeded although its reset could not restore src/upstream.patch" "$tmp/rb-reset-fail.err"
+else
+    grep -Fq "Failed to reset working tree" "$tmp/rb-reset-fail.err" \
+        || fail "the rollback did not fail at the reset" "$tmp/rb-reset-fail.err"
+    [[ "$(<"$clone/stray.txt")" == stray ]] || fail "the rollback removed untracked files before its reset failed"
+fi
+chmod 0755 "$clone/src"
+git -C "$clone" checkout -q -- src/upstream.patch
+rm -f "$clone/stray.txt"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] \
+    || fail "the failed-reset check left the clone dirty: $(git -C "$clone" status --porcelain)"
 
 # 12. origin must name this package's AUR repository after insteadOf rewrites. Anything else is
 # refused before ssh queries it with the AUR key, and embedded credentials stay out of the message.

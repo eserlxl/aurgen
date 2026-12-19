@@ -464,6 +464,32 @@ _aur_rollback_repo() (
         return 0
     fi
 
+    # The clean after the reset keeps what the restored ignore rules ignore. Files ignored before the
+    # reset stay too: a reset that restores an earlier .gitignore must not expose them to the clean.
+    # Each is excluded as an anchored pattern with its glob characters escaped, so it matches only itself.
+    local -a keep_ignored=()
+    if [[ -n "$git_status" ]]; then
+        local -a ignored_paths=()
+        local path literal char i
+        mapfile -d '' -t ignored_paths < <(
+            GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null
+        )
+        if ! wait "$!"; then
+            err "[aur-integration] Failed to list ignored files in $aur_repo_path"
+            return 1
+        fi
+        for path in "${ignored_paths[@]}"; do
+            path="${path%/}"
+            literal=""
+            for (( i = 0; i < ${#path}; i++ )); do
+                char="${path:i:1}"
+                [[ "$char" == [\\*?[\ ] ]] && literal+="\\"
+                literal+="$char"
+            done
+            keep_ignored+=(-e "/$literal")
+        done
+    fi
+
     if (( ahead_count > 0 )); then
         log "[aur-integration] Resetting $ahead_count unpushed commit(s) to $upstream_short in $aur_repo_path"
         if ! _aur_clone_git "$aur_repo_path" reset --hard "$tip" >>"$AURGEN_ERROR_LOG" 2>&1; then
@@ -479,7 +505,7 @@ _aur_rollback_repo() (
     fi
 
     if [[ -n "$git_status" ]]; then
-        if ! _aur_clone_git "$aur_repo_path" clean -fd >>"$AURGEN_ERROR_LOG" 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" clean -fd "${keep_ignored[@]}" >>"$AURGEN_ERROR_LOG" 2>&1; then
             err "[aur-integration] Failed to remove untracked files in $aur_repo_path"
             return 1
         fi
