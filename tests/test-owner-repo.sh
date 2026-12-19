@@ -295,6 +295,31 @@ fi
 git -C "$tag_repo" push -q "https://github.com/team/tool.git" refs/tags/v1.0.0 || exit 1
 check_remote_tag team || fail "the tag check failed with the tag on the GH_USER repository" "$tmp/tag.err"
 
+# GitHub owner names are case-insensitive: GH_USER=Fork names origin's owner fork, so it is not
+# an override and --push-tag keeps origin. remote-Fork catches a push to the respelled URL.
+git init -q --bare "$tmp/remote-Fork/tool.git" || exit 1
+git -C "$tag_repo" config "url.$tmp/remote-Fork/tool.git.insteadOf" "https://github.com/Fork/tool.git" || exit 1
+run_tag_lib Fork eval '_aur_load_source_filter && aurgen_owner_override_url' \
+    || fail "the owner override lookup failed for GH_USER=Fork" "$tmp/tag.err"
+[[ ! -s "$tmp/tag.out" ]] || fail "GH_USER=Fork was taken as an owner other than origin's fork" "$tmp/tag.out"
+git -C "$tag_repo" tag -a v1.4.0 -m v1.4.0 || exit 1
+PKG_SOURCE=release PKGBUILD0="$tmp/recipe-release/PKGBUILD.0" AURGEN_PUSH_TAG=1 check_remote_tag Fork v1.4.0 \
+    || fail "AURGEN_PUSH_TAG=1 failed for GH_USER=Fork on origin fork" "$tmp/tag.err"
+remote_has_tag fork v1.4.0 || fail "AURGEN_PUSH_TAG=1 did not push v1.4.0 to origin for GH_USER=Fork" "$tmp/tag.err"
+if remote_has_tag Fork v1.4.0 || remote_has_tag team v1.4.0; then
+    fail "AURGEN_PUSH_TAG=1 pushed v1.4.0 away from origin for GH_USER=Fork" "$tmp/tag.err"
+fi
+# The fold is ASCII-only: under a Turkish locale I would lower-case to a dotless i.
+if grep -Eqix 'tr_TR\.utf-?8' < <(locale -a 2>/dev/null); then
+    git -C "$tag_repo" remote set-url origin "https://github.com/lixil/tool.git" || exit 1
+    LC_ALL=tr_TR.UTF-8 run_tag_lib LIXIL eval '_aur_load_source_filter && aurgen_owner_override_url' \
+        || fail "the owner override lookup failed for GH_USER=LIXIL under tr_TR" "$tmp/tag.err"
+    [[ ! -s "$tmp/tag.out" ]] || fail "GH_USER=LIXIL was taken as an owner other than origin's lixil under tr_TR" "$tmp/tag.out"
+    git -C "$tag_repo" remote set-url origin "https://github.com/fork/tool.git" || exit 1
+else
+    printf 'SKIP: no tr_TR.UTF-8 locale, Turkish owner fold row not run\n'
+fi
+
 # A DEBUG_LEVEL=2 aur run traces the override lookup; an origin with a credential must not reach stderr.
 token="ghp_ownerOverrideSecret0123456789"
 git -C "$tag_repo" remote set-url origin "https://user:$token@github.com/fork/tool.git" || exit 1

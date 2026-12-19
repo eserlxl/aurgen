@@ -244,7 +244,10 @@ aurgen_owner_override_url() {
     # Read without tracing and without userinfo: aur reaches this after set -x under DEBUG_LEVEL=2.
     origin=$(_import_origin_url git -C "${PROJECT_ROOT:-.}") || return 0
     aurgen_is_github_remote "$origin" && [[ "$origin" =~ github\.com[:/]([^/]+)/[^/]+$ ]] || return 0
-    [[ "$GH_USER" != "${BASH_REMATCH[1]}" ]] || return 0
+    # GitHub owner names are case-insensitive. Fold ASCII only: under a Turkish locale I
+    # would fold to a dotless i and miss the origin owner.
+    local LC_ALL=C owner="${BASH_REMATCH[1]}"
+    [[ "${GH_USER,,}" != "${owner,,}" ]] || return 0
     printf 'https://github.com/%s/%s\n' "$GH_USER" "${REPO_NAME:-${PKGNAME:-}}"
 }
 
