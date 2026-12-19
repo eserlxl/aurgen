@@ -446,6 +446,33 @@ git -C "$tracked" commit -q -m recipe || exit 1
 grep -qx 'pkgname=tmpcleaner' "$tracked/aur/PKGBUILD" ||
     fail "aurgen local beside a tracked recipe did not use the config" "$tracked/aur/PKGBUILD"
 
+# assume-unchanged and skip-worktree hide a local edit from git diff, so a
+# tracked recipe carrying either flag is not restorable: generation refuses
+# and leaves both the edited file and the index flag as they were.
+for hide_flag in assume-unchanged skip-worktree; do
+    for hidden in PKGBUILD .SRCINFO; do
+        hidden_repo="$tmp/hidden-$hide_flag$hidden"
+        make_guard_repo "$hidden_repo"
+        git -C "$hidden_repo" add -f aur/PKGBUILD aur/.SRCINFO aur/aurgen.install.yaml || exit 1
+        git -C "$hidden_repo" commit -q -m recipe || exit 1
+        git -C "$hidden_repo" update-index "--$hide_flag" -- "aur/$hidden" || exit 1
+        hidden_tag="$(git -C "$hidden_repo" ls-files -v -- "aur/$hidden")" || exit 1
+        [[ "$hidden_tag" != "H aur/$hidden" ]] || fail "update-index --$hide_flag set no flag on $hidden"
+        printf 'hidden edit\n' >| "$hidden_repo/aur/$hidden" || exit 1
+        git -C "$hidden_repo" diff --quiet HEAD -- "aur/$hidden" ||
+            fail "--$hide_flag did not hide the $hidden edit from git diff"
+        if (cd "$hidden_repo" && "$ROOT/bin/aurgen" -n local) >|"$tmp/git.out" 2>|"$tmp/git.err"; then
+            fail "aurgen local overwrote a $hidden whose edit --$hide_flag hides from Git"
+        fi
+        grep -Fq "config import" "$tmp/git.err" || fail "the --$hide_flag refusal did not name config import"
+        grep -qx 'hidden edit' "$hidden_repo/aur/$hidden" ||
+            fail "the --$hide_flag refusal changed the edited $hidden" "$hidden_repo/aur/$hidden"
+        [[ ! -e "$hidden_repo/aur/PKGBUILD.0" ]] || fail "the --$hide_flag refusal wrote aur/PKGBUILD.0"
+        [[ "$(git -C "$hidden_repo" ls-files -v -- "aur/$hidden")" == "$hidden_tag" ]] ||
+            fail "aurgen local changed the --$hide_flag flag on $hidden"
+    done
+done
+
 if (( sandbox )); then
     # aur-init takes its clone name from the first-run import (linux-tmpcleaner),
     # not from the repository name (tmpcleaner), in the preview as in the real run.

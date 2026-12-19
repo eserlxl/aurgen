@@ -35,13 +35,16 @@ _import_recipe_unimported() {
 
 # True when Git can restore <dir>/PKGBUILD and, when present, <dir>/.SRCINFO:
 # each is tracked and matches the committed version. git diff succeeds for an
-# untracked file, so ls-files must vouch for it first. Read-only queries;
-# outside a work tree the recipe is unrecoverable.
+# untracked file, so ls-files must vouch for it first. An entry marked
+# assume-unchanged or skip-worktree (tag other than H) hides its local edits
+# from git diff, so it never counts as restorable; the flags stay untouched.
+# Read-only queries; outside a work tree the recipe is unrecoverable.
 _import_recipe_in_git() {
-    local dir="$1" file
+    local dir="$1" file entry
     for file in PKGBUILD .SRCINFO; do
         [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
-        GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || return 1
+        entry=$(GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files -v --error-unmatch -- "$file" 2>/dev/null) || return 1
+        [[ "$entry" == "H $file" ]] || return 1
         GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
     done
 }

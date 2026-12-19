@@ -562,6 +562,42 @@ if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf 'pkgname=track-demo\n') ||
     cat "$tmp/clean-edited-srcinfo.out"
     exit 1
 fi
+# assume-unchanged and skip-worktree hide a local edit from git diff: clean
+# must keep the recipe and its snapshots, and leave the index flag alone.
+for hide_flag in assume-unchanged skip-worktree; do
+    for hidden in PKGBUILD .SRCINFO; do
+        printf 'pkgname=track-demo\n' >| "$track_clone/aur/PKGBUILD"
+        printf 'pkgbase = track-demo\n' >| "$track_clone/aur/.SRCINFO"
+        printf 'pkgname=track-demo-prev\n' >| "$track_clone/aur/PKGBUILD.prev"
+        printf 'pkgbase = track-demo-prev\n' >| "$track_clone/aur/.SRCINFO.prev"
+        git -C "$track_clone" update-index "--$hide_flag" -- "aur/$hidden" || exit 1
+        hidden_tag="$(git -C "$track_clone" ls-files -v -- "aur/$hidden")" || exit 1
+        [[ "$hidden_tag" != "H aur/$hidden" ]] || { echo "update-index --$hide_flag set no flag on $hidden"; exit 1; }
+        printf 'hidden edit\n' >| "$track_clone/aur/$hidden"
+        git -C "$track_clone" diff --quiet HEAD -- "aur/$hidden" ||
+            { echo "--$hide_flag did not hide the $hidden edit from git diff"; exit 1; }
+        (cd "$track_clone" && "$ROOT/bin/aurgen" clean </dev/null) >| "$tmp/clean-hidden.out" 2>&1 ||
+            { echo "aurgen clean failed on a $hide_flag $hidden"; cat "$tmp/clean-hidden.out"; exit 1; }
+        if [[ "$hidden" == PKGBUILD ]]; then
+            want_pkgbuild='hidden edit\n' want_srcinfo='pkgbase = track-demo\n'
+        else
+            want_pkgbuild='pkgname=track-demo\n' want_srcinfo='hidden edit\n'
+        fi
+        # shellcheck disable=SC2059 # the expected contents are printf formats
+        if ! cmp -s "$track_clone/aur/PKGBUILD" <(printf "$want_pkgbuild") ||
+            ! cmp -s "$track_clone/aur/.SRCINFO" <(printf "$want_srcinfo") ||
+            ! cmp -s "$track_clone/aur/PKGBUILD.prev" <(printf 'pkgname=track-demo-prev\n') ||
+            ! cmp -s "$track_clone/aur/.SRCINFO.prev" <(printf 'pkgbase = track-demo-prev\n') ||
+            ! grep -Fq "'aurgen config import'" "$tmp/clean-hidden.out"; then
+            echo "aurgen clean deleted a recipe whose $hidden edit --$hide_flag hides from Git"
+            cat "$tmp/clean-hidden.out"
+            exit 1
+        fi
+        [[ "$(git -C "$track_clone" ls-files -v -- "aur/$hidden")" == "$hidden_tag" ]] ||
+            { echo "aurgen clean changed the --$hide_flag flag on $hidden"; exit 1; }
+        git -C "$track_clone" update-index "--no-$hide_flag" -- "aur/$hidden" || exit 1
+    done
+done
 
 # In a Git work tree, git diff HEAD succeeds for an untracked file: only the
 # ls-files check stops clean from treating an untracked recipe, or an untracked
