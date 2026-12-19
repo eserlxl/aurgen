@@ -676,6 +676,26 @@ fi
 if ! grep -Fq "${manual_archives[0]}" "$tmp/aur.out"; then
     fail "manual upload should name the retained files" "$tmp/aur.out"
 fi
+if ! grep -Fxq 'After uploading both files, re-run aurgen aur' "$tmp/aur.out"; then
+    fail "manual upload without -c should suggest a bare aurgen aur re-run" "$tmp/aur.out"
+fi
+# After aurgen -c <file> aur, the re-run hint must keep -c, or it releases the
+# default configuration instead.
+nogh_config="$tmp/nogh config/install.yaml"
+mkdir -p "${nogh_config%/*}"
+cp "$repo/aur/aurgen.install.yaml" "$nogh_config"
+rm -rf "$repo"/aur/.aurgen-upload.*
+if AURGEN_CONFIG_FILE="$nogh_config" CURL_STATUS=22 RUN_PATH="$nogh" run_aur; then
+    fail "a real run with -c, without gh and without the asset should fail" "$tmp/aur.err"
+fi
+printf -v nogh_hint 'After uploading both files, re-run aurgen -c %q aur' "$nogh_config"
+if ! grep -Fxq "$nogh_hint" "$tmp/aur.out"; then
+    fail "manual upload after -c should suggest a re-run that keeps -c" "$tmp/aur.out"
+fi
+manual_archives=("$repo"/aur/.aurgen-upload.*/demo-1.0.0.tar.gz)
+if [[ ! -s "${manual_archives[0]}" || ! -s "${manual_archives[0]}.sig" ]]; then
+    fail "manual upload with -c should retain the generated archive and signature" "$tmp/aur.out"
+fi
 if CURL_STATUS=6 RUN_PATH="$nogh" run_aur; then
     fail "a real run without gh should stop when GitHub cannot be reached" "$tmp/aur.err"
 fi

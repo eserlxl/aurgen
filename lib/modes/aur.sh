@@ -1246,7 +1246,7 @@ _aur_publish_release_assets() {
                 exit 1
             fi
             printf 'Please install GitHub CLI (gh) or manually upload %q and %q to the GitHub release page.\n' "$upload_dir/$TARBALL" "$upload_dir/$TARBALL$SIGNATURE_EXT"
-            printf 'After uploading both files, re-run aurgen aur\n'
+            printf 'After uploading both files, re-run %s aur\n' "$(aurgen_next_cmd)"
             exit 1
         fi
     fi
