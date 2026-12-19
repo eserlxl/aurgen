@@ -347,6 +347,36 @@ if AUR_REPO_DIR="$tmp/corrupt-clones" dry_run=1 deploy_to_aur demopkg >|"$tmp/co
     cat "$tmp/corrupt.out"
     exit 1
 fi
+# Both listings name aur-init with the -c config: a bare aur-init would act on the default
+# config's clone directory. Without a config the hint stays bare.
+hint_cfg="$tmp/hint cfg/aurgen.install.yaml"
+hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
+corrupt="$tmp/corrupt-clones/demopkg"
+# Usage: corrupt_hint <name> <expected text> [VAR=value...] <function> [args...]
+# The function runs in a subshell with the variables exported; it must fail and print the text.
+corrupt_hint() {
+    local name="$1" expected="$2"
+    shift 2
+    if (
+        while [[ "$1" == *=* ]]; do
+            export "${1?}"
+            shift
+        done
+        "$@"
+    ) >|"$tmp/$name.out" 2>|"$tmp/$name.err" || ! grep -Fq -- "$expected" "$tmp/$name.err"; then
+        echo "$name: an uninspectable clone did not fail with: $expected"
+        cat "$tmp/$name.out" "$tmp/$name.err"
+        exit 1
+    fi
+}
+stale_msg="Cannot list tracked install files: $corrupt exists but is not a readable AUR clone root. Move it aside or run"
+corrupt_hint stale-bare "$stale_msg aurgen aur-init." aur_stale_install_files "$corrupt" new.install "$SRCINFO"
+corrupt_hint stale-cfg "$stale_msg $hint_next aur-init." \
+    AURGEN_CONFIG_FILE="$hint_cfg" aur_stale_install_files "$corrupt" new.install "$SRCINFO"
+prune_msg="Cannot list tracked files: $corrupt exists but is not a readable AUR clone root. Move it aside or run"
+corrupt_hint prune-bare "$prune_msg aurgen aur-init." AUR_PRUNE_EXTRA_FILES=true aur_pruned_extra_files "$corrupt" "$SRCINFO"
+corrupt_hint prune-cfg "$prune_msg $hint_next aur-init." \
+    AUR_PRUNE_EXTRA_FILES=true AURGEN_CONFIG_FILE="$hint_cfg" aur_pruned_extra_files "$corrupt" "$SRCINFO"
 rm -rf -- "$tmp/corrupt-clones"
 
 # A deploy launched by a source hook must fetch, commit and push from the AUR clone.
@@ -849,6 +879,18 @@ fi
 if ! grep -Fq "aurgen aur-init" "$tmp/collide-direct.err"; then
     echo "init_aur_repo collision error did not mention aurgen aur-init"
     cat "$tmp/collide-direct.err"
+    exit 1
+fi
+collide_msg="Destination already exists at $AUR_REPO_DIR/collide-file; move/remove it or run"
+if ! grep -Fq "$collide_msg 'aurgen aur-init' to reinitialize" "$tmp/collide-direct.err"; then
+    echo "init_aur_repo collision error did not name a bare aurgen aur-init without a config"
+    cat "$tmp/collide-direct.err"
+    exit 1
+fi
+if AURGEN_CONFIG_FILE="$hint_cfg" init_aur_repo collide-file >|"$tmp/collide-cfg.out" 2>|"$tmp/collide-cfg.err" \
+    || ! grep -Fq "$collide_msg '$hint_next aur-init' to reinitialize" "$tmp/collide-cfg.err"; then
+    echo "init_aur_repo collision error under -c did not keep the config in its aur-init hint"
+    cat "$tmp/collide-cfg.out" "$tmp/collide-cfg.err"
     exit 1
 fi
 if [[ -s "$GIT_CLONE_LOG" || "$(cat "$AUR_REPO_DIR/collide-file")" != "keep me" ]]; then

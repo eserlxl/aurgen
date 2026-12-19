@@ -361,6 +361,13 @@ deploy_refused symlink "Refusing to use the symlinked AUR clone at $clone"
 rm "$clone"
 mkdir "$clone"
 deploy_refused stray "$clone exists but is not the root of a git clone"
+stray_msg="[aur-integration] $clone exists but is not the root of a git clone; move/remove it or run"
+expect_refused stray "$stray_msg 'aurgen aur-init' to reinitialize"
+# Under -c the hint keeps the config: a bare aur-init would act on the default config's clones.
+stray_cfg="$tmp/stray cfg/aurgen.install.yaml"
+mkdir -p -- "${stray_cfg%/*}" && cp -- "$repo_main/aur/aurgen.install.yaml" "$stray_cfg" || exit 1
+stray_next="aurgen -c $(printf '%q' "$(realpath -m -- "$stray_cfg")")"
+deploy_refused stray-cfg "$stray_msg '$stray_next aur-init' to reinitialize" -c "$stray_cfg" --deploy
 rmdir "$clone"
 mv "$clones/real" "$clone"
 

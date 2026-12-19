@@ -290,6 +290,14 @@ git -C "$clone" checkout -q -- PKGBUILD
 mv "$clone" "$tmp/clone-real"
 mkdir "$clone"
 refused stray "$clone exists but is not the root of a git clone" --pull aur
+stray_msg="[aur-pull] $clone exists but is not the root of a git clone; move/remove it or run"
+grep -Fq -- "$stray_msg 'aurgen aur-init' to reinitialize" "$tmp/stray.err" \
+    || fail "stray: the aur-init hint is not bare without -c" stray
+# Under -c the hint keeps the config: a bare aur-init would act on the default config's clones.
+stray_cfg="$tmp/stray cfg/aurgen.install.yaml"
+mkdir -p -- "${stray_cfg%/*}" && cp -- "$repo/aur/aurgen.install.yaml" "$stray_cfg" || exit 1
+stray_next="aurgen -c $(printf '%q' "$(realpath -m -- "$stray_cfg")")"
+refused stray-cfg "$stray_msg '$stray_next aur-init' to reinitialize" -c "$stray_cfg" --pull aur
 rmdir "$clone"
 
 # --- 8. A clone that does not exist yet is skipped. ---
