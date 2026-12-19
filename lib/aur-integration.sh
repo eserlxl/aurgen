@@ -587,6 +587,16 @@ _aur_validate_clone_target() {
         err "[aur-integration] Refusing to use the symlinked AUR clone at $AUR_REPO_DIR/$1"
         return 1
     fi
+    # Replacement, rollback and deployment would move, reset or clean the project itself.
+    # The entry is resolved through its parent: a symlink entry is replaced, never followed.
+    local clone_dir project_dir
+    clone_dir=$(realpath -m -- "$AUR_REPO_DIR") || return 1
+    clone_dir="${clone_dir%/}/$1"
+    project_dir=$(realpath -m -- "${PROJECT_ROOT:-$PWD}") || return 1
+    if [[ "$project_dir" == "$clone_dir" || "$project_dir" == "$clone_dir"/* ]]; then
+        err "[aur-integration] Refusing to use $AUR_REPO_DIR/$1 as the AUR clone: it is or contains the project at $project_dir. Set aur_integration.aur_repo_dir in aurgen.install.yaml to another directory."
+        return 1
+    fi
 }
 
 # Run a clone operation in the calling shell so its results reach the caller.

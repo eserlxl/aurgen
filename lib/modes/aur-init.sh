@@ -34,6 +34,7 @@ mode_aur_init() {
     # shellcheck disable=SC2154 # dry_run is set by the caller; default to 0 if unset
     : "${dry_run:=0}"
     if (( dry_run )); then
+        _aur_validate_clone_target "$aur_name" --init || return 1
         _aur_init_package "$aur_name"
     else
         _aur_with_clone_lock --init _aur_init_package "$aur_name"

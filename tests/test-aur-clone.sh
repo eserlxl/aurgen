@@ -1217,4 +1217,76 @@ if [[ ! -f "$clone/keep.txt" || -d "$clone/.git" ]]; then
     exit 1
 fi
 
+# 8) aur_repo_dir: .. in a checkout named after the package selects the project itself as the
+# clone. Confirmed initialization, rollback and their previews refuse it and leave it intact.
+(
+    export PATH="$stub:$saved_path"
+    selfref="$tmp/selfref"
+    selfref_up="$tmp/selfref-upstream.git"
+    export PROJECT_ROOT="$selfref/demo" PKGNAME=demo SRCINFO="$tmp/absent.SRCINFO" SSH_STUB_LOG="$tmp/selfref.ssh"
+    export AUR_DIR="$PROJECT_ROOT/aur"
+    "$real_git" init -q --bare -b master "$selfref_up" || exit 1
+    "$real_git" init -q -b master "$PROJECT_ROOT" || exit 1
+    "$real_git" -C "$PROJECT_ROOT" config user.email "test@example.com"
+    "$real_git" -C "$PROJECT_ROOT" config user.name "AURGen Test"
+    "$real_git" -C "$PROJECT_ROOT" config commit.gpgsign false
+    mkdir -p "$AUR_DIR" || exit 1
+    printf 'aur_integration:\n  aur_repo_dir: ..\n  auto_push: false\n' >| "$AUR_DIR/aurgen.install.yaml"
+    printf 'pushed\n' >| "$PROJECT_ROOT/tracked.txt"
+    "$real_git" -C "$PROJECT_ROOT" add tracked.txt aur/aurgen.install.yaml || exit 1
+    "$real_git" -C "$PROJECT_ROOT" commit -q -m init || exit 1
+    "$real_git" -C "$PROJECT_ROOT" remote add origin "$selfref_up" || exit 1
+    "$real_git" -C "$PROJECT_ROOT" push -q -u origin master 2>/dev/null || exit 1
+    printf 'unpushed\n' >| "$PROJECT_ROOT/tracked.txt"
+    "$real_git" -C "$PROJECT_ROOT" commit -q -am local || exit 1
+    printf 'tracked edit\n' >| "$PROJECT_ROOT/tracked.txt"
+    printf 'keep\n' >| "$PROJECT_ROOT/sentinel.untracked"
+    selfref_head=$("$real_git" -C "$PROJECT_ROOT" rev-parse HEAD) || exit 1
+    selfref_gitdir=$(stat -c '%d:%i' -- "$PROJECT_ROOT/.git") || exit 1
+    selfref_intact() {
+        [[ "$("$real_git" -C "$PROJECT_ROOT" rev-parse HEAD 2>/dev/null)" == "$selfref_head" &&
+            "$(stat -c '%d:%i' -- "$PROJECT_ROOT/.git" 2>/dev/null)" == "$selfref_gitdir" &&
+            "$(cat "$PROJECT_ROOT/tracked.txt" 2>/dev/null)" == "tracked edit" &&
+            -f "$PROJECT_ROOT/sentinel.untracked" && ! -s "$GIT_CLONE_LOG" ]] &&
+            [[ -z "$(find "$selfref" -maxdepth 1 \( -name '.aur-clone.*' -o -name '.aur-init-backup.*' \) -print)" ]]
+    }
+    load_aur_integration_config || exit 1
+    if [[ "$AUR_REPO_DIR" != "$selfref" ]]; then
+        echo "aur_repo_dir: .. did not resolve to the project's parent: [$AUR_REPO_DIR]"
+        exit 1
+    fi
+    : >| "$GIT_CLONE_LOG"
+    for selfref_dry in 0 1; do
+        if (
+            # shellcheck source=../lib/modes/aur-init.sh
+            source "$ROOT/lib/modes/aur-init.sh"
+            have_tty() { return 0; }
+            export FAIL_AUR_CLONE=0 dry_run="$selfref_dry"
+            mode_aur_init <<< "y"
+        ) >|"$tmp/selfref-init.out" 2>&1 || ! grep -Fq 'it is or contains the project' "$tmp/selfref-init.out" ||
+            ! selfref_intact; then
+            echo "aur-init (dry_run=$selfref_dry) did not refuse a clone path that is the project"
+            cat "$tmp/selfref-init.out"
+            exit 1
+        fi
+        if dry_run="$selfref_dry" rollback_aur_repo demo >|"$tmp/selfref-rb.out" 2>&1 ||
+            ! grep -Fq 'it is or contains the project' "$tmp/selfref-rb.out" || ! selfref_intact; then
+            echo "rollback (dry_run=$selfref_dry) did not refuse a clone path that is the project"
+            cat "$tmp/selfref-rb.out"
+            exit 1
+        fi
+    done
+    # The project's grandparent is refused too, but a clone beneath the project, a sibling
+    # and a symlink entry that initialization replaces without following stay usable.
+    mkdir -p "$selfref/nest" || exit 1
+    ln -s "$PROJECT_ROOT" "$selfref/nest/link" || exit 1
+    if AUR_REPO_DIR="$tmp" _aur_validate_clone_target selfref 2>/dev/null ||
+        ! AUR_REPO_DIR="$PROJECT_ROOT/clones" _aur_validate_clone_target demo ||
+        ! AUR_REPO_DIR="$selfref" _aur_validate_clone_target demo2 ||
+        ! AUR_REPO_DIR="$selfref/nest" _aur_validate_clone_target link --init; then
+        echo "clone target check misjudged an ancestor, nested, sibling or symlinked clone of the project"
+        exit 1
+    fi
+) || exit 1
+
 echo "PASS test-aur-clone.sh"
