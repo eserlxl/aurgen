@@ -1035,6 +1035,43 @@ if ! (
     fail "lib/valid-modes.sh unit assertions failed"
 fi
 
+# The maintained mode lists must follow the tree: every lib/modes/*.sh file has an entry in
+# PROJECT-STRUCTURE.md's Mode Implementations list, and every aur-* mode in VALID_MODES has a
+# row in the quick reference Commands table.
+structure_doc="$ROOT/doc/PROJECT-STRUCTURE.md"
+quick_doc="$ROOT/doc/AUR-QUICK-REFERENCE.md"
+if [[ ! -f "$structure_doc" || ! -f "$quick_doc" ]]; then
+    echo "SKIP: doc/PROJECT-STRUCTURE.md or doc/AUR-QUICK-REFERENCE.md is absent; mode lists not checked"
+else
+    mode_list=$(awk '/^### Mode Implementations \(`lib\/modes\/`\)$/ { on = 1; next } on && /^#/ { exit } on { print }' "$structure_doc")
+    [[ -n "$mode_list" ]] || fail "$structure_doc has no Mode Implementations list"
+    mode_files=("$ROOT"/lib/modes/*.sh)
+    [[ -f "${mode_files[0]}" ]] || fail "lib/modes/ has no mode files"
+    for mode_file in "${mode_files[@]}"; do
+        mode_base=${mode_file##*/}
+        grep -Fq -- "- \`$mode_base\` — " <<<"$mode_list" \
+            || fail "$structure_doc Mode Implementations does not list lib/modes/$mode_base"
+    done
+    grep -Fq -- '`aur-pull`' <<<"$(grep -F -- '- `aur-deploy.sh` — ' <<<"$mode_list")" \
+        || fail "$structure_doc Mode Implementations does not name aur-pull on the aur-deploy.sh entry"
+
+    commands_table=$(awk '$0 == "## Commands" { on = 1; next } on && /^## / { exit } on { print }' "$quick_doc")
+    [[ -n "$commands_table" ]] || fail "$quick_doc has no Commands table"
+    aur_modes=$(
+        # shellcheck source=../lib/valid-modes.sh
+        source "$ROOT/lib/valid-modes.sh"
+        for m in "${VALID_MODES[@]}"; do
+            [[ "$m" != aur-* ]] || printf '%s\n' "$m"
+        done
+    )
+    [[ "$aur_modes" == $'aur-init\naur-deploy\naur-push\naur-pull\naur-status' ]] \
+        || fail "VALID_MODES aur-* modes changed; got: $aur_modes"
+    while IFS= read -r m; do
+        grep -Fq -- "| \`aurgen $m\` | " <<<"$commands_table" \
+            || fail "$quick_doc Commands table has no \`aurgen $m\` row"
+    done <<<"$aur_modes"
+fi
+
 # Preflight refusals (missing/non-GitHub origin, --dry-run clean/golden, missing required tools)
 # must fail fast before aurgen_init creates aur/ or mutates a tracked .gitattributes.
 preflight="$tmp/preflight-clean"

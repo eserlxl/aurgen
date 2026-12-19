@@ -65,11 +65,12 @@ Individual mode implementations that handle specific packaging workflows:
 - `aur.sh` — AUR release package mode
 - `git.sh` — AUR VCS package mode
 - `aur-init.sh` — AUR repository initialization mode
-- `aur-deploy.sh` — AUR package deployment and `aur-push` modes
+- `aur-deploy.sh` — AUR package deployment, `aur-push` and `aur-pull` modes
 - `aur-status.sh` — AUR repository status checking mode
 - `doctor.sh` — Read-only preflight readiness diagnostics mode
 - `local.sh` — Local build and test mode
 - `clean.sh` — Cleanup mode
+- `recover.sh` — Recovery mode: restores the backups an interrupted `local`, `aur` or `git` run left in `aur/`
 - `test.sh` — Testing framework mode
 - `lint.sh` — Code linting mode
 - `golden.sh` — Golden file generation mode
