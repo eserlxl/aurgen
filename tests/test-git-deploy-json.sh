@@ -340,4 +340,20 @@ fi
 grep -Fq -- '--json cannot be combined with --rollback' "$tmp/json-rollback.err" || fail "--json --rollback was not refused" json-rollback
 [[ ! -s "$tmp/json-rollback.out" ]] || fail "refused --json --rollback wrote stdout" json-rollback
 
+# The docs must say --json --deploy prints one merged document, and list the standalone
+# aur-deploy and aur-push documents. Skipped when the tree ships without doc/.
+if [[ -d "$ROOT/doc" ]]; then
+    quick_row=$(grep -F -- '| `aurgen --json aur` |' "$ROOT/doc/AUR-QUICK-REFERENCE.md")
+    [[ -n "$quick_row" ]] || fail "doc/AUR-QUICK-REFERENCE.md has no \`aurgen --json aur\` row"
+    [[ "$quick_row" != *'not with'* ]] || fail "doc/AUR-QUICK-REFERENCE.md still says --json aur excludes --deploy: $quick_row"
+    [[ "$quick_row" == *'--deploy'*'nested `deploy` object'* ]] \
+        || fail "doc/AUR-QUICK-REFERENCE.md --json aur row does not name the nested deploy object: $quick_row"
+    json_entry=$(grep -F -- '- **`--json`**:' "$ROOT/doc/AUR.md")
+    [[ -n "$json_entry" ]] || fail "doc/AUR.md has no --json option entry"
+    for want in '`aur-deploy` (writes one JSON object with `package`, `version`, `committed`, `commit`, `pushed`, and `dry_run`' \
+        '`aur-push` (writes one JSON object with `package`, `commit`, `pushed`, and `dry_run`'; do
+        [[ "$json_entry" == *"$want"* ]] || fail "doc/AUR.md --json entry does not say: $want"
+    done
+fi
+
 echo "test-git-deploy-json: all checks passed"

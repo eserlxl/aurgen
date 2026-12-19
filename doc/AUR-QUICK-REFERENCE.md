@@ -12,7 +12,7 @@
 | `aurgen aur-deploy --rollback` | Destructive: resets every unpushed commit to origin's master, discards uncommitted changes and deletes untracked files in the AUR clone (preview with `--dry-run`; pass `--package <name>` for the sibling clone and the failed run's `-c <file>`) | Recover a diverged clone |
 | `aurgen --diff aur-status` | Show unified diffs against the AUR clone | Review before deploy |
 | `aurgen --json aur-status` | JSON status on stdout; exit `3` when something is pending | Scheduled checks |
-| `aurgen --json aur` | JSON release result on stdout (not with `--deploy`) | CI release step |
+| `aurgen --json aur` | JSON release result on stdout; `--json --deploy aur` (also `git`) prints one document with a nested `deploy` object | CI release step |
 
 Every command takes `-c, --config FILE` to use another configuration file.
 
