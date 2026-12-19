@@ -264,7 +264,12 @@ _aur_deploy_package() {
     else
         log "[aur-deploy] Successfully deployed $deploy_name to AUR"
         log "[aur-deploy] Package has been committed to local AUR repository"
-        log "[aur-deploy] Run 'aurgen aur-push' to push to AUR"
+        # A stubbed deploy library may lack the sibling helper; the hint then names no package.
+        local select=""
+        if declare -F _aur_sibling_package_option >/dev/null; then
+            select=$(_aur_sibling_package_option "$deploy_name")
+        fi
+        log "[aur-deploy] Run '$(aurgen_next_cmd) aur-push$select' to push to AUR"
     fi
     if [[ -n "${_aur_json_fd:-}" ]]; then
         local commit

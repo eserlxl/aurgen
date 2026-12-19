@@ -716,6 +716,14 @@ div_rc=0
 (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/div-prose.out" 2>|"$tmp/div-prose.err" || div_rc=$?
 (( div_rc == 3 )) || { echo "diverged prose exited $div_rc instead of 3"; cat "$tmp/div-prose.out" "$tmp/div-prose.err"; exit 1; }
 grep -Fq "Behind: 2 commit(s) behind upstream and 1 unpushed: the clone has diverged; run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-prose.out" || { echo "diverged prose missing the rollback hint"; cat "$tmp/div-prose.out"; exit 1; }
+# Under -c the rollback keeps the config, %q-quoted, so it resets this configuration's clone.
+hint_cfg="$tmp/hint cfg\\dir/aurgen.install.yaml"
+mkdir -p -- "${hint_cfg%/*}" && cp -- "$diff_proj/aur/aurgen.install.yaml" "$hint_cfg" || exit 1
+hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
+div_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -c "$hint_cfg" aur-status) >|"$tmp/div-cfg.out" 2>|"$tmp/div-cfg.err" || div_rc=$?
+(( div_rc == 3 )) || { echo "diverged -c prose exited $div_rc instead of 3"; cat "$tmp/div-cfg.out" "$tmp/div-cfg.err"; exit 1; }
+grep -Fq "the clone has diverged; run $hint_next aur-deploy --rollback, then git -C $(printf '%q' "$diff_clone") pull --ff-only" "$tmp/div-cfg.out" || { echo "diverged -c prose dropped the config from the rollback hint"; cat "$tmp/div-cfg.out"; exit 1; }
 
 div_json_rc=0
 (cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/div-json.out" 2>|"$tmp/div-json.err" || div_json_rc=$?
@@ -1159,6 +1167,11 @@ rel_rc=0
 (cd "$rel_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/rel-pend.out" 2>|"$tmp/rel-pend.err" || rel_rc=$?
 (( rel_rc == 3 )) || { echo "rel-pend exited $rel_rc instead of 3"; cat "$tmp/rel-pend.out" "$tmp/rel-pend.err"; exit 1; }
 grep -Fq 'Release: 1.1.0 is not packaged yet; run aurgen aur' "$tmp/rel-pend.out" || { echo "rel-pend missing Release line"; cat "$tmp/rel-pend.out"; exit 1; }
+cp -- "$rel_proj/aur/aurgen.install.yaml" "$hint_cfg" || exit 1
+rel_rc=0
+(cd "$rel_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -c "$hint_cfg" aur-status) >|"$tmp/rel-cfg.out" 2>|"$tmp/rel-cfg.err" || rel_rc=$?
+(( rel_rc == 3 )) || { echo "rel-pend -c exited $rel_rc instead of 3"; cat "$tmp/rel-cfg.out" "$tmp/rel-cfg.err"; exit 1; }
+grep -Fxq "Release: 1.1.0 is not packaged yet; run $hint_next aur" "$tmp/rel-cfg.out" || { echo "rel-pend -c dropped the config from the Release line"; cat "$tmp/rel-cfg.out"; exit 1; }
 awk '
     /^Version:/ { v = NR }
     /^Release: 1\.1\.0 is not packaged yet; run aurgen aur$/ { r = NR }

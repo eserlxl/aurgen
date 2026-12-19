@@ -222,6 +222,75 @@ grep -Fq "run aurgen aur-deploy --rollback --package demo, then" "$tmp/dep-div-p
     || fail "deploy_to_aur did not pin the sibling clone in the rollback" "$tmp/dep-div-pkg.err"
 grep -Fq "re-run aurgen aur --deploy" "$tmp/dep-div-pkg.err" || fail "deploy_to_aur named the wrong re-run" "$tmp/dep-div-pkg.err"
 
+# aur-status names the rollback for the same diverged clone. Under -c it keeps the config,
+# %q-quoted: run as printed without it, the rollback reads the default configuration and
+# resets the clone its aur_repo_dir names. PKG_SOURCE=git skips the GitHub release probe.
+hint_cfg="$tmp/hint cfg\\dir/aurgen.install.yaml"
+hint_next="aurgen -c $(printf '%q' "$hint_cfg")"
+st_rc=0
+( PKG_SOURCE=git get_aur_status demo ) >"$tmp/st-div.out" 2>"$tmp/st-div.err" || st_rc=$?
+(( st_rc == 3 )) || fail "aur-status exited $st_rc on a diverged clone instead of 3" "$tmp/st-div.out"
+grep -Fq "the clone has diverged; run aurgen aur-deploy --rollback, then git -C $(printf '%q' "$clone") pull --ff-only" "$tmp/st-div.out" \
+    || fail "aur-status changed the diverged clone hint without -c" "$tmp/st-div.out"
+st_rc=0
+( PKG_SOURCE=git AURGEN_CONFIG_FILE="$hint_cfg" get_aur_status demo ) >"$tmp/st-div-cfg.out" 2>"$tmp/st-div-cfg.err" || st_rc=$?
+(( st_rc == 3 )) || fail "aur-status -c exited $st_rc on a diverged clone instead of 3" "$tmp/st-div-cfg.out"
+grep -Fq "the clone has diverged; run $hint_next aur-deploy --rollback, then git -C $(printf '%q' "$clone") pull --ff-only" "$tmp/st-div-cfg.out" \
+    || fail "aur-status -c dropped the config from the diverged clone rollback" "$tmp/st-div-cfg.out"
+
+# A commit-only deploy (auto_push: false) of the -git sibling names the push for that clone:
+# a bare aur-push acts on the clone aur/.SRCINFO names by then, and -c keeps the config.
+git_up="$tmp/upstream-git.git"
+git_clone="$tmp/aur/demo-git"
+git init -q --bare -b master "$git_up"
+git clone -q "$git_up" "$git_clone" 2>/dev/null
+git -C "$git_clone" config user.email t@example.com
+git -C "$git_clone" config user.name t
+git -C "$git_clone" config commit.gpgsign false
+git_srcinfo="$tmp/git-srcinfo"
+printf 'pkgbase = demo-git\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo-git\n' > "$git_srcinfo"
+# Usage: commit_only_deploy <name> <configured pkgname> <config file or "">
+# Logs go to $tmp/<name>.out and .err.
+commit_only_deploy() {
+    local name="$1" configured="$2" config="$3"
+    printf '# %s\n' "$name" >> "$PKGBUILD"
+    ( AUR_AUTO_PUSH=false PKGNAME="$configured" AURGEN_CONFIG_FILE="$config" deploy_to_aur demo-git "$git_srcinfo" ) \
+        >"$tmp/$name.out" 2>"$tmp/$name.err" || fail "the commit-only deploy $name failed" "$tmp/$name.err"
+    grep -Fq "Committed changes to AUR repository" "$tmp/$name.out" || fail "the commit-only deploy $name committed nothing" "$tmp/$name.out"
+}
+commit_only_deploy dep-commit demo ""
+grep -Fxq "[aur-integration] Auto-push disabled. Run 'aurgen aur-push --package demo-git' to push changes" "$tmp/dep-commit.out" \
+    || fail "the commit-only deploy hint does not pin the -git clone" "$tmp/dep-commit.out"
+commit_only_deploy dep-commit-cfg demo "$hint_cfg"
+grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push --package demo-git' to push changes" "$tmp/dep-commit-cfg.out" \
+    || fail "the commit-only deploy hint lost -c or --package" "$tmp/dep-commit-cfg.out"
+# A package that is no sibling of the configured one gets no --package.
+commit_only_deploy dep-commit-other other "$hint_cfg"
+grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push' to push changes" "$tmp/dep-commit-other.out" \
+    || fail "the commit-only deploy hint named --package for a package that is no sibling" "$tmp/dep-commit-other.out"
+
+# aur-deploy's own commit-only line: the deploy library is stubbed, so only the mode's text is read.
+# Usage: mode_hint <config file or "">
+mode_hint() {
+    local config="$1"
+    (
+        # shellcheck disable=SC2034 # Read by _aur_deploy_package.
+        load_aur_integration_config() { AUR_AUTO_PUSH=false; }
+        generate_srcinfo() { :; }
+        # shellcheck disable=SC2034 # Read by _aur_deploy_package.
+        deploy_to_aur() { AUR_PUSH_SUCCEEDED=false AUR_COMMIT_CREATED=true; }
+        SRCINFO="$tmp/mode-srcinfo/.SRCINFO"
+        mkdir -p -- "${SRCINFO%/*}" && cp -- "$git_srcinfo" "$SRCINFO" || exit 1
+        PKGNAME=demo AURGEN_JSON=0 AURGEN_CONFIG_FILE="$config" _aur_deploy_package
+    )
+}
+mode_hint "" >"$tmp/mode-commit.out" 2>"$tmp/mode-commit.err" || fail "the stubbed aur-deploy failed" "$tmp/mode-commit.err"
+grep -Fxq "[aur-deploy] Run 'aurgen aur-push --package demo-git' to push to AUR" "$tmp/mode-commit.out" \
+    || fail "aur-deploy's commit-only hint does not pin the -git clone" "$tmp/mode-commit.out"
+mode_hint "$hint_cfg" >"$tmp/mode-commit-cfg.out" 2>"$tmp/mode-commit-cfg.err" || fail "the stubbed aur-deploy -c failed" "$tmp/mode-commit-cfg.err"
+grep -Fxq "[aur-deploy] Run '$hint_next aur-push --package demo-git' to push to AUR" "$tmp/mode-commit-cfg.out" \
+    || fail "aur-deploy's commit-only hint lost -c or --package" "$tmp/mode-commit-cfg.out"
+
 # A known remote tip can still have missing parents in a shallow clone.
 git -C "$clone" fetch -q --depth=1 origin
 state=$(clone_state)

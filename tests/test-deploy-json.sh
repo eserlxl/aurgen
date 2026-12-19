@@ -159,6 +159,12 @@ grep -Fq "Package has been committed to local AUR repository" "$tmp/deploy1.err"
 if git -C "$upstream" rev-parse --verify --quiet refs/heads/master >/dev/null; then
     fail "auto_push: false pushed" deploy1
 fi
+# Both commit-only hints pin the deployed clone, so the push run as printed does not act
+# on whichever sibling aur/.SRCINFO names by then.
+for hint in "[aur-integration] Auto-push disabled. Run 'aurgen aur-push --package $pkg' to push changes" \
+    "[aur-deploy] Run 'aurgen aur-push --package $pkg' to push to AUR"; do
+    grep -Fxq "$hint" "$tmp/deploy1.err" || fail "deploy1 lacks the hint: $hint" deploy1
+done
 
 # Nothing to commit the second time.
 run deploy2 --json aur-deploy || fail "second --json aur-deploy failed" deploy2
@@ -189,10 +195,18 @@ cp "$tmp/PKGBUILD.good" "$repo/aur/PKGBUILD" || exit 1
 
 # A change committed with auto_push: false, then pushed by a deploy that has nothing new to commit.
 printf '# json change\n' >> "$repo/aur/PKGBUILD"
-run deploy3 --json aur-deploy || fail "--json aur-deploy of a change failed" deploy3
+# The run reads a -c config whose path needs quoting; both hints keep it, %q-quoted.
+cfg="$tmp/my cfg\\dir/aurgen.install.yaml"
+mkdir -p -- "${cfg%/*}" && cp -- "$repo/aur/aurgen.install.yaml" "$cfg" || exit 1
+run deploy3 -c "$cfg" --json aur-deploy || fail "--json aur-deploy of a change failed" deploy3
 head3=$(git -C "$clone" rev-parse HEAD) || exit 1
 [[ "$head3" != "$head1" ]] || fail "changed PKGBUILD did not commit" deploy3
 expect_json deploy3 "$deploy_keys" committed=true commit="\"$head3\"" pushed=false
+quoted_cfg=$(printf %q "$cfg")
+for hint in "[aur-integration] Auto-push disabled. Run 'aurgen -c $quoted_cfg aur-push --package $pkg' to push changes" \
+    "[aur-deploy] Run 'aurgen -c $quoted_cfg aur-push --package $pkg' to push to AUR"; do
+    grep -Fxq "$hint" "$tmp/deploy3.err" || fail "deploy3 lacks the hint: $hint" deploy3
+done
 sed -i 's/^  auto_push: false$/  auto_push: true/' "$repo/aur/aurgen.install.yaml" || exit 1
 grep -Fxq '  auto_push: true' "$repo/aur/aurgen.install.yaml" || fail "could not enable auto_push"
 run deploy4 --json aur-deploy || fail "--json aur-deploy with auto_push failed" deploy4

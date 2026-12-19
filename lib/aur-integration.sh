@@ -1602,7 +1602,7 @@ _aur_deploy_to_repo() {
         # shellcheck disable=SC2034 # read by aur-deploy.sh
         AUR_PUSH_SUCCEEDED="true"
     else
-        log "[aur-integration] Auto-push disabled. Run 'aurgen aur-push' to push changes"
+        log "[aur-integration] Auto-push disabled. Run '$(aurgen_next_cmd) aur-push$(_aur_sibling_package_option "$pkgname")' to push changes"
     fi
     
     return 0
