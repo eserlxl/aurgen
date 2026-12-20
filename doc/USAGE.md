@@ -109,7 +109,7 @@ aurgen git
 ```
 
 **What it does:**
-- Creates a PKGBUILD whose `pkgname` is `<name>-git` and whose `.SRCINFO` `pkgbase` is that name
+- Creates a PKGBUILD whose `pkgname` is `<name>-git`. Its `.SRCINFO` `pkgbase` is that name too, unless a hand-written `PKGBUILD.0` (no `aur/.PKGBUILD.0.stamp`) sets its own `pkgbase=`: Git mode keeps that line, so a release base such as `pkgbase=<name>` would make `aur-deploy` (and `--deploy git`) publish the VCS recipe into the release clone. Check the base before deploying, as in [Git-based Package](#git-based-package)
 - Uses the git source (`package.git_branch` when set, else `origin/HEAD`, or the local branch when that ref is missing) instead of a release tarball. A `package.git_branch` that has no local `refs/remotes/origin/<branch>` gets one warning and is still written; nothing is fetched
 - Keeps `build()`, `check()`, and `package()`, including when `source=` is one line
 - Merges configured `provides` and `conflicts` with `<name>` instead of replacing them. `git` is added to `makedepends` unless `depends` or `makedepends` already has a `git` entry (`libgit2` and `git-lfs` do not count)
@@ -519,7 +519,7 @@ aurgen --push-tag --dry-run aur
 ```
 
 #### `--deploy`
-After a successful `aur` or `git` run, deploys the generated PKGBUILD and `.SRCINFO` to the AUR. With `--json`, the run prints one document: the mode's fields plus a nested `deploy` object (see [`--json`](#--json)).
+After a successful `aur` or `git` run, deploys the generated PKGBUILD and `.SRCINFO` to the AUR. With `--json`, the run prints one document: the mode's fields plus a nested `deploy` object (see [`--json`](#--json)). It deploys to the clone the generated `pkgbase` names: with a hand-written `PKGBUILD.0` that sets `pkgbase=`, `--deploy git` would publish the VCS recipe under that base, so run `aurgen git`, check the base and deploy as in [Git-based Package](#git-based-package) instead.
 
 ```bash
 aurgen --deploy git
@@ -816,10 +816,40 @@ aurgen aur-deploy
 ### Git-based Package
 
 ```bash
-# Generate the git package, then deploy it; a failed generation deploys nothing
+# Generate the git package, check its package base, then deploy it;
+# a failed generation or a release package base deploys nothing
+root=$(git rev-parse --show-toplevel) &&
 aurgen git &&
+grep -q '^pkgbase = .*-git$' "$root/aur/.SRCINFO" &&
 aurgen aur-deploy
 ```
+
+A generated `PKGBUILD.0` sets no `pkgbase`, so `aurgen git` always names `<name>-git` and the
+check passes. A hand-written `PKGBUILD.0` that sets `pkgbase=` keeps that line in Git mode, and
+`aur-deploy` publishes to the clone that `pkgbase` names. When the check stops the workflow, fix the
+base as below before deploying. An intentional VCS base that ends in `-git` passes and deploys as written.
+aurgen works from the Git root, so the check reads `aur/.SRCINFO` there too and the workflow runs
+from any directory of the project.
+
+#### Correcting a Release Package Base
+
+When `aur/.SRCINFO` names a release base (`pkgbase = <name>`) after `aurgen git`, nothing was
+deployed yet. Remove the base from the generated `aur/PKGBUILD`, so makepkg takes it from `pkgname`
+(`<name>-git`), and deploy that reviewed edit on its own: `aur-deploy` regenerates `.SRCINFO` from the
+edited PKGBUILD and picks the clone from it. To see the clone first, run `aurgen --dry-run aur-deploy`
+after the edit: its `Deploying to AUR repository:` line must name `<aur_repo_dir>/<name>-git`.
+
+```bash
+root=$(git rev-parse --show-toplevel) &&                    # The project root aurgen works from
+sed -i '/^[[:space:]]*pkgbase=/d' "$root/aur/PKGBUILD" &&   # Drop the release base; pkgbase becomes <name>-git
+aurgen aur-deploy                                           # Deploy to <aur_repo_dir>/<name>-git
+```
+
+The edit lasts until the next `aurgen git`. To keep it, delete the `pkgbase=` line from
+`aur/PKGBUILD.0` when it equals `pkgname` (makepkg then takes `pkgbase` from `pkgname`, so `aurgen aur`
+still publishes `<name>`). When the release needs its own base (configured `foo-bin`,
+`pkgbase=foo`), repeat the edit after each `aurgen git`. Do not use `--deploy git` with such a
+template: it deploys before the base can be checked.
 
 ### Testing and Validation
 

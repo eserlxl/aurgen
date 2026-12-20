@@ -70,7 +70,7 @@ aurgen aur-init
 ```
 
 This command:
-- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
+- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`, or the `pkgbase=` a hand-written `PKGBUILD.0` sets, which Git mode keeps), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
 - Refuses a name that is empty, contains `/`, or starts with `.` (the name is one directory under `aur_repo_dir`)
 - Creates the AUR repository directory if it doesn't exist
 - Clones the AUR repository from `https://aur.archlinux.org/<name>.git` and sets the push URL to `ssh://aur@aur.archlinux.org/<name>.git`
@@ -184,7 +184,7 @@ This command displays:
 - Git working directory status
 - Remote branch status (and a `Behind: <N> commit(s) behind upstream; run git -C ... pull --ff-only` line, or `Behind: <N> commit(s) behind upstream and <M> unpushed: the clone has diverged; run aurgen aur-deploy --rollback [--package <name>], then git -C <path> pull --ff-only` when unpushed commits exist, plus `"behind_count"` alongside `"ahead_count"` in `--json`)
 - Current AUR integration configuration
-- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
+- Uses the package in `aur/.SRCINFO` (its pkgbase: `<name>-git` after `aurgen git`, `<name>` after `aurgen aur`, or the `pkgbase=` a hand-written `PKGBUILD.0` sets, which Git mode keeps), the same one aur-deploy deploys to; with no `.SRCINFO` yet it uses the configured package name. Run `aurgen aur` or `aurgen git` first to switch between the two. `aurgen aur-push` and `aurgen aur-deploy --rollback` read only the clone, so `--package <name>` or `--package <name>-git` picks the other one without regenerating
 - A Version line when both the generated `.SRCINFO` and the AUR checkout's `.SRCINFO` have `pkgver` and `pkgrel`: `Version: AUR <pkgver>-<pkgrel>, generated <pkgver>-<pkgrel> (up to date)` or `(deploy pending)`. When both versions match, it also compares the two `.SRCINFO` files, the `install=` scriptlet and the `PKGBUILD`, and reports `(deploy pending; only metadata differs)`, `(deploy pending; install scriptlet differs or is missing)` or `(deploy pending; PKGBUILD differs)` when one of them differs. A file listed in `extra_files` that differs from the clone or is missing adds `extra file <name> differs or is missing`, whatever the versions
 - An `AUR web:` line from the AUR RPC (`https://aur.archlinux.org/rpc/v5/info/<pkgname>`), shown even when there is no local AUR clone. It needs `curl` and `jq`. Without them the line is omitted. When the package is not on the AUR it prints `AUR web: not published`; when the request fails it prints `AUR web: unavailable`. A package flagged out of date gets ` (flagged out of date since <YYYY-MM-DD>)` and an orphaned one ` (orphaned)`. `--json` reports the same facts as `"aur_out_of_date"` (the flag date, or `null`) and `"aur_orphaned"` (`true`, `false`, or `null` when unknown)
 - A `GitHub release: <tag> (tarball: <state>, signature: <state>)` line when `package.source` is `release` (the default), `aur/.SRCINFO` has `pkgver`, and `remote.origin.url` is a GitHub repository. Takes `<tag>` from the `/releases/download/<tag>/` URL in the `.SRCINFO` source (falling back to the local `v<pkgver>` or `<pkgver>` tag when no such URL exists) and checks `<pkgname>-<pkgver>.tar.gz` and its `.sig`/`.asc` detached signature with `asset_exists` (`gh release view`, falling back to `curl -I`), reporting each as `present`, `missing`, or `unknown` (offline or failed probe) without failing `aur-status` or changing its exit codes. `--json` includes `"github_release": {"tag": "<tag>", "tarball": "<state>", "signature": "<state>"}` (or `null` when not applicable, such as `package.source` `archive` or `signed-tag`)
@@ -233,6 +233,26 @@ aurgen --deploy aur
 ```
 
 With `--dry-run`, only the one-step `aurgen --dry-run --deploy aur` previews the freshly generated PKGBUILD; a separate `--dry-run aur-deploy` previews the files in `aur/`.
+
+### VCS (`-git`) Package Workflow
+
+`aurgen git` names the package `<name>-git`, and with a generated `PKGBUILD.0` its `.SRCINFO`
+`pkgbase` follows. A hand-written `PKGBUILD.0` that sets `pkgbase=` keeps that line, and the deploy
+goes to the clone it names, so check the base between generation and deploy:
+
+```bash
+root=$(git rev-parse --show-toplevel) &&
+aurgen git &&
+grep -q '^pkgbase = .*-git$' "$root/aur/.SRCINFO" &&
+aurgen aur-deploy
+```
+
+aurgen works from the Git root, so the check reads `aur/.SRCINFO` there too and the workflow runs
+from any directory of the project.
+
+When the check stops the workflow, nothing was deployed: correct the release base as in
+[USAGE.md](USAGE.md#correcting-a-release-package-base) and deploy then. With such a template, do not
+use `aurgen --deploy git`, which deploys before the base can be checked.
 
 ### Scheduled Release Check
 

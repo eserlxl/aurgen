@@ -45,9 +45,15 @@ aurgen aur-deploy     # Deploy to AUR
 
 ### Git Package
 ```bash
-aurgen git &&         # Generate git package
-aurgen aur-deploy     # Deploy to AUR
+root=$(git rev-parse --show-toplevel) &&               # The project root aurgen works from
+aurgen git &&                                          # Generate git package
+grep -q '^pkgbase = .*-git$' "$root/aur/.SRCINFO" &&   # Stop unless the package base is a -git name
+aurgen aur-deploy                                      # Deploy to AUR
 ```
+
+A hand-written `PKGBUILD.0` that sets `pkgbase=` keeps it in Git mode, and the deploy follows that
+base. When the check stops here, correct the base as in
+[USAGE.md](USAGE.md#correcting-a-release-package-base); a generated template always passes.
 
 ## Requirements
 

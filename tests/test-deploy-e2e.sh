@@ -915,6 +915,7 @@ done
 # intended package. Each case: <doc>|<heading>|<bash block count>|<intended package>.
 wf_cases=(
     "doc/AUR-INTEGRATION.md|### Alternative: One-Step Deployment|2|testpkg"
+    "doc/AUR-INTEGRATION.md|### VCS (\`-git\`) Package Workflow|1|testpkg-git"
     "doc/AUR-QUICK-REFERENCE.md|### Complete AUR Release|1|testpkg"
     "doc/AUR-QUICK-REFERENCE.md|### Git Package|1|testpkg-git"
     "doc/USAGE.md|### Basic Package Development|1|testpkg"
@@ -1016,6 +1017,10 @@ EOF
     git -C "$wf_repo" tag -a v1.0.0 -m v1.0.0
     git -C "$wf_repo" push -q origin master refs/tags/v1.0.0 || exit 1
     mkdir -p "$wf_repo/aur"
+    # An empty, untracked directory of the project: aurgen resolves the Git root from there, and a
+    # pasted workflow must resolve every path it reads the same way.
+    wf_sub="$wf_repo/src/nested"
+    mkdir -p "$wf_sub" || exit 1
     cat > "$wf_repo/aur/aurgen.install.yaml" <<EOF
 package:
   name: testpkg
@@ -1031,7 +1036,7 @@ EOF
     wf_fail() {
         echo "$1"
         local name
-        for name in sibling fail ok; do
+        for name in sibling fail ok sub base fix; do
             [[ -f "$wf/$name.out" ]] && { echo "--- workflow $name stdout ---"; cat "$wf/$name.out"; }
             [[ -f "$wf/$name.err" ]] && { echo "--- workflow $name stderr ---"; cat "$wf/$name.err"; }
         done
@@ -1068,9 +1073,10 @@ EOF
         (cd "$wf_repo" && aurgen "$1") >|"$wf/sibling.out" 2>|"$wf/sibling.err"
     }
     # Run <block> as pasted into a shell: no errexit, so each line runs after the one before.
+    # WF_CWD names the directory it is pasted in (default: the project root).
     wf_paste() {
         : >| "$WF_LOG"
-        (cd "$wf_repo" && bash --noprofile --norc "$1") >|"$wf/$2.out" 2>|"$wf/$2.err"
+        (cd "${WF_CWD:-$wf_repo}" && bash --noprofile --norc "$1") >|"$wf/$2.out" 2>|"$wf/$2.err"
     }
     # Succeed when the last workflow called aurgen with mode <mode>.
     wf_called() {
@@ -1116,6 +1122,15 @@ EOF
             published=$(git -C "$intended_remote" show master:PKGBUILD 2>/dev/null)
             grep -qx "pkgname=$intended" <<< "$published" || wf_fail "$label: the workflow did not publish $intended"
             [[ -z "$(git -C "$sibling_remote" for-each-ref)" ]] || wf_fail "$label: the workflow published $sibling"
+
+            # The same workflow pasted in a subdirectory of the project publishes the same package.
+            wf_reset "$sibling_mode" || wf_fail "$label: aurgen $sibling_mode could not prepare the sibling output"
+            WF_CWD="$wf_sub" wf_paste "$block" sub || wf_fail "$label: the workflow returned nonzero from a subdirectory"
+            [[ "$(wf_pkgbase)" == "$intended" ]] || wf_fail "$label: the workflow did not generate $intended from a subdirectory"
+            published=$(git -C "$intended_remote" show master:PKGBUILD 2>/dev/null)
+            grep -qx "pkgname=$intended" <<< "$published" \
+                || wf_fail "$label: the workflow did not publish $intended from a subdirectory"
+            [[ -z "$(git -C "$sibling_remote" for-each-ref)" ]] || wf_fail "$label: the workflow published $sibling from a subdirectory"
         done
     done
 
@@ -1175,5 +1190,59 @@ EOF
         [[ -z "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref)" ]] || wf_fail "$label: aur-deploy published testpkg-git"
     else
         printf 'SKIP: doc/USAGE.md absent (trimmed source tree), Quick Start aur-deploy row not run\n'
+    fi
+
+    # A hand-written PKGBUILD.0 (no stamp) with an explicit release pkgbase: Git mode renames
+    # pkgname but keeps that line, and aur-deploy follows the regenerated pkgbase into the release
+    # clone. Every documented VCS workflow must stop at its package-base check and publish nothing;
+    # the documented correction then deploys the VCS recipe to its own clone only.
+    if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+        fix_prefix="$wf/blocks/release-base-fix"
+        count=$(wf_blocks "$ROOT/doc/USAGE.md" "#### Correcting a Release Package Base" "$fix_prefix") || exit 1
+        [[ "$count" == 1 ]] \
+            || wf_fail "doc/USAGE.md: '#### Correcting a Release Package Base' has $count bash block(s), expected 1"
+        for wf_case in "${wf_cases[@]}"; do
+            IFS='|' read -r doc heading want_blocks intended <<< "$wf_case"
+            [[ "$intended" == testpkg-git && -f "$ROOT/$doc" ]] || continue
+            prefix="$wf/blocks/release-base-$(( ++ran ))"
+            count=$(wf_blocks "$ROOT/$doc" "$heading" "$prefix") || exit 1
+            for (( n = 1; n <= count; n++ )); do
+                # Pasted at the project root and in a subdirectory of it.
+                for wf_cwd in "$wf_repo" "$wf_sub"; do
+                    block="$prefix-$n.sh"
+                    label="$doc '$heading' block $n with a release pkgbase, pasted in $wf_cwd"
+                    rm -f "$wf_repo/aur/PKGBUILD.0" "$wf_repo/aur/.PKGBUILD.0.stamp" || exit 1
+                    wf_reset aur || wf_fail "$label: aurgen aur could not prepare the release output"
+                    awk '/^pkgname=/ && !done { print "pkgbase=testpkg"; done = 1 } { print }' \
+                        "$wf_repo/aur/PKGBUILD.0" >| "$wf/PKGBUILD.0.base" || exit 1
+                    grep -qx 'pkgbase=testpkg' "$wf/PKGBUILD.0.base" || wf_fail "$label: the template has no pkgname line"
+                    mv -f "$wf/PKGBUILD.0.base" "$wf_repo/aur/PKGBUILD.0" || exit 1
+                    rm -f "$wf_repo/aur/.PKGBUILD.0.stamp" || exit 1
+
+                    if WF_CWD="$wf_cwd" wf_paste "$block" base; then
+                        wf_fail "$label: the workflow returned 0 for a release package base"
+                    fi
+                    wf_called git || wf_fail "$label: the workflow ran no git generation"
+                    ! wf_called aur-deploy || wf_fail "$label: the workflow deployed a release package base"
+                    grep -qx 'pkgname = testpkg-git' "$wf_repo/aur/.SRCINFO" \
+                        || wf_fail "$label: aurgen git did not generate testpkg-git"
+                    [[ "$(wf_pkgbase)" == testpkg ]] || wf_fail "$label: aurgen git did not keep the release pkgbase"
+                    [[ -z "$(git -C "$AUR_FAKE_REMOTE" for-each-ref)" ]] || wf_fail "$label: the workflow published to testpkg"
+                    [[ -z "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref)" ]] || wf_fail "$label: the workflow published to testpkg-git"
+
+                    WF_CWD="$wf_cwd" wf_paste "$fix_prefix-1.sh" fix || wf_fail "$label: the documented correction returned nonzero"
+                    wf_called aur-deploy || wf_fail "$label: the correction did not run aur-deploy"
+                    ! { wf_called aur || wf_called git; } || wf_fail "$label: the correction regenerated aur/"
+                    published=$(git -C "$AUR_FAKE_REMOTE_GIT" show master:.SRCINFO 2>/dev/null)
+                    grep -qx 'pkgbase = testpkg-git' <<< "$published" \
+                        || wf_fail "$label: the correction did not publish pkgbase testpkg-git"
+                    grep -qx 'pkgname = testpkg-git' <<< "$published" \
+                        || wf_fail "$label: the correction did not publish pkgname testpkg-git"
+                    [[ -z "$(git -C "$AUR_FAKE_REMOTE" for-each-ref)" ]] || wf_fail "$label: the correction published to testpkg"
+                done
+            done
+        done
+    else
+        printf 'SKIP: doc/USAGE.md absent (trimmed source tree), release pkgbase rows not run\n'
     fi
 ) || exit 1
