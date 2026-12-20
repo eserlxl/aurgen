@@ -217,6 +217,40 @@ grep -Fq "pushes to http://aur.archlinux.org/other.git, which is not" "$tmp/comm
 git -C "$clone" remote set-url --push origin "https://aur.archlinux.org/demo.git"
 aur_verify_push_destination "$clone" demo commit 2>"$tmp/commit.err" \
     || fail "a commit-only deploy refused the anonymous https URL of the package" "$tmp/commit.err"
+# An explicit port or userinfo leaves a web URL on the AUR host: it must still name this package.
+for url in "https://aur.archlinux.org:443/other.git" "https://user:s3cret@aur.archlinux.org/other.git" \
+    "http://user@AUR.archlinux.org:80/other.git"; do
+    git -C "$clone" remote set-url --push origin "$url"
+    if aur_verify_push_destination "$clone" demo commit 2>"$tmp/commit.err"; then
+        fail "a commit-only deploy accepted another package's AUR URL $url"
+    fi
+    if grep -Fq 's3cret' "$tmp/commit.err"; then
+        fail "the commit-only refusal printed the credentials of $url" "$tmp/commit.err"
+    fi
+done
+for url in "https://aur.archlinux.org:443/demo.git" "https://user:s3cret@aur.archlinux.org/demo.git" \
+    "https://user@aur.archlinux.org:443/demo.git/"; do
+    _aur_push_url_reaches_aur "$url" demo https-ok || fail "the fetch check refused $url"
+    _aur_push_url_reaches_aur "$url" demo web-ok || fail "the web check refused $url"
+    git -C "$clone" remote set-url --push origin "$url"
+    aur_verify_push_destination "$clone" demo commit 2>"$tmp/commit.err" \
+        || fail "a commit-only deploy refused the package's AUR URL $url" "$tmp/commit.err"
+done
+# The host is the authority after the last @, exactly: a lookalike host or one named only in
+# the userinfo is not the AUR, and cleartext http still fails the fetch check.
+for url in "https://aur.archlinux.org@aur.example.org/demo.git" "https://aur.archlinux.org.example.org/demo.git" \
+    "https://aur.archlinux.org:443x/demo.git"; do
+    if _aur_push_url_reaches_aur "$url" "" web-ok; then
+        fail "the web check placed $url on the AUR host"
+    fi
+done
+if _aur_push_url_reaches_aur "http://aur.archlinux.org:80/demo.git" demo https-ok; then
+    fail "the fetch check accepted a cleartext http URL with a port"
+fi
+# A real push still refuses web URLs with a port or userinfo: the AUR takes pushes over SSH only.
+if _aur_push_url_reaches_aur "https://aur.archlinux.org:443/demo.git" demo; then
+    fail "the push check accepted an https URL with a port"
+fi
 # A real push refuses the cleartext http URL like the https one, naming the set-url fix.
 git -C "$clone" remote set-url --push origin "http://aur.archlinux.org/demo.git"
 if aur_check_push_destination "$clone" demo 2>"$tmp/http.err"; then

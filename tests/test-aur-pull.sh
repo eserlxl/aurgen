@@ -723,6 +723,18 @@ git -C "$clone" remote set-url origin "aur-alias:demo-git.git"
 expect_rollback_origin_refused alias
 git -C "$clone" remote set-url origin "https://aur.archlinux.org/demo-git.git"
 expect_rollback_origin_refused https
+# An explicit port or userinfo in the authority leaves the URL on the AUR host.
+git -C "$clone" remote set-url origin "https://aur.archlinux.org:443/demo-git.git"
+expect_rollback_origin_refused https-port
+git -C "$clone" remote set-url origin "https://user:s3cret@aur.archlinux.org/demo-git.git"
+expect_rollback_origin_refused https-userinfo
+git -C "$clone" remote set-url origin "http://user:s3cret@AUR.archlinux.org:80/demo-git.git"
+expect_rollback_origin_refused http-userinfo-port
+for rb_dry in 0 1; do
+    if grep -Fq 's3cret' "$tmp/rb-origin-https-userinfo-$rb_dry.err" "$tmp/rb-origin-http-userinfo-port-$rb_dry.err"; then
+        fail "the rollback refusal (dry_run=$rb_dry) printed the credentials of origin" "$tmp/rb-origin-https-userinfo-$rb_dry.err"
+    fi
+done
 git -C "$clone" remote set-url origin "$aur_url"
 git -C "$clone" config "url.ssh://aur@aur.archlinux.org/demo-git.git.insteadOf" "$aur_url"
 expect_rollback_origin_refused insteadof

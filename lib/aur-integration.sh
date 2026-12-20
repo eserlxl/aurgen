@@ -960,17 +960,33 @@ _aur_https_push_url() {
     printf '%s\n' "$push_url"
 }
 
+# Print the repository path of an http or https URL on aur.archlinux.org, without the slash that
+# ends the authority; 1 for any other URL. Userinfo before the host and a port after it leave the
+# host unchanged, so neither may hide another repository on the AUR host.
+# Usage: _aur_web_url_path <url>
+_aur_web_url_path() {
+    local LC_ALL=C url="$1" rest="" authority="" host=""
+    [[ "${url,,}" =~ ^https?:// ]] || return 1
+    rest="${url#*://}"
+    authority="${rest%%[/?#]*}"
+    host="${authority##*@}"
+    [[ "${host,,}" =~ ^aur\.archlinux\.org(:[0-9]*)?$ ]] || return 1
+    rest="${rest#"$authority"}"
+    printf '%s\n' "${rest#/}"
+}
+
 # True when <url> names the repository of <pkgname> on aur.archlinux.org, directly or through an
 # ssh_config host alias. With https-ok, the anonymous https URL of the package also counts; a
 # fetch over cleartext http does not. With web-ok, which only places a URL on the AUR host for a
-# check that sends nothing over it, both http and https URLs count.
+# check that sends nothing over it, both http and https URLs count. A web URL may carry userinfo
+# and a port; only its host decides whether it is on the AUR host.
 # An empty <pkgname> matches any repository on the AUR host.
 # Usage: _aur_push_url_reaches_aur <url> <pkgname> [https-ok|web-ok]
 _aur_push_url_reaches_aur() {
     local LC_ALL=C url="$1" pkgname="$2" user="" host="" path="" resolved=""
-    if [[ ( "${3:-}" == https-ok && "${url,,}" =~ ^https://aur\.archlinux\.org/ ) ||
-          ( "${3:-}" == web-ok && "${url,,}" =~ ^https?://aur\.archlinux\.org/ ) ]]; then
-        host=aur.archlinux.org path="${url#*://*/}"
+    if [[ ( "${3:-}" == https-ok && "${url,,}" == https://* ) || "${3:-}" == web-ok ]] &&
+        path=$(_aur_web_url_path "$url"); then
+        host=aur.archlinux.org
     elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)(:[0-9]+)?/+(.*)$ ]]; then
         user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[4]}"
     elif [[ "$url" != *://* && "$url" =~ ^([^@/:]+@)?([^@/:]+):/*(.*)$ ]]; then
