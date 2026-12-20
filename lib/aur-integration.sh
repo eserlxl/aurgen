@@ -1544,9 +1544,11 @@ _aur_push_failed() {
         [[ -z "$srcinfo" || "$srcinfo" == /* ]] || srcinfo="$PWD/$srcinfo"
         err "[aur-integration] The commit stays in $repo, but aur-push and aur-deploy --rollback cannot select it now: --package names only a sibling of the configured package, and aur/.SRCINFO names $saved, not $pkgname, so a retry or rollback run now would push or reset the clone of $saved instead"
         if [[ -n "$srcinfo" ]]; then
-            err "[aur-integration] Restore the committed metadata with 'cp -- $(printf '%q' "$repo/.SRCINFO") $(printf '%q' "$srcinfo")', check that aur/.SRCINFO names $pkgname, then retry the push or roll the clone back"
+            # Copy into a sibling and rename it over the name, as the normal save does: a plain cp
+            # would write through a symlink or hard link into the file it shares.
+            err "[aur-integration] Restore the committed metadata with '(t=\$(mktemp -- $(printf '%q' "${srcinfo%/*}/.aurgen-restore.XXXXXX")) && { cp -T --remove-destination -- $(printf '%q' "$repo/.SRCINFO") \"\$t\" && mv -fT -- \"\$t\" $(printf '%q' "$srcinfo") || { rm -f -- \"\$t\"; exit 1; }; })', check that aur/.SRCINFO names $pkgname, then retry the push or roll the clone back"
         else
-            err "[aur-integration] Copy .SRCINFO from $repo over aur/.SRCINFO, check that it names $pkgname, then retry the push or roll the clone back"
+            err "[aur-integration] Replace aur/.SRCINFO with a copy of .SRCINFO from $repo by renaming the copy over it (a plain cp writes through a symlink or hard link), check that it names $pkgname, then retry the push or roll the clone back"
         fi
         return 0
     fi

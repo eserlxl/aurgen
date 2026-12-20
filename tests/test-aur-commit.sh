@@ -1310,7 +1310,8 @@ assert_deploy_copied() {
         "The commit stays in $clone, but aur-push and aur-deploy --rollback cannot select it now" \
         "aur/.SRCINFO names demo-git, not demo-alt" \
         "would push or reset the clone of demo-git instead" \
-        "'cp -- $(printf '%q' "$clone/.SRCINFO") $(printf '%q' "$SRCINFO")'"; do
+        "cp -T --remove-destination -- $(printf '%q' "$clone/.SRCINFO") \"\$t\"" \
+        "mv -fT -- \"\$t\" $(printf '%q' "$SRCINFO")"; do
         if ! grep -F -q -- "$needle" "$tmp/save-fail.err"; then
             echo "failed metadata save did not print \"$needle\""
             cat "$tmp/save-fail.err"
@@ -1322,13 +1323,42 @@ assert_deploy_copied() {
         cat "$tmp/save-fail.out" "$tmp/save-fail.err"
         exit 1
     fi
-    # The printed restore makes aur/.SRCINFO select the committed clone again.
+    # The printed restore makes aur/.SRCINFO select the committed clone again, and replaces a
+    # symlink or hard link by rename instead of writing through it into the file it shares.
     unset -f mv
-    cp -- "$clone/.SRCINFO" "$SRCINFO" || exit 1
-    if ! select=$(_aur_clone_selector demo-alt) || [[ -n "$select" ]]; then
-        echo "the restored metadata does not select the demo-alt clone"
-        exit 1
-    fi
+    restore=$(grep -F 'Restore the committed metadata with' "$tmp/save-fail.err") || exit 1
+    restore=${restore#*"Restore the committed metadata with '"}
+    restore=${restore%%"', check that"*}
+    sentinel="$tmp/save-fail-shared.SRCINFO"
+    for link in symlink hardlink; do
+        printf 'pkgbase = demo-git\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = demo-git\n# shared\n' >| "$sentinel" || exit 1
+        sentinel_before=$(sha256sum < "$sentinel") || exit 1
+        rm -f -- "$SRCINFO" || exit 1
+        if [[ "$link" == symlink ]]; then
+            ln -s -- "$sentinel" "$SRCINFO" || exit 1
+        else
+            ln -- "$sentinel" "$SRCINFO" || exit 1
+        fi
+        if ! bash -c "$restore" >|"$tmp/save-fail-restore.out" 2>&1; then
+            echo "the printed restore failed on a $link: $restore"
+            cat "$tmp/save-fail-restore.out"
+            exit 1
+        fi
+        if ! select=$(_aur_clone_selector demo-alt) || [[ -n "$select" ]]; then
+            echo "the restored metadata over a $link does not select the demo-alt clone"
+            exit 1
+        fi
+        if [[ -L "$SRCINFO" || "$SRCINFO" -ef "$sentinel" ]] \
+            || [[ "$(sha256sum < "$sentinel")" != "$sentinel_before" ]]; then
+            echo "the printed restore wrote through a $link into the file it shares"
+            exit 1
+        fi
+        leftover=("$tmp/save-fail"/.aurgen-restore.*)
+        if [[ -e "${leftover[0]}" ]]; then
+            echo "the printed restore over a $link left a temporary file: ${leftover[*]}"
+            exit 1
+        fi
+    done
 ) || exit 1
 
 seed_clone_markers
