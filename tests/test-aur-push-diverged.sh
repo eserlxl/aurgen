@@ -578,47 +578,15 @@ if [[ -f "$integ" && -f "$quick" ]]; then
     done
 fi
 
-# A refused `aurgen -c <file> --pull --deploy git` leaves aur/.SRCINFO naming the release package,
-# so a rollback without --package resets the release clone and deletes its untracked files while the
-# diverged -git clone stays. Run the documented recovery through the CLI with an alternate config.
-if [[ -f "$integ" ]]; then
-    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
-    [[ -n "$behind_entry" ]] || fail "$integ has no AUR clone is behind origin entry"
-    # Every rollback the entry offers keeps the failed run's -c, and every real rollback recipe in
-    # the guide pins the refused clone. Only a preview may leave the selection to aur/.SRCINFO, for
-    # a package base --package cannot name.
-    while IFS= read -r rb_cmd; do
-        [[ "$rb_cmd" == *'[-c <file>]'* ]] || fail "$integ offers a rollback without the failed run's -c <file>: $rb_cmd"
-    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$behind_entry")
-    rb_count=0
-    while IFS= read -r rb_cmd; do
-        rb_count=$((rb_count + 1))
-        [[ "$rb_cmd" == *--dry-run* || "$rb_cmd" == *'--package <'* ]] \
-            || fail "$integ offers a destructive rollback without --package: $rb_cmd"
-    done < <(grep -oE '`aurgen \[-c <file>\] [^`]*aur-deploy --rollback[^`]*`' "$integ")
-    (( rb_count >= 6 )) || fail "$integ lost its -c <file> rollback recipes ($rb_count found)"
-    rb_line=$(grep -E '^- A diverged clone needs a rollback first' <<< "$behind_entry")
-    [[ -n "$rb_line" ]] || fail "$integ AUR clone is behind origin does not say how to roll back a diverged clone"
-    rb_preview="" rb_real=""
-    while IFS= read -r rb_cmd; do
-        rb_cmd=${rb_cmd//\`/}
-        case "$rb_cmd" in
-            *--dry-run*) rb_preview=$rb_cmd ;;
-            *) rb_real=$rb_cmd ;;
-        esac
-    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$rb_line")
-    [[ -n "$rb_preview" && -n "$rb_real" ]] || fail "$integ does not name both the rollback preview and the rollback: $rb_line"
-    grep -Fq 'check that it names `<aur_repo_dir>/<package>`' <<< "$rb_line" \
-        || fail "$integ does not say to check the clone the rollback preview names: $rb_line"
-    outside_line=$(grep -E '^- When the refused package is neither' <<< "$behind_entry")
-    for want in "grep -x 'pkgbase = <package>' aur/.SRCINFO" 'only when the preview names `<aur_repo_dir>/<package>`'; do
-        grep -Fq -- "$want" <<< "$outside_line" \
-            || fail "$integ does not say how to check aur/.SRCINFO before a rollback outside the sibling pair: $want"
-    done
-    grep -Fq 'No valid upstream tracking branch (@{u})' <<< "$behind_entry" \
-        || fail "$integ AUR clone is behind origin dropped the recovery for a clone without a valid upstream"
-
-    rec="$tmp/recovery"
+# Run a documented rollback preview and rollback through the CLI with an alternate config, a
+# diverged demo-git clone and a release clone with an unpushed commit, an edit and an untracked
+# patch that aur/.SRCINFO still names. Only the refused demo-git clone may change.
+# Usage: exercise_documented_rollback <doc> <preview template> <rollback template>
+exercise_documented_rollback() {
+    local doc=$1 rb_preview=$2 rb_real=$3 label rec rec_proj rec_clones rec_cfg name
+    local git_published release_before refused_before
+    label=$(basename -- "$doc" .md)
+    rec="$tmp/recovery-$label"
     rec_proj="$rec/proj" rec_clones="$rec/alt clones" rec_cfg="$rec/alt conf.yaml"
     mkdir -p "$rec_proj/aur" "$rec_clones" "$rec/default-clones"
     git init -q -b main "$rec_proj"
@@ -678,19 +646,90 @@ if [[ -f "$integ" ]]; then
             AURGEN_NON_INTERACTIVE=1 "${cmd[@]}" </dev/null
         ) >"$tmp/$2.out" 2>"$tmp/$2.err"
     }
-    run_documented "$rb_preview" rec-preview || fail "the documented rollback preview failed: $rb_preview" "$tmp/rec-preview.err"
-    grep -Fq "Would reset 1 unpushed commit(s) to origin/master in $rec_clones/demo-git" "$tmp/rec-preview.out" \
-        || fail "the documented rollback preview did not name the refused clone: $rb_preview" "$tmp/rec-preview.out"
+    run_documented "$rb_preview" "rec-$label-preview" \
+        || fail "$doc rollback preview failed: $rb_preview" "$tmp/rec-$label-preview.err"
+    grep -Fq "Would reset 1 unpushed commit(s) to origin/master in $rec_clones/demo-git" "$tmp/rec-$label-preview.out" \
+        || fail "$doc rollback preview did not name the refused clone: $rb_preview" "$tmp/rec-$label-preview.out"
     [[ "$(git -C "$rec_clones/demo-git" rev-parse HEAD)" == "$refused_before" && -f "$rec_clones/demo-git/stray.txt" ]] \
-        || fail "the documented rollback preview changed the refused clone"
-    [[ "$(release_state)" == "$release_before" ]] || fail "the documented rollback preview changed the release clone"
-    run_documented "$rb_real" rec-real || fail "the documented rollback failed: $rb_real" "$tmp/rec-real.err"
+        || fail "$doc rollback preview changed the refused clone"
+    [[ "$(release_state)" == "$release_before" ]] || fail "$doc rollback preview changed the release clone"
+    run_documented "$rb_real" "rec-$label-real" || fail "$doc rollback failed: $rb_real" "$tmp/rec-$label-real.err"
     [[ "$(git -C "$rec_clones/demo-git" rev-parse HEAD)" == "$git_published" ]] \
-        || fail "the documented rollback did not reset the refused demo-git clone: $rb_real" "$tmp/rec-real.out"
+        || fail "$doc rollback did not reset the refused demo-git clone: $rb_real" "$tmp/rec-$label-real.out"
     [[ -z "$(git -C "$rec_clones/demo-git" status --porcelain)" ]] \
-        || fail "the documented rollback left files in the refused demo-git clone: $rb_real"
+        || fail "$doc rollback left files in the refused demo-git clone: $rb_real"
     [[ "$(release_state)" == "$release_before" ]] \
-        || fail "the documented rollback reset the release clone aur/.SRCINFO names: $rb_real"
+        || fail "$doc rollback reset the release clone aur/.SRCINFO names: $rb_real"
+}
+
+# A refused `aurgen -c <file> --pull --deploy git` leaves aur/.SRCINFO naming the release package,
+# so a rollback without --package resets the release clone and deletes its untracked files while the
+# diverged -git clone stays. Run the documented recovery through the CLI with an alternate config.
+if [[ -f "$integ" ]]; then
+    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    [[ -n "$behind_entry" ]] || fail "$integ has no AUR clone is behind origin entry"
+    # Every rollback the entry offers keeps the failed run's -c, and every real rollback recipe in
+    # the guide pins the refused clone. Only a preview may leave the selection to aur/.SRCINFO, for
+    # a package base --package cannot name.
+    while IFS= read -r rb_cmd; do
+        [[ "$rb_cmd" == *'[-c <file>]'* ]] || fail "$integ offers a rollback without the failed run's -c <file>: $rb_cmd"
+    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$behind_entry")
+    rb_count=0
+    while IFS= read -r rb_cmd; do
+        rb_count=$((rb_count + 1))
+        [[ "$rb_cmd" == *--dry-run* || "$rb_cmd" == *'--package <'* ]] \
+            || fail "$integ offers a destructive rollback without --package: $rb_cmd"
+    done < <(grep -oE '`aurgen \[-c <file>\] [^`]*aur-deploy --rollback[^`]*`' "$integ")
+    (( rb_count >= 6 )) || fail "$integ lost its -c <file> rollback recipes ($rb_count found)"
+    rb_line=$(grep -E '^- A diverged clone needs a rollback first' <<< "$behind_entry")
+    [[ -n "$rb_line" ]] || fail "$integ AUR clone is behind origin does not say how to roll back a diverged clone"
+    rb_preview="" rb_real=""
+    while IFS= read -r rb_cmd; do
+        rb_cmd=${rb_cmd//\`/}
+        case "$rb_cmd" in
+            *--dry-run*) rb_preview=$rb_cmd ;;
+            *) rb_real=$rb_cmd ;;
+        esac
+    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$rb_line")
+    [[ -n "$rb_preview" && -n "$rb_real" ]] || fail "$integ does not name both the rollback preview and the rollback: $rb_line"
+    grep -Fq 'check that it names `<aur_repo_dir>/<package>`' <<< "$rb_line" \
+        || fail "$integ does not say to check the clone the rollback preview names: $rb_line"
+    outside_line=$(grep -E '^- When the refused package is neither' <<< "$behind_entry")
+    for want in "grep -x 'pkgbase = <package>' aur/.SRCINFO" 'only when the preview names `<aur_repo_dir>/<package>`'; do
+        grep -Fq -- "$want" <<< "$outside_line" \
+            || fail "$integ does not say how to check aur/.SRCINFO before a rollback outside the sibling pair: $want"
+    done
+    grep -Fq 'No valid upstream tracking branch (@{u})' <<< "$behind_entry" \
+        || fail "$integ AUR clone is behind origin dropped the recovery for a clone without a valid upstream"
+
+    exercise_documented_rollback "$integ" "$rb_preview" "$rb_real"
+fi
+
+# doc/USAGE.md shows the same pair as runnable lines: both keep the failed run's -c and pin the
+# refused clone, the preview comes first, and other package bases keep the verified fallback.
+usage="$ROOT/doc/USAGE.md"
+if [[ -f "$usage" ]]; then
+    rb_section=$(doc_section "$usage" '#### `--rollback`')
+    [[ -n "$rb_section" ]] || fail "$usage has no --rollback section"
+    rb_lines=()
+    while IFS= read -r rb_cmd; do
+        rb_lines+=("$rb_cmd")
+    done < <(awk '/^```bash$/ { on = 1; next } on && /^```$/ { exit } on { print }' <<< "$rb_section")
+    (( ${#rb_lines[@]} == 2 )) || fail "$usage --rollback example is not one preview and one rollback: ${rb_lines[*]}"
+    rb_preview=${rb_lines[0]} rb_real=${rb_lines[1]}
+    [[ "$rb_preview" == *--dry-run* && "$rb_real" != *--dry-run* ]] \
+        || fail "$usage --rollback example does not preview before the rollback: ${rb_lines[*]}"
+    for rb_cmd in "$rb_preview" "$rb_real"; do
+        [[ "$rb_cmd" == 'aurgen [-c <file>] '* && "$rb_cmd" == *' --package <package>'* ]] \
+            || fail "$usage --rollback example does not keep -c <file> and --package <package>: $rb_cmd"
+    done
+    for want in 'check that the preview names `<aur_repo_dir>/<package>`' \
+        'the configured package `<name>` or its `<name>-git` sibling' \
+        "grep -x 'pkgbase = <package>' aur/.SRCINFO" \
+        'only when the preview names `<aur_repo_dir>/<package>`'; do
+        grep -Fq -- "$want" <<< "$rb_section" || fail "$usage --rollback section does not say: $want"
+    done
+    exercise_documented_rollback "$usage" "$rb_preview" "$rb_real"
 fi
 
 echo "PASS test-aur-push-diverged.sh"

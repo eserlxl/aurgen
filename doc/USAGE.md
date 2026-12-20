@@ -506,9 +506,11 @@ aurgen --json --deploy git
 #### `--rollback`
 Inspect and revert unpushed local commits and uncommitted/untracked working tree changes in the local AUR clone back to its tracked upstream (`@{u}`), without rewriting pushed upstream history (`aur-deploy` mode only). Refuses to rewind commit history when no valid `@{u}` tracking ref exists; combine with `--dry-run` to preview what would be reverted.
 
+Keep the `-c <file>` of the run that failed, since a `-c` configuration can set its own `aur_repo_dir`, and pin the refused clone with `--package <package>`, where `<package>` is the configured package `<name>` or its `<name>-git` sibling. Preview first, check that the preview names `<aur_repo_dir>/<package>`, then run the real rollback. Never drop `--package`: without it the rollback picks the clone `aur/.SRCINFO` names, and a refused `aurgen --pull --deploy git` stops before `aur/` is regenerated, so `aur/.SRCINFO` can still name `<name>`, and the rollback then resets the release clone's unpushed commits and deletes its untracked files while the diverged `<name>-git` clone stays as it was. For any other package base `--package` is refused: regenerate `aur/.SRCINFO` for that package without `--deploy`, check that it names it (`grep -x 'pkgbase = <package>' aur/.SRCINFO`), then drop `--package` from both commands and run the real rollback only when the preview names `<aur_repo_dir>/<package>`.
+
 ```bash
-aurgen --dry-run aur-deploy --rollback
-aurgen aur-deploy --rollback
+aurgen [-c <file>] --dry-run aur-deploy --rollback --package <package>
+aurgen [-c <file>] aur-deploy --rollback --package <package>
 ```
 
 #### `--package NAME`
