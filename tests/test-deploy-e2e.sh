@@ -919,6 +919,7 @@ wf_cases=(
     "doc/AUR-QUICK-REFERENCE.md|### Git Package|1|testpkg-git"
     "doc/USAGE.md|### Basic Package Development|1|testpkg"
     "doc/USAGE.md|### Git-based Package|1|testpkg-git"
+    "doc/USAGE.md|### Release to the AUR|2|testpkg"
 )
 (
     wf="$tmp/wf"
@@ -1099,7 +1100,9 @@ EOF
             [[ "$(wf_pkgbase)" == "$sibling" ]] || wf_fail "$label: aur/.SRCINFO does not name $sibling before the workflow"
             remotes_before=$(wf_remotes) || exit 1
 
-            WF_FAIL_GENERATION=1 wf_paste "$block" fail
+            if WF_FAIL_GENERATION=1 wf_paste "$block" fail; then
+                wf_fail "$label: a failed generation returned 0"
+            fi
             { wf_called aur || wf_called git; } || wf_fail "$label: the workflow ran no aur or git generation"
             # The restored sibling output is what a standalone deploy would have published.
             grep -Fq 'failed before finishing packaging files; restored previous PKGBUILD/.SRCINFO state' "$wf/fail.out" \
@@ -1108,7 +1111,7 @@ EOF
             ! wf_called aur-deploy || wf_fail "$label: a failed generation still started aur-deploy"
             [[ "$(wf_remotes)" == "$remotes_before" ]] || wf_fail "$label: a failed generation changed an AUR remote"
 
-            wf_paste "$block" ok
+            wf_paste "$block" ok || wf_fail "$label: the successful workflow returned nonzero"
             [[ "$(wf_pkgbase)" == "$intended" ]] || wf_fail "$label: the workflow did not generate $intended"
             published=$(git -C "$intended_remote" show master:PKGBUILD 2>/dev/null)
             grep -qx "pkgname=$intended" <<< "$published" || wf_fail "$label: the workflow did not publish $intended"
@@ -1116,16 +1119,46 @@ EOF
         done
     done
 
-    # The standalone aur-deploy of the USAGE.md Quick Start stays for a maintainer who reviews and
-    # hand-edits aur/ after a successful generation: it publishes those edits, which a
-    # regenerating --deploy aur would drop.
+    # The synopsis block of the USAGE.md Quick Start cannot be run whole (it holds
+    # 'aurgen [options] <mode>'), so check it statically: pasted into a shell, no deployment in it
+    # may follow an aur or git generation whose line does not end in '&&'.
     if [[ -f "$ROOT/doc/USAGE.md" ]]; then
-        label="doc/USAGE.md '## Quick Start' aur-deploy"
+        label="doc/USAGE.md '## Quick Start'"
         prefix="$wf/blocks/quick-start"
         count=$(wf_blocks "$ROOT/doc/USAGE.md" "## Quick Start" "$prefix") || exit 1
         [[ "$count" == 1 ]] || wf_fail "$label: '## Quick Start' has $count bash block(s), expected 1"
+        unguarded=
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            read -r -a words <<< "$line"
+            [[ "${words[0]:-}" == aurgen ]] || continue
+            mode=
+            for word in "${words[@]:1}"; do
+                [[ "$word" == -* ]] || { mode="$word"; break; }
+            done
+            if [[ "$mode" == aur-deploy || " ${words[*]} " == *" --deploy "* ]]; then
+                [[ -z "$unguarded" ]] || wf_fail "$label: '$line' deploys after the unguarded '$unguarded'"
+            fi
+            if [[ "$mode" == aur || "$mode" == git ]] && [[ "${words[-1]}" != '&&' ]]; then
+                unguarded="$line"
+            fi
+        done < "$prefix-1.sh"
+    else
+        printf 'SKIP: doc/USAGE.md absent (trimmed source tree), Quick Start guard row not run\n'
+    fi
+
+    # The standalone aur-deploy of USAGE.md stays for a maintainer who reviews and hand-edits aur/
+    # after a successful generation: it publishes those edits, which a regenerating --deploy aur
+    # would drop.
+    if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+        label="doc/USAGE.md '### Deploying Reviewed Edits' aur-deploy"
+        prefix="$wf/blocks/reviewed-edits"
+        count=$(wf_blocks "$ROOT/doc/USAGE.md" "### Deploying Reviewed Edits" "$prefix") || exit 1
+        [[ "$count" == 1 ]] || wf_fail "$label: '### Deploying Reviewed Edits' has $count bash block(s), expected 1"
         deploy_line=$(grep -E '^aurgen aur-deploy[[:space:]]+#' "$prefix-1.sh") \
-            || wf_fail "$label: the Quick Start no longer lists a standalone aurgen aur-deploy"
+            || wf_fail "$label: the guide no longer lists a standalone aurgen aur-deploy"
+        [[ "$(grep -c '^aurgen ' "$prefix-1.sh")" == 1 ]] \
+            || wf_fail "$label: the standalone aurgen aur-deploy shares its block with another aurgen command"
         grep -Fq 'only after aur or git exited 0' <<< "$deploy_line" \
             || wf_fail "$label: the standalone aurgen aur-deploy does not name its successful-generation prerequisite"
         printf '%s\n' "$deploy_line" > "$prefix-deploy.sh" || exit 1

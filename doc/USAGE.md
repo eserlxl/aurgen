@@ -8,14 +8,37 @@ This document provides comprehensive usage information for AURGen, including all
 # Options may come before or after the mode (examples put them first)
 aurgen [options] <mode>
 
-# Examples
+# Examples, each one independent of the others
 aurgen local                    # Build and test locally
-aurgen aur                      # Prepare for AUR release
-aurgen aur-deploy               # Deploy aur/ to AUR, only after aur or git exited 0
-aurgen --deploy aur             # Prepare for AUR release and deploy to AUR
 aurgen aur-push                 # Push a deployed clone to the AUR
 aurgen aur-pull                 # Fast-forward a behind AUR clone from the AUR
 aurgen aur-status               # Check AUR repository status
+```
+
+### Release to the AUR
+
+Prepare the release, then deploy it. The `&&` runs the deploy only when generation
+succeeded: a failed `aur` or `git` run restores the previous `aur/` files, which can
+belong to an older release or to the sibling package, and must not be published.
+
+```bash
+aurgen aur &&                   # Prepare for AUR release
+aurgen aur-deploy               # Deploy the freshly prepared aur/ to AUR
+```
+
+Or prepare and deploy in one run (a failed generation exits before the deploy):
+
+```bash
+aurgen --deploy aur             # Prepare for AUR release and deploy to AUR
+```
+
+### Deploying Reviewed Edits
+
+To publish hand edits you reviewed in `aur/` after a successful generation, run the
+deploy on its own. A regenerating `--deploy aur` would drop those edits.
+
+```bash
+aurgen aur-deploy               # Deploy aur/ to AUR, only after aur or git exited 0
 ```
 
 ## Modes
