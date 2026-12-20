@@ -352,6 +352,76 @@ cmp -s "$managed_ignore" "$kept_clone/aur/.gitignore" ||
 kept_status=$("$real_git" -C "$kept_clone" status --porcelain -- aur/.gitignore aur/PKGBUILD.HEADER)
 [[ -z "$kept_status" ]] || fail "the fresh clone shows changes to tracked aur files: $kept_status"
 
+# A template generated from install_messages names aur/hooked.install, which aur/.gitignore
+# ignores. Each documented way to own the template keeps that hook: force-add it beside the
+# template ("track"), or name it in package.install so the managed ignore file re-includes
+# it ("configure"). A fresh clone then has the hook byte for byte and the unstamped template
+# prepares an aur dry run without being regenerated.
+hooked_stub="$tmp/hooked-bin"
+mkdir -p "$hooked_stub"
+printf '#!/bin/bash\nif [[ "${1:-}" == --printsrcinfo ]]; then\n    printf "pkgbase = hooked\\n"\nfi\nexit 0\n' > "$hooked_stub/makepkg"
+chmod +x "$hooked_stub/makepkg"
+# hooked_deploy REPO LABEL: an aur dry run with a deploy preview. The preview resolves every
+# install= file the recipe names, so a missing hook fails it (a plain aur dry run does not).
+hooked_deploy() {
+    (cd "$1" && PATH="$hooked_stub:$aur_stub:$stub:$PATH" GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN \
+        AURGEN_NON_INTERACTIVE=1 "$ROOT/bin/aurgen" -n --dry-run aur --deploy </dev/null) >"$tmp/$2.out" 2>&1
+}
+for own_mode in track configure; do
+    hooked="$tmp/hooked-$own_mode"
+    mkdir -p "$hooked/aur"
+    printf '#!/bin/bash\necho hi\n' > "$hooked/tool"
+    chmod +x "$hooked/tool"
+    printf '0.1.0\n' > "$hooked/VERSION"
+    printf '%s\n' 'package:' '  install_messages:' '    post_install:' "      - 'Run hooked --help first.'" \
+        > "$hooked/aur/aurgen.install.yaml"
+    "$real_git" init -q -b main "$hooked"
+    "$real_git" -C "$hooked" add -A
+    "$real_git" -C "$hooked" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m init
+    "$real_git" -C "$hooked" -c tag.gpgsign=false tag v0.1.0
+    "$real_git" -C "$hooked" remote add origin "https://github.com/example/hooked.git"
+    run_init "$hooked" "hooked-$own_mode-gen" AURGEN_MODE=local ||
+        fail "aurgen_init failed on the hook fixture" "$tmp/hooked-$own_mode-gen.err"
+    [[ -f "$hooked/aur/.PKGBUILD.0.stamp" && -s "$hooked/aur/hooked.install" ]] ||
+        fail "$own_mode: install_messages did not generate a stamped template with aur/hooked.install" "$tmp/hooked-$own_mode-gen.err"
+    grep -qx "install='hooked.install'" "$hooked/aur/PKGBUILD.0" ||
+        fail "$own_mode: the generated template does not name aur/hooked.install" "$hooked/aur/PKGBUILD.0"
+    "$real_git" -C "$hooked" check-ignore -q -- aur/hooked.install ||
+        fail "$own_mode: aur/.gitignore no longer ignores a generated hook; update the guides" "$hooked/aur/.gitignore"
+    rm -f "$hooked/aur/.PKGBUILD.0.stamp"
+    if [[ "$own_mode" == track ]]; then
+        "$real_git" -C "$hooked" add -- aur
+        "$real_git" -C "$hooked" add -f -- aur/PKGBUILD.0 aur/hooked.install
+    else
+        printf '  install: hooked.install\n' >> "$hooked/aur/aurgen.install.yaml"
+        run_init "$hooked" "hooked-$own_mode-config" ||
+            fail "aurgen_init failed after naming the hook in package.install" "$tmp/hooked-$own_mode-config.err"
+        "$real_git" -C "$hooked" add -- aur
+        "$real_git" -C "$hooked" add -f -- aur/PKGBUILD.0
+    fi
+    "$real_git" -C "$hooked" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m own
+    "$real_git" -C "$hooked" ls-files --error-unmatch -- aur/hooked.install >/dev/null 2>&1 ||
+        fail "$own_mode: the documented steps did not commit aur/hooked.install"
+    hooked_clone="$tmp/hooked-$own_mode-clone"
+    "$real_git" clone -q -- "$hooked" "$hooked_clone"
+    "$real_git" -C "$hooked_clone" remote set-url origin "https://github.com/example/hooked.git"
+    cmp -s "$hooked/aur/hooked.install" "$hooked_clone/aur/hooked.install" ||
+        fail "$own_mode: the fresh clone's aur/hooked.install differs from the committed hook"
+    if ! hooked_deploy "$hooked_clone" "hooked-$own_mode-dry"; then
+        fail "$own_mode: deploy preview failed in a fresh clone of an owned template with a hook" "$tmp/hooked-$own_mode-dry.out"
+    fi
+    grep -Fq '[aur-deploy]' "$tmp/hooked-$own_mode-dry.out" ||
+        fail "$own_mode: the deploy preview did not run" "$tmp/hooked-$own_mode-dry.out"
+    [[ ! -e "$hooked_clone/aur/.PKGBUILD.0.stamp" ]] ||
+        fail "$own_mode: the fresh clone regenerated the owned template" "$tmp/hooked-$own_mode-dry.out"
+    cmp -s "$hooked/aur/PKGBUILD.0" "$hooked_clone/aur/PKGBUILD.0" ||
+        fail "$own_mode: the deploy preview changed the owned template" "$hooked_clone/aur/PKGBUILD.0"
+    cmp -s "$hooked/aur/hooked.install" "$hooked_clone/aur/hooked.install" ||
+        fail "$own_mode: the deploy preview changed the committed hook" "$hooked_clone/aur/hooked.install"
+    hooked_status=$("$real_git" -C "$hooked_clone" status --porcelain -- aur/PKGBUILD.0 aur/hooked.install aur/.gitignore)
+    [[ -z "$hooked_status" ]] || fail "$own_mode: the fresh clone shows changes to tracked aur files: $hooked_status"
+done
+
 # Release archives before package.keep listed doc/ export-ignored the guides, so an exported
 # source tree may lack them. The PKGBUILD.HEADER
 # section must say the file is git-ignored and how to keep it, and the aur/.gitignore
@@ -361,6 +431,12 @@ if [[ -f "$gen_guide" ]]; then
     header_section=$(awk '/^## /{on = ($0 == "## PKGBUILD.HEADER")} on' "$gen_guide")
     [[ "$header_section" == *'aur/.gitignore'* && "$header_section" == *'git add -f aur/PKGBUILD.HEADER'* ]] ||
         fail "the PKGBUILD.HEADER section does not say aur/.gitignore ignores the file and that git add -f keeps it"
+    # The ownership steps the hook rows above follow: force-add the hook with the template,
+    # or name it in package.install.
+    ignore_section=$(awk '/^##+ /{on = ($0 == "### aur/.gitignore")} on' "$gen_guide")
+    [[ "$ignore_section" == *'git add -f aur/PKGBUILD.0 aur/demo.install'* &&
+        "$ignore_section" == *'install: demo.install'* ]] ||
+        fail "the aur/.gitignore section does not say how to keep the install scriptlet of a committed template"
     listing=$(awk '/^##+ /{on = ($0 == "### aur/.gitignore")} on && /^```/{n++; next} on && n == 1' "$gen_guide")
     [[ "$listing" == "$(<"$managed_ignore")" ]] ||
         fail "the aur/.gitignore listing in doc/PKGBUILD-GENERATION.md differs from the managed template:"$'\n'"$listing"
