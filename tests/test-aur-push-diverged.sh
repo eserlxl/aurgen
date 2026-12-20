@@ -29,7 +29,7 @@ export GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0
 export SILVER="" RESET="" YELLOW="" GREEN="" RED="" CYAN=""
 mkdir -p "$HOME" "$tmp/proj/aur"
 export AUR_DIR="$tmp/proj/aur" SRCINFO="$tmp/proj/aur/.SRCINFO"
-unset AURGEN_CONFIG_FILE
+unset AURGEN_CONFIG_FILE RELEASE AURGEN_LIB_DIR
 printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$SRCINFO"
 printf 'aur_integration:\n  aur_repo_dir: %s\n  validate_before_push: false\n' "$tmp/aur" > "$AUR_DIR/aurgen.install.yaml"
 # shellcheck source=../lib/helpers.sh
@@ -576,6 +576,121 @@ if [[ -f "$integ" && -f "$quick" ]]; then
         grep -Fq -- "$want" <<< "$retry_line" \
             || fail "$integ .SRCINFO is out of date retry does not say: $want"
     done
+fi
+
+# A refused `aurgen -c <file> --pull --deploy git` leaves aur/.SRCINFO naming the release package,
+# so a rollback without --package resets the release clone and deletes its untracked files while the
+# diverged -git clone stays. Run the documented recovery through the CLI with an alternate config.
+if [[ -f "$integ" ]]; then
+    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    [[ -n "$behind_entry" ]] || fail "$integ has no AUR clone is behind origin entry"
+    # Every rollback the entry offers keeps the failed run's -c, and every real rollback recipe in
+    # the guide pins the refused clone. Only a preview may leave the selection to aur/.SRCINFO, for
+    # a package base --package cannot name.
+    while IFS= read -r rb_cmd; do
+        [[ "$rb_cmd" == *'[-c <file>]'* ]] || fail "$integ offers a rollback without the failed run's -c <file>: $rb_cmd"
+    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$behind_entry")
+    rb_count=0
+    while IFS= read -r rb_cmd; do
+        rb_count=$((rb_count + 1))
+        [[ "$rb_cmd" == *--dry-run* || "$rb_cmd" == *'--package <'* ]] \
+            || fail "$integ offers a destructive rollback without --package: $rb_cmd"
+    done < <(grep -oE '`aurgen \[-c <file>\] [^`]*aur-deploy --rollback[^`]*`' "$integ")
+    (( rb_count >= 6 )) || fail "$integ lost its -c <file> rollback recipes ($rb_count found)"
+    rb_line=$(grep -E '^- A diverged clone needs a rollback first' <<< "$behind_entry")
+    [[ -n "$rb_line" ]] || fail "$integ AUR clone is behind origin does not say how to roll back a diverged clone"
+    rb_preview="" rb_real=""
+    while IFS= read -r rb_cmd; do
+        rb_cmd=${rb_cmd//\`/}
+        case "$rb_cmd" in
+            *--dry-run*) rb_preview=$rb_cmd ;;
+            *) rb_real=$rb_cmd ;;
+        esac
+    done < <(grep -oE '`aurgen [^`]*aur-deploy --rollback[^`]*`' <<< "$rb_line")
+    [[ -n "$rb_preview" && -n "$rb_real" ]] || fail "$integ does not name both the rollback preview and the rollback: $rb_line"
+    grep -Fq 'check that it names `<aur_repo_dir>/<package>`' <<< "$rb_line" \
+        || fail "$integ does not say to check the clone the rollback preview names: $rb_line"
+    outside_line=$(grep -E '^- When the refused package is neither' <<< "$behind_entry")
+    for want in "grep -x 'pkgbase = <package>' aur/.SRCINFO" 'only when the preview names `<aur_repo_dir>/<package>`'; do
+        grep -Fq -- "$want" <<< "$outside_line" \
+            || fail "$integ does not say how to check aur/.SRCINFO before a rollback outside the sibling pair: $want"
+    done
+    grep -Fq 'No valid upstream tracking branch (@{u})' <<< "$behind_entry" \
+        || fail "$integ AUR clone is behind origin dropped the recovery for a clone without a valid upstream"
+
+    rec="$tmp/recovery"
+    rec_proj="$rec/proj" rec_clones="$rec/alt clones" rec_cfg="$rec/alt conf.yaml"
+    mkdir -p "$rec_proj/aur" "$rec_clones" "$rec/default-clones"
+    git init -q -b main "$rec_proj"
+    git -C "$rec_proj" remote add origin "https://github.com/example/demo.git"
+    # Without -c the rollback would read the default config and find no clone there.
+    printf 'aur_integration:\n  aur_repo_dir: %s\n' "$rec/default-clones" > "$rec_proj/aur/aurgen.install.yaml"
+    printf 'aur_integration:\n  aur_repo_dir: "%s"\n' "$rec_clones" > "$rec_cfg"
+    printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 1\npkgname = demo\n' > "$rec_proj/aur/.SRCINFO"
+    for name in demo demo-git; do
+        git init -q --bare -b master "$rec/$name.git"
+        git clone -q "$rec/$name.git" "$rec_clones/$name" 2>/dev/null
+        printf 'pkgname=%s\n' "$name" > "$rec_clones/$name/PKGBUILD"
+        git -C "$rec_clones/$name" add PKGBUILD && commit_in "$rec_clones/$name" init
+        git -C "$rec_clones/$name" push -q -u origin master 2>/dev/null || fail "could not publish the $name fixture"
+    done
+    # The refused -git clone: a co-maintainer pushed, the clone has its own commit and a stray file.
+    git clone -q "$rec/demo-git.git" "$rec/co-maintainer" 2>/dev/null
+    printf 'note\n' > "$rec/co-maintainer/NOTES"
+    git -C "$rec/co-maintainer" add NOTES && commit_in "$rec/co-maintainer" "co-maintainer"
+    git -C "$rec/co-maintainer" push -q origin master
+    printf '# refused\n' >> "$rec_clones/demo-git/PKGBUILD"
+    git -C "$rec_clones/demo-git" add PKGBUILD && commit_in "$rec_clones/demo-git" refused
+    git -C "$rec_clones/demo-git" fetch -q origin
+    printf 'stray\n' > "$rec_clones/demo-git/stray.txt"
+    git_published=$(git -C "$rec/demo-git.git" rev-parse master)
+    # The release clone: an unpushed commit, an uncommitted edit and an untracked file.
+    printf '# release work\n' >> "$rec_clones/demo/PKGBUILD"
+    git -C "$rec_clones/demo" add PKGBUILD && commit_in "$rec_clones/demo" "release work"
+    printf '# uncommitted\n' >> "$rec_clones/demo/PKGBUILD"
+    printf 'patch\n' > "$rec_clones/demo/release.patch"
+    release_state() {
+        git -C "$rec_clones/demo" rev-parse HEAD
+        git -C "$rec_clones/demo" status --porcelain
+        cat -- "$rec_clones/demo/PKGBUILD" "$rec_clones/demo/release.patch"
+    }
+    release_before=$(release_state)
+    refused_before=$(git -C "$rec_clones/demo-git" rev-parse HEAD)
+
+    # Usage: run_documented <template> <log name>
+    run_documented() {
+        local -a words cmd=()
+        local word
+        read -ra words <<< "$1"
+        for word in "${words[@]}"; do
+            case "$word" in
+                aurgen) cmd+=("$ROOT/bin/aurgen") ;;
+                '[-c') cmd+=(-c) ;;
+                '<file>]') cmd+=("$rec_cfg") ;;
+                '<package>') cmd+=(demo-git) ;;
+                *) cmd+=("$word") ;;
+            esac
+        done
+        (
+            cd "$rec_proj" || exit 1
+            unset AUR_DIR SRCINFO PKGBUILD OUT_DIR PKGNAME AURGEN_ROLLBACK AURGEN_AUR_PACKAGE AURGEN_CONFIG_FILE \
+                dry_run color_enabled LIB_INSTALL_DIR AURGEN_ERROR_LOG AURGEN_LOG _AURGEN_LOCK_FD
+            AURGEN_NON_INTERACTIVE=1 "${cmd[@]}" </dev/null
+        ) >"$tmp/$2.out" 2>"$tmp/$2.err"
+    }
+    run_documented "$rb_preview" rec-preview || fail "the documented rollback preview failed: $rb_preview" "$tmp/rec-preview.err"
+    grep -Fq "Would reset 1 unpushed commit(s) to origin/master in $rec_clones/demo-git" "$tmp/rec-preview.out" \
+        || fail "the documented rollback preview did not name the refused clone: $rb_preview" "$tmp/rec-preview.out"
+    [[ "$(git -C "$rec_clones/demo-git" rev-parse HEAD)" == "$refused_before" && -f "$rec_clones/demo-git/stray.txt" ]] \
+        || fail "the documented rollback preview changed the refused clone"
+    [[ "$(release_state)" == "$release_before" ]] || fail "the documented rollback preview changed the release clone"
+    run_documented "$rb_real" rec-real || fail "the documented rollback failed: $rb_real" "$tmp/rec-real.err"
+    [[ "$(git -C "$rec_clones/demo-git" rev-parse HEAD)" == "$git_published" ]] \
+        || fail "the documented rollback did not reset the refused demo-git clone: $rb_real" "$tmp/rec-real.out"
+    [[ -z "$(git -C "$rec_clones/demo-git" status --porcelain)" ]] \
+        || fail "the documented rollback left files in the refused demo-git clone: $rb_real"
+    [[ "$(release_state)" == "$release_before" ]] \
+        || fail "the documented rollback reset the release clone aur/.SRCINFO names: $rb_real"
 fi
 
 echo "PASS test-aur-push-diverged.sh"
