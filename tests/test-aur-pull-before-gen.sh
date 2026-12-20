@@ -46,7 +46,9 @@ fail() {
 }
 
 # gh and gpg record every call; gh answers like a repository without releases. ssh serves the
-# AUR URLs of testpkg, testpkg-git and testpkg-alt from local bare repositories.
+# AUR URLs of testpkg, testpkg-git and testpkg-alt from local bare repositories. aur-cfg is an
+# ssh_config alias of the AUR host serving testpkg-alt from its own bare repository, so a run
+# through the alternate configuration's clone is told apart from one through the default clone.
 stub="$tmp/bin"
 mkdir -p "$stub"
 export GH_LOG="$tmp/gh.log" GPG_LOG="$tmp/gpg.log"
@@ -84,10 +86,18 @@ cat > "$stub/ssh" <<'EOF'
 #!/bin/bash
 if [[ "${1:-}" == -G ]]; then
     host="${*: -1}"
-    printf 'hostname %s\n' "${host#*@}"
+    host="${host#*@}"
+    [[ "$host" != aur-cfg ]] || host=aur.archlinux.org
+    printf 'hostname %s\n' "$host"
     exit 0
 fi
 cmd="${*: -1}"
+if [[ "${@: -2:1}" == *@aur-cfg ]]; then
+    case "$cmd" in
+        "git-upload-pack '/testpkg-alt.git'"|"git-receive-pack '/testpkg-alt.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_ALT_CFG" ;;
+    esac
+    exit 1
+fi
 case "$cmd" in
     "git-upload-pack '/testpkg.git'"|"git-receive-pack '/testpkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
     "git-upload-pack '/testpkg-git.git'"|"git-receive-pack '/testpkg-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
@@ -97,7 +107,7 @@ exit 1
 EOF
 chmod +x "$stub"/*
 export PATH="$stub:$PATH" AUR_FAKE_REMOTE="$tmp/aur-testpkg.git" AUR_FAKE_REMOTE_GIT="$tmp/aur-testpkg-git.git"
-export AUR_FAKE_REMOTE_ALT="$tmp/aur-testpkg-alt.git"
+export AUR_FAKE_REMOTE_ALT="$tmp/aur-testpkg-alt.git" AUR_FAKE_REMOTE_ALT_CFG="$tmp/aur-cfg-testpkg-alt.git"
 
 # A tagged project whose GitHub URL is served by a local bare repository. aur/ stays untracked,
 # so --strict finds a clean worktree.
@@ -172,19 +182,20 @@ srcinfo_pkgrel() {
 }
 
 # A co-maintainer's checkout of each AUR repository, and the maintainer's clone behind it.
-# Usage: setup_aur <pkgname> <bare> ; comaint_push <pkgname> <pkgrel> <note>
+# Usage: setup_aur <pkgname> <bare> [<clone root> <AUR host> <co-maintainer checkout>]
+#        comaint_push <pkgname> <pkgrel> <note> [<co-maintainer checkout>]
 setup_aur() {
-    local pkgname="$1" bare="$2"
+    local pkgname="$1" bare="$2" root="${3:-$clones}" host="${4:-aur.archlinux.org}" dir="${5:-$tmp/comaint-$1}"
     git init -q --bare -b master "$bare" || exit 1
-    git clone -q "$bare" "$tmp/comaint-$pkgname" 2>/dev/null || exit 1
-    git -C "$tmp/comaint-$pkgname" config user.email c@example.com
-    git -C "$tmp/comaint-$pkgname" config user.name c
-    comaint_push "$pkgname" 1 seed >/dev/null || exit 1
-    mkdir -p "$clones"
-    git clone -q "ssh://aur@aur.archlinux.org/$pkgname.git" "$clones/$pkgname" || exit 1
+    git clone -q "$bare" "$dir" 2>/dev/null || exit 1
+    git -C "$dir" config user.email c@example.com
+    git -C "$dir" config user.name c
+    comaint_push "$pkgname" 1 seed "$dir" >/dev/null || exit 1
+    mkdir -p "$root"
+    git clone -q "ssh://aur@$host/$pkgname.git" "$root/$pkgname" || exit 1
 }
 comaint_push() {
-    local pkgname="$1" pkgrel="$2" note="$3" dir="$tmp/comaint-$1"
+    local pkgname="$1" pkgrel="$2" note="$3" dir="${4:-$tmp/comaint-$1}"
     # The co-maintainer builds on what the AUR serves, the maintainer's deploys included.
     git -C "$dir" fetch -q origin 2>/dev/null || return 1
     if git -C "$dir" rev-parse -q --verify refs/remotes/origin/master >/dev/null; then
@@ -369,25 +380,47 @@ if [[ -f "$integ" && -f "$usage" && -f "$aur_ref" ]]; then
     deploy_doc=$(grep -m 1 -Fx -- "$deploy_doc" <<< "$other_spans") \
         || fail "$integ other-base recovery does not regenerate and deploy after the pull"
     grep -Fq -- 'without `--pull`' <<< "$other_line" || fail "$integ other-base recovery does not drop --pull"
-    # The --pull references name the configured package's clone and give the same recovery.
+    # The --pull references name the configured package's clone and give the same recovery,
+    # with the failed run's -c on the preview, the pull and the deploy.
     usage_pull=$(awk '$0 == "#### `--pull`" { on = 1; next } on && /^(#|```)/ { exit } on { print }' "$usage")
+    usage_aur_pull=$(awk '$0 == "#### `aur-pull`" { on = 1; next } on && /^#/ { exit } on { print }' "$usage")
+    usage_aur_pull=$(grep -m 1 -F -- '- [`--pull`](#--pull)' <<< "$usage_aur_pull") \
+        || fail "$usage aur-pull has no --pull entry"
     aur_pull_ref=$(grep -m 1 -F -- '- **`--pull`**' "$aur_ref") || fail "$aur_ref has no --pull entry"
+    integ_aur_pull=$(grep -m 1 -F -- 'To pull, regenerate and deploy in one command' "$integ") \
+        || fail "$integ aur-pull has no combined pull paragraph"
     # Usage: pull_ref_recovery <label> <text>
     pull_ref_recovery() {
-        local want
+        local want spans
         for want in 'configured package' '`pkgbase`' 'without `--pull`'; do
             grep -Fq -- "$want" <<< "$2" || fail "$1 --pull does not say: $want"
         done
-        grep -Eq -- 'aurgen (\[-c <file>\] )?--dry-run aur-pull' <<< "$2" \
-            || fail "$1 --pull does not give the standalone pull preview"
+        spans=$(backticked "$2")
+        for want in "$preview_doc" "$pull_doc" "$deploy_doc"; do
+            grep -Fqx -- "$want" <<< "$spans" || fail "$1 --pull recovery does not give: $want"
+        done
     }
-    pull_ref_recovery "$usage" "$usage_pull"
+    pull_ref_recovery "$usage --pull" "$usage_pull"
+    pull_ref_recovery "$usage aur-pull" "$usage_aur_pull"
     pull_ref_recovery "$aur_ref" "$aur_pull_ref"
+    # Usage: keeps_config <label> <text>; every aurgen command the recovery gives carries [-c <file>].
+    keeps_config() {
+        local span
+        while IFS= read -r span; do
+            [[ "$span" != "aurgen "* || "$span" == "aurgen [-c <file>] "* ]] \
+                || fail "$1 recovery drops the selected configuration: $span"
+        done < <(backticked "$2")
+    }
+    keeps_config "$usage aur-pull" "${usage_aur_pull#*whose \`pkgbase\` differs}"
+    keeps_config "$usage --pull" "${usage_pull#*For such a recipe}"
+    keeps_config "$aur_ref" "${aur_pull_ref#*publishes to}"
+    keeps_config "$integ aur-pull" "${integ_aur_pull#*when a hand-written}"
+    keeps_config "$integ other-base" "$other_line"
 else
     printf 'SKIP: doc guides absent (trimmed source tree), other-base recovery doc rows not run\n'
 fi
-# Usage: doc_args <documented aurgen command>; prints its arguments one per line. The -c is
-# dropped since this fixture runs without one.
+# Usage: doc_args <documented aurgen command> [config]; prints its arguments one per line. The
+# documented [-c <file>] becomes -c <config>, or is dropped when no config is given.
 doc_args() {
     local -a words
     local i
@@ -397,7 +430,8 @@ doc_args() {
         case "${words[i]}" in
             '[-c')
                 (( i += 1 ))
-                [[ "${words[i]:-}" == '<file>]' ]] || return 1 ;;
+                [[ "${words[i]:-}" == '<file>]' ]] || return 1
+                [[ -z "${2:-}" ]] || printf '%s\n' -c "$2" ;;
             --dry-run|--deploy|aur|aur-pull) printf '%s\n' "${words[i]}" ;;
             *) return 1 ;;
         esac
@@ -452,5 +486,65 @@ run alt-deploy "${deploy_args[@]}" || fail "the documented regeneration '$deploy
 [[ "$(git -C "$AUR_FAKE_REMOTE_ALT" rev-parse refs/heads/master)" == "$(git -C "$alt_clone" rev-parse HEAD)" ]] \
     || fail "alt-deploy: the deploy commit was not pushed" alt-deploy
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "alt: the configured package's clone moved" alt-deploy
+
+# --- 11. The same recovery under -c: an alternate configuration keeps its clones under another
+# aur_repo_dir, where testpkg-alt is cloned too and fetches from its own repository. Both
+# testpkg-alt clones fall behind; the documented commands, run with the refused run's -c, pull
+# and deploy only the selected configuration's clone, and the default clone and its repository
+# stay as they were. ---
+cfg_clones="$tmp/aurclones-cfg"
+cfg="$tmp/cfg-alt/aurgen.install.yaml"
+mkdir -p "$tmp/cfg-alt" || exit 1
+sed "s|^  aur_repo_dir: .*|  aur_repo_dir: $cfg_clones|" "$repo/aur/aurgen.install.yaml" > "$cfg" || exit 1
+grep -Fqx "  aur_repo_dir: $cfg_clones" "$cfg" || fail "could not point the alternate config at $cfg_clones"
+cfg_alt_clone="$cfg_clones/testpkg-alt"
+cfg_comaint_dir="$tmp/comaint-cfg-testpkg-alt"
+setup_aur testpkg-alt "$AUR_FAKE_REMOTE_ALT_CFG" "$cfg_clones" aur-cfg "$cfg_comaint_dir"
+mapfile -t cfg_preview_args < <(doc_args "$preview_doc" "$cfg")
+mapfile -t cfg_pull_args < <(doc_args "$pull_doc" "$cfg")
+mapfile -t cfg_deploy_args < <(doc_args "$deploy_doc" "$cfg")
+[[ "${cfg_preview_args[*]}" == "-c $cfg --dry-run aur-pull" ]] || fail "the documented preview drops -c: $preview_doc"
+[[ "${cfg_pull_args[*]}" == "-c $cfg aur-pull" ]] || fail "the documented pull drops -c: $pull_doc"
+[[ "${cfg_deploy_args[*]}" == "-c $cfg --deploy aur" ]] || fail "the documented regeneration drops -c: $deploy_doc"
+cfg_comaint=$(comaint_push testpkg-alt 40 "alt config co-maintainer rebuild" "$cfg_comaint_dir") || exit 1
+comaint_push testpkg-alt 50 "default config co-maintainer rebuild" >/dev/null || exit 1
+default_alt_before=$(clone_state "$alt_clone")
+default_remote_before=$(git -C "$AUR_FAKE_REMOTE_ALT" for-each-ref --format='%(refname) %(objectname)')
+aur_head=$(git -C "$clone" rev-parse HEAD)
+# Usage: default_untouched <label>; the default configuration's clones and repository did not move.
+default_untouched() {
+    [[ "$(clone_state "$alt_clone")" == "$default_alt_before" ]] || fail "$1: the default config's testpkg-alt clone changed" "$1"
+    [[ "$(git -C "$AUR_FAKE_REMOTE_ALT" for-each-ref --format='%(refname) %(objectname)')" == "$default_remote_before" ]] \
+        || fail "$1: the default config's testpkg-alt repository changed" "$1"
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "$1: the default config's testpkg clone moved" "$1"
+}
+if run cfg-refused -c "$cfg" --deploy aur; then
+    fail "-c --deploy aur passed with a behind testpkg-alt clone" cfg-refused
+fi
+grep -Fq "AUR clone $cfg_alt_clone is behind origin" "$tmp/cfg-refused.err" \
+    || fail "cfg-refused: the deploy did not refuse the selected config's behind clone" cfg-refused
+grep -qx 'pkgbase = testpkg-alt' "$repo/aur/.SRCINFO" || fail "cfg: aur/.SRCINFO does not name testpkg-alt" cfg-refused
+default_untouched cfg-refused
+cfg_before=$(clone_state "$cfg_alt_clone")
+run cfg-pull-dry "${cfg_preview_args[@]}" || fail "the documented preview '$preview_doc' failed under -c" cfg-pull-dry
+grep -Fq "[aur-pull] (dry run) Would fast-forward $cfg_alt_clone by 1 commit(s)" "$tmp/cfg-pull-dry.out" \
+    || fail "cfg-pull-dry: the preview does not name $cfg_alt_clone" cfg-pull-dry
+[[ "$(clone_state "$cfg_alt_clone")" == "$cfg_before" ]] || fail "cfg-pull-dry: the preview changed the clone" cfg-pull-dry
+default_untouched cfg-pull-dry
+run cfg-pull "${cfg_pull_args[@]}" || fail "the documented pull '$pull_doc' failed under -c" cfg-pull
+grep -Fq "[aur-pull] Fast-forwarded $cfg_alt_clone by 1 commit(s)" "$tmp/cfg-pull.out" \
+    || fail "cfg-pull: the selected config's clone was not pulled" cfg-pull
+[[ "$(git -C "$cfg_alt_clone" rev-parse HEAD)" == "$cfg_comaint" ]] \
+    || fail "cfg-pull: the selected config's clone is not at its co-maintainer's commit" cfg-pull
+default_untouched cfg-pull
+run cfg-deploy "${cfg_deploy_args[@]}" || fail "the documented regeneration '$deploy_doc' failed under -c" cfg-deploy
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 41 ]] \
+    || fail "cfg-deploy: aur did not read pkgrel 40 from the selected config's clone" cfg-deploy
+[[ "$(srcinfo_pkgrel "$cfg_alt_clone/.SRCINFO")" == 41 ]] || fail "cfg-deploy: the selected clone commit is not pkgrel 41" cfg-deploy
+[[ "$(git -C "$cfg_alt_clone" rev-parse HEAD^)" == "$cfg_comaint" ]] \
+    || fail "cfg-deploy: the deploy commit is not on the selected config's co-maintainer commit" cfg-deploy
+[[ "$(git -C "$AUR_FAKE_REMOTE_ALT_CFG" rev-parse refs/heads/master)" == "$(git -C "$cfg_alt_clone" rev-parse HEAD)" ]] \
+    || fail "cfg-deploy: the deploy commit was not pushed to the selected config's repository" cfg-deploy
+default_untouched cfg-deploy
 
 printf 'PASS: --pull fast-forwards the AUR clone before aur and git\n'
