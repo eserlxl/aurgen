@@ -1565,14 +1565,27 @@ _aur_push_failed() {
     err "[aur-integration] To drop it, preview with '$next aur-deploy --rollback --dry-run$select', then run '$next aur-deploy --rollback$select'. It resets every unpushed commit and discards uncommitted changes and untracked files in $repo, and refuses unless @{u} matches origin's master"
 }
 
+# Succeed when the deploy's index stages a blob with the sha256 <sum> at <name>.
+# Usage: _aur_staged_sum_is <repo> <name> <sum>
+_aur_staged_sum_is() {
+    local actual
+    [[ -n "$3" ]] || return 1
+    # :0: names stage 0 explicitly, so a name such as 1:x is not read as a stage number.
+    actual=$(set -o pipefail; _aur_clone_git "$1" cat-file blob ":0:$2" | sha256sum) || return 1
+    [[ "${actual%% *}" == "$3" ]]
+}
+
 # --verify-build: copy exactly the files a deploy stages into a scratch directory, build them
 # there without installing, and namcap-check the packages, so a recipe that does not build never
 # reaches the clone. Sources are fetched into and reused from SRCDEST (aur/ unless the caller set
-# one); the packages go to the scratch directory, which is removed afterwards.
-# Usage: _aur_verify_staged_build <names-var> <sources-var>
+# one); the packages go to the scratch directory, which is removed afterwards. <sums-var> gets
+# the sha256 of each scratch copy, taken before the build, in the order of <names-var>: the
+# project files can change during the build, and the deploy must commit the bytes that built.
+# Usage: _aur_verify_staged_build <names-var> <sources-var> <sums-var>
 _aur_verify_staged_build() {
-    local -n _aur_vb_names="$1" _aur_vb_sources="$2"
-    local verify_dir srcdest="${SRCDEST:-${OUT_DIR:-$AUR_DIR}}" status=0
+    local -n _aur_vb_names="$1" _aur_vb_sources="$2" _aur_vb_sums="$3"
+    local verify_dir srcdest="${SRCDEST:-${OUT_DIR:-$AUR_DIR}}" status=0 sum_lines=""
+    _aur_vb_sums=()
     [[ "$srcdest" == /* ]] || srcdest="$PWD/$srcdest"
     if ! verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-verify-build.XXXXXX"); then
         err "[aur-integration] --verify-build: could not create a scratch directory"
@@ -1580,13 +1593,15 @@ _aur_verify_staged_build() {
     fi
     # PKGDEST must stay valid after the build changes into the directory.
     [[ "$verify_dir" == /* ]] || verify_dir="$PWD/$verify_dir"
-    (
+    # The subshell reports the sums on fd 3, captured here; its stdout and the build's go to fd 4,
+    # the caller's stdout. The group opens fd 4 before the substitution runs.
+    { sum_lines=$( (
         # A signal exits through the EXIT trap, so an interrupted build leaves no scratch directory.
         trap 'rm -rf -- "$verify_dir"' EXIT
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        local i name
+        local i name sum
         # shellcheck disable=SC2034 # Filled and read through namerefs
         local -a verify_flags=()
         for i in "${!_aur_vb_names[@]}"; do
@@ -1595,7 +1610,10 @@ _aur_verify_staged_build() {
                 mkdir -p -- "$verify_dir/${name%/*}" || exit 1
             fi
             cp -- "${_aur_vb_sources[i]}" "$verify_dir/$name" || exit 1
+            sum=$(sha256sum < "$verify_dir/$name") || exit 1
+            printf '%s\n' "${sum%% *}" >&3 || exit 1
         done
+        exec 3>&-
         cd -- "$verify_dir" || exit 1
         # BUILDDIR from makepkg.conf or the environment would let makepkg delete the
         # $BUILDDIR/$pkgbase/{src,pkg} trees an earlier build left there; build in the scratch
@@ -1604,8 +1622,15 @@ _aur_verify_staged_build() {
         _validate_and_collect_makepkg_flags verify_flags || exit 1
         _aurgen_build_and_check_pkgs "[aur-integration]" verify_flags 1 \
             "[aur-integration] --verify-build: running makepkg -sf on the staged files in $verify_dir"
-    ) || status=$?
+    ) 3>&1 1>&4 4>&- ) || status=$?; } 4>&1
     rm -rf -- "$verify_dir"
+    if (( status == 0 )); then
+        mapfile -t _aur_vb_sums <<< "${sum_lines%$'\n'}"
+        if (( ${#_aur_vb_sums[@]} != ${#_aur_vb_names[@]} )); then
+            err "[aur-integration] --verify-build: could not record the bytes of the staged files"
+            return 1
+        fi
+    fi
     if (( status != 0 )); then
         err "[aur-integration] --verify-build: the staged files did not build or did not pass namcap; the AUR clone was not changed"
         return 1
@@ -1632,8 +1657,17 @@ _aur_deploy_to_repo() {
     log "[aur-integration] Deploying to AUR repository: $aur_repo_path"
 
     : "${dry_run:=0}"
-    if (( ! dry_run )) && ! aur_srcinfo_checksums_pinned "$srcinfo_src"; then
-        return 1
+    # Every check below reads this .SRCINFO, so the commit must stage exactly these bytes: a
+    # clean filter that drops source or checksum lines would drop their checks too.
+    local srcinfo_sum=""
+    if (( ! dry_run )); then
+        srcinfo_sum=$(sha256sum < "$srcinfo_src" 2>/dev/null) || srcinfo_sum=""
+        aur_srcinfo_checksums_pinned "$srcinfo_src" || return 1
+        if [[ -z "$srcinfo_sum" ]]; then
+            err "[aur-integration] Could not read $srcinfo_src"
+            return 1
+        fi
+        srcinfo_sum="${srcinfo_sum%% *}"
     fi
 
     local install_file source_mode=deploy
@@ -1762,8 +1796,10 @@ _aur_deploy_to_repo() {
     _aur_check_commit_identity "$aur_repo_path" || return 1
 
     # The last check before the clone changes: the staged files must build and pass namcap.
+    # verified_sums holds the sha256 of each file the build used, which the commit must stage.
+    local -a verified_sums=()
     if (( ${AURGEN_VERIFY_BUILD:-0} == 1 )); then
-        _aur_verify_staged_build stage_files stage_sources || return 1
+        _aur_verify_staged_build stage_files stage_sources verified_sums || return 1
         # The build can take long; the clone may have changed since the first check.
         _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
@@ -1808,7 +1844,22 @@ _aur_deploy_to_repo() {
     fi
 
     # Git attributes (eol, text, clean filters) can rewrite the copies on their way into the
-    # index, and the commit records the index. Check the staged blobs against the staged .SRCINFO.
+    # index, a project file can change while the deploy runs, and the commit records the index.
+    # The staged .SRCINFO must be the metadata the checks above read.
+    if ! _aur_staged_sum_is "$aur_repo_path" .SRCINFO "$srcinfo_sum"; then
+        _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
+        err "[aur-integration] The .SRCINFO git staged in $aur_repo_path differs from $srcinfo_src, which the deploy checked (git attributes or a clean filter may have rewritten it, or it changed during the deploy); the AUR clone was not changed"
+        return 1
+    fi
+    # With --verify-build, every staged file must be the bytes that built.
+    for i in "${!verified_sums[@]}"; do
+        if ! _aur_staged_sum_is "$aur_repo_path" "${stage_files[i]}" "${verified_sums[i]}"; then
+            _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
+            err "[aur-integration] The ${stage_files[i]} git staged in $aur_repo_path differs from the file --verify-build built (it changed during the build, or git attributes rewrote it); the AUR clone was not changed"
+            return 1
+        fi
+    done
+    # Then the staged blobs against the staged .SRCINFO.
     local staged_srcinfo
     if ! staged_srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob :.SRCINFO && printf x) \
         || ! aur_validate_local_sources "$aur_repo_path" :0 0 <<< "${staged_srcinfo%x}"; then

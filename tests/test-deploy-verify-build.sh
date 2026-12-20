@@ -322,5 +322,33 @@ recheck_status=$(git -C "$clone" status --porcelain --untracked-files=all) || ex
 [[ "$recheck_status" == ' M notes.md' ]] || fail "the recheck run left '$recheck_status' in the clone" deploy-recheck
 expect_no_leftovers deploy-recheck
 : > "$build_log"
+printf 'clone note\n' > "$clone/notes.md"
+
+# A project file edited during the build never reaches the commit unbuilt: the build stub
+# appends to the install scriptlet after the deploy copied it into the scratch directory.
+install_src="$repo/aur/$install_name"
+[[ -f "$install_src" ]] || fail "the install scriptlet is not at $install_src"
+printf '# edit change\n' >> "$repo/aur/PKGBUILD"
+if VB_EDIT_FILE="$install_src" run deploy-edit --verify-build aur-deploy; then
+    fail "--verify-build aur-deploy committed an install scriptlet edited during the build" deploy-edit
+fi
+grep -Fq "The $install_name git staged in $clone differs from the file --verify-build built" "$tmp/deploy-edit.err" \
+    || fail "the edit during the build was not reported" deploy-edit
+grep -q '^makepkg -sf' "$build_log" || fail "the edit run did not build" deploy-edit
+grep -Fxq 'edited during the build' "$install_src" || fail "the edit run lost the project's edit" deploy-edit
+expect_clone_unchanged deploy-edit 4
+if grep -Fxq 'edited during the build' <(git -C "$clone" show "HEAD:$install_name"); then
+    fail "the edit run published the unbuilt install scriptlet" deploy-edit
+fi
+expect_no_leftovers deploy-edit
+: > "$build_log"
+
+# Built as it now is, the edited scriptlet commits.
+run deploy-edited --verify-build aur-deploy || fail "--verify-build aur-deploy of the built edit failed" deploy-edited
+[[ "$(clone_commits)" == 5 ]] || fail "--verify-build aur-deploy of the built edit did not commit" deploy-edited
+cmp -s -- "$install_src" <(git -C "$clone" show "HEAD:$install_name") \
+    || fail "the commit does not hold the install scriptlet that built" deploy-edited
+expect_no_leftovers deploy-edited
+: > "$build_log"
 
 echo "test-deploy-verify-build: all checks passed"

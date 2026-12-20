@@ -80,8 +80,12 @@ case "${args[0]}" in
         exit 0
         ;;
     cat-file)
-        # A clean clone commits what its checkout holds. Blob reads stay empty, as before.
-        if [[ "${args[1]:-}" == --batch-check=* ]]; then
+        # A clean clone commits what its checkout holds. A stage-0 blob read (the staged .SRCINFO
+        # and --verify-build identity checks) returns the copy there; other blob reads stay empty.
+        if [[ "${args[1]:-}" == blob && "${args[2]:-}" == :0:* ]]; then
+            [[ -f "$2/${args[2]#:0:}" ]] || exit 128
+            exec cat -- "$2/${args[2]#:0:}"
+        elif [[ "${args[1]:-}" == --batch-check=* ]]; then
             while IFS= read -r spec; do
                 if [[ -f "$2/${spec#*:}" && ! -L "$2/${spec#*:}" ]]; then
                     printf '100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n'
@@ -1944,6 +1948,88 @@ EOF
     staged_sum=$(git -C "$clone" cat-file blob HEAD:fix.patch | sha256sum) || exit 1
     if [[ "$(git -C "$clone" rev-parse HEAD^)" != "$head_before" || "${staged_sum%% *}" != "${sum%% *}" ]]; then
         echo "deploy did not commit the patch its checksum names"
+        exit 1
+    fi
+) || exit 1
+
+# The staged-blob check reads the staged .SRCINFO, so a clean filter that drops its source and
+# checksum lines would drop their checks too, and a commit-only deploy with push validation off
+# would keep that metadata. The staged .SRCINFO must be the one the deploy checked.
+(
+    export PATH="${PATH#"$stub:"}"
+    export HOME="$tmp/filter-home"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    export LC_ALL=C
+    mkdir -p "$HOME"
+    AUR_REPO_DIR="$tmp/filter-aur"
+    AUR_DIR="$tmp/filter-project"
+    # shellcheck disable=SC2034 # Read by _aur_extra_sources
+    PROJECT_ROOT="$AUR_DIR" AUR_EXTRA_FILES=(fix.patch)
+    AUR_AUTO_PUSH=false
+    # shellcheck disable=SC2034 # Read by push validation, which a commit-only deploy never reaches
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME=""
+    AUR_GIT_USER_EMAIL=""
+    PKGBUILD="$AUR_DIR/PKGBUILD"
+    SRCINFO="$AUR_DIR/.SRCINFO"
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    mkdir -p "$AUR_DIR"
+    git init -q "$clone" || exit 1
+    git -C "$clone" config user.name tester
+    git -C "$clone" config user.email tester@example.com
+    git -C "$clone" config commit.gpgsign false
+    printf 'pkgver=clone-marker\n' >| "$clone/PKGBUILD"
+    printf 'pkgbase = %s\n' "$PKGNAME" >| "$clone/.SRCINFO"
+    git -C "$clone" add PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" commit -qm baseline || exit 1
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+    # The patch is staged with LF, away from its CRLF checksum, and the filter hides that.
+    printf '*.patch text eol=lf\n.SRCINFO filter=strip\n' >| "$clone/.git/info/attributes"
+    git -C "$clone" config filter.strip.clean "sed -e '/^[[:space:]]*source/d' -e '/sums[[:space:]]*=/d'"
+    printf 'line one\r\nline two\r\n' >| "$AUR_DIR/fix.patch"
+    sum=$(sha256sum < "$AUR_DIR/fix.patch") || exit 1
+    sum="${sum%% *}"
+    printf 'pkgver=1\npkgrel=1\nsource=(fix.patch)\nsha256sums=(%s)\n' "$sum" >| "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource = fix.patch\n\tsha256sums = %s\n\npkgname = %s\n' \
+        "$PKGNAME" "$sum" "$PKGNAME" >| "$SRCINFO"
+
+    if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/filter.out" 2>|"$tmp/filter.err"; then
+        echo "deploy committed a .SRCINFO a clean filter stripped of its sources and checksums"
+        git -C "$clone" show HEAD:.SRCINFO
+        exit 1
+    fi
+    if ! grep -F -q "The .SRCINFO git staged in $clone differs from $SRCINFO, which the deploy checked" "$tmp/filter.err"; then
+        echo "the filtered .SRCINFO was not reported"
+        cat "$tmp/filter.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]] \
+        || [[ -n "$(git -C "$clone" status --porcelain --untracked-files=all)" ]] \
+        || ! git -C "$clone" diff --cached --quiet HEAD -- \
+        || [[ -e "$clone/fix.patch" ]] \
+        || ! grep -F -x -q 'pkgver=clone-marker' "$clone/PKGBUILD"; then
+        echo "the refused deploy did not restore the index and checkout"
+        git -C "$clone" status --porcelain --untracked-files=all
+        exit 1
+    fi
+
+    # A filter that leaves the bytes as they are commits as before.
+    git -C "$clone" config filter.strip.clean cat
+    printf 'line one\nline two\n' >| "$AUR_DIR/fix.patch"
+    sum=$(sha256sum < "$AUR_DIR/fix.patch") || exit 1
+    sum="${sum%% *}"
+    printf 'pkgver=1\npkgrel=1\nsource=(fix.patch)\nsha256sums=(%s)\n' "$sum" >| "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource = fix.patch\n\tsha256sums = %s\n\npkgname = %s\n' \
+        "$PKGNAME" "$sum" "$PKGNAME" >| "$SRCINFO"
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/filter.out" 2>|"$tmp/filter.err"; then
+        echo "deploy refused a .SRCINFO the filter left as it was"
+        cat "$tmp/filter.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$clone" rev-parse HEAD^)" != "$head_before" ]] \
+        || ! cmp -s -- "$SRCINFO" <(git -C "$clone" cat-file blob HEAD:.SRCINFO); then
+        echo "deploy did not commit the .SRCINFO it checked"
         exit 1
     fi
 ) || exit 1
