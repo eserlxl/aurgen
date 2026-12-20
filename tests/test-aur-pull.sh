@@ -477,10 +477,49 @@ mv "$clone/fix.patch" "$tmp/fix.patch.aside"
 [[ "$(<"$clone/demo-1.0.0-1-any.pkg.tar.zst")" == "built" && "$(<"$clone/src/demo.c")" == "extracted" ]] \
     || fail "the rollback removed ignored build artifacts origin does not track"
 [[ "$(<"$clone/src/upstream.patch")" == "upstream" ]] || fail "the rollback did not check out origin's file inside the ignored src/"
-# Back to the behind clone, the ignored file still aside, so the pull fast-forwards over it.
+# Back to the behind clone, the ignored file still aside, so the pull fast-forwards over it. This
+# is the recovery the guide recommends for a behind clone (**AUR clone is behind origin** in
+# doc/AUR-INTEGRATION.md): a previewed aur-pull pinned with --package. The deploy's upstream check
+# refuses the clone before it and lets the regeneration proceed after it.
 git -C "$clone" reset -q --hard "$behind_head"
-( mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
+deploy_upstream_check() (
+    # shellcheck source=../lib/aur-integration.sh
+    . "$LIB_INSTALL_DIR/aur-integration.sh" && load_aur_integration_config && _aur_check_deploy_upstream "$clone" demo
+)
+if deploy_upstream_check >"$tmp/behind-check.out" 2>"$tmp/behind-check.err"; then
+    fail "the deploy accepted a clone behind origin" "$tmp/behind-check.out"
+fi
+grep -Fq "is behind origin" "$tmp/behind-check.err" || fail "the deploy did not refuse the behind clone" "$tmp/behind-check.err"
+( AURGEN_AUR_PACKAGE=demo dry_run=1 mode_aur_pull ) >"$tmp/ignored-preview.out" 2>"$tmp/ignored-preview.err" \
+    || fail "the aur-pull --package preview failed once the ignored file moved aside" "$tmp/ignored-preview.err"
+grep -Fq "fast-forward $clone" "$tmp/ignored-preview.out" || fail "the aur-pull preview did not name the clone" "$tmp/ignored-preview.out"
+( AURGEN_AUR_PACKAGE=demo mode_aur_pull ) >"$tmp/ignored-ok.out" 2>"$tmp/ignored-ok.err" || fail "aur-pull failed once the ignored file moved aside" "$tmp/ignored-ok.err"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$(git -C "$upstream" rev-parse master)" ]] \
+    || fail "aur-pull did not fast-forward to origin's master once the ignored file moved aside" "$tmp/ignored-ok.err"
 [[ "$(<"$clone/fix.patch")" == "published" ]] || fail "aur-pull did not check out the published fix.patch"
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-pull left the clone dirty: $(git -C "$clone" status --porcelain)"
+deploy_upstream_check >"$tmp/pulled-check.out" 2>"$tmp/pulled-check.err" \
+    || fail "the deploy still refused the clone after the guarded pull" "$tmp/pulled-check.err"
+# The guide recommends that guarded pull, never the plain git pull --ff-only that aurgen's behind
+# and diverged messages quote: a plain pull follows @{u} rather than origin's master and replaces
+# an ignored file such as fix.patch above. Quotations of those messages stay literal.
+integ="$ROOT/doc/AUR-INTEGRATION.md"
+if [[ -f "$integ" ]]; then
+    if grep -Eiq 'run `git -C [^`]*pull' "$integ"; then
+        fail "$integ still tells the reader to run a plain git pull on the AUR clone: $(grep -Ein 'run `git -C [^`]*pull' "$integ")"
+    fi
+    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1; next } on && /^$/ { exit } on { print }' "$integ")
+    [[ -n "$behind_entry" ]] || fail "$integ has no **AUR clone is behind origin** entry"
+    for want in 'run git -C <path> pull --ff-only' 'Do not run that plain pull' \
+        'aurgen [-c <file>] --dry-run --package <package> aur-pull' 'aurgen [-c <file>] --package <package> aur-pull' \
+        'move the file aside' 'aurgen [-c <file>] aur-deploy --rollback --package <package>' \
+        "grep -x 'pkgbase = <package>' aur/.SRCINFO" 'aurgen [-c <file>] --dry-run aur-pull'; do
+        grep -Fq -- "$want" <<< "$behind_entry" || fail "$integ **AUR clone is behind origin** does not say: $want"
+    done
+    deploy_section=$(awk '$0 == "### `aurgen aur-deploy`" { on = 1; next } on && /^#/ { exit } on { print }' "$integ")
+    grep -Fq 'aurgen [-c <file>] --package <package> aur-pull' <<< "$deploy_section" \
+        || fail "$integ ### \`aurgen aur-deploy\` does not recommend the guarded aur-pull for a behind clone"
+fi
 # A rollback that restores an earlier .gitignore keeps a file the current rules ignore: the
 # preview does not list it, and the real run removes only the untracked files the preview listed.
 # The ignore rule comes from an uncommitted edit, then from an unpushed commit.
