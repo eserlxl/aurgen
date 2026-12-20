@@ -143,6 +143,21 @@ printf '# local 2\n' >> "$clone/PKGBUILD"
 git -C "$clone" add PKGBUILD && commit_in "$clone" "local 2"
 before="$(git -C "$clone" rev-parse HEAD)"
 upstream_before="$(git -C "$upstream" rev-parse master)"
+# The ancestry fetch refreshes origin/master only: the clone's pruning, tag fetching and extra
+# fetch mapping must not fetch a remote tag, write another mapped ref or prune a local tag or a
+# stale remote-tracking ref, even though the push is then refused.
+git -C "$other" tag remote-tag
+git -C "$other" push -q origin remote-tag
+git -C "$clone" tag local-tag "$before"
+git -C "$clone" update-ref refs/remotes/origin/gone "$before"
+git -C "$clone" config fetch.prune true
+git -C "$clone" config fetch.pruneTags true
+git -C "$clone" config remote.origin.tagOpt --tags
+git -C "$clone" config --add remote.origin.fetch "+refs/heads/master:refs/extra/master"
+other_refs() {
+    git -C "$clone" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/remotes/origin/master '
+}
+refs_before=$(other_refs)
 state=$(clone_state)
 if ( dry_run=1 mode_aur_push ) >"$tmp/unknown.out" 2>"$tmp/unknown.err"; then
     fail "preview accepted a remote commit missing from the clone"
@@ -160,6 +175,10 @@ if grep -Fq -- '--package' "$tmp/div.err"; then
 fi
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$before" ]] || fail "the diverged clone's HEAD changed"
 [[ "$(git -C "$upstream" rev-parse master)" == "$upstream_before" ]] || fail "the diverged push reached origin"
+[[ "$(git -C "$clone" rev-parse refs/remotes/origin/master)" == "$upstream_before" ]] || fail "the diverged push did not refresh origin/master"
+refs_after=$(other_refs)
+[[ "$refs_after" == "$refs_before" ]] ||
+    fail "the diverged push fetched, wrote or pruned refs besides origin/master: before: $refs_before after: $refs_after"
 
 # aur-push --package demo while aur/.SRCINFO names demo-git: the hints keep --package, or the
 # printed rollback would reset the demo-git clone instead.

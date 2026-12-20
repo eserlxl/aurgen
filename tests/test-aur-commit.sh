@@ -973,6 +973,23 @@ assert_deploy_copied() {
     git -C "$writer" -c user.name=tester -c user.email=tester@example.com \
         -c commit.gpgsign=false commit -qm 'Bump pkgrel' || exit 1
     git -C "$writer" push -q origin master || exit 1
+    writer_head=$(git -C "$writer" rev-parse HEAD) || exit 1
+
+    # The ancestry fetch refreshes origin/master only: the clone's pruning, tag fetching and extra
+    # fetch mapping must not fetch a remote tag, write another mapped ref or prune a local tag or a
+    # stale remote-tracking ref, even though the deploy is then refused.
+    git -C "$writer" tag remote-tag || exit 1
+    git -C "$writer" push -q origin remote-tag || exit 1
+    git -C "$clone" tag local-tag "$head_before" || exit 1
+    git -C "$clone" update-ref refs/remotes/origin/gone "$head_before" || exit 1
+    git -C "$clone" config fetch.prune true || exit 1
+    git -C "$clone" config fetch.pruneTags true || exit 1
+    git -C "$clone" config remote.origin.tagOpt --tags || exit 1
+    git -C "$clone" config --add remote.origin.fetch "+refs/heads/master:refs/extra/master" || exit 1
+    behind_other_refs() {
+        git -C "$clone" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/remotes/origin/master '
+    }
+    refs_before=$(behind_other_refs) || exit 1
 
     if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/behind-real.out" 2>|"$tmp/behind-real.err"; then
         echo "deploy from a real clone behind origin succeeded"
@@ -989,6 +1006,16 @@ assert_deploy_copied() {
     fi
     if [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]]; then
         echo "real behind clone created a commit"
+        exit 1
+    fi
+    if [[ "$(git -C "$clone" rev-parse refs/remotes/origin/master)" != "$writer_head" ]]; then
+        echo "real behind deploy did not refresh origin/master"
+        exit 1
+    fi
+    refs_after=$(behind_other_refs) || exit 1
+    if [[ "$refs_after" != "$refs_before" ]]; then
+        echo "real behind deploy fetched, wrote or pruned refs besides origin/master"
+        printf 'before:\n%s\nafter:\n%s\n' "$refs_before" "$refs_after"
         exit 1
     fi
 ) || exit 1

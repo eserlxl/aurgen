@@ -1117,8 +1117,19 @@ _aur_upstream_status() {
             [[ "$(_aur_clone_git "$repo" rev-parse --is-shallow-repository 2>/dev/null)" == false ]] || return 2
             return 3
         fi
-    elif ! "${git_cmd[@]}" fetch -q origin 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
-        warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
+    else
+        # Refresh only origin/master: a plain fetch follows the clone's fetch mappings, tagOpt and
+        # prune settings, which can move or delete unrelated refs and local tags. An origin without
+        # master has nothing to fetch, and the cached state stays the reference.
+        local fetched=false
+        if refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
+            refs=$(awk -F '\t' '$2 == "refs/heads/master"' <<< "$refs") || return 2
+            if [[ -z "$refs" ]] || _aur_fetch_publish_ref "${git_cmd[@]}"; then
+                fetched=true
+            fi
+        fi
+        [[ "$fetched" == true ]] ||
+            warn "[aur-integration] Cannot fetch origin in $repo; checking against the last fetched state"
     fi
     # The tracking branch does not decide publication, but one Git cannot read means a damaged clone.
     tracking=$(_aur_branch_tracking "$repo" '%(upstream)') || return 2
