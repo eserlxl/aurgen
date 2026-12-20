@@ -258,7 +258,9 @@ own version; the next `aurgen aur` writes the block again. After generating a pe
 the packaged version with `release_pending` and stops non-zero, before deploying, when they differ
 (a `PKGBUILD.0` without a version stamp keeps a stale `pkgver=`). `release_pending` is only
 computed when the generated `aur/.SRCINFO` exists, so the script also regenerates when
-`generated_version` is null (after `aurgen clean`, for example). It keeps a copy of the PKGBUILD it generated in
+`generated_version` is null (after `aurgen clean`, for example); it then reads the expected version
+from `aurgen --json config detect` before generating, and a version taken from a tag or `VERSION`
+must match the packaged one in the same way. It keeps a copy of the PKGBUILD it generated in
 `aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
 retried rather than skipped:
 
@@ -280,12 +282,20 @@ json=$(aurgen --json aur-status) || status=$?
 pending=$(jq -r '.release_pending // empty' <<< "$json")
 generated=$(jq -r '.generated_version // empty' <<< "$json")
 if [[ -n "$pending" || -z "$generated" ]]; then
+    expected=$pending
+    if [[ -z "$generated" ]]; then
+        # Without a generated .SRCINFO aur-status leaves release_pending null: ask for the version.
+        detected=$(aurgen --json config detect)
+        case $(jq -r '.version.source // empty' <<< "$detected") in
+            tag|version-file) expected=$(jq -r '.version.value // empty' <<< "$detected") ;;
+        esac
+    fi
     aurgen --non-interactive --no-wait --json aur > release.json   # tag, tarball URL, uploads
     built=$(jq -r '.version // empty' release.json)   # [epoch:]pkgver-pkgrel
     built=${built#*:}
     built=${built%-*}
-    if [[ -n "$pending" && "$built" != "$pending" ]]; then
-        echo "aur packaged ${built:-no version}, not $pending: stale pkgver= in a PKGBUILD.0 without a version stamp?" >&2
+    if [[ -n "$expected" && "$built" != "$expected" ]]; then
+        echo "aur packaged ${built:-no version}, not $expected: stale pkgver= in a PKGBUILD.0 without a version stamp?" >&2
         exit 1
     fi
     cp aur/PKGBUILD "$marker"
