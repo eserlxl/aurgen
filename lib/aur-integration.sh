@@ -576,6 +576,42 @@ _aur_validate_package_name() {
     fi
 }
 
+_aur_mountinfo_unescape() {
+    local -n _mountinfo_field="$1"
+    _mountinfo_field="${_mountinfo_field//\\040/ }"
+    _mountinfo_field="${_mountinfo_field//\\011/$'\t'}"
+    _mountinfo_field="${_mountinfo_field//\\012/$'\n'}"
+    _mountinfo_field="${_mountinfo_field//\\134/\\}"
+}
+
+# Locate a canonical path inside its filesystem through the innermost visible mount, so
+# paths reached through different bind mounts compare by device and filesystem-relative path.
+# Usage: _aur_fs_location <canonical-path> <device-var> <location-var>
+_aur_fs_location() {
+    local path="$1" _fs_id _fs_parent _fs_dev _fs_root _fs_point _fs_rest
+    local best_dev="" best_root="" best_point="" found=0 suffix
+    local -n _fs_location_dev="$2" _fs_location_path="$3"
+    [[ -r /proc/self/mountinfo ]] || return 1
+    while IFS=' ' read -r _fs_id _fs_parent _fs_dev _fs_root _fs_point _fs_rest; do
+        _aur_mountinfo_unescape _fs_point
+        if [[ "$_fs_point" == / || "$path" == "$_fs_point" || "$path" == "$_fs_point"/* ]] &&
+            ((${#_fs_point} >= ${#best_point})); then
+            # A later entry at the same mount point is stacked on top of the earlier one.
+            _aur_mountinfo_unescape _fs_root
+            best_dev="$_fs_dev" best_root="$_fs_root" best_point="$_fs_point" found=1
+        fi
+    done < /proc/self/mountinfo
+    ((found)) || return 1
+    if [[ "$best_point" == / ]]; then
+        suffix="$path"
+    else
+        suffix="${path#"$best_point"}"
+    fi
+    _fs_location_dev="$best_dev"
+    _fs_location_path="${best_root%/}$suffix"
+    _fs_location_path="${_fs_location_path:-/}"
+}
+
 # Locks are per package name. Only initialization can replace a symlink itself.
 _aur_validate_clone_target() {
     _aur_validate_package_name "$1" || return 1
@@ -593,7 +629,7 @@ _aur_validate_clone_target() {
     clone_dir=$(realpath -m -- "$AUR_REPO_DIR") || return 1
     clone_dir="${clone_dir%/}/$1"
     project_dir=$(realpath -m -- "${PROJECT_ROOT:-$PWD}") || return 1
-    local contains_project=0 ancestor
+    local contains_project=0 ancestor clone_dev clone_loc project_dev project_loc
     if [[ "$project_dir" == "$clone_dir" || "$project_dir" == "$clone_dir"/* ]]; then
         contains_project=1
     elif [[ -e "$clone_dir" && ! ( "${2:-}" == --init && -L "$clone_dir" ) ]]; then
@@ -608,6 +644,13 @@ _aur_validate_clone_target() {
             ancestor="${ancestor%/*}"
             ancestor="${ancestor:-/}"
         done
+        # A bind mount of the project alone hides its backing parents from that walk.
+        if ((!contains_project)) && _aur_fs_location "$clone_dir" clone_dev clone_loc &&
+            _aur_fs_location "$project_dir" project_dev project_loc &&
+            [[ "$clone_dev" == "$project_dev" && ( "$clone_loc" == / || "$project_loc" == "$clone_loc" ||
+                "$project_loc" == "$clone_loc"/* ) ]]; then
+            contains_project=1
+        fi
     fi
     if ((contains_project)); then
         err "[aur-integration] Refusing to use $AUR_REPO_DIR/$1 as the AUR clone: it is or contains the project at $project_dir. Set aur_integration.aur_repo_dir in aurgen.install.yaml to another directory."

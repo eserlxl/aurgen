@@ -1291,12 +1291,13 @@ fi
 
 # 9) A bind mount shows the checkout under a second path whose string never matches the first.
 # Initialization, rollback and their previews refuse the alias in both directions, as does an
-# alias of the project's parent; nested, sibling and replaceable symlinked clones stay usable.
+# alias of the project's parent and the backing parent of a project bind-mounted on its own;
+# nested, sibling and replaceable symlinked clones stay usable.
 (
     export PATH="$stub:$saved_path"
     export BIND_ROOT="$tmp/bind" BIND_OUT="$tmp" ROOT
     bind_project="$BIND_ROOT/real/demo"
-    mkdir -p "$BIND_ROOT/alias" "$BIND_ROOT/real/demo2" || exit 1
+    mkdir -p "$BIND_ROOT/alias" "$BIND_ROOT/project" "$BIND_ROOT/real/demo2" || exit 1
     "$real_git" init -q --bare -b master "$BIND_ROOT/upstream.git" || exit 1
     "$real_git" init -q -b master "$bind_project" || exit 1
     "$real_git" -C "$bind_project" config user.email "test@example.com"
@@ -1365,6 +1366,36 @@ if AUR_REPO_DIR="$BIND_ROOT" _aur_validate_clone_target alias 2>/dev/null ||
     ! AUR_REPO_DIR="$BIND_ROOT/alias" _aur_validate_clone_target demo2 ||
     ! AUR_REPO_DIR="$BIND_ROOT/alias" _aur_validate_clone_target link --init; then
     echo "clone target check misjudged a bind-mounted ancestor, nested, sibling or symlinked clone"
+    exit 1
+fi
+# With only the checkout bind-mounted, its original parent is hidden from the visible ancestors.
+mount --bind "$real" "$BIND_ROOT/project" || exit 1
+export PROJECT_ROOT="$BIND_ROOT/project" PKGNAME=real
+export AUR_DIR="$PROJECT_ROOT/aur"
+printf 'aur_integration:\n  aur_repo_dir: %s\n  auto_push: false\n' "$BIND_ROOT" >| "$AUR_DIR/aurgen.install.yaml"
+load_aur_integration_config || exit 1
+: >| "$GIT_CLONE_LOG"
+for dry in 0 1; do
+    if (export dry_run="$dry"; mode_aur_init <<< "y") >|"$BIND_OUT/bind-init.out" 2>&1 ||
+        ! grep -Fq 'it is or contains the project' "$BIND_OUT/bind-init.out" || ! bind_intact ||
+        [[ -e "$BIND_ROOT/.aurgen-locks" ]]; then
+        echo "aur-init (dry_run=$dry) did not refuse the backing parent of a bind-mounted project"
+        cat "$BIND_OUT/bind-init.out"
+        exit 1
+    fi
+    if dry_run="$dry" rollback_aur_repo real >|"$BIND_OUT/bind-rb.out" 2>&1 ||
+        ! grep -Fq 'it is or contains the project' "$BIND_OUT/bind-rb.out" || ! bind_intact ||
+        [[ -e "$BIND_ROOT/.aurgen-locks" ]]; then
+        echo "rollback (dry_run=$dry) did not refuse the backing parent of a bind-mounted project"
+        cat "$BIND_OUT/bind-rb.out"
+        exit 1
+    fi
+done
+if ! AUR_REPO_DIR="$BIND_ROOT/project/clones" _aur_validate_clone_target demo ||
+    ! AUR_REPO_DIR="$BIND_ROOT/real" _aur_validate_clone_target demo2 ||
+    ! AUR_REPO_DIR="$BIND_ROOT/alias" _aur_validate_clone_target demo2 ||
+    ! AUR_REPO_DIR="$BIND_ROOT/real" _aur_validate_clone_target link --init; then
+    echo "clone target check misjudged a nested, sibling or symlinked clone of a bind-mounted project"
     exit 1
 fi
 EOF
