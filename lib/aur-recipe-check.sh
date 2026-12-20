@@ -252,16 +252,55 @@ aur_recipe_package_base() {
     fi
 }
 
+# Store the protocol makepkg's get_protocol gives a source entry: "local" for a file of the
+# build directory, else the scheme before "://" (or "lp:") without its "+transport" suffix.
+# Usage: _aur_source_protocol <entry> <protocol-var>
+_aur_source_protocol() {
+    local -n _aur_sp_out="$2"
+    if [[ "$1" == *://* ]]; then
+        _aur_sp_out="${1#*::}"
+        _aur_sp_out="${_aur_sp_out%%://*}"
+        _aur_sp_out="${_aur_sp_out%%+*}"
+    elif [[ "$1" == *lp:* ]]; then
+        _aur_sp_out="${1#*::}"
+        _aur_sp_out="${_aur_sp_out%%+lp:*}"
+    else
+        _aur_sp_out=local
+    fi
+}
+
 # Store the file name makepkg looks up for a local .SRCINFO source in the build directory:
 # the download name before "::", else the last path component (makepkg's get_filename).
 _aur_srcinfo_local_source() {
     local -n _source="$2"
+    local proto
     [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
-    [[ "${BASH_REMATCH[2]}" != *://* ]] || return 1
+    _aur_source_protocol "${BASH_REMATCH[2]}" proto
+    [[ "$proto" == local ]] || return 1
     if [[ "${BASH_REMATCH[2]}" == *::* ]]; then
         _source="${BASH_REMATCH[2]%%::*}"
     else
         _source="${BASH_REMATCH[2]##*/}"
+    fi
+}
+
+# Store the file name makepkg saves a non-VCS download of a .SRCINFO source under: the name
+# before "::", else the last URL component (makepkg's get_filename). makepkg's download_file
+# uses a regular file of that name in the build directory instead of downloading, so a file
+# the AUR commit holds there is what source verification checks. VCS sources are checked out
+# as directories and never match here.
+_aur_srcinfo_download_source() {
+    local -n _download="$2"
+    local proto
+    [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
+    _aur_source_protocol "${BASH_REMATCH[2]}" proto
+    case "$proto" in
+        local|bzr|fossil|git|hg|svn) return 1 ;;
+    esac
+    if [[ "${BASH_REMATCH[2]}" == *::* ]]; then
+        _download="${BASH_REMATCH[2]%%::*}"
+    else
+        _download="${BASH_REMATCH[2]##*/}"
     fi
 }
 
@@ -356,16 +395,17 @@ _aur_tree_file() {
 # Read .SRCINFO on stdin. Every local source, install= hook and changelog= file must be a
 # file of the tree the AUR receives. Deploy overlays its planned changes on the index (:0),
 # each added file paired with the file it will copy; push checks the commit it will publish.
-# A pinned checksum of a local source must match the bytes that tree holds at its path.
+# A pinned checksum of a local source must match the bytes that tree holds at its path. So
+# must one of a download whose file name that tree holds: makepkg uses that file unfetched.
 # Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file added-source ...]
 aur_validate_local_sources() {
     local LC_ALL=C
-    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1 group
+    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1 group download
     shift 3
     local -A _aur_planned=() planned_sources=() source_counts=() sums=()
-    # Each pinned local source: its arch group, position in that group, label and bytes
-    # (a blob id of the tree, or a file the deploy will copy).
-    local -a local_groups=() local_indexes=() local_labels=() local_blobs=() local_files=() chain=()
+    # Each pinned local source: its arch group, position in that group, label, bytes (a blob
+    # id of the tree, or a file the deploy will copy) and 1 for a download the tree shadows.
+    local -a local_groups=() local_indexes=() local_labels=() local_blobs=() local_files=() local_downloads=() chain=()
     for name in "${@:1:removed_count}"; do
         _aur_planned["$name"]=missing
     done
@@ -383,6 +423,7 @@ aur_validate_local_sources() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && in_base=0
         group=""
+        download=0
         if (( in_base )) && [[ "$line" =~ ^[[:space:]]*(ck|md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]]; then
             # makepkg pairs each checksum array with the source array of the same suffix.
             sums["${BASH_REMATCH[1]} ${BASH_REMATCH[2]:-_}"]+="${BASH_REMATCH[3]}"$'\n'
@@ -401,6 +442,11 @@ aur_validate_local_sources() {
         elif (( in_base )) && _aur_srcinfo_local_source "$line" value; then
             # makepkg looks the name up as $startdir/<name>, even when it starts with a slash.
             path="${value#"${value%%[!/]*}"}"
+        elif (( in_base )) && _aur_srcinfo_download_source "$line" value; then
+            # makepkg tests $startdir/<name> with -f before downloading; no such file downloads.
+            path="${value#"${value%%[!/]*}"}"
+            [[ -n "$path" ]] || continue
+            download=1
         else
             continue
         fi
@@ -420,6 +466,7 @@ aur_validate_local_sources() {
             local_indexes+=($(( source_counts[$group] - 1 )))
             local_labels+=("$value")
             local_blobs+=("$blob")
+            local_downloads+=("$download")
             # An empty blob id is a planned file; the walk ended at the last path of its chain.
             if [[ -z "$blob" && ${#chain[@]} -gt 0 ]]; then
                 local_files+=("${planned_sources[${chain[-1]}]:-}")
@@ -428,6 +475,9 @@ aur_validate_local_sources() {
             fi
             continue
         fi
+        # A download nothing shadows is fetched; a clone a dry run has not created yet holds no file.
+        (( ! download || status == 2 )) || continue
+        (( ! download )) || [[ -e "$repo" || -L "$repo" ]] || continue
         if (( status == 2 )); then
             err "[aur-integration] Cannot check local source $value against the AUR clone at $repo"
         else
@@ -442,7 +492,7 @@ aur_validate_local_sources() {
 
 # Compare the pinned checksums with the bytes of each local source aur_validate_local_sources
 # found; reads its locals. SKIP, and a position the checksum array does not reach, are left to
-# makepkg, as are VCS and remote sources, which are never collected here.
+# makepkg, as are VCS sources and downloads the tree does not shadow, which are never collected.
 _aur_verify_local_checksums() {
     local key algo group array expected actual i
     local -a values=()
@@ -472,7 +522,10 @@ _aur_verify_local_checksums() {
                 fi
                 computed["$algo $i"]="${actual%% *}"
             fi
-            if [[ "${expected,,}" != "${computed["$algo $i"]}" ]]; then
+            if [[ "${expected,,}" != "${computed["$algo $i"]}" && "${local_downloads[i]}" == 1 ]]; then
+                err "[aur-integration] File ${local_labels[i]} in the AUR commit does not match the $array entry of the download saved under that name, and makepkg would use it instead of downloading, so the AUR build would fail source verification. Remove it from the AUR clone or replace it with the downloaded file."
+                return 1
+            elif [[ "${expected,,}" != "${computed["$algo $i"]}" ]]; then
                 err "[aur-integration] Local source ${local_labels[i]} does not match its $array entry in .SRCINFO, so the AUR build would fail source verification. Regenerate the checksums with $(aurgen_next_cmd) aur or $(aurgen_next_cmd) git."
                 return 1
             fi

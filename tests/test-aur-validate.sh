@@ -272,6 +272,85 @@ git -C "$sums_repo" reset -q --hard HEAD~1
 expect_sum_mismatch "a staged patch edited after generation" "Local source fix.patch does not match its" \
     "$sums_repo" :0 0 fix.patch "$tmp/staged-fix.patch" < <(sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2")
 
+# makepkg uses a file of the build directory named like a download instead of fetching it, so
+# a tracked copy left behind by a patch moved to an HTTPS source must match the pinned sums.
+# An absent name, a VCS source and a SKIP entry are left alone, all without network access.
+dl_repo="$tmp/dl-clone"
+git init -q "$dl_repo"
+git -C "$dl_repo" config user.email t@example.com
+git -C "$dl_repo" config user.name t
+printf 'fix, bundled\n' > "$dl_repo/fix.patch"
+printf 'arch, bundled\n' > "$dl_repo/arch.patch"
+printf 'plain\n' > "$dl_repo/plain.patch"
+printf 'tracked notes\n' > "$dl_repo/notes"
+printf 'sig\n' > "$dl_repo/fix.patch.sig"
+git -C "$dl_repo" add -A
+git -C "$dl_repo" commit -q -m init
+printf 'fix, upstream\n' > "$tmp/dl-fix.patch"
+printf 'arch, upstream\n' > "$tmp/dl-arch.patch"
+dl_fix_sha=$(sha "$tmp/dl-fix.patch") dl_arch_sha=$(sha "$tmp/dl-arch.patch") dl_plain_sha=$(sha "$dl_repo/plain.patch")
+# Usage: dl_srcinfo <fix.patch sha256> <arch.patch sha256>
+dl_srcinfo() {
+    cat <<EOF
+pkgbase = demopkg
+	pkgver = 1.0.0
+	source = demopkg-1.0.0.tar.gz::https://example.com/archive/v1.0.0.tar.gz
+	source = fix.patch::https://example.com/fix-v2.patch
+	source = https://example.com/dl/plain.patch
+	source = git+https://example.com/notes
+	source = https://example.com/dl/fix.patch.sig
+	sha256sums = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+	sha256sums = $1
+	sha256sums = $dl_plain_sha
+	sha256sums = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+	sha256sums = SKIP
+	source_x86_64 = arch.patch::https://example.com/arch-v2.patch
+	sha256sums_x86_64 = $2
+
+pkgname = demopkg
+EOF
+}
+expect_sum_mismatch "a tracked stale copy shadowing an aliased download" "File fix.patch in the AUR commit does not match the sha256sums entry" \
+    "$dl_repo" HEAD 0 < <(dl_srcinfo "$dl_fix_sha" "$(sha "$dl_repo/arch.patch")")
+expect_sum_mismatch "a staged stale copy shadowing an aliased download" "File fix.patch in the AUR commit does not match the sha256sums entry" \
+    "$dl_repo" :0 0 < <(dl_srcinfo "$dl_fix_sha" "$(sha "$dl_repo/arch.patch")")
+expect_sum_mismatch "a tracked stale copy shadowing an x86_64 download" "File arch.patch in the AUR commit does not match the sha256sums_x86_64 entry" \
+    "$dl_repo" HEAD 0 < <(dl_srcinfo "$(sha "$dl_repo/fix.patch")" "$dl_arch_sha")
+# Deploy removing the stale copies, or copying the downloaded bytes over them, passes.
+if ! dl_srcinfo "$dl_fix_sha" "$dl_arch_sha" \
+    | aur_validate_local_sources "$dl_repo" :0 2 fix.patch arch.patch 2>"$tmp/dl.err"; then
+    echo "downloads whose shadowing copies the deploy removes were rejected"
+    cat "$tmp/dl.err"
+    exit 1
+fi
+if ! dl_srcinfo "$dl_fix_sha" "$dl_arch_sha" \
+    | aur_validate_local_sources "$dl_repo" :0 0 fix.patch "$tmp/dl-fix.patch" arch.patch "$tmp/dl-arch.patch" 2>"$tmp/dl.err"; then
+    echo "downloads shadowed by staged copies of their pinned bytes were rejected"
+    cat "$tmp/dl.err"
+    exit 1
+fi
+expect_sum_mismatch "a staged edit of the copy shadowing a download" "File fix.patch in the AUR commit does not match the sha256sums entry" \
+    "$dl_repo" :0 0 fix.patch "$dl_repo/plain.patch" arch.patch "$tmp/dl-arch.patch" < <(dl_srcinfo "$dl_fix_sha" "$dl_arch_sha")
+# A published commit holding the downloaded bytes, or no copy at all, passes.
+cp "$tmp/dl-fix.patch" "$dl_repo/fix.patch"
+git -C "$dl_repo" rm -q arch.patch
+git -C "$dl_repo" commit -q -a -m 'Match the downloads'
+if ! dl_srcinfo "$dl_fix_sha" "$dl_arch_sha" | aur_validate_local_sources "$dl_repo" HEAD 0 2>"$tmp/dl.err"; then
+    echo "a commit holding a matching copy of one download and none of the other was rejected"
+    cat "$tmp/dl.err"
+    exit 1
+fi
+# A dry-run deploy checks a clone it has not created yet: nothing there shadows a download.
+if ! dl_srcinfo "$dl_fix_sha" "$dl_arch_sha" | aur_validate_local_sources "$tmp/dl-absent" :0 0 2>"$tmp/dl.err"; then
+    echo "downloads were rejected for an AUR clone that does not exist yet"
+    cat "$tmp/dl.err"
+    exit 1
+fi
+if printf 'pkgbase = demopkg\n\tsource = fix.patch\n' | aur_validate_local_sources "$tmp/dl-absent" :0 0 2>/dev/null; then
+    echo "a local source missing from an AUR clone that does not exist yet was accepted"
+    exit 1
+fi
+
 # validate_aur_repo must also reject missing pkgbase/pkgname, unpinned download SKIP sums,
 # and missing or syntactically invalid install= scripts while keeping git-less dirs valid.
 (

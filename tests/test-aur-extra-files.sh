@@ -309,6 +309,49 @@ grep -Fq 'icon.bin' "$tmp/bin-same.out" && fail "--dry-run aur-deploy previewed 
 rm -f "$repo/aur/icon.bin"
 write_config 'extra_files: [fix.patch]'
 
+# A patch moved to an HTTPS source under its old name leaves the bundled copy tracked in the
+# clone, and makepkg would use that copy instead of downloading. Deploy and push refuse it while
+# its bytes differ from the pinned sum; the downloaded bytes, or no copy at all, pass offline.
+printf 'fix, upstream\n' > "$tmp/fix-v2.patch"
+dl_sha=$(sha256sum < "$tmp/fix-v2.patch") || fail "could not hash the download fixture"
+printf 'pkgbase = demopkg\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = any\n\tsource = fix.patch::https://example.com/fix-v2.patch\n\tsha256sums = %s\n\npkgname = demopkg\n' \
+    "${dl_sha%% *}" > "$tmp/download.srcinfo"
+export FAKE_SRCINFO="$tmp/download.srcinfo"
+shadow_msg='File fix.patch in the AUR commit does not match the sha256sums entry'
+git -C "$clone" cat-file -e HEAD:fix.patch 2>/dev/null || fail "the clone has no bundled fix.patch to shadow the download"
+cmp -s "$clone/fix.patch" "$tmp/fix-v2.patch" && fail "the bundled fix.patch already holds the downloaded bytes"
+write_config
+before=$(head_of "$clone")
+if run shadow-deploy aur-deploy; then
+    fail "aur-deploy accepted a stale fix.patch shadowing its download" shadow-deploy
+fi
+grep -Fq "$shadow_msg" "$tmp/shadow-deploy.out" "$tmp/shadow-deploy.err" \
+    || fail "aur-deploy did not name the stale fix.patch shadowing its download" shadow-deploy
+[[ "$(head_of "$clone")" == "$before" ]] || fail "a refused shadowed download changed the clone" shadow-deploy
+git -C "$clone" diff --quiet HEAD || fail "a refused shadowed download left the clone dirty" shadow-deploy
+
+cp "$tmp/fix-v2.patch" "$repo/aur/fix.patch"
+write_config 'extra_files: [fix.patch]'
+run shadow-match aur-deploy || fail "aur-deploy refused a copy holding the downloaded bytes" shadow-match
+[[ "$(git -C "$upstream" show master:fix.patch)" == "$(cat "$tmp/fix-v2.patch")" ]] \
+    || fail "aur-deploy did not publish the matching fix.patch" shadow-match
+
+# aur-push checks the commit it publishes the same way.
+printf 'fix, stale\n' > "$clone/fix.patch"
+git -C "$clone" commit -q -a -m 'Restore a stale fix.patch' || fail "could not commit the stale fix.patch in the clone"
+pushed=$(head_of "$upstream" master)
+if run shadow-push aur-push; then
+    fail "aur-push accepted a stale fix.patch shadowing its download" shadow-push
+fi
+grep -Fq "$shadow_msg" "$tmp/shadow-push.out" "$tmp/shadow-push.err" \
+    || fail "aur-push did not name the stale fix.patch shadowing its download" shadow-push
+[[ "$(head_of "$upstream" master)" == "$pushed" ]] || fail "aur-push published a stale fix.patch shadowing its download" shadow-push
+git -C "$clone" rm -q fix.patch || fail "could not remove fix.patch from the clone"
+git -C "$clone" commit -q -m 'Drop the bundled fix.patch' || fail "could not commit the fix.patch removal in the clone"
+run shadow-push-gone aur-push || fail "aur-push refused a commit without a copy shadowing the download" shadow-push-gone
+git -C "$upstream" cat-file -e master:fix.patch 2>/dev/null && fail "aur-push did not publish the fix.patch removal" shadow-push-gone
+export FAKE_SRCINFO="$tmp/patch.srcinfo"
+
 # Effective configuration reports the list in both forms.
 write_config 'extra_files: fix.patch, LICENSE fix.patch'
 run eff-json --json config show effective || fail "--json config show effective failed" eff-json
