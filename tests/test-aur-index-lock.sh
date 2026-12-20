@@ -147,4 +147,80 @@ grep -Fq "Operation: rebase in progress; run git -C $clone rebase --abort" "$tmp
 gitc rebase --abort
 if op="$(aur_clone_operation "$clone")"; then fail "an aborted rebase still reported $op"; fi
 
+# Deploy and push refuse an unfinished operation and leave HEAD, the index, the operation state
+# and origin's master as they were. Expects <op> in progress in the clone.
+# Print the checksums of the clone's operation state files.
+operation_state() {
+    local name
+    for name in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+        if [[ -e "$clone/.git/$name" ]]; then find "$clone/.git/$name" -type f -exec cksum {} +; fi
+    done | sort
+}
+# Usage: expect_operation_refused <op> <label>
+expect_operation_refused() {
+    local op="$1" label="$2" head index state
+    head="$(git -C "$clone" rev-parse HEAD)"
+    index="$(cksum < "$clone/.git/index")"
+    state="$(operation_state)"
+    [[ -n "$state" ]] || fail "$label: test setup left no operation state"
+    if ( AUR_GIT_USER_NAME=t AUR_GIT_USER_EMAIL=t@example.com deploy_to_aur demo ) >"$tmp/$label.dep.out" 2>"$tmp/$label.dep.err"; then
+        fail "$label: deploy ran with a $op in progress"
+    fi
+    grep -Fq "has a $op in progress; run git -C $clone $op --abort" "$tmp/$label.dep.err" || fail "$label: deploy did not report the $op" "$tmp/$label.dep.err"
+    for dry_run in 1 0; do
+        if ( push_to_aur demo ) >"$tmp/$label.push.out" 2>"$tmp/$label.push.err"; then
+            fail "$label: push ran with a $op in progress (dry_run=$dry_run)"
+        fi
+        grep -Fq "has a $op in progress; run git -C $clone $op --abort" "$tmp/$label.push.err" || fail "$label: push did not report the $op (dry_run=$dry_run)" "$tmp/$label.push.err"
+    done
+    [[ "$(git -C "$clone" rev-parse HEAD)" == "$head" ]] || fail "$label: HEAD moved"
+    [[ "$(cksum < "$clone/.git/index")" == "$index" ]] || fail "$label: the index changed"
+    [[ "$(operation_state)" == "$state" ]] || fail "$label: the $op state changed"
+    [[ "$(aur_clone_operation "$clone")" == "$op" ]] || fail "$label: the $op is no longer in progress"
+    [[ "$(git -C "$upstream" rev-parse master)" == "$published" ]] || fail "$label: origin's master moved"
+}
+
+# A rebase stopped at an edit leaves a clean status while HEAD names an unpublished intermediate
+# commit, which the porcelain check alone does not see.
+gitc commit -q --allow-empty -m tail
+tip="$(git -C "$clone" rev-parse HEAD)"
+GIT_SEQUENCE_EDITOR="sed -i 1s/^pick/edit/" gitc rebase -q -i "$published" >/dev/null 2>&1 || fail "test setup: the interactive rebase failed"
+[[ -z "$(git -C "$clone" status --porcelain --untracked-files=no)" ]] || fail "test setup: the stopped rebase is not clean"
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$(git -C "$clone" rev-parse "$tip~1")" ]] || fail "test setup: the rebase did not stop at the intermediate commit"
+expect_operation_refused rebase rebase-edit
+# An independent linked worktree with its own paused rebase does not block the main clone.
+gitc rebase --abort
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$tip" ]] || fail "test setup: the rebase abort did not restore master"
+GIT_SEQUENCE_EDITOR="sed -i 1s/^pick/edit/" git -C "$tmp/linked" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false \
+    rebase -q -i "$published" >/dev/null 2>&1 || fail "test setup: the linked worktree's rebase failed"
+[[ "$(aur_clone_operation "$tmp/linked")" == rebase ]] || fail "test setup: the linked worktree has no rebase in progress"
+# Aborting restores normal behavior: the push preview reports the pending commits.
+( dry_run=1 push_to_aur demo ) >"$tmp/resumed.out" 2>"$tmp/resumed.err" || fail "push preview failed after the abort" "$tmp/resumed.err"
+grep -Fq 'Would push 2 commit(s)' "$tmp/resumed.out" || fail "push preview after the abort did not report the commits" "$tmp/resumed.out"
+git -C "$tmp/linked" rebase --abort
+
+# Merges, cherry-picks, reverts and am sessions are refused the same way.
+if gitc merge -q side >/dev/null 2>&1; then fail "test setup: the merge should conflict"; fi
+expect_operation_refused merge merge
+gitc merge --abort
+if gitc cherry-pick side >/dev/null 2>&1; then fail "test setup: the cherry-pick should conflict"; fi
+expect_operation_refused cherry-pick cherry-pick
+gitc cherry-pick --abort
+gitc format-patch -q -1 -o "$tmp/patches" side >/dev/null
+if gitc am -q "$tmp/patches"/*.patch >/dev/null 2>&1; then fail "test setup: the am should conflict"; fi
+expect_operation_refused am am
+gitc am --abort
+printf 'pkgname=demo\n# later\n' > "$clone/PKGBUILD"
+gitc commit -q -am later
+if gitc revert --no-edit HEAD~2 >/dev/null 2>&1; then fail "test setup: the revert should conflict"; fi
+expect_operation_refused revert revert
+gitc revert --abort
+
+# Completing the operations leaves a clone that deploys and pushes again.
+if op="$(aur_clone_operation "$clone")"; then fail "an aborted operation still reported $op"; fi
+( AUR_GIT_USER_NAME=t AUR_GIT_USER_EMAIL=t@example.com AUR_COMMIT_MESSAGE='Update to {version}' deploy_to_aur demo ) >"$tmp/deploy-ok.out" 2>"$tmp/deploy-ok.err" \
+    || fail "deploy failed on an idle clone" "$tmp/deploy-ok.err"
+( push_to_aur demo ) >"$tmp/push-ok.out" 2>"$tmp/push-ok.err" || fail "push failed on an idle clone" "$tmp/push-ok.err"
+[[ "$(git -C "$upstream" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]] || fail "push did not publish the clone's HEAD"
+
 echo "PASS test-aur-index-lock.sh"

@@ -879,6 +879,19 @@ aur_clone_unlocked() {
     fi
 }
 
+# Refuse a clone with a leftover index.lock or an unfinished git operation. A rebase stopped at an
+# edit can leave a clean status while HEAD names an intermediate commit, which a deploy would
+# commit onto and a push would publish.
+# Usage: aur_clone_idle <aur_repo_path>
+aur_clone_idle() {
+    local aur_repo_path="$1" op=""
+    aur_clone_unlocked "$aur_repo_path" || return 1
+    if op=$(aur_clone_operation "$aur_repo_path"); then
+        err "[aur-integration] AUR clone $aur_repo_path has a $op in progress; $(aur_clone_operation_hint "$aur_repo_path" "$op")"
+        return 1
+    fi
+}
+
 # Run a command with xtrace suspended and restore it on every return path. Origin URLs can
 # embed credentials, directly or through insteadOf rewrites, and a DEBUG_LEVEL=2 trace would
 # print them to stderr before _aur_display_push_url redacts them.
@@ -1282,7 +1295,7 @@ aur_deploy_preflight() {
 
 # Usage: _aur_deploy_preflight <pkgname> <staged-name>...
 _aur_deploy_preflight() {
-    local pkgname="$1" aur_repo_path="$AUR_REPO_DIR/$1" op=""
+    local pkgname="$1" aur_repo_path="$AUR_REPO_DIR/$1"
     # shellcheck disable=SC2034 # Filled through a nameref; only the checks matter here.
     local -A existing=()
     shift
@@ -1294,11 +1307,7 @@ _aur_deploy_preflight() {
         _aur_check_clone_parent
         return
     fi
-    aur_clone_unlocked "$aur_repo_path" || return 1
-    if op=$(aur_clone_operation "$aur_repo_path"); then
-        err "[aur-integration] AUR clone $aur_repo_path has a $op in progress; $(aur_clone_operation_hint "$aur_repo_path" "$op")"
-        return 1
-    fi
+    aur_clone_idle "$aur_repo_path" || return 1
     _aur_check_deploy_clean "$aur_repo_path" || return 1
     _aur_check_deploy_targets "$aur_repo_path" existing "$#" "$@" || return 1
     _aur_check_deploy_destination "$aur_repo_path" "$pkgname" || return 1
@@ -1568,9 +1577,10 @@ _aur_deploy_to_repo() {
                 return 1
             fi
         fi
+        # Before the upstream check: its pull or rollback advice is wrong during a rebase or merge.
+        aur_clone_idle "$aur_repo_path" || return 1
         _aur_check_deploy_destination "$aur_repo_path" "$pkgname" || return 1
         _aur_check_deploy_upstream "$aur_repo_path" "$pkgname" || return 1
-        aur_clone_unlocked "$aur_repo_path" || return 1
         _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
 
@@ -1739,7 +1749,7 @@ aur_push_preconditions() {
     _commit=""
 
     _aur_validate_clone_target "$pkgname" || return 1
-    aur_clone_unlocked "$aur_repo_path" || return 1
+    aur_clone_idle "$aur_repo_path" || return 1
 
     local repo_status
     if ! repo_status=$(GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --untracked-files=no) || [[ -n "$repo_status" ]]; then
