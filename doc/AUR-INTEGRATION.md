@@ -283,9 +283,22 @@ from `aurgen --json config detect` before generating, and a version taken from a
 must match the packaged one in the same way. A detection it cannot read, a missing or unknown
 version source, or a tag or `VERSION` source without a version ends the job non-zero before
 generating; an empty `VERSION` file and the fallback version name no release, so nothing is
-compared, as in `aur-status`. It keeps a copy of the PKGBUILD it generated in
+compared, as in `aur-status`. It keeps checksums of the release inputs it generated in
 `aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
-retried rather than skipped:
+retried rather than skipped. Those inputs are the files `aur-deploy` publishes or reads from `aur/`:
+the PKGBUILD, the `aurgen.install.yaml` configuration, the install scriptlets `.SRCINFO` names, and
+the `extra_files` and `local_sources` the configuration lists (read with
+`aurgen --json config show effective`), hashed through symlinks. Other files in `aur/`, such as
+`PKGBUILD.HEADER` or a README, are not inputs, and `.SRCINFO` is left out because `aur-deploy`
+regenerates it from the PKGBUILD. A retry deploys only when all inputs still match. If a later
+update changed one of them, for example a tracked install scriptlet, while the PKGBUILD stayed the
+same, the old recipe would go out with files from another revision. The retry then stops non-zero,
+keeps the marker and deploys nothing. Review `aur/`, deploy or regenerate by hand, then remove the
+marker. A new pending release replaces the marker by itself. A marker an earlier version of this
+script left holds a copy of the PKGBUILD instead of checksums; while it still matches
+`aur/PKGBUILD` the job stops non-zero and keeps it, since its inputs cannot be checked. Review
+`aur/`, then run `aurgen --non-interactive aur-deploy` by hand and remove the marker, or remove the
+marker and let the next release regenerate:
 
 ```bash
 #!/bin/bash
@@ -294,8 +307,24 @@ retried rather than skipped:
 # `gh auth setup-git`), a usable GPG signing key, gh logged in to github.com, and SSH access to the
 # AUR (see AUR Setup Requirements below).
 set -euo pipefail
-marker=aur/.scheduled-release   # the PKGBUILD this job generated and has not deployed yet
+marker=aur/.scheduled-release   # checksums of the release inputs this job generated, not yet deployed
 status=0
+# What aur-deploy publishes or reads from aur/: the PKGBUILD, the configuration, the install
+# scriptlets .SRCINFO names, and the configured extra files and local sources, hashed through
+# symlinks. A listed file that is missing is recorded as missing. Deploy regenerates .SRCINFO itself.
+release_inputs() {
+    local effective names name
+    effective=$(aurgen --json config show effective) || return
+    names=$(jq -r '.package.local_sources[]?, .aur_integration.extra_files[]?' <<< "$effective") || return
+    if [[ -f aur/.SRCINFO ]]; then
+        names+=$'\n'$(sed -n 's/^[[:space:]]*install = //p' aur/.SRCINFO) || return
+    fi
+    printf '%s\n' PKGBUILD aurgen.install.yaml "$names" | LC_ALL=C sort -u | while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        if [[ -f "aur/$name" ]]; then sha256sum -- "aur/$name" || return; else printf 'missing  aur/%s\n' "$name"; fi
+    done
+}
+inputs=""
 # aurgen aur rewrites a tracked .gitattributes; drop that edit so the pull can fast-forward.
 git diff --quiet HEAD -- .gitattributes || git restore --staged --worktree -- .gitattributes
 git pull --ff-only --force --tags    # see tags and VERSION bumps pushed from elsewhere
@@ -329,9 +358,24 @@ if [[ -n "$pending" || -z "$generated" ]]; then
         echo "aur packaged ${built:-no version}, not $expected: stale pkgver= in a PKGBUILD.0 without a version stamp?" >&2
         exit 1
     fi
-    cp aur/PKGBUILD "$marker"
+    inputs=$(release_inputs)
+    printf '%s\n' "$inputs" >| "$marker"
 fi
-if [[ -f "$marker" ]] && cmp -s "$marker" aur/PKGBUILD; then
+if [[ -f "$marker" && -f aur/PKGBUILD ]] && cmp -s -- "$marker" aur/PKGBUILD; then
+    # A PKGBUILD copy an earlier version of this script left: its other inputs cannot be checked.
+    echo "$marker holds a PKGBUILD copy from an earlier version of this job, not checksums of its inputs:" >&2
+    echo "review aur/, then run aurgen --non-interactive aur-deploy by hand and remove $marker, or remove it to regenerate on the next release" >&2
+    exit 1
+fi
+# The PKGBUILD this job generated is still in place: deploy it only with the inputs it was made with.
+if [[ -f "$marker" && -f aur/PKGBUILD ]] && grep -Fxq -- "$(sha256sum -- aur/PKGBUILD)" "$marker"; then
+    [[ -n "$inputs" ]] || inputs=$(release_inputs)
+    if [[ "$inputs" != "$(< "$marker")" ]]; then
+        echo "aur/ changed since this job generated the release (a pulled install scriptlet, extra file or configuration?):" >&2
+        diff -- "$marker" - <<< "$inputs" >&2 || true
+        echo "review aur/, deploy or regenerate by hand, then remove $marker" >&2
+        exit 1
+    fi
     aurgen --non-interactive aur-deploy   # a failure keeps the marker, so the next run retries
 fi
 rm -f "$marker"                      # deployed, or aur/ now holds files this job did not generate
