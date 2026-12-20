@@ -1699,7 +1699,17 @@ _aur_deploy_to_repo() {
         err "[aur-integration] Failed to stage files for commit"
         return 1
     fi
-    
+
+    # Git attributes (eol, text, clean filters) can rewrite the copies on their way into the
+    # index, and the commit records the index. Check the staged blobs against the staged .SRCINFO.
+    local staged_srcinfo
+    if ! staged_srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob :.SRCINFO && printf x) \
+        || ! aur_validate_local_sources "$aur_repo_path" :0 0 <<< "${staged_srcinfo%x}"; then
+        _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
+        err "[aur-integration] The files git staged in $aur_repo_path do not match the staged .SRCINFO (git attributes may have rewritten them); the AUR clone was not changed"
+        return 1
+    fi
+
     if ! _aur_commit "$aur_repo_path" "$commit_msg"; then
         # Exit 0 means the index is empty. Any other status is a real commit failure.
         if _aur_clone_git "$aur_repo_path" diff --cached --quiet; then

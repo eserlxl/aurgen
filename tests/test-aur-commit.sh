@@ -1808,6 +1808,85 @@ EOF
     done
 ) || exit 1
 
+# Clone attributes can rewrite a copy on its way into the index. The project's CRLF patch passes
+# the early check against its own bytes, but git stages it with LF, so the commit would carry a
+# patch its .SRCINFO checksum rejects. The staged blobs are what must match.
+(
+    export PATH="${PATH#"$stub:"}"
+    export HOME="$tmp/eol-home"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    export LC_ALL=C
+    mkdir -p "$HOME"
+    AUR_REPO_DIR="$tmp/eol-aur"
+    AUR_DIR="$tmp/eol-project"
+    # shellcheck disable=SC2034 # Read by _aur_extra_sources
+    PROJECT_ROOT="$AUR_DIR" AUR_EXTRA_FILES=(fix.patch)
+    AUR_AUTO_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME=""
+    AUR_GIT_USER_EMAIL=""
+    PKGBUILD="$AUR_DIR/PKGBUILD"
+    SRCINFO="$AUR_DIR/.SRCINFO"
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    mkdir -p "$AUR_DIR"
+    git init -q "$clone" || exit 1
+    git -C "$clone" config user.name tester
+    git -C "$clone" config user.email tester@example.com
+    git -C "$clone" config commit.gpgsign false
+    printf 'pkgver=clone-marker\n' >| "$clone/PKGBUILD"
+    printf 'pkgbase = %s\n' "$PKGNAME" >| "$clone/.SRCINFO"
+    git -C "$clone" add PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" commit -qm baseline || exit 1
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+    printf '*.patch text eol=lf\n' >| "$clone/.git/info/attributes"
+
+    eol_recipe() {
+        printf 'pkgver=1\npkgrel=1\nsource=(fix.patch)\nsha256sums=(%s)\n' "$1" >| "$PKGBUILD"
+        printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource = fix.patch\n\tsha256sums = %s\n\npkgname = %s\n' \
+            "$PKGNAME" "$1" "$PKGNAME" >| "$SRCINFO"
+    }
+    printf 'line one\r\nline two\r\n' >| "$AUR_DIR/fix.patch"
+    sum=$(sha256sum < "$AUR_DIR/fix.patch") || exit 1
+    eol_recipe "${sum%% *}"
+
+    if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/eol.out" 2>|"$tmp/eol.err"; then
+        echo "deploy committed a patch the clone's attributes rewrote away from its checksum"
+        git -C "$clone" log --oneline
+        exit 1
+    fi
+    if ! grep -F -q 'Local source fix.patch does not match its sha256sums entry' "$tmp/eol.err" \
+        || ! grep -F -q 'do not match the staged .SRCINFO' "$tmp/eol.err"; then
+        echo "the rewritten patch was not reported"
+        cat "$tmp/eol.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" ]] \
+        || [[ -n "$(git -C "$clone" status --porcelain --untracked-files=all)" ]] \
+        || ! git -C "$clone" diff --cached --quiet HEAD -- \
+        || [[ -e "$clone/fix.patch" ]] \
+        || ! grep -F -x -q 'pkgver=clone-marker' "$clone/PKGBUILD" \
+        || ! grep -F -x -q "pkgbase = $PKGNAME" "$clone/.SRCINFO"; then
+        echo "the refused deploy did not restore the index and checkout"
+        git -C "$clone" status --porcelain --untracked-files=all
+        exit 1
+    fi
+
+    # Bytes the attributes leave as they are commit as before.
+    printf 'line one\nline two\n' >| "$AUR_DIR/fix.patch"
+    sum=$(sha256sum < "$AUR_DIR/fix.patch") || exit 1
+    eol_recipe "${sum%% *}"
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/eol.out" 2>|"$tmp/eol.err"; then
+        echo "deploy refused a patch whose staged bytes match its checksum"
+        cat "$tmp/eol.err"
+        exit 1
+    fi
+    staged_sum=$(git -C "$clone" cat-file blob HEAD:fix.patch | sha256sum) || exit 1
+    if [[ "$(git -C "$clone" rev-parse HEAD^)" != "$head_before" || "${staged_sum%% *}" != "${sum%% *}" ]]; then
+        echo "deploy did not commit the patch its checksum names"
+        exit 1
+    fi
+) || exit 1
+
 # deploy_to_aur includes .SRCINFO epoch in {version} commit messages when present.
 (
     export PATH="${PATH#"$stub:"}"
