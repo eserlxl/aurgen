@@ -1935,7 +1935,15 @@ _aur_deploy_to_repo() {
         # shellcheck disable=SC2034 # read by aur-deploy.sh
         AUR_PUSH_SUCCEEDED="true"
     else
-        log "[aur-integration] Auto-push disabled. Run '$(aurgen_next_cmd) aur-push$(_aur_sibling_package_option "$pkgname")' to push changes"
+        # Without --package, aur-push takes the clone from aur/.SRCINFO, which aur-deploy replaces
+        # only after this commit and may fail to: name no command until it selects this clone.
+        local push_select saved_name
+        if push_select=$(_aur_clone_selector "$pkgname"); then
+            log "[aur-integration] Auto-push disabled. Run '$(aurgen_next_cmd) aur-push$push_select' to push changes"
+        else
+            saved_name=$(aur_package_name 2>/dev/null) && [[ -n "$saved_name" ]] || saved_name="another package"
+            log "[aur-integration] Auto-push disabled. The commit stays in $aur_repo_path; aur-push selects it only once aur/.SRCINFO names $pkgname (it names $saved_name now)"
+        fi
     fi
     
     return 0

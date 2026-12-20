@@ -284,10 +284,20 @@ grep -Fxq "[aur-integration] Auto-push disabled. Run 'aurgen aur-push --package 
 commit_only_deploy dep-commit-cfg demo "$hint_cfg"
 grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push --package demo-git' to push changes" "$tmp/dep-commit-cfg.out" \
     || fail "the commit-only deploy hint lost -c or --package" "$tmp/dep-commit-cfg.out"
-# A package that is no sibling of the configured one gets no --package.
+# A package that is no sibling of the configured one gets no --package, so the bare push acts on
+# the clone aur/.SRCINFO names: while that is another package, no command is printed.
 commit_only_deploy dep-commit-other other "$hint_cfg"
-grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push' to push changes" "$tmp/dep-commit-other.out" \
-    || fail "the commit-only deploy hint named --package for a package that is no sibling" "$tmp/dep-commit-other.out"
+grep -Fxq "[aur-integration] Auto-push disabled. The commit stays in $git_clone; aur-push selects it only once aur/.SRCINFO names demo-git (it names demo now)" "$tmp/dep-commit-other.out" \
+    || fail "the commit-only deploy hint did not wait for aur/.SRCINFO to select the clone" "$tmp/dep-commit-other.out"
+if grep -Fq "aur-push'" "$tmp/dep-commit-other.out" "$tmp/dep-commit-other.err"; then
+    fail "the commit-only deploy printed a push that aur/.SRCINFO points at another clone" "$tmp/dep-commit-other.out"
+fi
+saved_srcinfo=$(<"$SRCINFO")
+cp -- "$git_srcinfo" "$SRCINFO"
+commit_only_deploy dep-commit-other-saved other "$hint_cfg"
+printf '%s\n' "$saved_srcinfo" > "$SRCINFO"
+grep -Fxq "[aur-integration] Auto-push disabled. Run '$hint_next aur-push' to push changes" "$tmp/dep-commit-other-saved.out" \
+    || fail "the commit-only deploy hint named --package for a package that is no sibling" "$tmp/dep-commit-other-saved.out"
 
 # A refused deploy keeps the saved aur/.SRCINFO. When the regenerated recipe names a diverged clone
 # that is no sibling of the configured package while the saved one names the -git sibling, a bare

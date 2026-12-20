@@ -1365,6 +1365,103 @@ assert_deploy_copied() {
     done
 ) || exit 1
 
+# With auto-push off, the commit-only hint is printed before aur-deploy saves the metadata. For
+# demo-alt, no sibling of the configured package, a bare aur-push acts on the clone aur/.SRCINFO
+# names: while that is still demo-git, no push is printed, and a failed save leaves it so.
+(
+    export PATH="${PATH#"$stub:"}"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C GIT_ALLOW_PROTOCOL=file:ssh
+    unset AURGEN_CONFIG_FILE
+    export PKGNAME=demo
+    AUR_REPO_DIR="$tmp/commit-only-aur"
+    AUR_AUTO_PUSH=false
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME="tester"
+    AUR_GIT_USER_EMAIL="tester@example.com"
+    load_aur_integration_config() { :; }
+    aur_web_version() { :; }
+    clone="$AUR_REPO_DIR/demo-alt"
+    origin="$tmp/commit-only-origin.git"
+    export AUR_FAKE_REMOTE="$origin"
+    git init -q --bare --initial-branch=master "$origin" || exit 1
+    git clone -q "$origin" "$clone" 2>/dev/null || exit 1
+    printf 'pkgname=demo-alt\npkgver=1\npkgrel=1\n' >| "$clone/PKGBUILD" || exit 1
+    printf 'pkgbase = demo-alt\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = demo-alt\n' >| "$clone/.SRCINFO" || exit 1
+    git -C "$clone" add PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
+        -c commit.gpgsign=false commit -qm baseline || exit 1
+    git -C "$clone" push -q -u origin master || exit 1
+    git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo-alt.git" || exit 1
+    git -C "$clone" config commit.gpgsign false || exit 1
+    mkdir -p "$tmp/commit-only" || exit 1
+    PKGBUILD="$tmp/commit-only/PKGBUILD"
+    SRCINFO="$tmp/commit-only/.SRCINFO"
+    # Usage: commit_only_deploy <pkgver> <label> [fail-save]
+    commit_only_deploy() {
+        commit_only_pkgver="$1"
+        printf 'pkgname=demo-alt\npkgver=%s\npkgrel=1\n' "$1" > "$PKGBUILD"
+        printf 'pkgbase = demo-git\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = demo-git\n' >| "$SRCINFO"
+        # The deployed recipe names demo-alt.
+        generate_srcinfo() {
+            printf 'pkgbase = demo-alt\n\tpkgver = %s\n\tpkgrel = 1\n\npkgname = demo-alt\n' "$commit_only_pkgver" >| "$SRCINFO"
+        }
+        if [[ -n "${3:-}" ]]; then
+            # Only the replacement of the saved .SRCINFO fails.
+            mv() {
+                if [[ "${*: -1}" == "$SRCINFO" ]]; then
+                    return 1
+                fi
+                command mv "$@"
+            }
+        fi
+        local status=0 head_before
+        head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+        dry_run=0 AURGEN_JSON=0 _aur_deploy_package >|"$tmp/$2.out" 2>|"$tmp/$2.err" || status=$?
+        unset -f mv
+        if [[ "$(git -C "$clone" rev-parse HEAD)" == "$head_before" ]] \
+            || [[ "$(git -C "$origin" rev-parse master)" == "$(git -C "$clone" rev-parse HEAD)" ]]; then
+            echo "commit-only deploy $2 did not leave an unpushed demo-alt commit"
+            cat "$tmp/$2.err"
+            exit 1
+        fi
+        return "$status"
+    }
+    if commit_only_deploy 2 commit-only-fail fail-save; then
+        echo "commit-only deploy whose metadata save failed succeeded"
+        exit 1
+    fi
+    if [[ "$(aur_package_name)" != demo-git ]]; then
+        echo "failed metadata save did not keep the demo-git metadata"
+        exit 1
+    fi
+    if grep -F -q -e "aur-push'" -e 'aurgen aur-push' "$tmp/commit-only-fail.out" "$tmp/commit-only-fail.err"; then
+        echo "commit-only deploy whose metadata save failed printed a push that selects demo-git"
+        cat "$tmp/commit-only-fail.out" "$tmp/commit-only-fail.err"
+        exit 1
+    fi
+    for needle in "Could not replace $SRCINFO" \
+        "The commit stays in $clone; aur-push selects it only once aur/.SRCINFO names demo-alt (it names demo-git now)"; do
+        if ! grep -F -q -- "$needle" "$tmp/commit-only-fail.out" "$tmp/commit-only-fail.err"; then
+            echo "commit-only deploy whose metadata save failed did not print \"$needle\""
+            cat "$tmp/commit-only-fail.out" "$tmp/commit-only-fail.err"
+            exit 1
+        fi
+    done
+    # Once the save succeeds, aur/.SRCINFO selects demo-alt and the bare push is printed.
+    if ! commit_only_deploy 3 commit-only-ok; then
+        echo "commit-only deploy of demo-alt failed"
+        cat "$tmp/commit-only-ok.err"
+        exit 1
+    fi
+    if [[ "$(aur_package_name)" != demo-alt ]] \
+        || ! grep -F -x -q "[aur-deploy] Run 'aurgen aur-push' to push to AUR" "$tmp/commit-only-ok.out"; then
+        echo "commit-only deploy did not print the push once aur/.SRCINFO selects demo-alt"
+        cat "$tmp/commit-only-ok.out"
+        exit 1
+    fi
+) || exit 1
+
 seed_clone_markers
 : >| "$GIT_ARGV_LOG"
 if GIT_MERGE_BASE_STATUS=1 dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/behind.out" 2>|"$tmp/behind.err"; then
