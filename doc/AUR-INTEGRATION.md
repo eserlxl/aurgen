@@ -290,8 +290,9 @@ if [[ -n "$pending" || -z "$generated" ]]; then
             tag|version-file) expected=$(jq -r '.version.value // empty' <<< "$detected") ;;
         esac
     fi
-    aurgen --non-interactive --no-wait --json aur > release.json   # tag, tarball URL, uploads
-    built=$(jq -r '.version // empty' release.json)   # [epoch:]pkgver-pkgrel
+    # Keep the JSON in a variable: a file in the checkout could overwrite one the project tracks.
+    release=$(aurgen --non-interactive --no-wait --json aur)   # tag, tarball URL, uploads
+    built=$(jq -r '.version // empty' <<< "$release")   # [epoch:]pkgver-pkgrel
     built=${built#*:}
     built=${built%-*}
     if [[ -n "$expected" && "$built" != "$expected" ]]; then
