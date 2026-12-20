@@ -31,17 +31,21 @@ aur_integration:
 
 ## Workflow
 
+Each step runs only when the one before it succeeded (`&&`): a failed `aur` or `git` restores the
+previous `aur/` files, which a separate `aur-deploy` would publish. `aurgen --deploy aur` (or
+`--deploy git`) does the same in one run.
+
 ### Complete AUR Release
 ```bash
-aurgen local          # Test locally
-aurgen aur            # Prepare release
-aurgen aur-init       # Setup AUR repo (first time)
+aurgen local &&       # Test locally
+aurgen aur &&         # Prepare release
+aurgen aur-init &&    # Setup AUR repo (first time)
 aurgen aur-deploy     # Deploy to AUR
 ```
 
 ### Git Package
 ```bash
-aurgen git            # Generate git package
+aurgen git &&         # Generate git package
 aurgen aur-deploy     # Deploy to AUR
 ```
 

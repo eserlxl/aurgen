@@ -482,7 +482,8 @@ PY
 
     exported="$tmp/exported"
     mkdir -p "$exported/.github/workflows" "$exported/tests/fixtures"
-    cp -a "$ROOT/bin" "$ROOT/lib" "$exported/" || fail "could not copy bin/lib into exported source tree"
+    # doc/ ships in the export: the copyable workflows below run from its guides.
+    cp -a "$ROOT/bin" "$ROOT/lib" "$ROOT/doc" "$exported/" || fail "could not copy bin/lib/doc into exported source tree"
     cp -a "$ROOT/tests/fixtures/tmpcleaner" "$exported/tests/fixtures/" || fail "could not copy tmpcleaner fixture into exported source tree"
     cp "$ROOT/tests/test-deploy-e2e.sh" "$ROOT/tests/fixture-env.sh" "$exported/tests/" || fail "could not copy test-deploy-e2e.sh into exported source tree"
     "$bash_bin" "$exported/tests/test-deploy-e2e.sh"
@@ -906,3 +907,240 @@ for bad_tip in "$missing_oid" 'unreadable ref'; do
     [[ "$(git -C "$git_pkg" rev-parse HEAD)" == "$before" ]] || fail "unverified deploy created a commit"
     git -C "$git_pkg" diff --quiet HEAD -- || fail "unverified deploy changed files in the clone"
 done
+
+# The copyable workflows of the guides, run as pasted into a plain shell. A failed aur or git
+# generation restores the previous aur/ files, here those of the sibling package, so a workflow
+# that still started a standalone aur-deploy would publish the sibling. A failed generation must
+# leave both AUR remotes unchanged and never start aur-deploy; a successful one publishes the
+# intended package. Each case: <doc>|<heading>|<bash block count>|<intended package>.
+wf_cases=(
+    "doc/AUR-INTEGRATION.md|### Alternative: One-Step Deployment|2|testpkg"
+    "doc/AUR-QUICK-REFERENCE.md|### Complete AUR Release|1|testpkg"
+    "doc/AUR-QUICK-REFERENCE.md|### Git Package|1|testpkg-git"
+    "doc/USAGE.md|### Basic Package Development|1|testpkg"
+    "doc/USAGE.md|### Git-based Package|1|testpkg-git"
+)
+(
+    wf="$tmp/wf"
+    wf_bin="$wf/bin"
+    mkdir -p "$wf_bin" "$wf/blocks" || exit 1
+    unset GIT_SSH GIT_SSH_COMMAND GIT_SSH_VARIANT AUR_FAKE_STALL AUR_FAKE_STALL_ON AURGEN_JSON
+    export GIT_ALLOW_PROTOCOL=file:ssh GIT_TERMINAL_PROMPT=0 AURGEN_NON_INTERACTIVE=1
+    export GPG_KEY_ID='0123456789ABCDEF0123456789ABCDEF01234567'
+    export WF_LOG="$wf/aurgen.log" WF_AURGEN="$ROOT/bin/aurgen"
+    export AUR_FAKE_REMOTE="$wf/aur-testpkg.git" AUR_FAKE_REMOTE_GIT="$wf/aur-testpkg-git.git"
+    # A first-time init clones the https URL; pushes go to the ssh push URL, served by the ssh stub.
+    export GIT_CONFIG_GLOBAL="$wf/gitconfig"
+    git config --global "url.$AUR_FAKE_REMOTE.insteadOf" "https://aur.archlinux.org/testpkg.git" || exit 1
+    git config --global "url.$AUR_FAKE_REMOTE_GIT.insteadOf" "https://aur.archlinux.org/testpkg-git.git" || exit 1
+
+    # gh answers like a repository without releases; gpg writes a stub signature.
+    cat > "$wf_bin/gh" <<'EOF'
+#!/bin/bash
+case "$1 $2" in
+    "auth status"|"release upload"|"release create") exit 0 ;;
+esac
+exit 1
+EOF
+    cat > "$wf_bin/gpg" <<'EOF'
+#!/bin/bash
+[[ "$*" != *--list-secret-keys* ]] || exit 1
+args=("$@")
+for (( i = 0; i < ${#args[@]}; i++ )); do
+    [[ "${args[i]}" == --output ]] && printf 'sig\n' > "${args[i + 1]}"
+done
+exit 0
+EOF
+    cat > "$wf_bin/updpkgsums" <<'EOF'
+#!/bin/bash
+sed -i "s/^b2sums=.*/b2sums=('deadbeef' 'SKIP')/" PKGBUILD
+EOF
+    # The real makepkg writes .SRCINFO, except in a generation the aurgen stub marked as failing.
+    # The stub signature cannot pass --verifysource.
+    cat > "$wf_bin/makepkg" <<EOF
+#!/bin/bash
+[[ " \$* " != *" --verifysource "* ]] || exit 0
+[[ -z "\${WF_FAIL_SRCINFO:-}" || " \$* " != *" --printsrcinfo "* ]] || exit 1
+exec $(printf '%q' "$(command -v makepkg)") "\$@"
+EOF
+    printf '#!/bin/bash\n[[ " $* " != *" -w "* ]] || printf "\\n404"\nexit 22\n' > "$wf_bin/curl"
+    # aur requires jq, which only reads AUR RPC answers; the curl stub answers none, so a host
+    # without jq still runs these rows.
+    printf '#!/bin/bash\nexit 1\n' > "$wf_bin/jq"
+    cat > "$wf_bin/ssh" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == -G ]]; then
+    host="${*: -1}"
+    printf 'hostname %s\n' "${host#*@}"
+    exit 0
+fi
+cmd="${*: -1}"
+case "$cmd" in
+    "git-upload-pack '/testpkg.git'"|"git-receive-pack '/testpkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
+    "git-upload-pack '/testpkg-git.git'"|"git-receive-pack '/testpkg-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
+esac
+exit 1
+EOF
+    # The aurgen a pasted workflow runs: it logs each call, never builds or installs (local), and
+    # under WF_FAIL_GENERATION makes the aur and git generations fail after aur/ was cleaned.
+    cat > "$wf_bin/aurgen" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "$WF_LOG"
+mode=
+for arg in "$@"; do
+    [[ "$arg" == -* ]] || { mode="$arg"; break; }
+done
+case "$mode" in
+    local) exit 0 ;;
+    aur|git) [[ -z "${WF_FAIL_GENERATION:-}" ]] || export WF_FAIL_SRCINFO=1 ;;
+esac
+exec "$WF_AURGEN" -n --no-wait "$@" </dev/null
+EOF
+    chmod +x "$wf_bin"/* || exit 1
+    export PATH="$wf_bin:$PATH"
+
+    # A tagged project whose GitHub URL is served by a local bare repository.
+    wf_repo="$wf/project"
+    git init -q --bare "$wf/github.git" || exit 1
+    git -C "$wf" init -q -b master project || exit 1
+    git -C "$wf_repo" config user.email "t@example.com"
+    git -C "$wf_repo" config user.name "t"
+    git -C "$wf_repo" remote add origin "https://github.com/testuser/testpkg.git"
+    git -C "$wf_repo" config "url.$wf/github.git.insteadOf" "https://github.com/testuser/testpkg.git"
+    printf 'all:\n\t@true\ncheck:\n\t@true\n' > "$wf_repo/Makefile"
+    printf 'demo package\n' > "$wf_repo/README.md"
+    printf '1.0.0\n' > "$wf_repo/VERSION"
+    git -C "$wf_repo" add Makefile README.md VERSION
+    git -C "$wf_repo" commit -q -m init
+    git -C "$wf_repo" tag -a v1.0.0 -m v1.0.0
+    git -C "$wf_repo" push -q origin master refs/tags/v1.0.0 || exit 1
+    mkdir -p "$wf_repo/aur"
+    cat > "$wf_repo/aur/aurgen.install.yaml" <<EOF
+package:
+  name: testpkg
+  description: demo package
+aur_integration:
+  aur_repo_dir: $wf/clones
+  auto_push: true
+  validate_before_push: false
+  git_user_name: AURGen Test
+  git_user_email: test@example.com
+EOF
+
+    wf_fail() {
+        echo "$1"
+        local name
+        for name in sibling fail ok; do
+            [[ -f "$wf/$name.out" ]] && { echo "--- workflow $name stdout ---"; cat "$wf/$name.out"; }
+            [[ -f "$wf/$name.err" ]] && { echo "--- workflow $name stderr ---"; cat "$wf/$name.err"; }
+        done
+        [[ -f "$WF_LOG" ]] && { echo "--- aurgen calls ---"; cat "$WF_LOG"; }
+        exit 1
+    }
+    # Write the fenced bash blocks under <heading> of <doc>, up to the next heading, to
+    # <prefix>-<n>.sh and print their number. A '#' line inside a fence is a comment, not a heading.
+    wf_blocks() {
+        awk -v heading="$2" -v prefix="$3" '
+            /^[[:space:]]*```/ {
+                if (infence) { infence = 0; if (file != "") close(file); file = "" }
+                else { infence = 1; if (inside && /```(bash|sh)[[:space:]]*$/) file = sprintf("%s-%d.sh", prefix, ++n) }
+                next
+            }
+            infence { if (file != "") print > file; next }
+            /^#/ { inside = ($0 == heading) }
+            END { print n + 0 }
+        ' "$1"
+    }
+    # The refs of both AUR remotes.
+    wf_remotes() {
+        git -C "$AUR_FAKE_REMOTE" for-each-ref --format='testpkg %(refname) %(objectname)' || return 1
+        git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='testpkg-git %(refname) %(objectname)'
+    }
+    wf_pkgbase() {
+        awk -F ' = ' '/^pkgbase = / { print $2; exit }' "$wf_repo/aur/.SRCINFO" 2>/dev/null
+    }
+    # Empty AUR remotes and no clones, with aur/ generated for the sibling package by <mode>.
+    wf_reset() {
+        rm -rf "$wf/clones" "$AUR_FAKE_REMOTE" "$AUR_FAKE_REMOTE_GIT" || return 1
+        git init -q --bare -b master "$AUR_FAKE_REMOTE" || return 1
+        git init -q --bare -b master "$AUR_FAKE_REMOTE_GIT" || return 1
+        (cd "$wf_repo" && aurgen "$1") >|"$wf/sibling.out" 2>|"$wf/sibling.err"
+    }
+    # Run <block> as pasted into a shell: no errexit, so each line runs after the one before.
+    wf_paste() {
+        : >| "$WF_LOG"
+        (cd "$wf_repo" && bash --noprofile --norc "$1") >|"$wf/$2.out" 2>|"$wf/$2.err"
+    }
+    # Succeed when the last workflow called aurgen with mode <mode>.
+    wf_called() {
+        awk -v want="$1" '{ for (i = 1; i <= NF; i++) if ($i !~ /^-/) { if ($i == want) found = 1; break } } END { exit !found }' "$WF_LOG"
+    }
+
+    ran=0
+    for wf_case in "${wf_cases[@]}"; do
+        IFS='|' read -r doc heading want_blocks intended <<< "$wf_case"
+        if [[ ! -f "$ROOT/$doc" ]]; then
+            printf 'SKIP: %s absent (trimmed source tree), %s workflow rows not run\n' "$doc" "$heading"
+            continue
+        fi
+        if [[ "$intended" == testpkg-git ]]; then
+            sibling=testpkg sibling_mode=aur intended_remote="$AUR_FAKE_REMOTE_GIT" sibling_remote="$AUR_FAKE_REMOTE"
+        else
+            sibling=testpkg-git sibling_mode=git intended_remote="$AUR_FAKE_REMOTE" sibling_remote="$AUR_FAKE_REMOTE_GIT"
+        fi
+        prefix="$wf/blocks/$(( ++ran ))"
+        count=$(wf_blocks "$ROOT/$doc" "$heading" "$prefix") || exit 1
+        [[ "$count" == "$want_blocks" ]] \
+            || wf_fail "$doc: '$heading' has $count bash block(s), expected $want_blocks"
+        for (( n = 1; n <= count; n++ )); do
+            block="$prefix-$n.sh"
+            label="$doc '$heading' block $n"
+            wf_reset "$sibling_mode" || wf_fail "$label: aurgen $sibling_mode could not prepare the sibling output"
+            [[ "$(wf_pkgbase)" == "$sibling" ]] || wf_fail "$label: aur/.SRCINFO does not name $sibling before the workflow"
+            remotes_before=$(wf_remotes) || exit 1
+
+            WF_FAIL_GENERATION=1 wf_paste "$block" fail
+            { wf_called aur || wf_called git; } || wf_fail "$label: the workflow ran no aur or git generation"
+            # The restored sibling output is what a standalone deploy would have published.
+            grep -Fq 'failed before finishing packaging files; restored previous PKGBUILD/.SRCINFO state' "$wf/fail.out" \
+                || wf_fail "$label: the generation did not fail after aur/ was cleaned"
+            [[ "$(wf_pkgbase)" == "$sibling" ]] || wf_fail "$label: the failed generation did not restore the $sibling output"
+            ! wf_called aur-deploy || wf_fail "$label: a failed generation still started aur-deploy"
+            [[ "$(wf_remotes)" == "$remotes_before" ]] || wf_fail "$label: a failed generation changed an AUR remote"
+
+            wf_paste "$block" ok
+            [[ "$(wf_pkgbase)" == "$intended" ]] || wf_fail "$label: the workflow did not generate $intended"
+            published=$(git -C "$intended_remote" show master:PKGBUILD 2>/dev/null)
+            grep -qx "pkgname=$intended" <<< "$published" || wf_fail "$label: the workflow did not publish $intended"
+            [[ -z "$(git -C "$sibling_remote" for-each-ref)" ]] || wf_fail "$label: the workflow published $sibling"
+        done
+    done
+
+    # The standalone aur-deploy of the USAGE.md Quick Start stays for a maintainer who reviews and
+    # hand-edits aur/ after a successful generation: it publishes those edits, which a
+    # regenerating --deploy aur would drop.
+    if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+        label="doc/USAGE.md '## Quick Start' aur-deploy"
+        prefix="$wf/blocks/quick-start"
+        count=$(wf_blocks "$ROOT/doc/USAGE.md" "## Quick Start" "$prefix") || exit 1
+        [[ "$count" == 1 ]] || wf_fail "$label: '## Quick Start' has $count bash block(s), expected 1"
+        deploy_line=$(grep -E '^aurgen aur-deploy[[:space:]]+#' "$prefix-1.sh") \
+            || wf_fail "$label: the Quick Start no longer lists a standalone aurgen aur-deploy"
+        grep -Fq 'only after aur or git exited 0' <<< "$deploy_line" \
+            || wf_fail "$label: the standalone aurgen aur-deploy does not name its successful-generation prerequisite"
+        printf '%s\n' "$deploy_line" > "$prefix-deploy.sh" || exit 1
+        wf_reset aur || wf_fail "$label: aurgen aur could not prepare the release output"
+        [[ "$(wf_pkgbase)" == testpkg ]] || wf_fail "$label: aur/.SRCINFO does not name testpkg"
+        printf '# Reviewed and hand-edited by the maintainer.\n' >> "$wf_repo/aur/PKGBUILD" || exit 1
+        wf_paste "$prefix-deploy.sh" ok
+        wf_called aur-deploy || wf_fail "$label: the Quick Start line did not run aur-deploy"
+        ! { wf_called aur || wf_called git; } || wf_fail "$label: the standalone deploy regenerated aur/"
+        published=$(git -C "$AUR_FAKE_REMOTE" show master:PKGBUILD 2>/dev/null)
+        grep -qx 'pkgname=testpkg' <<< "$published" || wf_fail "$label: aur-deploy did not publish testpkg"
+        grep -Fqx '# Reviewed and hand-edited by the maintainer.' <<< "$published" \
+            || wf_fail "$label: aur-deploy did not publish the hand edit in aur/PKGBUILD"
+        [[ -z "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref)" ]] || wf_fail "$label: aur-deploy published testpkg-git"
+    else
+        printf 'SKIP: doc/USAGE.md absent (trimmed source tree), Quick Start aur-deploy row not run\n'
+    fi
+) || exit 1

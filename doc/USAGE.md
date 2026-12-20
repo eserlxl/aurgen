@@ -11,7 +11,8 @@ aurgen [options] <mode>
 # Examples
 aurgen local                    # Build and test locally
 aurgen aur                      # Prepare for AUR release
-aurgen aur-deploy               # Deploy to AUR
+aurgen aur-deploy               # Deploy aur/ to AUR, only after aur or git exited 0
+aurgen --deploy aur             # Prepare for AUR release and deploy to AUR
 aurgen aur-push                 # Push a deployed clone to the AUR
 aurgen aur-pull                 # Fast-forward a behind AUR clone from the AUR
 aurgen aur-status               # Check AUR repository status
@@ -653,7 +654,7 @@ aurgen --usage
    aurgen aur-init
    ```
 
-4. **Deploy to AUR:**
+4. **Deploy to AUR**, only when step 2 exited `0` (a failed `aur` restores the previous `aur/` files, which `aur-deploy` would publish; `aurgen --deploy aur` runs steps 2 and 4 and stops after a failed generation):
    ```bash
    aurgen aur-deploy
    ```
@@ -665,7 +666,7 @@ aurgen --usage
    aurgen git
    ```
 
-2. **Deploy to AUR:**
+2. **Deploy to AUR**, only when step 1 exited `0` (a failed `git` restores the previous `aur/` files, which can be the release package; `aurgen --deploy git` runs both steps and stops after a failed generation):
    ```bash
    aurgen aur-deploy
    ```
@@ -780,23 +781,18 @@ The value is a 40-hex fingerprint or a hex suffix of one (16 characters or more)
 ### Basic Package Development
 
 ```bash
-# Test your package locally
-aurgen local
-
-# Prepare for AUR release
-aurgen aur
-
-# Deploy to AUR
+# Test your package locally, prepare the AUR release, then deploy it.
+# Each step runs only when the one before it succeeded.
+aurgen local &&
+aurgen aur &&
 aurgen aur-deploy
 ```
 
 ### Git-based Package
 
 ```bash
-# Generate git package
-aurgen git
-
-# Deploy to AUR
+# Generate the git package, then deploy it; a failed generation deploys nothing
+aurgen git &&
 aurgen aur-deploy
 ```
 

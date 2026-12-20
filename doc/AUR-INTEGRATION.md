@@ -201,7 +201,8 @@ This command displays:
    ```bash
    aurgen aur
    ```
-   This generates PKGBUILD and .SRCINFO files.
+   This generates PKGBUILD and .SRCINFO files. Go on only when it exits `0`: a failed run restores
+   the previous PKGBUILD and .SRCINFO, which can be an older release or the `-git` package.
 
 2. **Initialize AUR repository** (first time only):
    ```bash
@@ -209,22 +210,23 @@ This command displays:
    ```
    This sets up your local AUR repository.
 
-3. **Deploy to AUR**:
+3. **Deploy to AUR**, after reviewing the files in `aur/`:
    ```bash
    aurgen aur-deploy
    ```
-   This deploys your package to AUR.
+   This deploys whatever `aur/` holds, so never run it after a failed step 1: it would publish
+   the restored files.
 
 ### Alternative: One-Step Deployment
 
-You can also run the complete workflow in sequence:
+You can also run the complete workflow in sequence. The `&&` stops the deploy when generation
+fails, so the restored files of a previous run are never published:
 
 ```bash
-aurgen aur
-aurgen aur-deploy
+aurgen aur && aurgen aur-deploy
 ```
 
-Or in one run, with the same steps:
+Or in one run, with the same steps (a failed generation exits before the deploy):
 
 ```bash
 aurgen --deploy aur
@@ -446,7 +448,7 @@ DEBUG_LEVEL=1 aurgen aur-deploy
 The AUR integration seamlessly integrates with AURGen's existing workflow:
 
 1. **`aurgen aur`** - Generates PKGBUILD and .SRCINFO, uploads to GitHub
-2. **`aurgen aur-deploy`** - Deploys the generated files to AUR
+2. **`aurgen aur-deploy`** - Deploys the generated files to AUR, once `aurgen aur` has exited `0`
 
 The integration is designed to be non-intrusive - existing workflows continue to work unchanged, with AUR deployment as an optional additional step.
 
