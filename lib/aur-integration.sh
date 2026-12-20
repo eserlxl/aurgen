@@ -1430,13 +1430,24 @@ _aur_clone_selector() {
 
 # A deploy whose push failed leaves its commit in the clone: name the retry, and the
 # rollback with what it discards and when it refuses. --package pins the failed clone
-# when it is a sibling of the configured package; any other clone comes from aur/.SRCINFO.
+# when it is a sibling of the configured package; any other clone comes from aur/.SRCINFO,
+# and when that names another package (its replacement failed) no command is printed.
 # Usage: _aur_push_failed <pkgname> <clone-path>
 _aur_push_failed() {
-    local pkgname="$1" repo="$2" next select="" upstream=""
+    local pkgname="$1" repo="$2" next select="" upstream="" saved srcinfo="${SRCINFO:-}"
     next=$(aurgen_next_cmd)
-    select=$(_aur_sibling_package_option "$pkgname")
     err "[aur-integration] Failed to push to AUR"
+    if ! select=$(_aur_clone_selector "$pkgname"); then
+        saved=$(aur_package_name 2>/dev/null) && [[ -n "$saved" ]] || saved="another package"
+        [[ -z "$srcinfo" || "$srcinfo" == /* ]] || srcinfo="$PWD/$srcinfo"
+        err "[aur-integration] The commit stays in $repo, but aur-push and aur-deploy --rollback cannot select it now: --package names only a sibling of the configured package, and aur/.SRCINFO names $saved, not $pkgname, so a retry or rollback run now would push or reset the clone of $saved instead"
+        if [[ -n "$srcinfo" ]]; then
+            err "[aur-integration] Restore the committed metadata with 'cp -- $(printf '%q' "$repo/.SRCINFO") $(printf '%q' "$srcinfo")', check that aur/.SRCINFO names $pkgname, then retry the push or roll the clone back"
+        else
+            err "[aur-integration] Copy .SRCINFO from $repo over aur/.SRCINFO, check that it names $pkgname, then retry the push or roll the clone back"
+        fi
+        return 0
+    fi
     err "[aur-integration] The commit stays in $repo; run '$next aur-push$select' to retry"
     if [[ -z "$select" ]]; then
         err "[aur-integration] aur-push and aur-deploy --rollback pick the clone from aur/.SRCINFO, which must still name $pkgname"

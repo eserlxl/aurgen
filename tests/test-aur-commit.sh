@@ -141,7 +141,7 @@ cat > "$tmp/ssh-bin/aur-ssh" << 'EOF'
 cmd="${*: -1}"
 case "$cmd" in
     # ssh:// URLs send /<path>, scp-style URLs send <path>.
-    "git-"*"-pack '/demopkg.git'"|"git-"*"-pack '/demopkg'"|"git-"*"-pack 'demopkg.git/'")
+    "git-"*"-pack '/demopkg.git'"|"git-"*"-pack '/demopkg'"|"git-"*"-pack 'demopkg.git/'"|"git-"*"-pack '/demo-alt.git'")
         exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
 esac
 exit 1
@@ -1214,6 +1214,88 @@ assert_deploy_copied() {
     fi
     if [[ "$(git -C "$origin" rev-parse master)" != "$head_after" ]]; then
         echo "deploy after the AUR accepted pushes did not push the earlier commit"
+        exit 1
+    fi
+) || exit 1
+
+# Auto-push saves the deployed metadata before it pushes. When that save fails after a commit to
+# demo-alt, which is no sibling of the configured package, aur/.SRCINFO still names demo-git: a
+# bare retry or rollback would publish or reset that clone, so none is printed.
+(
+    export PATH="${PATH#"$stub:"}"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C GIT_ALLOW_PROTOCOL=file:ssh
+    unset AURGEN_CONFIG_FILE
+    export PKGNAME=demo
+    AUR_REPO_DIR="$tmp/save-fail-aur"
+    AUR_AUTO_PUSH=true
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME="tester"
+    AUR_GIT_USER_EMAIL="tester@example.com"
+    load_aur_integration_config() { :; }
+    aur_web_version() { :; }
+    clone="$AUR_REPO_DIR/demo-alt"
+    origin="$tmp/save-fail-origin.git"
+    export AUR_FAKE_REMOTE="$origin"
+    git init -q --bare --initial-branch=master "$origin" || exit 1
+    git clone -q "$origin" "$clone" 2>/dev/null || exit 1
+    printf 'pkgname=demo-alt\npkgver=1\npkgrel=1\n' >| "$clone/PKGBUILD" || exit 1
+    printf 'pkgbase = demo-alt\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = demo-alt\n' >| "$clone/.SRCINFO" || exit 1
+    git -C "$clone" add PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" -c user.name=tester -c user.email=tester@example.com \
+        -c commit.gpgsign=false commit -qm baseline || exit 1
+    git -C "$clone" push -q -u origin master || exit 1
+    git -C "$clone" remote set-url origin "ssh://aur@aur.archlinux.org/demo-alt.git" || exit 1
+    git -C "$clone" config commit.gpgsign false || exit 1
+    mkdir -p "$tmp/save-fail" || exit 1
+    PKGBUILD="$tmp/save-fail/PKGBUILD"
+    SRCINFO="$tmp/save-fail/.SRCINFO"
+    printf 'pkgname=demo-alt\npkgver=2\npkgrel=1\n' > "$PKGBUILD"
+    printf 'pkgbase = demo-git\n\tpkgver = 1\n\tpkgrel = 1\n\npkgname = demo-git\n' > "$SRCINFO"
+    # The deployed recipe names demo-alt.
+    generate_srcinfo() {
+        printf 'pkgbase = demo-alt\n\tpkgver = 2\n\tpkgrel = 1\n\npkgname = demo-alt\n' >| "$SRCINFO"
+    }
+    # Only the replacement of the saved .SRCINFO fails.
+    mv() {
+        if [[ "${*: -1}" == "$SRCINFO" ]]; then
+            return 1
+        fi
+        command mv "$@"
+    }
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+    if dry_run=0 AURGEN_JSON=0 _aur_deploy_package >|"$tmp/save-fail.out" 2>|"$tmp/save-fail.err"; then
+        echo "deploy whose metadata save failed succeeded"
+        exit 1
+    fi
+    if [[ "$(git -C "$clone" rev-parse HEAD)" == "$head_before" ]] \
+        || [[ "$(git -C "$origin" rev-parse master)" != "$head_before" ]] \
+        || [[ "$(aur_package_name)" != demo-git ]]; then
+        echo "failed metadata save did not leave an unpushed demo-alt commit beside demo-git metadata"
+        cat "$tmp/save-fail.err"
+        exit 1
+    fi
+    for needle in "Could not replace $SRCINFO" \
+        "The commit stays in $clone, but aur-push and aur-deploy --rollback cannot select it now" \
+        "aur/.SRCINFO names demo-git, not demo-alt" \
+        "would push or reset the clone of demo-git instead" \
+        "'cp -- $(printf '%q' "$clone/.SRCINFO") $(printf '%q' "$SRCINFO")'"; do
+        if ! grep -F -q -- "$needle" "$tmp/save-fail.err"; then
+            echo "failed metadata save did not print \"$needle\""
+            cat "$tmp/save-fail.err"
+            exit 1
+        fi
+    done
+    if grep -F -q -e 'aurgen aur-push' -e 'aurgen aur-deploy' "$tmp/save-fail.out" "$tmp/save-fail.err"; then
+        echo "failed metadata save printed a retry or rollback that selects demo-git"
+        cat "$tmp/save-fail.out" "$tmp/save-fail.err"
+        exit 1
+    fi
+    # The printed restore makes aur/.SRCINFO select the committed clone again.
+    unset -f mv
+    cp -- "$clone/.SRCINFO" "$SRCINFO" || exit 1
+    if ! select=$(_aur_clone_selector demo-alt) || [[ -n "$select" ]]; then
+        echo "the restored metadata does not select the demo-alt clone"
         exit 1
     fi
 ) || exit 1
