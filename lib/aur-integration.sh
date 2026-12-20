@@ -363,6 +363,8 @@ _aur_in_clone_env() (
         done
     done <<< "$git_local_vars"
     shopt "$localvar_unset_flag" localvar_unset
+    # A deploy stages in its own index (_aur_open_deploy_index) and leaves the clone's untouched.
+    [[ -z "${_AUR_CLONE_INDEX:-}" ]] || export GIT_INDEX_FILE="$_AUR_CLONE_INDEX"
     "$@"
 )
 
@@ -1396,34 +1398,64 @@ _aur_copy_clone_artifact() (
     trap - EXIT
 )
 
-# Roll back copied or staged files after the initial PKGBUILD copy succeeds.
-# Usage: _aur_rollback_clone_staging <repo> <stage_count> <stage_file>... <new_file>...
-_aur_rollback_clone_staging() {
-    local aur_repo_path="$1"
-    local stage_count="$2"
-    shift 2
-    local -a staged_targets=("${@:1:stage_count}")
-    shift "$stage_count"
-    local -a newly_created=("$@")
-    local f="" head_entry=""
-
-    if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
-        _aur_clone_git "$aur_repo_path" reset -q --hard HEAD >/dev/null 2>&1 || true
-        for f in "${newly_created[@]}"; do
-            [[ -n "$f" && -e "$aur_repo_path/$f" ]] || continue
-            if head_entry=$(GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" ls-tree --name-only HEAD -- "$f" 2>/dev/null) \
-                && [[ -z "$head_entry" ]]; then
-                rm -f -- "$aur_repo_path/$f"
-            fi
-        done
-    else
-        if (( ${#staged_targets[@]} > 0 )); then
-            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" rm -r -q --cached --ignore-unmatch -- "${staged_targets[@]}" >/dev/null 2>&1 || true
-        fi
-        for f in "${newly_created[@]}"; do
-            [[ -n "$f" ]] && rm -f -- "$aur_repo_path/$f"
-        done
+# Stage a deploy in a private index seeded from HEAD (empty on an unborn branch), which every
+# _aur_clone_git call uses while _AUR_CLONE_INDEX names it. The commit then holds only the
+# deploy's paths, and edits made in the clone after its clean check, staged or not, stay out of
+# it. The caller declares _AUR_CLONE_INDEX local and ends with _aur_close_deploy_index.
+# Usage: _aur_open_deploy_index <aur_repo_path>
+_aur_open_deploy_index() {
+    local aur_repo_path="$1" index_dir
+    if ! index_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-deploy-index.XXXXXX"); then
+        err "[aur-integration] Could not create a scratch index for the deploy; the AUR clone was not changed"
+        return 1
     fi
+    [[ "$index_dir" == /* ]] || index_dir="$PWD/$index_dir"
+    _AUR_CLONE_INDEX="$index_dir/index"
+    if _aur_clone_git "$aur_repo_path" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
+        if ! _aur_clone_git "$aur_repo_path" read-tree HEAD; then
+            _aur_close_deploy_index
+            err "[aur-integration] Could not read HEAD of $aur_repo_path into the deploy's index; the AUR clone was not changed"
+            return 1
+        fi
+        # read-tree records no file stats, and without them git rm takes every file as modified.
+        _aur_clone_git "$aur_repo_path" update-index -q --refresh >/dev/null 2>&1 || true
+    fi
+}
+
+# Usage: _aur_close_deploy_index
+_aur_close_deploy_index() {
+    [[ -n "${_AUR_CLONE_INDEX:-}" ]] || return 0
+    rm -rf -- "${_AUR_CLONE_INDEX%/*}"
+    _AUR_CLONE_INDEX=""
+}
+
+# Undo a failed deploy and close its index. Copied files HEAD tracks and stale files the deploy
+# removed come back from HEAD; files the deploy created are removed. The clone's own index and
+# every other path keep the edits made there meanwhile, staged or not.
+# Usage: _aur_rollback_clone_staging <repo> <copied-var> <created-var> <stale-var>
+_aur_rollback_clone_staging() {
+    local _aur_rb_repo="$1" _aur_rb_name
+    local -n _aur_rb_copied="$2" _aur_rb_created="$3" _aur_rb_stale="$4"
+    local -A _aur_rb_new=()
+    local -a _aur_rb_restore=()
+    for _aur_rb_name in "${_aur_rb_created[@]}"; do
+        _aur_rb_new["$_aur_rb_name"]=1
+        rm -f -- "$_aur_rb_repo/$_aur_rb_name"
+    done
+    for _aur_rb_name in "${_aur_rb_copied[@]}"; do
+        [[ -n "${_aur_rb_new[$_aur_rb_name]:-}" ]] || _aur_rb_restore+=("$_aur_rb_name")
+    done
+    # A stale file git rm refused to remove keeps its edits.
+    for _aur_rb_name in "${_aur_rb_stale[@]}"; do
+        [[ -e "$_aur_rb_repo/$_aur_rb_name" || -L "$_aur_rb_repo/$_aur_rb_name" ]] || _aur_rb_restore+=("$_aur_rb_name")
+    done
+    # The deploy's index is discarded: rebuilt from HEAD, it supplies the files to check out.
+    if (( ${#_aur_rb_restore[@]} > 0 )) && [[ -n "${_AUR_CLONE_INDEX:-}" ]] \
+        && _aur_clone_git "$_aur_rb_repo" rev-parse --verify --quiet HEAD >/dev/null 2>&1 \
+        && _aur_clone_git "$_aur_rb_repo" read-tree HEAD >/dev/null 2>&1; then
+        _aur_clone_git "$_aur_rb_repo" checkout-index -f -q -- "${_aur_rb_restore[@]}" >/dev/null 2>&1 || true
+    fi
+    _aur_close_deploy_index
 }
 
 _aur_commit() {
@@ -1703,18 +1735,21 @@ _aur_deploy_to_repo() {
     # The last check before the clone changes: the staged files must build and pass namcap.
     if (( ${AURGEN_VERIFY_BUILD:-0} == 1 )); then
         _aur_verify_staged_build stage_files stage_sources || return 1
+        # The build can take long; the clone may have changed since the first check.
+        _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
 
-    local -a newly_created=()
+    local _AUR_CLONE_INDEX=""
+    _aur_open_deploy_index "$aur_repo_path" || return 1
+    local -a newly_created=() copied=()
     for i in "${!stage_files[@]}"; do
         name="${stage_files[i]}"
         if ! _aur_copy_clone_artifact "${stage_sources[i]}" "$aur_repo_path/$name" "${existing[$name]:-0}"; then
-            if (( i > 0 )); then
-                _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
-            fi
+            _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
             err "[aur-integration] Failed to copy $name to $aur_repo_path"
             return 1
         fi
+        copied+=("$name")
         if [[ -z "${existing[$name]:-}" ]]; then
             newly_created+=("$name")
             existing["$name"]=1
@@ -1731,14 +1766,14 @@ _aur_deploy_to_repo() {
     # file) stays in the clone until it is removed.
     for stale in "${stale_files[@]}"; do
         if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" rm -q -- "$stale"; then
-            _aur_rollback_clone_staging "$aur_repo_path" 0 "${newly_created[@]}"
+            _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
             err "[aur-integration] Failed to remove $stale from $aur_repo_path"
             return 1
         fi
     done
     
     if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" add -- "${stage_files[@]}"; then
-        _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
+        _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
         err "[aur-integration] Failed to stage files for commit"
         return 1
     fi
@@ -1748,7 +1783,7 @@ _aur_deploy_to_repo() {
     local staged_srcinfo
     if ! staged_srcinfo=$(_aur_clone_git "$aur_repo_path" cat-file blob :.SRCINFO && printf x) \
         || ! aur_validate_local_sources "$aur_repo_path" :0 0 <<< "${staged_srcinfo%x}"; then
-        _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
+        _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
         err "[aur-integration] The files git staged in $aur_repo_path do not match the staged .SRCINFO (git attributes may have rewritten them); the AUR clone was not changed"
         return 1
     fi
@@ -1756,6 +1791,7 @@ _aur_deploy_to_repo() {
     if ! _aur_commit "$aur_repo_path" "$commit_msg"; then
         # Exit 0 means the index is empty. Any other status is a real commit failure.
         if _aur_clone_git "$aur_repo_path" diff --cached --quiet; then
+            _aur_close_deploy_index
             warn "[aur-integration] No changes to commit (files may be identical)"
             # A previous deploy may have committed and then failed to push.
             if [[ "$AUR_AUTO_PUSH" == "true" ]]; then
@@ -1778,14 +1814,20 @@ _aur_deploy_to_repo() {
             fi
             return 0
         fi
-        _aur_rollback_clone_staging "$aur_repo_path" "${#stage_files[@]}" "${stage_files[@]}" "${newly_created[@]}"
+        _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
         err "[aur-integration] Failed to commit changes"
         return 1
     fi
     
+    _aur_close_deploy_index
     # shellcheck disable=SC2034 # read by aur-deploy.sh
     AUR_COMMIT_CREATED="true"
     log "[aur-integration] Committed changes to AUR repository"
+    # The commit came from the deploy's index. Bring the clone's own index to it for the deployed
+    # paths only, so changes staged there to other paths stay staged and out of the commit.
+    if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" reset -q -- "${stage_files[@]}" "${stale_files[@]}"; then
+        warn "[aur-integration] Could not update the index of $aur_repo_path for the deployed files; git status there may list them as changed until you run 'git -C $(printf '%q' "$aur_repo_path") reset -q -- ${stage_files[*]@Q} ${stale_files[*]@Q}'"
+    fi
     
     # Push to AUR if auto-push is enabled
     if [[ "$AUR_AUTO_PUSH" == "true" ]]; then

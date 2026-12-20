@@ -218,25 +218,29 @@ if ! grep -F -q "diff --cached --quiet" "$GIT_ARGV_LOG"; then
     exit 1
 fi
 
-# Stop a failing deploy inside its staging reset. Every mutating entry point
-# must refuse the same clone before running git, even during recovery.
+# Stop a failing deploy at its first git command after the failed commit, where recovery
+# starts. Every mutating entry point must refuse the same clone before running git, even then.
 (
     # shellcheck source=../lib/modes/aur-init.sh
     source "$ROOT/lib/modes/aur-init.sh"
     ssh() { return 1; }
+    rm -f -- "$tmp/recovery.committed"
     coproc RECOVERING {
         exec 3>&1
         git() {
-            if [[ "${1:-}" == -C && "${3:-}" == reset ]]; then
-                printf 'reset\n' >&3
+            # Clone git commands run in subshells, so a file marks the commit attempt.
+            if [[ "${1:-}" == -C && -e "$tmp/recovery.committed" ]]; then
+                rm -f -- "$tmp/recovery.committed"
+                printf 'recovery\n' >&3
                 IFS= read -r -t 10 _ || return 1
             fi
+            [[ "${1:-}" == -C && "${3:-}" == commit ]] && : >| "$tmp/recovery.committed"
             command git "$@"
         }
         deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/recovery.err"
     }
     recovering_pid=$!
-    IFS= read -r -t 10 -u "${RECOVERING[0]}" phase && [[ "$phase" == reset ]] || {
+    IFS= read -r -t 10 -u "${RECOVERING[0]}" phase && [[ "$phase" == recovery ]] || {
         echo "deploy did not reach staging recovery"
         exit 1
     }
@@ -1883,6 +1887,115 @@ EOF
     staged_sum=$(git -C "$clone" cat-file blob HEAD:fix.patch | sha256sum) || exit 1
     if [[ "$(git -C "$clone" rev-parse HEAD^)" != "$head_before" || "${staged_sum%% *}" != "${sum%% *}" ]]; then
         echo "deploy did not commit the patch its checksum names"
+        exit 1
+    fi
+) || exit 1
+
+# Edits made in the clone after the deploy checked it, staged or not, must survive a refused or
+# failed deploy exactly, and a deploy that commits must leave them out of its commit.
+(
+    export PATH="${PATH#"$stub:"}"
+    export HOME="$tmp/iso-home"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    export LC_ALL=C
+    mkdir -p "$HOME"
+    AUR_REPO_DIR="$tmp/iso-aur"
+    AUR_DIR="$tmp/iso-project"
+    # shellcheck disable=SC2034 # Read by _aur_extra_sources
+    PROJECT_ROOT="$AUR_DIR" AUR_EXTRA_FILES=(fix.patch)
+    AUR_AUTO_PUSH=false
+    AUR_COMMIT_MESSAGE="Update to version {version}"
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME=""
+    AUR_GIT_USER_EMAIL=""
+    PKGBUILD="$AUR_DIR/PKGBUILD"
+    SRCINFO="$AUR_DIR/.SRCINFO"
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    mkdir -p "$AUR_DIR"
+    git init -q "$clone" || exit 1
+    git -C "$clone" config user.name tester
+    git -C "$clone" config user.email tester@example.com
+    git -C "$clone" config commit.gpgsign false
+    printf 'pkgver=clone-marker\n' >| "$clone/PKGBUILD"
+    printf 'pkgbase = %s\n' "$PKGNAME" >| "$clone/.SRCINFO"
+    printf 'notes baseline\n' >| "$clone/notes.txt"
+    printf 'other baseline\n' >| "$clone/other.txt"
+    git -C "$clone" add PKGBUILD .SRCINFO notes.txt other.txt || exit 1
+    git -C "$clone" commit -qm baseline || exit 1
+    head_before=$(git -C "$clone" rev-parse HEAD) || exit 1
+    printf 'untracked\n' >| "$clone/scratch.txt"
+    printf '*.patch text eol=lf\n' >| "$clone/.git/info/attributes"
+
+    iso_recipe() {
+        printf '%b' "$1" >| "$AUR_DIR/fix.patch"
+        local sum
+        sum=$(sha256sum < "$AUR_DIR/fix.patch") || return 1
+        sum="${sum%% *}"
+        printf 'pkgver=1\npkgrel=1\nsource=(fix.patch)\nsha256sums=(%s)\n' "$sum" >| "$PKGBUILD"
+        printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource = fix.patch\n\tsha256sums = %s\n\npkgname = %s\n' \
+            "$PKGNAME" "$sum" "$PKGNAME" >| "$SRCINFO"
+    }
+    # The deploy copies PKGBUILD first, after every check of the clone.
+    cp() {
+        if [[ "${*: -2:1}" == "$PKGBUILD" && -e "$tmp/iso.edit" ]]; then
+            rm -f -- "$tmp/iso.edit"
+            printf 'staged edit\n' >| "$clone/notes.txt" || return 1
+            command git -C "$clone" add -- notes.txt || return 1
+            printf 'unstaged edit\n' >| "$clone/other.txt" || return 1
+        fi
+        command cp "$@"
+    }
+    iso_edits_kept() {
+        [[ ! -e "$tmp/iso.edit" ]] || { echo "$1: the clone was not edited during the deploy"; return 1; }
+        if [[ "$(<"$clone/notes.txt")" != 'staged edit' || "$(git -C "$clone" show :notes.txt)" != 'staged edit' \
+            || "$(<"$clone/other.txt")" != 'unstaged edit' || "$(git -C "$clone" show :other.txt)" != 'other baseline' \
+            || "$(<"$clone/scratch.txt")" != untracked \
+            || "$(git -C "$clone" status --porcelain --untracked-files=all)" != $'M  notes.txt\n M other.txt\n?? scratch.txt' ]]; then
+            echo "$1: the deploy changed edits made in the clone meanwhile"
+            git -C "$clone" status --porcelain --untracked-files=all
+            return 1
+        fi
+    }
+    iso_refused() {
+        local name="$1" expected="$2"
+        : >| "$tmp/iso.edit"
+        if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/iso.out" 2>|"$tmp/iso.err"; then
+            echo "$name: the deploy succeeded"
+            exit 1
+        fi
+        grep -F -q "$expected" "$tmp/iso.err" || { echo "$name: no '$expected' reported"; cat "$tmp/iso.err"; exit 1; }
+        iso_edits_kept "$name" || exit 1
+        if [[ "$(git -C "$clone" rev-parse HEAD)" != "$head_before" || -e "$clone/fix.patch" ]] \
+            || ! grep -F -x -q 'pkgver=clone-marker' "$clone/PKGBUILD" \
+            || ! grep -F -x -q "pkgbase = $PKGNAME" "$clone/.SRCINFO"; then
+            echo "$name: the deploy did not restore its own files"
+            exit 1
+        fi
+        git -C "$clone" restore --staged --worktree -- notes.txt other.txt || exit 1
+    }
+
+    # git staging rewrites the CRLF patch away from its checksum.
+    iso_recipe 'line one\r\nline two\r\n' || exit 1
+    iso_refused checksum 'do not match the staged .SRCINFO'
+    iso_recipe 'line one\nline two\n' || exit 1
+    printf '#!/bin/sh\nexit 1\n' >| "$clone/.git/hooks/pre-commit"
+    chmod +x "$clone/.git/hooks/pre-commit"
+    iso_refused commit 'Failed to commit changes'
+    rm -f -- "$clone/.git/hooks/pre-commit"
+
+    : >| "$tmp/iso.edit"
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/iso.out" 2>|"$tmp/iso.err"; then
+        echo "the deploy with edits made in the clone meanwhile failed"
+        cat "$tmp/iso.err"
+        exit 1
+    fi
+    iso_edits_kept success || exit 1
+    if [[ "$(git -C "$clone" rev-parse HEAD^)" != "$head_before" \
+        || "$(git -C "$clone" diff-tree --no-commit-id --name-only -r HEAD | tr '\n' ' ')" != '.SRCINFO PKGBUILD fix.patch ' \
+        || "$(git -C "$clone" show HEAD:notes.txt)" != 'notes baseline' ]] \
+        || ! cmp -s "$PKGBUILD" "$clone/PKGBUILD"; then
+        echo "the deploy did not commit exactly its own files"
+        git -C "$clone" show --stat HEAD
         exit 1
     fi
 ) || exit 1

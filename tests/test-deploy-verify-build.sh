@@ -71,6 +71,7 @@ case "${1:-}" in
             rm -rf -- "$BUILDDIR/linux-tmpcleaner-git/pkg"
             mkdir -p -- "$BUILDDIR/linux-tmpcleaner-git/pkg"
         fi
+        [[ -z "${VB_EDIT_FILE:-}" ]] || printf 'edited during the build\n' >> "$VB_EDIT_FILE"
         [[ "${VB_BUILD_FAIL:-0}" == 1 ]] && exit 4
         : > "${PKGDEST:-$PWD}/verify-demo-1-1-any.pkg.tar.zst"
         exit 0
@@ -304,5 +305,22 @@ if grep -Fq -- "--verify-build" "$tmp/deploy-plain.out"; then
     fail "aur-deploy without --verify-build mentioned the verification build" deploy-plain
 fi
 [[ "$(clone_commits)" == 3 ]] || fail "aur-deploy without --verify-build did not commit" deploy-plain
+
+# A file of the clone edited during the build stops the deploy before it copies anything, and
+# the edit stays.
+printf 'clone note\n' > "$clone/notes.md"
+git -C "$clone" add notes.md && git -C "$clone" commit -qm notes || exit 1
+printf '# recheck change\n' >> "$repo/aur/PKGBUILD"
+if VB_EDIT_FILE="$clone/notes.md" run deploy-recheck --verify-build aur-deploy; then
+    fail "--verify-build aur-deploy committed after the clone changed during the build" deploy-recheck
+fi
+grep -Fq "has uncommitted changes" "$tmp/deploy-recheck.err" || fail "the change during the build was not reported" deploy-recheck
+grep -q '^makepkg -sf' "$build_log" || fail "the recheck run did not build" deploy-recheck
+[[ "$(clone_commits)" == 4 ]] || fail "the recheck run changed the clone's commit count" deploy-recheck
+[[ "$(<"$clone/notes.md")" == $'clone note\nedited during the build' ]] || fail "the recheck run lost the edit" deploy-recheck
+recheck_status=$(git -C "$clone" status --porcelain --untracked-files=all) || exit 1
+[[ "$recheck_status" == ' M notes.md' ]] || fail "the recheck run left '$recheck_status' in the clone" deploy-recheck
+expect_no_leftovers deploy-recheck
+: > "$build_log"
 
 echo "test-deploy-verify-build: all checks passed"
