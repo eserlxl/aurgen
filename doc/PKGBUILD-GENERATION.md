@@ -250,7 +250,7 @@ variable_data:
 - **Project-Specific**: Configuration files are stored in the `aur/` directory and are specific to each project
 - **Auto-Generation**: Files are automatically created when PKGBUILD.0 is generated for the first time
 - **No Overwriting**: Existing configuration files are never overwritten automatically
-- **Reset Recovery**: An existing configuration file must be tracked and clean in a Git work tree before reset; otherwise, commit it or delete it by hand first. Restore the committed version with `git checkout -- aur/aurgen.install.yaml`.
+- **Reset Recovery**: An existing configuration file must be tracked and clean in a Git work tree before reset; otherwise, commit it or delete it by hand first. To restore the committed version, run the `git checkout -- <path>` command that reset prints, which names the file it reset: `git checkout -- aur/aurgen.install.yaml` for the default configuration, or the path selected with `-c <file>` or `AURGEN_CONFIG_FILE` for an alternate one, quoted when it contains spaces (for example `git checkout -- 'aur/alt config.yaml'`). Checking out the default path after resetting an alternate configuration leaves that file reset and discards unrelated unstaged edits in `aur/aurgen.install.yaml`. A reset of a missing file only generates it and prints no restore command; delete the generated file to undo it.
 - **Validation**: Use `aurgen config validate` to check your configuration syntax
 - **YAML Format**: The new YAML format provides better structure and readability compared to the previous colon-separated format
 - **Section-Based**: Each configuration section can be independently enabled, disabled, or customized

@@ -289,6 +289,107 @@ if ! grep -q 'AURGen Configuration File' "$missing/aur/aurgen.install.yaml" ||
     exit 1
 fi
 
+# The restore command reset prints must restore the file it reset: the default configuration,
+# or a selected one (-c or AURGEN_CONFIG_FILE, path with spaces) without touching unrelated
+# unstaged edits in the default configuration.
+restore_after_reset() {
+    local label="$1" restore
+    shift
+    if ! (cd "$altrepo" && "$@") >|"$tmp/$label.out" 2>|"$tmp/$label.err"; then
+        echo "config reset failed ($label)"
+        cat "$tmp/$label.err"
+        exit 1
+    fi
+    restore=$(sed -e 's/\x1b\[[0-9;]*m//g' -n -e 's/^\[config\] Restore the previous version with: //p' "$tmp/$label.err")
+    if [[ "$restore" != 'git checkout -- '* ]]; then
+        echo "config reset printed no restore command ($label)"
+        cat "$tmp/$label.err"
+        exit 1
+    fi
+    (cd "$altrepo" && eval "$restore") || { echo "printed restore command failed ($label): $restore"; exit 1; }
+}
+altrepo="$tmp/alt repo"
+default_cfg="$altrepo/aur/aurgen.install.yaml"
+alt_cfg="$altrepo/aur/alt config.yaml"
+mkdir -p "$altrepo/aur"
+git -C "$altrepo" init -q -b main
+git -C "$altrepo" remote add origin "https://github.com/example/demo.git"
+reset_config "$altrepo" >|"$tmp/alt-gen.out" 2>|"$tmp/alt-gen.err" || { cat "$tmp/alt-gen.err"; exit 1; }
+{ cat "$default_cfg"; printf '# alternate configuration\n'; } >| "$alt_cfg"
+git -C "$altrepo" add aur || exit 1
+git -C "$altrepo" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false \
+    commit -q -m 'Add config fixtures' || exit 1
+cp "$alt_cfg" "$tmp/alt-committed.yaml" || exit 1
+
+# Ordinary default recovery.
+printf '# committed default\n' >> "$default_cfg"
+git -C "$altrepo" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false \
+    commit -q -am 'Customize default config' || exit 1
+cp "$default_cfg" "$tmp/default-committed.yaml" || exit 1
+restore_after_reset default-restore "$ROOT/bin/aurgen" -n config reset
+if ! cmp -s "$default_cfg" "$tmp/default-committed.yaml"; then
+    echo "printed restore command did not restore the default configuration"
+    exit 1
+fi
+
+# Selected configuration recovery keeps an unstaged default edit.
+printf '# unrelated unstaged edit\n' >> "$default_cfg"
+cp "$default_cfg" "$tmp/default-edited.yaml" || exit 1
+for label in alt-option-restore alt-env-restore; do
+    if [[ "$label" == alt-option-restore ]]; then
+        restore_after_reset "$label" "$ROOT/bin/aurgen" -n -c "aur/alt config.yaml" config reset
+    else
+        restore_after_reset "$label" env AURGEN_CONFIG_FILE="aur/alt config.yaml" "$ROOT/bin/aurgen" -n config reset
+    fi
+    grep -q 'Configuration file reset to defaults' "$tmp/$label.err" || { echo "config reset did not reset ($label)"; exit 1; }
+    if ! cmp -s "$alt_cfg" "$tmp/alt-committed.yaml"; then
+        echo "printed restore command did not restore the selected configuration byte-for-byte ($label)"
+        exit 1
+    fi
+    if ! cmp -s "$default_cfg" "$tmp/default-edited.yaml"; then
+        echo "printed restore command for a selected configuration discarded the default configuration edit ($label)"
+        exit 1
+    fi
+done
+
+# Each guide's reset recovery must name the printed, path-specific command, qualify the default
+# path, cover -c and AURGEN_CONFIG_FILE, tell a missing-file reset apart, and give a selected-file
+# example that restores that file and keeps the unstaged default edit when followed.
+for doc in USAGE.md AUR.md PKGBUILD-GENERATION.md; do
+    recovery=$(grep -m1 -e '\*\*Reset Recovery\*\*' -e '^- `reset` (`r`)' "$ROOT/doc/$doc")
+    for phrase in 'reset prints' 'default configuration' '`git checkout -- aur/aurgen.install.yaml`' \
+        '`-c <file>`' '`AURGEN_CONFIG_FILE`' 'prints no restore command'; do
+        if [[ "$recovery" != *"$phrase"* ]]; then
+            echo "doc/$doc reset recovery does not mention: $phrase"
+            printf '%s\n' "$recovery"
+            exit 1
+        fi
+    done
+    example=$(sed -n -e 's/.*for example `\(git checkout -- [^`]*\)`.*/\1/p' <<<"$recovery")
+    if [[ -z "$example" ]]; then
+        echo "doc/$doc reset recovery gives no selected-configuration restore example"
+        exit 1
+    fi
+    doc_argv=()
+    eval "doc_argv=($example)"
+    if [[ ${#doc_argv[@]} -ne 4 || "${doc_argv[*]}" != 'git checkout -- aur/alt config.yaml' ]]; then
+        echo "doc/$doc restore example does not name the selected file as one quoted argument: $example"
+        exit 1
+    fi
+    label="doc-${doc%.md}"
+    if ! (cd "$altrepo" && "$ROOT/bin/aurgen" -n -c "aur/alt config.yaml" config reset) >|"$tmp/$label.out" 2>|"$tmp/$label.err" ||
+        cmp -s "$alt_cfg" "$tmp/alt-committed.yaml"; then
+        echo "config reset of the selected configuration did not reset it ($label)"
+        cat "$tmp/$label.err"
+        exit 1
+    fi
+    (cd "$altrepo" && eval "$example") || { echo "doc/$doc restore example failed: $example"; exit 1; }
+    if ! cmp -s "$alt_cfg" "$tmp/alt-committed.yaml" || ! cmp -s "$default_cfg" "$tmp/default-edited.yaml"; then
+        echo "following doc/$doc did not restore the selected configuration and keep the default edit"
+        exit 1
+    fi
+done
+
 # With no config yet, config import must import the named PKGBUILD, not aur/PKGBUILD.
 imprepo="$tmp/imprepo"
 mkdir -p "$imprepo/aur" "$imprepo/other"
