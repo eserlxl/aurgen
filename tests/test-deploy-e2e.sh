@@ -1036,7 +1036,7 @@ EOF
     wf_fail() {
         echo "$1"
         local name
-        for name in sibling fail ok sub base fix; do
+        for name in sibling fail ok sub base fix rec1 rec2 rec3; do
             [[ -f "$wf/$name.out" ]] && { echo "--- workflow $name stdout ---"; cat "$wf/$name.out"; }
             [[ -f "$wf/$name.err" ]] && { echo "--- workflow $name stderr ---"; cat "$wf/$name.err"; }
         done
@@ -1244,5 +1244,101 @@ EOF
         done
     else
         printf 'SKIP: doc/USAGE.md absent (trimmed source tree), release pkgbase rows not run\n'
+    fi
+
+    # A reviewed aur/PKGBUILD that moves the release generation to another package base, deployed on
+    # its own into a clone a co-maintainer pushed past. The refusal keeps the reviewed PKGBUILD and the
+    # saved .SRCINFO of the last generation; the documented recovery must publish the reviewed edits
+    # into the refused clone on top of the co-maintainer's commit, never regenerate aur/, and leave
+    # the clone the old .SRCINFO named as it was.
+    if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+        label="doc/USAGE.md '### Recovering a Refused Reviewed Deploy'"
+        rec_prefix="$wf/blocks/reviewed-recovery"
+        count=$(wf_blocks "$ROOT/doc/USAGE.md" "### Recovering a Refused Reviewed Deploy" "$rec_prefix") || exit 1
+        [[ "$count" == 3 ]] || wf_fail "$label has $count bash block(s), expected 3"
+        rm -f "$wf_repo/aur/PKGBUILD.0" "$wf_repo/aur/.PKGBUILD.0.stamp" || exit 1
+        wf_reset aur || wf_fail "$label: aurgen aur could not prepare the release output"
+        [[ "$(wf_pkgbase)" == testpkg ]] || wf_fail "$label: aur/.SRCINFO does not name testpkg"
+        release_clone="$wf/clones/testpkg" refused_clone="$wf/clones/testpkg-git"
+        cp "$wf_repo/aur/PKGBUILD" "$wf/rec.PKGBUILD" || exit 1
+        cp "$wf_repo/aur/.SRCINFO" "$wf/rec.SRCINFO" || exit 1
+        # The maintainer's own deploys, outside the documented recovery.
+        printf 'aurgen aur-deploy\n' >| "$wf/rec.deploy.sh" || exit 1
+        # The release is published, and the other base already has a clone of its own.
+        wf_paste "$wf/rec.deploy.sh" base || wf_fail "$label: the release deploy failed"
+        [[ -d "$release_clone/.git" ]] || wf_fail "$label: the release deploy created no $release_clone"
+        sed -i '0,/^pkgname=/s//pkgbase=testpkg-git\n&/' "$wf_repo/aur/PKGBUILD" || exit 1
+        wf_paste "$wf/rec.deploy.sh" base || wf_fail "$label: the first testpkg-git deploy failed"
+        [[ -d "$refused_clone/.git" ]] || wf_fail "$label: the first testpkg-git deploy created no $refused_clone"
+        # aur-pull fetches only from the AUR itself, not through the insteadOf rule of the first clone.
+        git -C "$refused_clone" remote set-url origin ssh://aur@aur.archlinux.org/testpkg-git.git || exit 1
+        git -C "$release_clone" remote set-url origin ssh://aur@aur.archlinux.org/testpkg.git || exit 1
+        cp "$wf/rec.PKGBUILD" "$wf_repo/aur/PKGBUILD" || exit 1
+        cp "$wf/rec.SRCINFO" "$wf_repo/aur/.SRCINFO" || exit 1
+        release_head=$(git -C "$release_clone" rev-parse HEAD) || exit 1
+        release_refs=$(git -C "$AUR_FAKE_REMOTE" for-each-ref) || exit 1
+
+        # A co-maintainer publishes pkgrel=5 of testpkg-git; our clone is behind.
+        {
+            git clone -q "$AUR_FAKE_REMOTE_GIT" "$wf/co" &&
+            git -C "$wf/co" config user.email co@example.com &&
+            git -C "$wf/co" config user.name "Co Maintainer" &&
+            sed -i 's/^pkgrel=.*/pkgrel=5/' "$wf/co/PKGBUILD" &&
+            sed -i 's/^\([[:space:]]*pkgrel = \).*/\15/' "$wf/co/.SRCINFO" &&
+            git -C "$wf/co" commit -q -am "Co-maintainer release" &&
+            git -C "$wf/co" push -q origin master
+        } 2>"$wf/co.err" || { cat "$wf/co.err"; wf_fail "$label: the co-maintainer push failed"; }
+        co_commit=$(git -C "$wf/co" rev-parse HEAD) || exit 1
+        refused_head=$(git -C "$refused_clone" rev-parse HEAD) || exit 1
+
+        # The maintainer reviews the generated release and moves it to testpkg-git.
+        sed -i '0,/^pkgname=/s//pkgbase=testpkg-git\n&/' "$wf_repo/aur/PKGBUILD" || exit 1
+        printf '# Reviewed for testpkg-git.\n' >> "$wf_repo/aur/PKGBUILD" || exit 1
+        grep -qx 'pkgbase=testpkg-git' "$wf_repo/aur/PKGBUILD" || wf_fail "$label: the review set no pkgbase"
+        cp "$wf_repo/aur/PKGBUILD" "$wf/rec.reviewed" || exit 1
+        if wf_paste "$wf/rec.deploy.sh" fail; then
+            wf_fail "$label: the deploy into a behind clone succeeded"
+        fi
+        grep -Fq "AUR clone $refused_clone is behind origin" "$wf/fail.err" \
+            || wf_fail "$label: the deploy was not refused as behind"
+        cmp -s "$wf/rec.reviewed" "$wf_repo/aur/PKGBUILD" || wf_fail "$label: the refusal changed the reviewed PKGBUILD"
+        cmp -s "$wf/rec.SRCINFO" "$wf_repo/aur/.SRCINFO" || wf_fail "$label: the refusal replaced aur/.SRCINFO"
+
+        wf_paste "$rec_prefix-1.sh" rec1 || wf_fail "$label: block 1 returned nonzero"
+        ! { wf_called aur || wf_called git; } || wf_fail "$label: block 1 regenerated aur/"
+        cmp -s "$wf/rec.reviewed" "$wf_repo/aur/PKGBUILD" || wf_fail "$label: block 1 changed the reviewed PKGBUILD"
+        [[ "$(wf_pkgbase)" == testpkg-git ]] || wf_fail "$label: block 1 did not write the reviewed pkgbase into aur/.SRCINFO"
+        grep -Fq "$refused_clone" "$wf/rec1.out" || wf_fail "$label: the pull preview did not name $refused_clone"
+        ! grep -Fq "$release_clone " "$wf/rec1.out" || wf_fail "$label: the pull preview named $release_clone"
+        [[ ! -e "$wf_repo/aur/.SRCINFO.reviewed" ]] || wf_fail "$label: block 1 left its temporary metadata"
+        [[ "$(git -C "$refused_clone" rev-parse HEAD)" == "$refused_head" ]] || wf_fail "$label: the pull preview moved the clone"
+
+        wf_paste "$rec_prefix-2.sh" rec2 || wf_fail "$label: block 2 returned nonzero"
+        ! { wf_called aur || wf_called git; } || wf_fail "$label: block 2 regenerated aur/"
+        [[ "$(git -C "$refused_clone" rev-parse HEAD)" == "$co_commit" ]] \
+            || wf_fail "$label: the pull did not fast-forward $refused_clone to the co-maintainer's commit"
+
+        # The documented reconciliation: origin publishes pkgrel=5, so the reviewed recipe goes above it.
+        pulled_rel=$(git -C "$refused_clone" show HEAD:.SRCINFO | awk -F ' = ' '/^[[:space:]]*pkgrel = / { print $2; exit }')
+        [[ "$pulled_rel" == 5 ]] || wf_fail "$label: the pulled clone publishes pkgrel [$pulled_rel], expected 5"
+        grep -qx 'pkgrel=[1-5]' "$wf_repo/aur/PKGBUILD" || wf_fail "$label: the reviewed pkgrel is already above the pulled one"
+        sed -i 's/^pkgrel=.*/pkgrel=6/' "$wf_repo/aur/PKGBUILD" || exit 1
+
+        wf_paste "$rec_prefix-3.sh" rec3 || wf_fail "$label: block 3 returned nonzero"
+        ! { wf_called aur || wf_called git; } || wf_fail "$label: block 3 regenerated aur/"
+        published=$(git -C "$AUR_FAKE_REMOTE_GIT" show master:PKGBUILD 2>/dev/null)
+        grep -Fqx '# Reviewed for testpkg-git.' <<< "$published" || wf_fail "$label: the recovery did not publish the reviewed edit"
+        grep -qx 'pkgbase=testpkg-git' <<< "$published" || wf_fail "$label: the recovery did not publish the reviewed pkgbase"
+        grep -qx 'pkgrel=6' <<< "$published" || wf_fail "$label: the recovery did not publish the reconciled pkgrel"
+        published=$(git -C "$AUR_FAKE_REMOTE_GIT" show master:.SRCINFO 2>/dev/null)
+        grep -qx 'pkgbase = testpkg-git' <<< "$published" || wf_fail "$label: the recovery published another pkgbase"
+        git -C "$AUR_FAKE_REMOTE_GIT" merge-base --is-ancestor "$co_commit" master \
+            || wf_fail "$label: the recovery did not publish on top of the co-maintainer's commit"
+        [[ "$(git -C "$AUR_FAKE_REMOTE" for-each-ref)" == "$release_refs" ]] || wf_fail "$label: the recovery changed the testpkg remote"
+        [[ "$(git -C "$release_clone" rev-parse HEAD)" == "$release_head" ]] || wf_fail "$label: the recovery moved $release_clone"
+        [[ -z "$(git -C "$release_clone" status --porcelain --untracked-files=all)" ]] \
+            || wf_fail "$label: the recovery changed the worktree of $release_clone"
+    else
+        printf 'SKIP: doc/USAGE.md absent (trimmed source tree), reviewed-deploy recovery row not run\n'
     fi
 ) || exit 1

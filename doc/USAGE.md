@@ -41,6 +41,10 @@ deploy on its own. A regenerating `--deploy aur` would drop those edits.
 aurgen aur-deploy               # Deploy aur/ to AUR, only after aur or git exited 0
 ```
 
+When this deploy is refused because the clone is behind or has diverged from `origin`, do not
+regenerate as the error suggests: recover as in
+[Recovering a Refused Reviewed Deploy](#recovering-a-refused-reviewed-deploy).
+
 ## Modes
 
 ### Core Packaging Modes
@@ -616,7 +620,7 @@ aurgen --strict --deploy aur
 ```
 
 #### `--pull`
-Only valid with `aur` and `git` (also with `--deploy`, `--build-only`, `--strict`, `--dry-run` and `--json`); any other mode, `aur-deploy`, `aur-push` and `aur-pull` included, is refused before `aur/` is created. Only the command-line flag turns it on. Before `aur/` is cleaned and before the `--strict` checks, it runs the [`aur-pull`](#aur-pull) fast-forward on the AUR clone named after the configured package (`package.name`): `<name>` for `aur`, `<name>-git` for `git`. That is the clone the run publishes to unless a hand-written `PKGBUILD.0` sets another `pkgbase` (configured `foo-bin`, `pkgbase=foo`): the run then reads the published `pkgrel` from `<aur_repo_dir>/foo` and deploys there, while `--pull` fast-forwards `<aur_repo_dir>/foo-bin`, or skips it when it does not exist, so a behind `foo` clone still stops the deploy after the release was prepared again. For such a recipe do not use `--pull`: check that `aur/.SRCINFO` names the base (`grep -x 'pkgbase = foo' aur/.SRCINFO`; regenerate with the same `-c <file>` and without `--deploy` when it does not), preview with `aurgen [-c <file>] --dry-run aur-pull`, run `aurgen [-c <file>] aur-pull` only when the preview names `<aur_repo_dir>/foo`, then run `aurgen [-c <file>] --deploy aur` (or `git`) without `--pull`, keeping the refused run's `-c <file>` on every command so each one uses that configuration's `aur_repo_dir`. For the configured package's own clone, `--pull` lets `aur` read `pkgver` and `pkgrel` from what a co-maintainer or another workstation pushed and the `--deploy` step finds the clone up to date instead of refusing it as behind `origin`. A clone that does not exist yet is skipped. A diverged or dirty clone, a leftover `index.lock`, an unfinished git operation, a detached `HEAD`, a symlink or a stray directory at the clone path stop the run before `aur/` is touched and before any tarball, signature or GitHub call. With `--dry-run` the pull is only previewed: the clone's refs and `aur/` are left as they were, so the preview still reads the clone's current `pkgrel`. With `--json` the pull's messages go to stderr and stdout keeps the one result document. `aur-deploy` alone takes no `--pull`: it copies the `aur/` files generated before the pull, which could carry an older `pkgrel` than the one pulled; run `aurgen [-c <file>] aur-pull` and then `aur` or `git` again with the same `-c <file>` instead.
+Only valid with `aur` and `git` (also with `--deploy`, `--build-only`, `--strict`, `--dry-run` and `--json`); any other mode, `aur-deploy`, `aur-push` and `aur-pull` included, is refused before `aur/` is created. Only the command-line flag turns it on. Before `aur/` is cleaned and before the `--strict` checks, it runs the [`aur-pull`](#aur-pull) fast-forward on the AUR clone named after the configured package (`package.name`): `<name>` for `aur`, `<name>-git` for `git`. That is the clone the run publishes to unless a hand-written `PKGBUILD.0` sets another `pkgbase` (configured `foo-bin`, `pkgbase=foo`): the run then reads the published `pkgrel` from `<aur_repo_dir>/foo` and deploys there, while `--pull` fast-forwards `<aur_repo_dir>/foo-bin`, or skips it when it does not exist, so a behind `foo` clone still stops the deploy after the release was prepared again. For such a recipe do not use `--pull`: check that `aur/.SRCINFO` names the base (`grep -x 'pkgbase = foo' aur/.SRCINFO`; regenerate with the same `-c <file>` and without `--deploy` when it does not), preview with `aurgen [-c <file>] --dry-run aur-pull`, run `aurgen [-c <file>] aur-pull` only when the preview names `<aur_repo_dir>/foo`, then run `aurgen [-c <file>] --deploy aur` (or `git`) without `--pull`, keeping the refused run's `-c <file>` on every command so each one uses that configuration's `aur_repo_dir`. For the configured package's own clone, `--pull` lets `aur` read `pkgver` and `pkgrel` from what a co-maintainer or another workstation pushed and the `--deploy` step finds the clone up to date instead of refusing it as behind `origin`. A clone that does not exist yet is skipped. A diverged or dirty clone, a leftover `index.lock`, an unfinished git operation, a detached `HEAD`, a symlink or a stray directory at the clone path stop the run before `aur/` is touched and before any tarball, signature or GitHub call. With `--dry-run` the pull is only previewed: the clone's refs and `aur/` are left as they were, so the preview still reads the clone's current `pkgrel`. With `--json` the pull's messages go to stderr and stdout keeps the one result document. `aur-deploy` alone takes no `--pull`: it copies the `aur/` files generated before the pull, which could carry an older `pkgrel` than the one pulled; run `aurgen [-c <file>] aur-pull` and then `aur` or `git` again with the same `-c <file>` instead. For changes you reviewed in `aur/PKGBUILD`, which a new `aur` or `git` run would drop, recover as in [Recovering a Refused Reviewed Deploy](#recovering-a-refused-reviewed-deploy).
 
 ```bash
 aurgen --pull --deploy aur
@@ -850,6 +854,57 @@ The edit lasts until the next `aurgen git`. To keep it, delete the `pkgbase=` li
 still publishes `<name>`). When the release needs its own base (configured `foo-bin`,
 `pkgbase=foo`), repeat the edit after each `aurgen git`. Do not use `--deploy git` with such a
 template: it deploys before the base can be checked.
+
+### Recovering a Refused Reviewed Deploy
+
+A standalone `aurgen aur-deploy` that is refused because the clone is behind or has diverged from
+`origin` changes neither `aur/PKGBUILD` nor `aur/.SRCINFO`: it computes the metadata of the reviewed
+PKGBUILD in a temporary file and keeps the saved `aur/.SRCINFO`, which still names the package of the
+last generation. This is unlike a refused `--deploy aur` or `--deploy git`, whose generation had
+already written `aur/.SRCINFO` (see **AUR clone is behind origin** in
+[AUR-INTEGRATION.md](AUR-INTEGRATION.md#common-issues)). Do not follow the error's
+`re-run aurgen aur --deploy`, and do not run `aurgen aur`, `aurgen git`, `--deploy` or `--pull`: they
+regenerate `aur/PKGBUILD` from `aur/PKGBUILD.0` and drop the reviewed changes, a changed `pkgbase`
+included, so the original package would be published instead. Until `aur/.SRCINFO` is rewritten,
+`aur-pull` and `aur-deploy --rollback` without `--package` would act on the clone of the last
+generation, not on the refused one.
+
+First write `aur/.SRCINFO` from the reviewed PKGBUILD, which makepkg reads without changing it, and
+preview the pull. The `pkgbase` line (or the first `pkgname` line when there is no `pkgbase`) must
+name the package the deploy refused, and the preview must name `<aur_repo_dir>/<package>`, the clone
+the refusal named:
+
+```bash
+root=$(git rev-parse --show-toplevel) &&                            # The project root aurgen works from
+(cd "$root/aur" && makepkg --printsrcinfo >| .SRCINFO.reviewed) &&  # Metadata of the reviewed aur/PKGBUILD
+mv -f -- "$root/aur/.SRCINFO.reviewed" "$root/aur/.SRCINFO" &&      # aur-pull now picks the refused clone
+grep -E '^pkg(base|name) = ' "$root/aur/.SRCINFO" &&                # Check the package name
+aurgen --dry-run aur-pull                                           # Check the clone path
+```
+
+When the preview reports a diverged clone, drop its unpushed commits first: preview with
+`aurgen --dry-run aur-deploy --rollback`, check that it names the same clone, then run
+`aurgen aur-deploy --rollback`. Then pull:
+
+```bash
+aurgen aur-pull                 # Fast-forward <aur_repo_dir>/<package> to origin's master
+```
+
+Reconcile the version before deploying again: `git -C <aur_repo_dir>/<package> show HEAD:.SRCINFO`
+prints what `origin` publishes now. When its `epoch`, `pkgver` and `pkgrel` are the same as or newer
+than those of `aur/PKGBUILD`, raise `pkgrel` (or the version) in `aur/PKGBUILD` above them, and carry
+over any change of the other maintainer that the release should keep. Edit only `aur/PKGBUILD`:
+`aur-deploy` regenerates `.SRCINFO` from it. Run `aurgen --dry-run aur-deploy` and check that its
+`Deploying to AUR repository:` line names `<aur_repo_dir>/<package>` and its diff shows the reviewed
+edits, then deploy:
+
+```bash
+aurgen aur-deploy               # Deploy the reviewed aur/PKGBUILD to <aur_repo_dir>/<package>
+```
+
+None of these commands touches the clone of the package the old `aur/.SRCINFO` named. Keep the
+refused run's `-c <file>` on every `aurgen` command: without it they read the default
+configuration's `aur_repo_dir` and act on another clone.
 
 ### Testing and Validation
 
