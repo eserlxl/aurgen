@@ -46,7 +46,7 @@ fail() {
 }
 
 # gh and gpg record every call; gh answers like a repository without releases. ssh serves the
-# AUR URLs of testpkg and testpkg-git from local bare repositories.
+# AUR URLs of testpkg, testpkg-git and testpkg-alt from local bare repositories.
 stub="$tmp/bin"
 mkdir -p "$stub"
 export GH_LOG="$tmp/gh.log" GPG_LOG="$tmp/gpg.log"
@@ -91,11 +91,13 @@ cmd="${*: -1}"
 case "$cmd" in
     "git-upload-pack '/testpkg.git'"|"git-receive-pack '/testpkg.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE" ;;
     "git-upload-pack '/testpkg-git.git'"|"git-receive-pack '/testpkg-git.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_GIT" ;;
+    "git-upload-pack '/testpkg-alt.git'"|"git-receive-pack '/testpkg-alt.git'") exec "${cmd%% *}" "$AUR_FAKE_REMOTE_ALT" ;;
 esac
 exit 1
 EOF
 chmod +x "$stub"/*
 export PATH="$stub:$PATH" AUR_FAKE_REMOTE="$tmp/aur-testpkg.git" AUR_FAKE_REMOTE_GIT="$tmp/aur-testpkg-git.git"
+export AUR_FAKE_REMOTE_ALT="$tmp/aur-testpkg-alt.git"
 
 # A tagged project whose GitHub URL is served by a local bare repository. aur/ stays untracked,
 # so --strict finds a clean worktree.
@@ -323,5 +325,132 @@ comaint_push testpkg-git 3 "git co-maintainer edit 2" >/dev/null || exit 1
 run git-json --json --pull --deploy git || fail "--json --pull --deploy git failed" git-json
 jq -e --slurp 'length == 1 and .[0].package == "testpkg-git" and .[0].deploy.pushed == true' "$tmp/git-json.out" >/dev/null \
     || fail "git-json: stdout is not one deploy document" git-json
+
+# --- 10. A hand-written recipe with another pkgbase publishes to that clone, which --pull never
+# names: the documented recovery checks aur/.SRCINFO, previews and runs a bare aur-pull, then
+# regenerates with --deploy and without --pull. Only the recipe's clone moves. The commands are
+# read from doc/AUR-INTEGRATION.md, so the guide must document this recovery. ---
+integ="$ROOT/doc/AUR-INTEGRATION.md"
+usage="$ROOT/doc/USAGE.md"
+aur_ref="$ROOT/doc/AUR.md"
+# Print each backticked span of <line>, one per line.
+backticked() {
+    local rest="$1"
+    while [[ "$rest" == *\`*\`* ]]; do
+        rest=${rest#*\`}
+        printf '%s\n' "${rest%%\`*}"
+        rest=${rest#*\`}
+    done
+}
+# Defaults for a trimmed source tree without the guides.
+preview_doc='aurgen [-c <file>] --dry-run aur-pull'
+pull_doc='aurgen [-c <file>] aur-pull'
+deploy_doc='aurgen [-c <file>] --deploy aur'
+if [[ -f "$integ" && -f "$usage" && -f "$aur_ref" ]]; then
+    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    combined_line=$(grep -m 1 -F -- '- Or pull and deploy in one command' <<< "$behind_entry") \
+        || fail "$integ AUR clone is behind origin has no combined pull"
+    other_line=$(grep -m 1 -F -- '- When the refused package is neither the configured package' <<< "$behind_entry") \
+        || fail "$integ AUR clone is behind origin has no recovery for another package base"
+    # The combined command is tied to the configured package's clones and sends another pkgbase
+    # to the standalone pull.
+    for want in '`aurgen [-c <file>] --pull --deploy aur` when the refused clone is `<aur_repo_dir>/<name>`' \
+        '`aurgen [-c <file>] --pull --deploy git` when it is `<aur_repo_dir>/<name>-git`' \
+        'never from the recipe' '`pkgbase` differs' 'standalone pull'; do
+        grep -Fq -- "$want" <<< "$combined_line" || fail "$integ combined pull does not say: $want"
+    done
+    other_spans=$(backticked "$other_line")
+    grep -Fqx -- "grep -x 'pkgbase = <package>' aur/.SRCINFO" <<< "$other_spans" \
+        || fail "$integ other-base recovery does not check aur/.SRCINFO"
+    preview_doc=$(grep -m 1 -Fx -- "$preview_doc" <<< "$other_spans") \
+        || fail "$integ other-base recovery does not preview a bare aur-pull"
+    pull_doc=$(grep -m 1 -Fx -- "$pull_doc" <<< "$other_spans") \
+        || fail "$integ other-base recovery does not run a bare aur-pull"
+    deploy_doc=$(grep -m 1 -Fx -- "$deploy_doc" <<< "$other_spans") \
+        || fail "$integ other-base recovery does not regenerate and deploy after the pull"
+    grep -Fq -- 'without `--pull`' <<< "$other_line" || fail "$integ other-base recovery does not drop --pull"
+    # The --pull references name the configured package's clone and give the same recovery.
+    usage_pull=$(awk '$0 == "#### `--pull`" { on = 1; next } on && /^(#|```)/ { exit } on { print }' "$usage")
+    aur_pull_ref=$(grep -m 1 -F -- '- **`--pull`**' "$aur_ref") || fail "$aur_ref has no --pull entry"
+    # Usage: pull_ref_recovery <label> <text>
+    pull_ref_recovery() {
+        local want
+        for want in 'configured package' '`pkgbase`' 'without `--pull`'; do
+            grep -Fq -- "$want" <<< "$2" || fail "$1 --pull does not say: $want"
+        done
+        grep -Eq -- 'aurgen (\[-c <file>\] )?--dry-run aur-pull' <<< "$2" \
+            || fail "$1 --pull does not give the standalone pull preview"
+    }
+    pull_ref_recovery "$usage" "$usage_pull"
+    pull_ref_recovery "$aur_ref" "$aur_pull_ref"
+else
+    printf 'SKIP: doc guides absent (trimmed source tree), other-base recovery doc rows not run\n'
+fi
+# Usage: doc_args <documented aurgen command>; prints its arguments one per line. The -c is
+# dropped since this fixture runs without one.
+doc_args() {
+    local -a words
+    local i
+    read -ra words <<< "$1"
+    [[ "${words[0]:-}" == aurgen ]] || return 1
+    for (( i = 1; i < ${#words[@]}; i++ )); do
+        case "${words[i]}" in
+            '[-c')
+                (( i += 1 ))
+                [[ "${words[i]:-}" == '<file>]' ]] || return 1 ;;
+            --dry-run|--deploy|aur|aur-pull) printf '%s\n' "${words[i]}" ;;
+            *) return 1 ;;
+        esac
+    done
+}
+mapfile -t preview_args < <(doc_args "$preview_doc")
+mapfile -t pull_args < <(doc_args "$pull_doc")
+mapfile -t deploy_args < <(doc_args "$deploy_doc")
+[[ "${preview_args[*]}" == '--dry-run aur-pull' ]] || fail "unexpected documented preview: $preview_doc"
+[[ "${pull_args[*]}" == aur-pull ]] || fail "unexpected documented pull: $pull_doc"
+[[ "${deploy_args[*]}" == '--deploy aur' ]] || fail "unexpected documented regeneration: $deploy_doc"
+
+alt_clone="$clones/testpkg-alt"
+setup_aur testpkg-alt "$AUR_FAKE_REMOTE_ALT"
+pkgbuild0="$repo/aur/PKGBUILD.0"
+[[ -f "$pkgbuild0" ]] || fail "no PKGBUILD.0 to hand-edit"
+rm -f "$repo/aur/.PKGBUILD.0.stamp"
+sed -i '0,/^pkgname=/s//pkgbase=testpkg-alt\n&/' "$pkgbuild0"
+grep -qx 'pkgbase=testpkg-alt' "$pkgbuild0" || fail "could not plant pkgbase in PKGBUILD.0"
+# Both clones fall behind; the configured package's clone must stay where it is.
+comaint_push testpkg 30 "unrelated rebuild" >/dev/null || exit 1
+aur_head=$(git -C "$clone" rev-parse HEAD)
+alt_comaint=$(comaint_push testpkg-alt 5 "alt co-maintainer rebuild") || exit 1
+if run alt-refused --deploy aur; then
+    fail "--deploy aur passed with a behind testpkg-alt clone" alt-refused
+fi
+grep -Fq "AUR clone $alt_clone is behind origin" "$tmp/alt-refused.err" \
+    || fail "alt-refused: the deploy did not refuse the behind recipe clone" alt-refused
+# --package cannot pin the recipe's clone, as the guide says.
+if run alt-package --dry-run --package testpkg-alt aur-pull; then
+    fail "--package testpkg-alt was accepted" alt-package
+fi
+grep -Fq -- '--package must name testpkg or testpkg-git' "$tmp/alt-package.err" \
+    || fail "alt-package: --package was not refused as the guide says" alt-package
+# The saved metadata names the recipe's clone, so the documented bare aur-pull picks it.
+grep -qx 'pkgbase = testpkg-alt' "$repo/aur/.SRCINFO" || fail "alt: aur/.SRCINFO does not name testpkg-alt" alt-refused
+alt_before=$(clone_state "$alt_clone")
+run alt-pull-dry "${preview_args[@]}" || fail "the documented preview '$preview_doc' failed for the recipe clone" alt-pull-dry
+grep -Fq "[aur-pull] (dry run) Would fast-forward $alt_clone by 1 commit(s)" "$tmp/alt-pull-dry.out" \
+    || fail "alt-pull-dry: the preview does not name $alt_clone" alt-pull-dry
+[[ "$(clone_state "$alt_clone")" == "$alt_before" ]] || fail "alt-pull-dry: the preview changed the clone" alt-pull-dry
+run alt-pull "${pull_args[@]}" || fail "the documented pull '$pull_doc' failed for the recipe clone" alt-pull
+grep -Fq "[aur-pull] Fast-forwarded $alt_clone by 1 commit(s)" "$tmp/alt-pull.out" \
+    || fail "alt-pull: the recipe clone was not pulled" alt-pull
+[[ "$(git -C "$alt_clone" rev-parse HEAD)" == "$alt_comaint" ]] || fail "alt-pull: the recipe clone is not at the co-maintainer's commit" alt-pull
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "alt-pull: the configured package's clone moved" alt-pull
+run alt-deploy "${deploy_args[@]}" || fail "the documented regeneration '$deploy_doc' failed after the standalone pull" alt-deploy
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 6 ]] || fail "alt-deploy: aur did not read pkgrel 5 from the pulled recipe clone" alt-deploy
+[[ "$(srcinfo_pkgrel "$alt_clone/.SRCINFO")" == 6 ]] || fail "alt-deploy: the recipe clone commit is not pkgrel 6" alt-deploy
+[[ "$(git -C "$alt_clone" rev-parse HEAD^)" == "$alt_comaint" ]] \
+    || fail "alt-deploy: the deploy commit is not on the co-maintainer's commit" alt-deploy
+[[ "$(git -C "$AUR_FAKE_REMOTE_ALT" rev-parse refs/heads/master)" == "$(git -C "$alt_clone" rev-parse HEAD)" ]] \
+    || fail "alt-deploy: the deploy commit was not pushed" alt-deploy
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "alt: the configured package's clone moved" alt-deploy
 
 printf 'PASS: --pull fast-forwards the AUR clone before aur and git\n'
