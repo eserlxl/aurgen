@@ -804,3 +804,47 @@ test-bump-version.sh scripts/bump-version.sh
 test-aur-gitignore.sh aur/.gitignore
 test-cli.sh aur/aurgen.install.yaml
 EOF
+
+# The release gate in doc/RELEASE_WORKFLOW.md, run as a script with or without errexit, runs
+# all three checks in order and fails when any one of them fails. Offline stubs stand in for
+# the suite and the CLI and record each call.
+gate_block="$(awk '
+/^## / { in_section = ($0 ~ /^## Release gate[[:space:]]*$/); next }
+in_section && /^```bash[[:space:]]*$/ { in_block = 1; next }
+in_block && /^```/ { exit }
+in_block { print }' "$root/doc/RELEASE_WORKFLOW.md")"
+for check in 'bash tests/run.sh' './bin/aurgen lint' './bin/aurgen test'; do
+    if ! grep -Fq -- "$check" <<< "$gate_block"; then
+        printf 'The release gate block in doc/RELEASE_WORKFLOW.md does not run "%s".\n%s\n' "$check" "$gate_block" >&2
+        exit 1
+    fi
+done
+gate="$tmp/gate"
+mkdir -p "$gate/tests" "$gate/bin"
+printf '%s\n' "$gate_block" > "$tmp/gate-block.sh"
+cat > "$gate/tests/run.sh" <<'EOF'
+echo suite >> "$GATE_CALLS"
+[[ "$GATE_FAIL" != suite ]]
+EOF
+cat > "$gate/bin/aurgen" <<'EOF'
+#!/bin/bash
+echo "$1" >> "$GATE_CALLS"
+[[ "$GATE_FAIL" != "$1" ]]
+EOF
+chmod +x "$gate/bin/aurgen"
+for shell_opts in +e -e; do
+    for failing in none suite lint test; do
+        rm -f -- "$tmp/gate-calls"
+        result=success
+        (cd "$gate" && GATE_CALLS="$tmp/gate-calls" GATE_FAIL="$failing" \
+            bash "$shell_opts" "$tmp/gate-block.sh" </dev/null >/dev/null 2>&1) || result=failure
+        expected=failure
+        [[ "$failing" == none ]] && expected=success
+        calls="$(cat -- "$tmp/gate-calls" 2>/dev/null || true)"
+        if [[ "$result" != "$expected" || "$calls" != $'suite\nlint\ntest' ]]; then
+            printf 'Release gate (bash %s) with failing check "%s" returned %s, expected %s, and ran:\n%s\n' \
+                "$shell_opts" "$failing" "$result" "$expected" "$calls" >&2
+            exit 1
+        fi
+    done
+done
