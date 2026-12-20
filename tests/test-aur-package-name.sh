@@ -389,6 +389,8 @@ STUB
     cat >|"$sib/bin/aur-ssh" <<EOF
 #!/bin/bash
 cmd="\${*: -1}"
+# A push-fails marker makes every push fail, as a dropped SSH connection would.
+[[ "\$cmd" == git-receive-pack* && -e "$sib/push-fails" ]] && exit 1
 case "\$cmd" in
     "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "\${cmd%% *}" "$sib/demopkg.git" ;;
     "git-receive-pack '/demopkg-git.git'"|"git-upload-pack '/demopkg-git.git'") exec "\${cmd%% *}" "$sib/demopkg-git.git" ;;
@@ -466,6 +468,197 @@ EOF
         echo "--package changed the demopkg-git clone or aur/.SRCINFO"
         exit 1
     fi
+
+    # The documented retries after a failed push must keep the failed selection: aur/.SRCINFO can
+    # name the other sibling (whose clone is ahead too), carry only pkgname, or be absent.
+    integ="$ROOT/doc/AUR-INTEGRATION.md"
+    if [[ ! -f "$integ" ]]; then
+        printf 'SKIP: doc/AUR-INTEGRATION.md absent (trimmed source tree), push retry rows not run\n'
+        exit 0
+    fi
+    push_entry=$(awk '$0 == "**Failed to push to AUR**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    # Print each backticked span of <line>, one per line.
+    backticked() {
+        local rest="$1"
+        while [[ "$rest" == *\`*\`* ]]; do
+            rest=${rest#*\`}
+            printf '%s\n' "${rest%%\`*}"
+            rest=${rest#*\`}
+        done
+    }
+    # Usage: doc_line <line prefix>; prints the first line of the entry that starts with it.
+    doc_line() {
+        local line
+        while IFS= read -r line; do
+            [[ "$line" == "$1"* ]] && { printf '%s\n' "$line"; return 0; }
+        done <<< "$push_entry"
+        return 1
+    }
+    pinned_line=$(doc_line '- Retry with `') || { echo "$integ Failed to push to AUR has no pinned retry"; exit 1; }
+    sibling_line=$(doc_line '- When the failed package is the configured one or its `-git` sibling') \
+        || { echo "$integ Failed to push to AUR has no sibling retry"; exit 1; }
+    bare_line=$(doc_line '- Retry without `--package`') || { echo "$integ Failed to push to AUR has no bare retry"; exit 1; }
+    pinned_doc=$(backticked "$pinned_line" | head -n 1)
+    sibling_spans=$(backticked "$sibling_line")
+    bare_spans=$(backticked "$bare_line")
+    sibling_doc=$(grep -m 1 '^aurgen .*--package' <<< "$sibling_spans")
+    bare_preview_doc=$(grep -m 1 '^aurgen .*--dry-run aur-push$' <<< "$bare_spans")
+    bare_doc=$(grep -m 1 '^aurgen \[-c <file>\] aur-push$' <<< "$bare_spans")
+    bare_expect_doc=$(grep -m 1 '^Would push ' <<< "$bare_spans")
+    for doc_cmd in pinned_doc sibling_doc bare_preview_doc bare_doc bare_expect_doc; do
+        [[ -n "${!doc_cmd}" ]] || { echo "$integ Failed to push to AUR lacks the $doc_cmd command"; exit 1; }
+    done
+    # Siblings keep --package rather than regenerating; the metadata fallbacks are documented.
+    for want in 'standalone `aurgen [-c <file>] --package <name> aur-push`' 'never regenerate' \
+        'outside that sibling pair' '`pkgname`' 'when `aur/.SRCINFO` is absent' 'configured package name'; do
+        grep -Fq -- "$want" <<< "$push_entry" || { echo "$integ Failed to push to AUR does not say: $want"; exit 1; }
+    done
+
+    # Run a documented aur-push command for a push of <failed> that used config <cfg> (empty: none).
+    # Returns 2 for a word it does not know, such as a regeneration.
+    # Usage: run_doc_command <command> <failed package> <config file or empty>
+    run_doc_command() {
+        local failed="$2" cfg="$3" i dry=0
+        local -a words selection=()
+        read -ra words <<< "$1"
+        [[ "${words[0]:-}" == aurgen ]] || return 2
+        for (( i = 1; i < ${#words[@]}; i++ )); do
+            case "${words[i]}" in
+                '[-c'|-c)
+                    (( i += 1 ))
+                    [[ "${words[i]}" == '<file>]' || "${words[i]}" == '<file>' ]] || return 2
+                    [[ -z "$cfg" ]] || selection+=("AURGEN_CONFIG_FILE=$cfg") ;;
+                --package)
+                    (( i += 1 ))
+                    [[ "${words[i]}" == '<name>' || "${words[i]}" == '<package>' ]] || return 2
+                    selection+=("AURGEN_AUR_PACKAGE=$failed") ;;
+                --dry-run) dry=1 ;;
+                aur-push) ;;
+                *) return 2 ;;
+            esac
+        done
+        (
+            unset AURGEN_CONFIG_FILE AURGEN_AUR_PACKAGE
+            dry_run=$dry
+            (( ${#selection[@]} == 0 )) || export "${selection[@]}"
+            mode_aur_push
+        )
+    }
+
+    # Write aur/.SRCINFO from <spec>: pkgbase:<name>, pkgname:<name> (no pkgbase) or absent.
+    write_srcinfo() {
+        case "$1" in
+            pkgbase:*) printf 'pkgbase = %s\n\tpkgname = %s\n' "${1#*:}" "${1#*:}" >|"$SRCINFO" ;;
+            pkgname:*) printf 'pkgver = 1\n\tpkgname = %s\n' "${1#*:}" >|"$SRCINFO" ;;
+            absent) rm -f -- "$SRCINFO" ;;
+            *) return 1 ;;
+        esac
+    }
+
+    # Fail a push of <failed> (explicit: with --package; bare: the clone the metadata picks), switch
+    # aur/.SRCINFO to <retry metadata>, then follow the <kind> retry (pinned, sibling or bare).
+    # Usage: retry_case <metadata at failure> <retry metadata> <failed> <explicit|bare> <kind> <cfg or empty> <clones dir>
+    retry_case() {
+        local at_fail="$1" at_retry="$2" failed="$3" how="$4" kind="$5" cfg="$6" clones="$7"
+        local other=demopkg name failed_head other_published label status cmd expect
+        [[ "$failed" != demopkg ]] || other=demopkg-git
+        label="$how push of $failed ($at_fail, then $at_retry${cfg:+, -c $cfg}), $kind retry"
+        write_srcinfo "$at_fail" || return 1
+        for name in demopkg demopkg-git; do
+            printf '# retry %s\n' "$label" >> "$clones/$name/PKGBUILD"
+            git -C "$clones/$name" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -am "retry" || return 1
+        done
+        failed_head=$(git -C "$clones/$failed" rev-parse HEAD) || return 1
+        other_published=$(git -C "$sib/$other.git" rev-parse master) || return 1
+
+        : >|"$sib/push-fails"
+        local -a fail_env=("AURGEN_CONFIG_FILE=$cfg")
+        [[ "$how" == bare ]] || fail_env+=("AURGEN_AUR_PACKAGE=$failed")
+        if ( export "${fail_env[@]}"; mode_aur_push ) >|"$tmp/retry-fail.out" 2>|"$tmp/retry-fail.err" \
+            || ! grep -Fq '[aur-integration] Failed to push to AUR' "$tmp/retry-fail.err" \
+            || ! grep -Fq "Pushing to AUR: $failed" "$tmp/retry-fail.out" "$tmp/retry-fail.err"; then
+            echo "The $label did not fail on $failed"
+            cat "$tmp/retry-fail.out" "$tmp/retry-fail.err"
+            rm -f -- "$sib/push-fails"
+            return 1
+        fi
+        rm -f -- "$sib/push-fails"
+        write_srcinfo "$at_retry" || return 1
+
+        case "$kind" in
+            pinned) cmd="$pinned_doc" ;;
+            sibling) cmd="$sibling_doc" ;;
+            bare)
+                cmd="$bare_doc"
+                expect=${bare_expect_doc//<n>/1}
+                expect=${expect//<aur_repo_dir>/$clones}
+                expect=${expect//<package>/$failed}
+                run_doc_command "$bare_preview_doc" "$failed" "$cfg" >|"$tmp/retry-preview.out" 2>|"$tmp/retry-preview.err"
+                status=$?
+                if (( status != 0 )) || ! grep -Fq -- "$expect" "$tmp/retry-preview.out"; then
+                    echo "The documented preview '$bare_preview_doc' for the $label did not print: $expect"
+                    cat "$tmp/retry-preview.out" "$tmp/retry-preview.err"
+                    return 1
+                fi ;;
+            *) return 1 ;;
+        esac
+        run_doc_command "$cmd" "$failed" "$cfg" >|"$tmp/retry.out" 2>|"$tmp/retry.err"
+        status=$?
+        if (( status == 2 )); then
+            echo "Unknown word in the documented retry: $cmd"
+            return 1
+        fi
+        if (( status != 0 )) \
+            || [[ "$(git -C "$sib/$failed.git" rev-parse master)" != "$failed_head" ]] \
+            || [[ "$(git -C "$sib/$other.git" rev-parse master)" != "$other_published" ]]; then
+            echo "The documented retry '$cmd' after the $label did not publish only $failed"
+            cat "$tmp/retry.out" "$tmp/retry.err"
+            return 1
+        fi
+        # Leave the other clone in sync for the next case.
+        git -C "$clones/$other" push -q origin HEAD:master 2>/dev/null || return 1
+    }
+
+    retry_case pkgbase:demopkg pkgbase:demopkg demopkg-git explicit pinned "" "$sib/clones" || exit 1
+    retry_case pkgbase:demopkg-git pkgbase:demopkg-git demopkg explicit pinned "" "$sib/clones" || exit 1
+    # After aurgen clean the bare selection falls back to PKGNAME (demopkg); --package still wins.
+    retry_case absent absent demopkg-git explicit pinned "" "$sib/clones" || exit 1
+    # A bare retry is right when its preview names the failed clone: absent metadata picks PKGNAME,
+    # pkgname-only metadata picks its pkgname.
+    retry_case absent absent demopkg bare bare "" "$sib/clones" || exit 1
+    retry_case pkgname:demopkg-git pkgname:demopkg-git demopkg-git bare bare "" "$sib/clones" || exit 1
+    # A failed bare push of a sibling, then a generation of the other one: --package retries it
+    # without regenerating (which would delete the release tarball and signature).
+    retry_case pkgbase:demopkg-git pkgbase:demopkg demopkg-git bare sibling "" "$sib/clones" || exit 1
+    # In that state the bare preview names the other clone, so the documented gate refuses it.
+    gate_expect=${bare_expect_doc//<n>/1}
+    gate_expect=${gate_expect//<aur_repo_dir>/$sib/clones}
+    gate_expect=${gate_expect//<package>/demopkg-git}
+    for name in demopkg demopkg-git; do
+        printf '# gate\n' >> "$sib/clones/$name/PKGBUILD"
+        git -C "$sib/clones/$name" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -am gate || exit 1
+    done
+    if ! run_doc_command "$bare_preview_doc" demopkg-git "" >|"$tmp/gate.out" 2>|"$tmp/gate.err" \
+        || grep -Fq -- "$gate_expect" "$tmp/gate.out" \
+        || ! grep -Fq "Would push 1 commit(s) from $sib/clones/demopkg to AUR" "$tmp/gate.out"; then
+        echo "The bare preview with aur/.SRCINFO naming demopkg did not name only the demopkg clone"
+        cat "$tmp/gate.out" "$tmp/gate.err"
+        exit 1
+    fi
+    for name in demopkg demopkg-git; do
+        git -C "$sib/clones/$name" push -q origin HEAD:master 2>/dev/null || exit 1
+    done
+
+    # With an alternate config the retry must reach that config's clone; the default
+    # config's clones are in sync, so a retry without -c pushes nothing.
+    alt_cfg="$sib/alt.yaml"
+    printf '%s\n' 'aur_integration:' "  aur_repo_dir: $sib/alt-clones" '  validate_before_push: false' >|"$alt_cfg"
+    for name in demopkg demopkg-git; do
+        git clone -q "$sib/$name.git" "$sib/alt-clones/$name" 2>/dev/null || exit 1
+        git -C "$sib/alt-clones/$name" remote set-url origin "ssh://aur@aur.archlinux.org/$name.git" || exit 1
+    done
+    retry_case pkgbase:demopkg pkgbase:demopkg demopkg-git explicit pinned "$alt_cfg" "$sib/alt-clones" || exit 1
+    retry_case absent absent demopkg-git explicit pinned "$alt_cfg" "$sib/alt-clones" || exit 1
 ) || exit 1
 
 cat >>"$stub_lib/aur-integration.sh" <<'STUB'
