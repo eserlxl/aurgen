@@ -1336,6 +1336,8 @@ case " $* " in
     *" aur-deploy "*) exit "${SCHED_DEPLOY_RC:-0}" ;;
     *" aur-push "*) echo "[aur-push] Nothing to push"; exit 0 ;;
     *" config detect "*)
+        (( ${SCHED_DETECT_RC:-0} == 0 )) || exit "$SCHED_DETECT_RC"
+        [[ -z "${SCHED_DETECT_JSON+set}" ]] || { printf '%s' "$SCHED_DETECT_JSON"; exit 0; }
         printf '{"version": {"value": "%s", "source": "%s"}}\n' \
             "${SCHED_PROJECT_VERSION:-1.1.0}" "${SCHED_VERSION_SOURCE:-tag}"
         exit 0 ;;
@@ -1360,7 +1362,8 @@ STUB
 
     # Usage: run_sched <status rc> <status json> [deploy rc]; sets sched_rc, calls go to $SCHED_LOG
     # and $SCHED_GIT_LOG. SCHED_PULL_RC, SCHED_AUR_RC, SCHED_AUR_VERSION, SCHED_PROJECT_VERSION
-    # and SCHED_VERSION_SOURCE set on the call reach the stubs.
+    # and SCHED_VERSION_SOURCE set on the call reach the stubs; SCHED_DETECT_RC fails config
+    # detect and SCHED_DETECT_JSON, even empty, replaces its output.
     run_sched() {
         : >| "$SCHED_LOG"
         : >| "$SCHED_GIT_LOG"
@@ -1445,6 +1448,29 @@ STUB
     # A fallback version (no tag, no VERSION) names no release, as in aur-status: no comparison.
     SCHED_PROJECT_VERSION=1.0.0 SCHED_VERSION_SOURCE=fallback run_sched 3 "$missing_json"
     expect_sched missing-generated-fallback 0 "aur-status detect aur aur-deploy aur-push "
+    # An empty VERSION file falls back to 1.0.0 and names no release either.
+    SCHED_PROJECT_VERSION=1.0.0 SCHED_VERSION_SOURCE=empty-version-file run_sched 3 "$missing_json"
+    expect_sched missing-generated-empty-version-file 0 "aur-status detect aur aur-deploy aur-push "
+    # A detection the recipe cannot trust ends the job before generating, deploying or pushing:
+    # a failing config detect, no output, malformed JSON, an extraction jq cannot perform, a
+    # missing, null or unknown source, and a tag or VERSION source without a version.
+    SCHED_DETECT_RC=2 run_sched 3 "$missing_json"
+    expect_sched detect-failing 2 "aur-status detect "
+    while IFS='|' read -r label detect_json; do
+        SCHED_DETECT_JSON=$detect_json run_sched 3 "$missing_json" </dev/null
+        (( sched_rc != 0 )) || { echo "detect-$label recipe exited 0"; cat "$sched/out"; exit 1; }
+        [[ "$(modes_called)" == "aur-status detect " ]] || { echo "detect-$label recipe calls: $(modes_called)"; cat "$sched/out"; exit 1; }
+        [[ ! -e "$sched_marker" ]] || { echo "detect-$label recipe wrote its deploy marker"; exit 1; }
+    done <<'ROWS'
+empty|
+malformed|{"version": {"value": "1.1.0", "source": "tag"
+not-an-object|{"version": "1.1.0"}
+missing-source|{"version": {"value": "1.1.0"}}
+null-source|{"version": {"value": "1.1.0", "source": null}}
+unknown-source|{"version": {"value": "1.1.0", "source": "changelog"}}
+empty-tag-version|{"version": {"value": "", "source": "tag"}}
+missing-version-file-version|{"version": {"source": "version-file"}}
+ROWS
     # A tagged but unpackaged version is released, then deployed.
     run_sched 3 '{"generated_version": "1.0.0-1", "release_pending": "1.1.0", "verdict": "deploy pending"}'
     expect_sched release-pending 0 "aur-status aur aur-deploy aur-push "

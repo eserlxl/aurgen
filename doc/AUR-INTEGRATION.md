@@ -260,7 +260,10 @@ the packaged version with `release_pending` and stops non-zero, before deploying
 computed when the generated `aur/.SRCINFO` exists, so the script also regenerates when
 `generated_version` is null (after `aurgen clean`, for example); it then reads the expected version
 from `aurgen --json config detect` before generating, and a version taken from a tag or `VERSION`
-must match the packaged one in the same way. It keeps a copy of the PKGBUILD it generated in
+must match the packaged one in the same way. A detection it cannot read, a missing or unknown
+version source, or a tag or `VERSION` source without a version ends the job non-zero before
+generating; an empty `VERSION` file and the fallback version name no release, so nothing is
+compared, as in `aur-status`. It keeps a copy of the PKGBUILD it generated in
 `aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
 retried rather than skipped:
 
@@ -286,8 +289,15 @@ if [[ -n "$pending" || -z "$generated" ]]; then
     if [[ -z "$generated" ]]; then
         # Without a generated .SRCINFO aur-status leaves release_pending null: ask for the version.
         detected=$(aurgen --json config detect)
-        case $(jq -r '.version.source // empty' <<< "$detected") in
-            tag|version-file) expected=$(jq -r '.version.value // empty' <<< "$detected") ;;
+        # jq -e fails on unreadable output, a missing source and a tag or VERSION without a value.
+        source_kind=$(jq -er '.version.source | strings' <<< "$detected") ||
+            { echo "aurgen config detect reported no version source" >&2; exit 1; }
+        case $source_kind in
+            tag|version-file)
+                expected=$(jq -er '.version.value | strings | select(. != "")' <<< "$detected") ||
+                    { echo "aurgen config detect reported no version for source $source_kind" >&2; exit 1; } ;;
+            empty-version-file|fallback) ;;   # names no release, as in aur-status: nothing to compare
+            *) echo "aurgen config detect reported an unknown version source: $source_kind" >&2; exit 1 ;;
         esac
     fi
     # Keep the JSON in a variable: a file in the checkout could overwrite one the project tracks.
