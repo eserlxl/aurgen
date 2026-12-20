@@ -152,7 +152,7 @@ if op="$(aur_clone_operation "$clone")"; then fail "an aborted rebase still repo
 # Print the checksums of the clone's operation state files.
 operation_state() {
     local name
-    for name in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+    for name in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer; do
         if [[ -e "$clone/.git/$name" ]]; then find "$clone/.git/$name" -type f -exec cksum {} +; fi
     done | sort
 }
@@ -172,6 +172,10 @@ expect_operation_refused() {
             fail "$label: push ran with a $op in progress (dry_run=$dry_run)"
         fi
         grep -Fq "has a $op in progress; run git -C $clone $op --abort" "$tmp/$label.push.err" || fail "$label: push did not report the $op (dry_run=$dry_run)" "$tmp/$label.push.err"
+        if ( pull_from_aur demo ) >"$tmp/$label.pull.out" 2>"$tmp/$label.pull.err"; then
+            fail "$label: pull ran with a $op in progress (dry_run=$dry_run)"
+        fi
+        grep -Fq "has a $op in progress; run git -C $clone $op --abort" "$tmp/$label.pull.err" || fail "$label: pull did not report the $op (dry_run=$dry_run)" "$tmp/$label.pull.err"
     done
     [[ "$(git -C "$clone" rev-parse HEAD)" == "$head" ]] || fail "$label: HEAD moved"
     [[ "$(cksum < "$clone/.git/index")" == "$index" ]] || fail "$label: the index changed"
@@ -215,6 +219,45 @@ gitc commit -q -am later
 if gitc revert --no-edit HEAD~2 >/dev/null 2>&1; then fail "test setup: the revert should conflict"; fi
 expect_operation_refused revert revert
 gitc revert --abort
+
+# A multi-commit cherry-pick or revert whose conflict resolution was committed by hand has no
+# CHERRY_PICK_HEAD or REVERT_HEAD and a clean status, yet the sequencer still holds commits.
+# Usage: expect_sequence_refused <op> <label>
+expect_sequence_refused() {
+    local op="$1" label="$2" name
+    [[ -z "$(git -C "$clone" status --porcelain --untracked-files=no)" ]] || fail "$label: test setup left a dirty clone"
+    for name in CHERRY_PICK_HEAD REVERT_HEAD; do
+        [[ ! -e "$clone/.git/$name" ]] || fail "$label: test setup left $name"
+    done
+    [[ -s "$clone/.git/sequencer/todo" ]] || fail "$label: test setup left no sequencer todo"
+    [[ "$(aur_clone_operation "$clone")" == "$op" ]] || fail "$label: aur_clone_operation did not report the $op"
+    if name="$(aur_clone_operation "$tmp/linked")"; then fail "$label: a linked worktree reported the main worktree's $name"; fi
+    status_of "$label"
+    grep -Fq "Operation: $op in progress; run git -C $clone $op --abort" "$tmp/$label.out" || fail "$label: aur-status did not report the $op" "$tmp/$label.out"
+    [[ "$(json_op "$label")" == "$op" ]] || fail "$label: --json git_operation is not $op" "$tmp/$label.json"
+    expect_operation_refused "$op" "$label"
+}
+gitc checkout -q -b seq side
+printf 'extra\n' > "$clone/extra"
+gitc add extra
+gitc commit -q -m extra
+gitc checkout -q master
+if gitc cherry-pick side seq >/dev/null 2>&1; then fail "test setup: the cherry-pick sequence should conflict"; fi
+printf 'pkgname=demo\n# picked\n' > "$clone/PKGBUILD"
+gitc add PKGBUILD
+gitc commit -q --no-edit
+expect_sequence_refused cherry-pick cherry-pick-sequence
+gitc cherry-pick --continue >/dev/null 2>&1 || fail "test setup: the cherry-pick sequence did not complete"
+[[ -f "$clone/extra" ]] || fail "test setup: the cherry-pick sequence did not pick the last commit"
+if op="$(aur_clone_operation "$clone")"; then fail "a completed cherry-pick sequence still reported $op"; fi
+master_commit="$(git -C "$clone" log --format=%H --grep='^master$' -1)"
+if gitc revert --no-edit "$master_commit" HEAD >/dev/null 2>&1; then fail "test setup: the revert sequence should conflict"; fi
+printf 'pkgname=demo\n# reverted\n' > "$clone/PKGBUILD"
+gitc add PKGBUILD
+gitc commit -q --no-edit
+expect_sequence_refused revert revert-sequence
+gitc revert --continue >/dev/null 2>&1 || fail "test setup: the revert sequence did not complete"
+[[ ! -e "$clone/extra" ]] || fail "test setup: the revert sequence did not revert the last commit"
 
 # Completing the operations leaves a clone that deploys and pushes again.
 if op="$(aur_clone_operation "$clone")"; then fail "an aborted operation still reported $op"; fi

@@ -889,7 +889,8 @@ aur_index_lock() {
 }
 
 # Print the git operation a conflict or stop left in progress in the clone (rebase, am, merge,
-# cherry-pick or revert); 1 when there is none. --git-path resolves per linked worktree.
+# cherry-pick or revert, including a sequence with instructions left after a hand-committed
+# resolution); 1 when there is none. --git-path resolves per linked worktree.
 # Usage: aur_clone_operation <aur_repo_path>
 aur_clone_operation() {
     local aur_repo_path="$1" name="" op="" path=""
@@ -904,6 +905,22 @@ aur_clone_operation() {
         printf '%s\n' "$op"
         return 0
     done
+    # A multi-commit cherry-pick or revert keeps its remaining instructions in sequencer/todo.
+    # Committing a conflict resolution by hand removes CHERRY_PICK_HEAD or REVERT_HEAD while the
+    # todo still lists further commits; git removes the todo once the last one is committed.
+    path="$(_aur_clone_git "$aur_repo_path" rev-parse --git-path sequencer/todo 2>/dev/null)" || return 1
+    [[ -n "$path" ]] || return 1
+    [[ "$path" == /* ]] || path="$aur_repo_path/$path"
+    [[ -f "$path" ]] || return 1
+    while read -r name _ || [[ -n "$name" ]]; do
+        case "$name" in
+            pick|p) op=cherry-pick ;;
+            revert|r) op=revert ;;
+            *) continue ;;
+        esac
+        printf '%s\n' "$op"
+        return 0
+    done < "$path"
     return 1
 }
 
