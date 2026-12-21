@@ -24,7 +24,7 @@ export RESET=""
 export YELLOW=""
 export PKGNAME="demopkg"
 export LIB_INSTALL_DIR="$ROOT/lib"
-export AURGEN_ERROR_LOG="$tmp/err.log"
+export AURGEN_ERROR_LOG="$tmp/err.log" AURGEN_LOG="$tmp/out.log"
 : > "$AURGEN_ERROR_LOG"
 
 # shellcheck source=../lib/helpers.sh

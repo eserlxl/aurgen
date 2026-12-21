@@ -268,12 +268,12 @@ grep -Fxq "url=https://github.com/example/demo/releases/download/v3.0.0/demo-3.0
 
 # --- bin/aurgen ----------------------------------------------------------------------
 
+export AURGEN_LOG="$tmp/cli.log" AURGEN_ERROR_LOG="$tmp/cli-error.log"
 usage_out="$("$ROOT/bin/aurgen" --usage 2>&1)" || fail "--usage failed"
 grep -F -q -- "--push-tag" <<< "$usage_out" || fail "--usage is missing --push-tag"
 help_out="$("$ROOT/bin/aurgen" --help 2>&1)" || fail "--help failed"
 grep -F -q -- "--push-tag" <<< "$help_out" || fail "--help is missing --push-tag"
 
-export AURGEN_LOG="$tmp/cli.log" AURGEN_ERROR_LOG="$tmp/cli-error.log"
 for bad_mode in local git aur-init aur-deploy aur-push aur-pull aur-status doctor clean recover test lint golden config; do
     bad_repo="$tmp/refused-$bad_mode"
     mkdir -p "$bad_repo" || exit 1

@@ -26,7 +26,8 @@ unset MAKEFILES MAKEFLAGS GNUMAKEFLAGS
 # aurgen settings a caller's shell may export; RELEASE=1 would test the installed lib and
 # DRY_RUN=1 or AURGEN_CONFIG_FILE would redirect a real CLI run. tests/run.sh clears the
 # same names, read from this list. tests/test-runner.sh checks that it names every variable
-# doc/USAGE.md documents, except the log paths tests/run.sh sets itself.
+# doc/USAGE.md documents, except the log paths tests/run.sh sets itself. TEST_LOG_FILE and
+# TEST_ERRORS are what namcap_report writes findings to and counts them in.
 fixture_aurgen_vars=(
     RELEASE AURGEN_LIB_DIR AURGEN_MODE AURGEN_PUSH_TAG AURGEN_PUSH_TAG_CLI AURGEN_BUMP_PKGREL AURGEN_KEEP_PREV AURGEN_CHROOT_DIR
     AURGEN_RELEASE_NOTES_FILE AURGEN_COMMIT_MESSAGE AURGEN_AUR_PACKAGE AURGEN_DOCTOR_ONLINE _AURGEN_OFFLINE_DRY_RUN
@@ -34,7 +35,7 @@ fixture_aurgen_vars=(
     GH_USER GH_REPO REPO_NAME PKGNAME GPG_KEY_ID DESC MAXDEPTH
     DRY_RUN NO_WAIT ASCII_ARMOR_DEFAULT ALLOW_DIRTY SOURCE_DATE_EPOCH nocheck build_only
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
-    AURGEN_TEST_DESC AURGEN_TEST_GH_DESC
+    AURGEN_TEST_DESC AURGEN_TEST_GH_DESC TEST_LOG_FILE TEST_ERRORS
     PKG_NAME PKG_DESCRIPTION PKG_GPG_KEY PKG_INSTALL PKG_CHECK PKG_SOURCE PKG_GIT_BRANCH
     PKG_URL PKG_EPOCH PKG_REPLACES PKG_OPTIONS
     PKG_DEPENDS PKG_OPTDEPENDS PKG_MAKEDEPENDS PKG_CONFLICTS PKG_PROVIDES

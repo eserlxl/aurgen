@@ -64,7 +64,7 @@ for name in AURGEN_LOG AURGEN_ERROR_LOG AURGEN_COMMIT_MESSAGE GPG_KEY_ID; do
     fi
 done
 for name in RELEASE AURGEN_LIB_DIR DRY_RUN AURGEN_CONFIG_FILE GH_USER GPG_KEY_ID AURGEN_OVERWRITE_ASSETS \
-    "${documented_vars[@]}"; do
+    TEST_LOG_FILE TEST_ERRORS "${documented_vars[@]}"; do
     [[ "$name" == AURGEN_LOG || "$name" == AURGEN_ERROR_LOG ]] && continue
     if ! grep -Fxq -- "$name" <<< "$fixture_list"; then
         printf 'fixture-env.sh does not clear %s.\n' "$name" >&2
@@ -132,6 +132,33 @@ if [[ "$removed" != "$expected" ]]; then
         "$(diff <(printf '%s\n' "$expected") <(printf '%s\n' "$removed"))" >&2
     exit 1
 fi
+
+# These files, run alone, must not touch the logs a caller exported: bin/aurgen creates and
+# appends to AURGEN_LOG and AURGEN_ERROR_LOG, and namcap_report to TEST_LOG_FILE. A missing
+# log must stay absent and an existing one must keep its bytes.
+mkdir -p "$tmp/caller-logs" "$tmp"/caller-home/{config,data,state,cache}
+for test_file in test-aur-package-name.sh test-aur-repo-dir.sh test-aur-push-tag.sh test-aur-validate.sh; do
+    for log_state in missing existing; do
+        caller_logs="$tmp/caller-logs/${test_file%.sh}-$log_state"
+        mkdir "$caller_logs"
+        if [[ "$log_state" == existing ]]; then
+            for name in out err namcap; do printf 'caller %s\n' "$name" > "$caller_logs/$name.log"; done
+        fi
+        cp -R -- "$caller_logs" "$caller_logs.expected"
+        if ! output="$(HOME="$tmp/caller-home" XDG_CONFIG_HOME="$tmp/caller-home/config" \
+            XDG_DATA_HOME="$tmp/caller-home/data" XDG_STATE_HOME="$tmp/caller-home/state" \
+            XDG_CACHE_HOME="$tmp/caller-home/cache" PATH="$caller_path" \
+            AURGEN_LOG="$caller_logs/out.log" AURGEN_ERROR_LOG="$caller_logs/err.log" \
+            TEST_LOG_FILE="$caller_logs/namcap.log" bash "$tests_dir/$test_file" </dev/null 2>&1)"; then
+            printf '%s failed with %s caller logs.\n%s\n' "$test_file" "$log_state" "$output" >&2
+            exit 1
+        fi
+        if ! output="$(diff -r -- "$caller_logs.expected" "$caller_logs" 2>&1)"; then
+            printf '%s changed the %s logs its caller exported.\n%s\n' "$test_file" "$log_state" "$output" >&2
+            exit 1
+        fi
+    done
+done
 
 # A copy of run.sh without fixture-env.sh beside it cannot clear the caller's settings, so it
 # stops before running a test file and names the missing file.
