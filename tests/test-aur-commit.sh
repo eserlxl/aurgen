@@ -1522,19 +1522,61 @@ assert_identity_refused "git name without an email"
     fi
 ) || exit 1
 
-# An identity from git's environment is enough when config has none.
-seed_clone_markers
-AUR_GIT_USER_NAME=""
-AUR_GIT_USER_EMAIL=""
-export GIT_CONFIG_USER_NAME=""
-export GIT_CONFIG_USER_EMAIL=""
-: >| "$GIT_ARGV_LOG"
-if ! GIT_AUTHOR_NAME="Env Name" GIT_AUTHOR_EMAIL="env@example.com" dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; then
-    echo "deploy with an identity from the environment failed"
-    cat "$tmp/ident.err"
-    exit 1
-fi
-assert_deploy_copied "environment git identity"
+# An identity from git's environment is enough when config has none, but only once it names a
+# committer too. Real git makes the commit; useConfigOnly stops it from guessing from the host.
+(
+    export PATH="${PATH#"$stub:"}"
+    AUR_REPO_DIR="$tmp/identity-env"
+    AUR_AUTO_PUSH=false
+    AUR_GIT_USER_NAME=""
+    AUR_GIT_USER_EMAIL=""
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    git init -q -b master "$clone" || exit 1
+    git -C "$clone" config user.useConfigOnly true || exit 1
+    seed_clone_markers
+    git -C "$clone" add -- PKGBUILD .SRCINFO || exit 1
+    git -C "$clone" -c user.name=Baseline -c user.email=baseline@example.com commit -qm baseline || exit 1
+    baseline=$(git -C "$clone" rev-parse --verify HEAD) || exit 1
+
+    export GIT_AUTHOR_NAME="Env Author" GIT_AUTHOR_EMAIL="author@example.com"
+    : >| "$GIT_ARGV_LOG"
+    if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; then
+        echo "deploy with only an author identity in the environment succeeded"
+        exit 1
+    fi
+    if ! grep -F -q "No git identity for the AUR clone" "$tmp/ident.err"; then
+        echo "author-only environment identity did not name the fix"
+        cat "$tmp/ident.err"
+        exit 1
+    fi
+    assert_clone_untouched "author-only environment identity"
+    if [[ "$(git -C "$clone" rev-parse HEAD)" != "$baseline" || -n "$(git -C "$clone" status --porcelain)" ]]; then
+        echo "author-only environment identity changed the clone"
+        git -C "$clone" status --short
+        exit 1
+    fi
+
+    export GIT_COMMITTER_NAME="Env Committer" GIT_COMMITTER_EMAIL="committer@example.com"
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ident.out" 2>|"$tmp/ident.err"; then
+        echo "deploy with an identity from the environment failed"
+        cat "$tmp/ident.err"
+        exit 1
+    fi
+    # The new commit sits directly on the baseline, so a skipped or failed commit cannot pass.
+    if [[ "$(git -C "$clone" log -1 --format='%P|%an <%ae>|%cn <%ce>')" != \
+        "$baseline|Env Author <author@example.com>|Env Committer <committer@example.com>" ]]; then
+        echo "environment git identity did not create the expected commit"
+        git -C "$clone" log --format='%H %P|%an <%ae>|%cn <%ce>'
+        cat "$tmp/ident.out" "$tmp/ident.err"
+        exit 1
+    fi
+    if ! git -C "$clone" cat-file blob HEAD:PKGBUILD | cmp -s - "$PKGBUILD" \
+        || ! git -C "$clone" cat-file blob HEAD:.SRCINFO | cmp -s - "$SRCINFO"; then
+        echo "environment git identity committed the wrong content"
+        git -C "$clone" show HEAD
+        exit 1
+    fi
+) || exit 1
 
 # The configured override is enough when the clone config has no identity.
 seed_clone_markers
