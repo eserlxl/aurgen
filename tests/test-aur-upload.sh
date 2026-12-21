@@ -289,6 +289,18 @@ expect_upload_failure() {
     fi
 }
 
+# An early refusal also leaves the original assets, so prove that the local archive went up,
+# the local signature <sig-file> hit the injected failure, and only the backup of
+# <restored-asset> was uploaded after it.
+# Usage: expect_partial_rollback <sig-file> <restored-asset>
+expect_partial_rollback() {
+    local -a uploads=()
+    [[ -e "$GH_STATE/upload-failed" ]] || fail "the overwrite never reached the injected upload failure for $1"
+    mapfile -t uploads < <(sed -n 's/^api .* --input \(.*\) -f name=.*/\1/p' "$GH_LOG")
+    [[ ${#uploads[@]} -eq 3 && "${uploads[0]}" == "$AUR_DIR/$TARBALL" && "${uploads[1]}" == "$AUR_DIR/$1" \
+        && "${uploads[2]}" == "$TMPDIR"/*/"$2" ]] || fail "unexpected upload sequence for the $2 rollback: ${uploads[*]}"
+}
+
 # Allocation failure must stop before installing the trap, exporting fixture paths,
 # creating directories, writing stubs, or changing permissions.
 (
@@ -472,6 +484,7 @@ grep -Fq "\"name\":\"$TARBALL\"" "$tmp/asset.json" || fail "a request without th
 reset_release existing
 echo 'old archive' > "$assets/$TARBALL"
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" expect_upload_failure
+expect_partial_rollback "$sig" "$TARBALL"
 [[ "$(< "$assets/$TARBALL")" == 'old archive' && ! -e "$assets/$sig" ]] || fail "rollback did not restore the original archive-only release"
 
 # The reverse partial pair also needs consent, and rollback must remove the new archive.
@@ -481,6 +494,7 @@ echo 'old armored signature' > "$assets/$TARBALL.asc"
 ascii_armor=1 expect_upload_failure
 if release_write_attempted; then fail "replaced an existing signature without confirmation"; fi
 ascii_armor=1 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$TARBALL.asc" expect_upload_failure
+expect_partial_rollback "$TARBALL.asc" "$TARBALL.asc"
 [[ ! -e "$assets/$TARBALL" && "$(< "$assets/$TARBALL.asc")" == 'old armored signature' ]] || fail "rollback did not restore the original signature-only release"
 
 reset_release existing
