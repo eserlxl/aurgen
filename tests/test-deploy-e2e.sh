@@ -707,6 +707,34 @@ hand_msg=$(git -C "$git_pkg" log -1 --format=%s) || fail "no commit after hand-e
 [[ "$hand_msg" == "Update to version ${hand_ver}-${hand_rel}" ]] || fail "commit message [$hand_msg] is not Update to version ${hand_ver}-${hand_rel}"
 grep -F -q "Regenerated .SRCINFO" "$tmp/hand.out" || fail "hand-edit deploy did not log .SRCINFO regeneration"
 
+# --message replaces commit_message for one real commit, with its placeholders expanded; the next
+# deploy commits the configured template again. %B shows a message split over several paragraphs.
+# Usage: check_deploy_message <name> <expected-message> [aurgen-option...]
+check_deploy_message() {
+    local name="$1" expect="$2" head_before parent got
+    shift 2
+    head_before=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
+    printf '# %s\n' "$name" >> "$repo/aur/PKGBUILD" || exit 1
+    if ! (
+        cd "$repo" || exit 1
+        "$ROOT/bin/aurgen" -n "$@" aur-deploy
+    ) >"$tmp/$name.out" 2>"$tmp/$name.err"; then
+        cat "$tmp/$name.err"
+        fail "$name: aur-deploy failed"
+    fi
+    parent=$(git -C "$git_pkg" rev-parse --verify --quiet HEAD^) || fail "$name: the deploy commit has no parent"
+    [[ "$parent" == "$head_before" ]] || fail "$name: aur-deploy did not add exactly one commit"
+    got=$(git -C "$git_pkg" show HEAD:PKGBUILD) || exit 1
+    grep -Fxq "# $name" <<< "$got" || fail "$name: aur-deploy did not commit the PKGBUILD change"
+    got=$(git -C "$git_pkg" log -1 --format=%B) || exit 1
+    [[ "$got" == "$expect" ]] || fail "$name: commit message is [$got], expected [$expect]"
+    cmp -s "$tmp/config.message" "$repo/aur/aurgen.install.yaml" || fail "$name: aur-deploy changed the config file"
+}
+cp "$repo/aur/aurgen.install.yaml" "$tmp/config.message" || exit 1
+check_deploy_message message-override "Rebuild linux-tmpcleaner-git for libfoo 3 (${hand_ver}-${hand_rel}, ${hand_ver} rel ${hand_rel})" \
+    --message 'Rebuild {pkgname} for libfoo 3 ({version}, {pkgver} rel {pkgrel})'
+check_deploy_message message-template "Update to version ${hand_ver}-${hand_rel}"
+
 # A .SRCINFO with pkgver removed is stale. aur-deploy rewrites it from the
 # PKGBUILD before copying, so that file is not committed and pkgver is not reported missing.
 before=$(git -C "$git_pkg" rev-parse HEAD) || exit 1
