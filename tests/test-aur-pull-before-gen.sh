@@ -8,9 +8,10 @@
 
 # aurgen --pull aur and --pull git fast-forward a behind AUR clone before aur/ is cleaned, so aur
 # reads the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command. git keeps
-# the template's pkgrel, so the documented VCS review must catch and correct a lower one. A
-# diverged or dirty clone stops the run before aur/ or any release is touched, a missing clone is
-# skipped, --dry-run changes neither the clone nor aur/, and --json keeps one document on stdout.
+# the template's pkgrel, so the documented VCS review must catch and correct a lower one, and a
+# deploy that would lower the published pkgrel at the same version is refused. A diverged or dirty
+# clone stops the run before aur/ or any release is touched, a missing clone is skipped, --dry-run
+# changes neither the clone nor aur/, and --json keeps one document on stdout.
 
 set -uo pipefail
 
@@ -409,6 +410,31 @@ review_step review-cmp "${review_cmds[2]}" || fail "the documented vercmp failed
 [[ "$(<"$tmp/review-cmp.out")" =~ ^(0|-1)$ ]] || fail "review-cmp: the review lets $generated through over $published" review-cmp
 [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$comaint" ]] \
     || fail "review: something was published before the review" review-gen
+# The review is not the only guard: a deploy of the lower pkgrel is refused, with the clone and the
+# AUR remote unchanged.
+# Usage: pkgrel_refused <label> <staged version> <published version> <aurgen command> <aurgen args...>
+pkgrel_refused() {
+    local label="$1" staged="$2" live="$3" next="$4" head_before remote_before
+    shift 4
+    head_before=$(git -C "$git_clone" rev-parse HEAD)
+    remote_before=$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')
+    if run "$label" "$@"; then
+        fail "$label: aurgen $* deployed $staged over $live" "$label"
+    fi
+    grep -Fq "Refusing to deploy $staged: origin's master in $git_clone already publishes $live," "$tmp/$label.err" \
+        || fail "$label: the refusal does not name $staged and $live" "$label"
+    grep -Fq "Raise pkgrel above ${live##*-} in aur/PKGBUILD, then run '$next aur-deploy'" "$tmp/$label.err" \
+        || fail "$label: the refusal does not name the correction" "$label"
+    [[ "$(git -C "$git_clone" rev-parse HEAD)" == "$head_before" ]] || fail "$label moved the clone's HEAD" "$label"
+    [[ -z "$(git -C "$git_clone" status --porcelain)" ]] || fail "$label changed files in the clone" "$label"
+    [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')" == "$remote_before" ]] \
+        || fail "$label changed the AUR remote" "$label"
+}
+pkgrel_refused lower-generate 1.0.0-1 1.0.0-2 aurgen --deploy git
+pkgrel_refused lower-pull 1.0.0-1 1.0.0-2 aurgen --pull --deploy git
+pkgrel_refused lower-deploy 1.0.0-1 1.0.0-2 aurgen aur-deploy
+pkgrel_refused lower-dry 1.0.0-1 1.0.0-2 aurgen --dry-run aur-deploy
+pkgrel_refused lower-cfg 1.0.0-1 1.0.0-2 "$stray_next" -c "$stray_cfg" aur-deploy
 new_pkgrel=3
 review_step review-fix "${review_cmds[@]:3:3}" || fail "the documented correction and preview failed" review-fix
 grep -Fq "Deploying to AUR repository: $git_clone" "$tmp/review-fix.out" || fail "review-fix: the preview does not name $git_clone" review-fix
@@ -422,6 +448,47 @@ git -C "$AUR_FAKE_REMOTE_GIT" show refs/heads/master:PKGBUILD > "$tmp/review.pkg
 [[ "$(srcinfo_pkgrel "$tmp/review.srcinfo")" == 3 ]] || fail "review-deploy: the published .SRCINFO lost the reviewed pkgrel" review-deploy
 grep -qx 'pkgrel=3' "$tmp/review.pkgbuild" || fail "review-deploy: the published PKGBUILD lost the reviewed pkgrel" review-deploy
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "review: the testpkg clone changed" review-deploy
+
+# --- 9c. The refusal compares pkgrel numerically with origin's master, and only at the same epoch
+# and pkgver. ---
+comaint_push testpkg-git 3.10 "git minor rebuild" >/dev/null || exit 1
+run minor-gen --pull git || fail "--pull git failed after a minor rebuild" minor-gen
+cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.minor" || exit 1
+# Usage: stage_version <pkgver> <pkgrel> <epoch>; writes the version into the generated PKGBUILD.
+stage_version() {
+    sed -e "s/^pkgver=.*/pkgver=$1/" -e "s/^pkgrel=.*/pkgrel=$2\nepoch=$3/" \
+        "$tmp/PKGBUILD.minor" > "$repo/aur/PKGBUILD" || exit 1
+}
+for lower in 2 3 3.9; do
+    stage_version 1.0.0 "$lower" 0
+    pkgrel_refused "minor-$lower" "0:1.0.0-$lower" 1.0.0-3.10 aurgen --dry-run aur-deploy
+done
+# An unpushed commit is not published: its lower pkgrel must not hide origin's.
+sed -i 's/pkgrel = .*/pkgrel = 1/' "$git_clone/.SRCINFO"
+git -C "$git_clone" -c user.name=t -c user.email=t@example.com commit -q -am unpushed || exit 1
+pkgrel_refused minor-unpushed 0:1.0.0-3.9 1.0.0-3.10 aurgen --dry-run aur-deploy
+git -C "$git_clone" reset -q --hard origin/master || exit 1
+# An offline deploy compares with the last fetched master.
+mv "$AUR_FAKE_REMOTE_GIT" "$tmp/offline.git" || exit 1
+if run minor-offline aur-deploy; then
+    fail "an offline deploy lowered the published pkgrel" minor-offline
+fi
+mv "$tmp/offline.git" "$AUR_FAKE_REMOTE_GIT" || exit 1
+grep -Fq "Refusing to deploy 0:1.0.0-3.9:" "$tmp/minor-offline.err" \
+    || fail "minor-offline: the lower pkgrel was not refused against the cached master" minor-offline
+while read -r new_pkgver new_pkgrel new_epoch; do
+    stage_version "$new_pkgver" "$new_pkgrel" "$new_epoch"
+    label="accepted-$new_epoch-$new_pkgver-$new_pkgrel"
+    run "$label" --dry-run aur-deploy || fail "$label: refused over 1.0.0-3.10" "$label"
+    grep -qx -- "+pkgrel=$new_pkgrel" "$tmp/$label.out" || [[ "$new_pkgrel" == 3.10 ]] \
+        || fail "$label: the preview does not stage pkgrel $new_pkgrel" "$label"
+done <<'EOF'
+1.0.0 3.10 0
+1.0.0 3.11 0
+1.0.0 10 0
+0.9.0 1 0
+1.0.0 1 1
+EOF
 
 # --- 10. A hand-written recipe with another pkgbase publishes to that clone, which --pull never
 # names: the documented recovery checks aur/.SRCINFO, previews and runs a bare aur-pull, then

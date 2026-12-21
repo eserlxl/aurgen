@@ -164,6 +164,7 @@ aurgen aur-deploy
 - Checks if AUR repository exists (initializes if missing)
 - Copies PKGBUILD, .SRCINFO, and, when `install=` names a file in `aur/`, that install file, then each file in `aur/` that `aur_integration.extra_files` or `package.local_sources` lists (a missing one stops the deploy, `--dry-run` included; a name dropped from the list stays in the clone unless `aur_integration.prune_extra_files: true`, which removes it with `git rm` in the same commit; a dropped root `*.install` file that `.SRCINFO` does not name as `install=`, `changelog=` or a local `source=` entry is still deleted with `git rm` even when `prune_extra_files` is `false`)
 - Commits with the configured message (`{version}` is `[epoch:]pkgver-pkgrel` from `.SRCINFO`, with `epoch:` only when the package sets one)
+- Refuses a `pkgrel` lower than the one `origin`'s `master` publishes for the same `epoch` and `pkgver`, naming both versions. Raise `pkgrel` in `aur/PKGBUILD` and rerun `aurgen [-c <file>] aur-deploy`, as in [Reviewing a Pulled VCS Release](#reviewing-a-pulled-vcs-release)
 - When `auto_push` is true (the generated default), pushes with `git push origin HEAD:master`
 - When `auto_push` is false, the commit stays in the local clone. `aurgen aur-push` performs the push
 - If that commit has nothing new and an earlier commit was never pushed, pushes that commit instead
@@ -860,8 +861,12 @@ template: it deploys before the base can be checked.
 
 Only `aur` mode derives `pkgrel` from the published package. `aurgen git` keeps the `pkgrel` of
 `PKGBUILD.0`, `1` in a generated one, whatever the AUR clone holds. After a co-maintainer's rebuild
-raised the published `pkgrel`, `--deploy git` would publish a lower one for the same `pkgver`, and
-users would not get the update. Pull and generate without `--deploy`, then compare the versions:
+raised the published `pkgrel`, the generated one is lower for the same `pkgver`, and pacman would
+treat it as older. `--deploy git` and `aur-deploy` refuse that: a `pkgrel` below the one on `origin`'s
+`master` at the same `epoch` and `pkgver` stops the deploy before anything is copied, and the error
+names both versions. A dry run and an offline deploy compare with the last fetched `master`. An equal
+`pkgrel` with changed content, an older `pkgver` and an older `epoch` are not refused, so still pull
+and generate without `--deploy`, then compare the versions:
 
 ```bash
 aurgen [-c <file>] --pull git     # Fast-forward <aur_repo_dir>/<name>-git, generate aur/, deploy nothing
