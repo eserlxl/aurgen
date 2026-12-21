@@ -6,8 +6,8 @@
 # the GNU General Public License v3.0 or later.
 # See the LICENSE file in the project root for details.
 #
-# bubblewrap is optional: suites that run a real PKGBUILD import must skip
-# those rows, not fail, when no working bwrap sandbox exists.
+# bubblewrap is optional: suites that run a real PKGBUILD import or install scan
+# must skip those rows, not fail, when no working bwrap sandbox exists.
 
 set -uo pipefail
 
@@ -29,10 +29,11 @@ fail() {
     exit 1
 }
 
-suites=(test-config-import.sh test-first-run-import.sh test-config-mode.sh test-manifest-locks.sh)
+suites=(test-config-import.sh test-first-run-import.sh test-config-mode.sh test-manifest-locks.sh
+    test-pyproject.sh test-runtime-deps.sh)
 skip_line='^SKIP: .*bubblewrap \(bwrap\)'
 
-# Import rows run wherever an unprivileged bubblewrap sandbox works and skip
+# Sandbox rows run wherever an unprivileged bubblewrap sandbox works and skip
 # elsewhere (for example, in a default container that denies namespace creation).
 
 # A PATH that offers every host tool except bwrap.
@@ -59,16 +60,36 @@ if PATH="$tmp/no-userns:$PATH" fixture_bwrap_works; then
     fail "the sandbox probe succeeded when bwrap could not create namespaces"
 fi
 
-# Without bwrap each suite passes its other rows and names the skipped ones.
-for suite in "${suites[@]}"; do
-    log="$tmp/${suite%.sh}.no-bwrap.log"
-    PATH="$no_bwrap_bin" bash "$ROOT/tests/$suite" >"$log" 2>&1 ||
-        fail "$suite failed without bwrap" "$log"
-    grep -Eq "$skip_line" "$log" || fail "$suite printed no bubblewrap SKIP line without bwrap" "$log"
+# The probe succeeds when bwrap does. The stub makes this hold on every host, so a probe
+# that always fails cannot pass here and silently skip the sandbox rows everywhere.
+sandbox_args=(--unshare-all --new-session --die-with-parent
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run true)
+mkdir -p "$tmp/working" || exit 1
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" >> %q\n' "$tmp/probe-args" > "$tmp/working/bwrap" || exit 1
+chmod +x "$tmp/working/bwrap" || exit 1
+PATH="$tmp/working:$PATH" fixture_bwrap_works || fail "the sandbox probe failed although bwrap succeeded"
+[[ -f "$tmp/probe-args" ]] || fail "the sandbox probe succeeded without running bwrap"
+printf '%s\n' "${sandbox_args[@]}" > "$tmp/expected-args" || exit 1
+cmp -s "$tmp/expected-args" "$tmp/probe-args" ||
+    fail "the sandbox probe did not request the expected namespaces and mounts" "$tmp/probe-args"
+
+# Without a usable bwrap each suite passes its other rows and names the skipped ones.
+for state in absent denied; do
+    case "$state" in
+        absent) suite_path="$no_bwrap_bin" ;;
+        denied) suite_path="$tmp/no-userns:$PATH" ;;
+    esac
+    for suite in "${suites[@]}"; do
+        log="$tmp/${suite%.sh}.$state.log"
+        PATH="$suite_path" bash "$ROOT/tests/$suite" >"$log" 2>&1 ||
+            fail "$suite failed with bwrap $state" "$log"
+        grep -Eq "$skip_line" "$log" || fail "$suite printed no bubblewrap SKIP line with bwrap $state" "$log"
+    done
 done
 
-# With a working sandbox every row runs and no suite skips for bubblewrap.
-if fixture_bwrap_works; then
+# With a working sandbox every row runs and no suite skips for bubblewrap. Ask bwrap
+# itself, not the probe under test, whether this host has one.
+if bwrap "${sandbox_args[@]}" >/dev/null 2>&1; then
     for suite in "${suites[@]}"; do
         log="$tmp/${suite%.sh}.bwrap.log"
         bash "$ROOT/tests/$suite" >"$log" 2>&1 || fail "$suite failed with a working bwrap" "$log"
