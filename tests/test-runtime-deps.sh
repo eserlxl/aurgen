@@ -606,10 +606,15 @@ EOF
 # alone cannot see a writable root. The first recipe line reads the visible root
 # mount's options without writing anywhere and fails make install unless it is
 # read-only, which turns the scan below away from "installed files".
+# The background loop carries this run's marker as its $0, so the check below never
+# matches another run's loop or an unrelated process.
+sleeper_loop='while ((SECONDS < 60)); do sleep 1; done'
+sleeper_marker="aurgen-rtdep-sleeper-${tmp##*.}"
 printf '%s\n' 'install:' \
     $'\tawk \'$$5 == "/" { o = $$6 } END { exit o !~ /^ro(,|$$)/ }\' /proc/self/mountinfo' \
     $'\tinstall -Dm755 bin/tool "$(DESTDIR)$(PREFIX)/bin/tool"' \
-    $'\t-touch '"$tmp/escaped" $'\tsleep 9.271 >/dev/null 2>&1 &' > "$repo2/Makefile"
+    $'\t-touch '"$tmp/escaped" \
+    $'\t'"bash -c '$sleeper_loop' $sleeper_marker >/dev/null 2>&1 &" > "$repo2/Makefile"
 cat > "$repo2/aur/aurgen.install.yaml" <<'EOF'
 package:
   name: tool
@@ -649,9 +654,12 @@ fi
 pkgbuild2="$repo2/aur/PKGBUILD.0"
 [[ -f "$pkgbuild2" ]] || fail "install-target PKGBUILD.0 was not written"
 [[ ! -e "$tmp/escaped" ]] || fail "make install wrote outside its sandbox"
-# A process the recipe leaves in the background must die with the sandbox.
-if pgrep -x -f 'sleep 9.271' >/dev/null; then
-    pkill -x -f 'sleep 9.271' || true
+# A process the recipe leaves in the background must die with the sandbox. Succeeds
+# when this run's loop outlived it, and kills that loop only.
+kill_escaped_sleeper() {
+    pkill -f -- "$sleeper_marker"
+}
+if kill_escaped_sleeper; then
     fail "a background process from make install outlived the sandbox"
 fi
 if ! grep -F -q '[detect_runtime_deps] source: installed files' "$tmp/gen2.err"; then
@@ -680,6 +688,44 @@ if ! (
     cat "$pkgbuild2"
     exit 1
 fi
+# Without a PID namespace the same recipe's loop does escape, and the check must see it
+# while the same loop started by another run survives. The host /proc stays visible,
+# because mounting a new one needs the namespace this stub drops.
+leaky_stub="$tmp/leaky-bin"
+mkdir -p "$leaky_stub"
+printf '#!/bin/bash\nreal=%q\n' "$(command -v bwrap)" > "$leaky_stub/bwrap"
+cat >> "$leaky_stub/bwrap" <<'EOF'
+args=()
+while (( $# )); do
+    case "$1" in
+        --unshare-all) ;;
+        --proc) shift ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+exec "$real" "${args[@]}"
+EOF
+chmod +x "$leaky_stub/bwrap"
+bash -c "$sleeper_loop" "aurgen-rtdep-sleeper-other-${tmp##*.}" >/dev/null 2>&1 &
+other_sleeper=$!
+(
+    export PATH="$leaky_stub:$PATH" TMPDIR="$rtdep2_tmp" PROJECT_ROOT="$repo2"
+    cd "$ROOT" || exit 1
+    # shellcheck source=../lib/detect-deps.sh
+    source lib/detect-deps.sh || exit 1
+    declare -F warn >/dev/null || warn() { printf '%s\n' "$*" >&2; }
+    cd "$repo2" || exit 1
+    detect_runtime_deps
+) >"$tmp/leaky.out" 2>"$tmp/leaky.err"
+kill_escaped_sleeper
+escape_seen=$?
+# The wait status names the signal that ended the other loop: KILL is this one.
+kill -KILL "$other_sleeper" 2>/dev/null
+wait "$other_sleeper" 2>/dev/null
+other_status=$?
+(( escape_seen == 0 )) || fail "a background process that escaped the sandbox went unnoticed" "$tmp/leaky.err"
+(( other_status == 137 )) || fail "the sandbox check killed another run's background process"
 # No pipe: under pipefail an early grep -q exit can SIGPIPE find and hide the leak.
 leaked=$(find "$rtdep2_tmp" -maxdepth 1 -name 'aurgen-rtdep-*' -print)
 if [[ -n "$leaked" ]]; then
