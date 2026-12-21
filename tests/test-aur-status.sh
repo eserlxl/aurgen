@@ -1473,7 +1473,7 @@ STUB
     grep -Fq -- '--json aur' "$SCHED_LOG" || { echo "recipe dropped --json from aur"; cat "$SCHED_LOG"; exit 1; }
     if grep -Fq -- '--deploy' "$SCHED_LOG"; then echo "recipe combined --deploy with --json"; cat "$SCHED_LOG"; exit 1; fi
     [[ ! -e "$sched_marker" ]] || { echo "recipe kept its deploy marker after a successful deploy"; exit 1; }
-    [[ "$(tail -n 1 "$SCHED_GIT_LOG")" == "pull --ff-only --force --tags" ]] || { echo "recipe did not update its checkout first"; cat "$SCHED_GIT_LOG"; exit 1; }
+    [[ "$(grep -v '^rev-parse ' "$SCHED_GIT_LOG" | tail -n 1)" == "pull --ff-only --force --tags" ]] || { echo "recipe did not update its checkout first"; cat "$SCHED_GIT_LOG"; exit 1; }
     # A failing update (a pull that cannot fast-forward, no access to the remote, an offline run)
     # ends the job before aur-status runs.
     SCHED_PULL_RC=1 run_sched 3 '{"generated_version": null, "release_pending": null, "verdict": "deploy pending"}'
@@ -1682,12 +1682,17 @@ ROWS
             echo "deploy marker hashes aur/$name, which aur-deploy does not publish"; cat "$sched_marker"; exit 1
         fi
     done
-    # Pulled changes to aur/ files that are no deploy inputs leave the retry free to deploy.
+    # The marker names the revision the release was generated from.
+    sched_revision=$(git -C "$sched/cwd" rev-parse HEAD)
+    grep -Fxq "revision $sched_revision" "$sched_marker" || { echo "deploy marker does not record the checkout revision"; cat "$sched_marker"; exit 1; }
+    # Pulled changes to aur/ files that are no deploy inputs leave the retry free to deploy, although
+    # the checkout is at another revision by then.
     printf '# header v2\n' >| "$sched/up/aur/PKGBUILD.HEADER"
     printf 'readme v2\n' >| "$sched/up/aur/README.md"
     sched_commit 'header and readme v2'
     run_sched 3 "$generated_json" 1
     expect_sched unrelated-aur-change 1 "aur-status effective aur-deploy "
+    [[ "$(git -C "$sched/cwd" rev-parse HEAD)" != "$sched_revision" ]] || { echo "the unrelated change did not advance the checkout"; exit 1; }
     [[ -e "$sched_marker" ]] || { echo "recipe dropped its deploy marker after a failing retry"; exit 1; }
     # An inputs list the job cannot read ends the retry before aur-deploy and keeps the marker.
     SCHED_EFFECTIVE_RC=2 run_sched 3 "$generated_json"
@@ -1702,10 +1707,17 @@ ROWS
         expect_sched "changed-scriptlet-$attempt" 1 "aur-status effective "
         [[ -e "$sched_marker" ]] || { echo "recipe dropped its deploy marker after refusing a changed scriptlet"; exit 1; }
         grep -Fq 'aur/demo.install' "$sched/out" || { echo "recipe did not name the changed scriptlet"; cat "$sched/out"; exit 1; }
+        grep -Fq "generated from revision $sched_revision " "$sched/out" || { echo "recipe did not name the revision of the refused release"; cat "$sched/out"; exit 1; }
     done
-    # Back at the generated inputs, the retry deploys without releasing again.
+    # Back at the generated inputs, the retry deploys without releasing again, also with a marker
+    # written before the revision was recorded.
     printf 'post_install() { echo v1; }\n' >| "$sched/up/aur/demo.install"
     sched_commit 'scriptlet v1 again'
+    cp -- "$sched_marker" "$sched/marker.revision"
+    sed -i '/^revision /d' "$sched_marker"
+    run_sched 3 "$generated_json" 1
+    expect_sched marker-without-revision 1 "aur-status effective aur-deploy "
+    cp -- "$sched/marker.revision" "$sched_marker"
     run_sched 3 "$generated_json"
     expect_sched unchanged-inputs-retry 0 "aur-status effective aur-deploy aur-push "
     [[ ! -e "$sched_marker" ]] || { echo "recipe kept its deploy marker after the unchanged retry"; exit 1; }

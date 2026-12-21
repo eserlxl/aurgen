@@ -303,12 +303,15 @@ deploys only when all inputs and settings still match; a marker written before t
 recorded does not match either. If a later update changed one of them, for example a tracked install
 scriptlet, while the PKGBUILD stayed the same, the old recipe would go out with files from another
 revision, and with other settings it could go to another clone. The retry then stops non-zero,
-keeps the marker and deploys nothing. Review `aur/`, deploy or regenerate by hand, then remove the
-marker. A new pending release replaces the marker by itself. A marker an earlier version of this
-script left holds a copy of the PKGBUILD instead of checksums; while it still matches
-`aur/PKGBUILD` the job stops non-zero and keeps it, since its inputs cannot be checked. Review
-`aur/`, then run `aurgen --non-interactive aur-deploy` by hand and remove the marker, or remove the
-marker and let the next release regenerate:
+keeps the marker and deploys nothing. The marker also records the checkout revision the release was
+generated from, and the refusal names it, so `git diff <revision>` shows what the updates changed.
+The revision is not compared: commits that change no input leave the retry free to deploy. Review
+`aur/`, deploy or regenerate by hand, then remove the marker. A new pending release replaces the
+marker by itself. A marker an earlier version of this script left holds a copy of the PKGBUILD
+instead of checksums; while it still matches `aur/PKGBUILD` the job stops non-zero and keeps
+it, since its inputs cannot be checked. Review `aur/`, then run
+`aurgen --non-interactive aur-deploy` by hand and remove the marker, or remove the marker and let
+the next release regenerate:
 
 ```bash
 #!/bin/bash
@@ -317,7 +320,7 @@ marker and let the next release regenerate:
 # `gh auth setup-git`), a usable GPG signing key, gh logged in to github.com, and SSH access to the
 # AUR (see AUR Setup Requirements below).
 set -euo pipefail
-marker=aur/.scheduled-release   # inputs and deploy settings of the generated, not yet deployed release
+marker=aur/.scheduled-release   # revision, inputs and deploy settings of the release not yet deployed
 status=0
 # What aur-deploy publishes or reads from aur/: the PKGBUILD, the configuration, the install
 # scriptlets .SRCINFO names, and the configured extra files and local sources, hashed through
@@ -359,6 +362,7 @@ pending=$(jq -r '.release_pending // empty' <<< "$json")
 generated=$(jq -r '.generated_version // empty' <<< "$json")
 if [[ -n "$pending" || -z "$generated" ]]; then
     expected=$pending
+    revision=$(git rev-parse HEAD)
     if [[ -z "$generated" ]]; then
         # Without a generated .SRCINFO aur-status leaves release_pending null: ask for the version.
         detected=$(aurgen --json config detect)
@@ -382,7 +386,7 @@ if [[ -n "$pending" || -z "$generated" ]]; then
     release=$(aurgen --non-interactive --no-wait --json aur)   # tag, tarball URL, uploads
     if [[ -n "$expected" ]]; then check_version "$release" aur/.SRCINFO; fi
     inputs=$(release_inputs)
-    printf '%s\n' "$inputs" >| "$marker"
+    printf 'revision %s\n%s\n' "$revision" "$inputs" >| "$marker"
 fi
 if [[ -f "$marker" && -f aur/PKGBUILD ]] && cmp -s -- "$marker" aur/PKGBUILD; then
     # A PKGBUILD copy an earlier version of this script left: its other inputs cannot be checked.
@@ -393,9 +397,12 @@ fi
 # The PKGBUILD this job generated is still in place: deploy it only with the inputs it was made with.
 if [[ -f "$marker" && -f aur/PKGBUILD ]] && grep -Fxq -- "$(sha256sum -- aur/PKGBUILD)" "$marker"; then
     [[ -n "$inputs" ]] || inputs=$(release_inputs)
-    if [[ "$inputs" != "$(< "$marker")" ]]; then
+    # The revision only helps a review: commits that change no input do not block the retry.
+    recorded=$(sed '/^revision /d' "$marker")
+    if [[ "$inputs" != "$recorded" ]]; then
         echo "aur/ or the deploy settings changed since this job generated the release (a pulled install scriptlet, extra file or configuration, or another clone directory?):" >&2
-        diff -- "$marker" - <<< "$inputs" >&2 || true
+        diff <(printf '%s\n' "$recorded") - <<< "$inputs" >&2 || true
+        sed -n 's/^revision \(.*\)/the release was generated from revision \1 (git diff \1 shows the tracked changes since)/p' "$marker" >&2
         echo "review aur/ and the settings, deploy or regenerate by hand, then remove $marker" >&2
         exit 1
     fi
