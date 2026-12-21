@@ -39,10 +39,25 @@ aurgen_write_artifact() {
 }
 
 # Print aur_integration.extra_files, one name per line, without changing the caller's AUR_* settings.
+# Cleanup and the release collision check need that list alone, so the rest of the
+# aur_integration section is not validated here: a bad deploy-only value (auto_push, ssh_key,
+# keywords) must not stop local or git runs. The modes that deploy still validate every key
+# through load_aur_integration_config.
 _aurgen_configured_extra_files() (
-    if ! declare -F load_aur_integration_config >/dev/null 2>&1; then
-        # A LIB_INSTALL_DIR without the leaf (a test stub directory) falls back to this library's own.
-        local lib_dir="${LIB_INSTALL_DIR:-}"
+    local lib_dir
+    # The aur_integration parser needs the YAML helpers from config.sh. For either library, a
+    # LIB_INSTALL_DIR without it (a test stub directory) falls back to this library's own.
+    if ! declare -F _yaml_trim >/dev/null 2>&1; then
+        lib_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$lib_dir" || ! -f "$lib_dir/config.sh" ]]; then
+            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+        fi
+        # shellcheck source=config.sh
+        # shellcheck disable=SC1091
+        . "$lib_dir/config.sh" || exit 1
+    fi
+    if ! declare -F load_aur_extra_files_config >/dev/null 2>&1; then
+        lib_dir="${LIB_INSTALL_DIR:-}"
         if [[ -z "$lib_dir" || ! -f "$lib_dir/aur-integration.sh" ]]; then
             lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
         fi
@@ -50,11 +65,7 @@ _aurgen_configured_extra_files() (
         # shellcheck disable=SC1091
         . "$lib_dir/aur-integration.sh" || exit 1
     fi
-    # Silence the defaults notice; on failure run it again so its error reaches stderr.
-    if ! load_aur_integration_config >/dev/null 2>&1; then
-        load_aur_integration_config >&2
-        exit 1
-    fi
+    load_aur_extra_files_config >/dev/null || exit 1
     if (( ${#AUR_EXTRA_FILES[@]} )); then
         printf '%s\n' "${AUR_EXTRA_FILES[@]}"
     fi

@@ -81,6 +81,43 @@ for lib_state in current unset "$ROOT/lib" "$tmp/nolib"; do
     fi
 done
 
+# The archive leaf holds the only aur_integration.extra_files reader, so whichever modes are
+# loaded, in any order and under every LIB_INSTALL_DIR state, a bad deploy-only value does not
+# block it and a bad extra_files value does.
+mkdir -p "$tmp/extra-good" "$tmp/extra-bad"
+printf 'aur_integration:\n  auto_push: maybe\n  extra_files: [one.patch, two.txt]\n' > "$tmp/extra-good/aurgen.install.yaml"
+printf 'aur_integration:\n  extra_files: [../escape.tar.gz]\n' > "$tmp/extra-bad/aurgen.install.yaml"
+# Usage: read_extra_files <aur dir> <LIB_INSTALL_DIR or unset> <mode library...>
+read_extra_files() {
+    local aur_dir="$1" lib_state="$2"
+    local -a reader_env=(env -u LIB_INSTALL_DIR "AUR_DIR=$aur_dir")
+    shift 2
+    [[ "$lib_state" == unset ]] || reader_env+=("LIB_INSTALL_DIR=$lib_state")
+    "${reader_env[@]}" bash -c '
+        root="$1"
+        shift
+        source "$root/lib/colors.sh" && source "$root/lib/helpers.sh" || exit 90
+        for mode in "$@"; do
+            source "$root/lib/modes/$mode.sh" || exit 90
+        done
+        _aurgen_configured_extra_files
+    ' _ "$ROOT" "$@" 2> "$tmp/local.err"
+}
+for modes in local "aur clean" "clean aur"; do
+    read -ra mode_libs <<< "$modes"
+    for lib_state in unset "$ROOT/lib" "$tmp/nolib"; do
+        listed=$(read_extra_files "$tmp/extra-good" "$lib_state" "${mode_libs[@]}") ||
+            fail "sourcing $modes with LIB_INSTALL_DIR=$lib_state: a bad auto_push blocked the extra_files reader"
+        [[ "$listed" == $'one.patch\ntwo.txt' ]] ||
+            fail "sourcing $modes with LIB_INSTALL_DIR=$lib_state: extra_files reader printed [$listed]"
+        if read_extra_files "$tmp/extra-bad" "$lib_state" "${mode_libs[@]}" > /dev/null; then
+            fail "sourcing $modes with LIB_INSTALL_DIR=$lib_state: a bad extra_files value was accepted"
+        fi
+        grep -Fq 'Invalid configuration value for extra_files: ../escape.tar.gz' "$tmp/local.err" ||
+            fail "sourcing $modes with LIB_INSTALL_DIR=$lib_state: the bad extra_files value was not named"
+    done
+done
+
 filter_pkgbuild_sources() { cat; }
 
 write_pkgbuild0() {
