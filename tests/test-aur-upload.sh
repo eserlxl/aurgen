@@ -24,6 +24,12 @@ ensure_id() {
     fi
     cat "$file"
 }
+# Answer with the asset object, or with the caller's -q projection of it, as gh api does.
+respond_asset() {
+    local asset
+    asset=$(printf '{"id":%s,"name":"%s","state":"%s"}' "$2" "$1" "$3")
+    if [[ -n "$query" ]]; then jq -r "$query" <<< "$asset"; else printf '%s\n' "$asset"; fi
+}
 
 action="" endpoint="" method=GET request_name="" accept=""
 if [[ "$1" == api ]]; then
@@ -92,7 +98,7 @@ if [[ -n "$endpoint" ]]; then
                         if [[ "$accept" == application/octet-stream ]]; then
                             cat "$release/assets/$name"
                         else
-                            printf '{"id":%s,"name":"%s","state":"uploaded"}\n' "${endpoint##*/}" "$name"
+                            respond_asset "$name" "${endpoint##*/}" uploaded
                         fi
                         ;;
                     *) exit 2 ;;
@@ -176,7 +182,12 @@ case "$action" in
             cp -- "$file" "$release/assets/$name"
             if [[ -e "$GH_STATE/upload-failed" && "$name" == "${GH_LOSE_RESTORE_REPLY:-}" ]]; then exit 1; fi
             if [[ "$method" == POST ]]; then
-                printf '%s\t%s\n' "$name" "$(ensure_id "$release/$name.id")"
+                state=uploaded
+                if [[ "$name" == "${GH_INCOMPLETE_UPLOAD:-}" ]]; then
+                    state=starter
+                    touch "$release/$name.starter"
+                fi
+                respond_asset "$name" "$(ensure_id "$release/$name.id")" "$state"
             fi
             if [[ "$name" == "${GH_INTERRUPT_AFTER:-}" && ! -e "$GH_STATE/interrupted" ]]; then
                 touch "$GH_STATE/interrupted"
@@ -514,6 +525,18 @@ AURGEN_OVERWRITE_ASSETS=1 GH_CONCURRENT_STARTER="$sig" expect_upload_failure
 saved_dir=$(sed -n 's/.*Recovery files are in "\(.*\)"\.$/\1/p' "$tmp/upload.err")
 [[ "$saved_dir" == "$TMPDIR"/* && "$(< "$saved_dir/$TARBALL")" == 'old archive' ]] || fail "an ambiguous add discarded the archive backup"
 
+# An accepted request can still leave an unfinished asset. Its response is no receipt, so
+# recovery restores the acknowledged archive and leaves the signature for the user.
+reset_release existing
+echo 'old archive' > "$assets/$TARBALL"
+echo 'old signature' > "$assets/$sig"
+AURGEN_OVERWRITE_ASSETS=1 GH_INCOMPLETE_UPLOAD="$sig" expect_upload_failure
+grep -Fq "Failed to upload \"$sig\" to GitHub release" "$tmp/upload.err" || fail "missing incomplete upload error"
+[[ "$(< "$assets/$TARBALL")" == 'old archive' ]] || fail "an incomplete signature upload prevented archive recovery"
+[[ -f "$remote/$sig.starter" && -f "$remote/$sig.id" ]] || fail "recovery deleted an unacknowledged signature"
+saved_sig=$(sed -n 's/.*Original saved at "\(.*\)"\.$/\1/p' "$tmp/upload.err")
+[[ "$saved_sig" == "$TMPDIR"/*/"$sig" && "$(< "$saved_sig")" == 'old signature' ]] || fail "an incomplete upload discarded the signature backup"
+
 # Replace the acknowledged archive after recovery reads its ID, just before DELETE.
 reset_release existing
 echo 'old archive' > "$assets/$TARBALL"
@@ -526,6 +549,19 @@ grep -Fq "Manual recovery required for \"$TARBALL\"" "$tmp/upload.err" || fail "
 source "$ROOT/lib/helpers.sh"
 # shellcheck source=../lib/modes/aur.sh
 source "$ROOT/lib/modes/aur.sh"
+
+# The receipt holds the name and ID from the response, and stays empty for an unfinished asset.
+reset_release existing
+echo 42 > "$remote/id"
+receipt="$tmp/receipt"
+post_asset() {
+    PATH="$stub:$PATH" upload_url="https://uploads.github.com/repos/example/demo/releases/42/assets" \
+        _aur_post_release_asset "$1" "$receipt" 2> "$tmp/upload.err"
+}
+post_asset "$AUR_DIR/$TARBALL" || fail "a completed upload was rejected"
+[[ "$(< "$receipt")" == "$TARBALL"$'\t'"$(< "$remote/$TARBALL.id")" ]] || fail "the receipt does not hold the uploaded name and ID"
+if GH_INCOMPLETE_UPLOAD="$sig" post_asset "$AUR_DIR/$sig"; then fail "an incomplete upload was accepted"; fi
+[[ -f "$remote/$sig.starter" && ! -s "$receipt" ]] || fail "an incomplete upload left a receipt"
 
 # Real curl always writes the final code, so exit 22 with empty output is no proof of a 404.
 silent_stub="$tmp/silent-curl"

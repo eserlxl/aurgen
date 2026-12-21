@@ -231,7 +231,7 @@ case "$1 $action" in
     "api "*)
         # ID-based asset calls against an inventory of "public<TAB>release id" followed by
         # "name<TAB>state<TAB>asset id" rows.
-        endpoint="" method=GET file="" name="" accept=""
+        endpoint="" method=GET file="" name="" accept="" query=""
         shift
         while (( $# )); do
             case "$1" in
@@ -240,7 +240,7 @@ case "$1 $action" in
                 --input) method=POST; file="$2"; shift 2 ;;
                 -f) name="${2#name=}"; shift 2 ;;
                 -H) [[ "$2" != "Accept: "* ]] || accept="${2#Accept: }"; shift 2 ;;
-                -q) shift 2 ;;
+                -q) query="$2"; shift 2 ;;
                 *) shift ;;
             esac
         done
@@ -261,8 +261,10 @@ case "$1 $action" in
                     cp -f -- "$file" "$GH_STATE/uploaded/$name"
                     printf '%s\tuploaded\t%s\n' "$name" "$id" >> "$inventory"
                     printf 'upload %s\n' "$name" >> "$GH_LOG.actions"
-                    printf '%s\t%s\n' "$name" "$id"
-                    exit 0
+                    # Answer with the asset object, or with the caller's -q projection of it.
+                    asset=$(printf '{"id":%s,"name":"%s","state":"uploaded"}' "$id" "$name")
+                    if [[ -n "$query" ]]; then jq -r "$query" <<< "$asset"; else printf '%s\n' "$asset"; fi
+                    exit
                 done
                 exit 1
                 ;;
