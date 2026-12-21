@@ -103,6 +103,29 @@ if ! output="$(bash -c "$scrub_check" _ "$tests_dir/fixture-env.sh" "${fixture_v
     exit 1
 fi
 
+# The JSON checks are Python assert statements, which an inherited PYTHONOPTIMIZE strips. After
+# sourcing fixture-env.sh a false assertion and a wrong control-byte round trip must still fail;
+# the same false assertion passes without it, so the probe does see the caller's setting.
+assert_probe="$(cat <<'EOF'
+source "$1" || exit 1
+python3 -c 'assert False' && echo "a false assertion passed"
+printf '"\\u0001"' | python3 -c 'import json, sys; assert json.load(sys.stdin) == sys.argv[1]' $'\x02' \
+    && echo "a wrong control-byte round trip passed"
+exit 0
+EOF
+)"
+for level in 1 2; do
+    if ! PYTHONOPTIMIZE="$level" python3 -c 'assert False'; then
+        printf 'PYTHONOPTIMIZE=%s did not strip assertions, so the probe proves nothing.\n' "$level" >&2
+        exit 1
+    fi
+    if ! output="$(PYTHONOPTIMIZE="$level" bash -c "$assert_probe" _ "$tests_dir/fixture-env.sh" 2>&1)" \
+        || [[ "$output" == *passed* || "$(grep -c '^AssertionError' <<< "$output")" != 2 ]]; then
+        printf 'Python assertions are not active under PYTHONOPTIMIZE=%s.\n%s\n' "$level" "$output" >&2
+        exit 1
+    fi
+done
+
 # run.sh clears the same names, read from fixture-env.sh: export every name its unset commands
 # or that list name, and only the listed names and the caller's agent sockets may be gone in
 # a child test file.

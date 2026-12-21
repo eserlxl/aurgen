@@ -28,6 +28,9 @@ export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 # The runtime-dependency fixture's sandbox stub runs the host's make.
 unset MAKEFILES MAKEFLAGS GNUMAKEFLAGS
 
+# An inherited optimization level strips the assert statements the JSON checks rely on.
+unset PYTHONOPTIMIZE
+
 # aurgen settings a caller's shell may export; RELEASE=1 would test the installed lib and
 # DRY_RUN=1 or AURGEN_CONFIG_FILE would redirect a real CLI run. tests/run.sh clears the
 # same names, read from this list. tests/test-runner.sh checks that it names every variable
