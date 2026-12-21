@@ -611,21 +611,30 @@ assert d["aur_out_of_date"] is None and d["aur_orphaned"] is None
 PY
 
 # A flagged, orphaned AUR package reports both facts as --json fields; the text line keeps its notes.
+# These web flags are informational: the deployment verdict stays clean and the exit code stays 0.
 install_curl_stub "printf '%s\n' '{\"resultcount\":1,\"results\":[{\"Version\":\"1.2.3-1\",\"OutOfDate\":1700000000,\"Maintainer\":null}]}'"
-(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/json-flag.out" 2>|"$tmp/json-flag.err" || true
+json_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/json-flag.out" 2>|"$tmp/json-flag.err" || json_rc=$?
+(( json_rc == 0 )) || { echo "--json flagged package exited $json_rc instead of 0"; cat "$tmp/json-flag.out" "$tmp/json-flag.err"; exit 1; }
 python3 - "$tmp/json-flag.out" <<'PY' || { echo "--json out-of-date/orphaned fields wrong"; cat "$tmp/json-flag.out" "$tmp/json-flag.err"; exit 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["aur_out_of_date"] == "2023-11-14", d["aur_out_of_date"]
 assert d["aur_orphaned"] is True, d["aur_orphaned"]
 assert d["aur_web"] == "1.2.3-1 (flagged out of date since 2023-11-14) (orphaned)", d["aur_web"]
+assert d["pending"] is False, d["pending"]
+assert d["verdict"] == "up to date", d["verdict"]
 PY
 install_curl_stub "printf '%s\n' '{\"resultcount\":1,\"results\":[{\"Version\":\"1.2.3-1\",\"OutOfDate\":null,\"Maintainer\":\"someone\"}]}'"
-(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/json-kept.out" 2>|"$tmp/json-kept.err" || true
+json_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/json-kept.out" 2>|"$tmp/json-kept.err" || json_rc=$?
+(( json_rc == 0 )) || { echo "--json maintained package exited $json_rc instead of 0"; cat "$tmp/json-kept.out" "$tmp/json-kept.err"; exit 1; }
 python3 - "$tmp/json-kept.out" <<'PY' || { echo "--json maintained package fields wrong"; cat "$tmp/json-kept.out" "$tmp/json-kept.err"; exit 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["aur_out_of_date"] is None and d["aur_orphaned"] is False, d
+assert d["pending"] is False, d["pending"]
+assert d["verdict"] == "up to date", d["verdict"]
 PY
 install_curl_stub 'exit 1'
 
@@ -1290,7 +1299,9 @@ if grep -Fq 'Release:' "$tmp/rel-git.out"; then
     cat "$tmp/rel-git.out"
     exit 1
 fi
-(cd "$rel_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/rel-git.json" 2>|"$tmp/rel-git-json.err" || true
+rel_json_rc=0
+(cd "$rel_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/rel-git.json" 2>|"$tmp/rel-git-json.err" || rel_json_rc=$?
+(( rel_json_rc == 0 )) || { echo "rel-git --json exited $rel_json_rc instead of 0"; cat "$tmp/rel-git.json" "$tmp/rel-git-json.err"; exit 1; }
 python3 - "$tmp/rel-git.json" <<'PY' || { echo "rel-git --json invalid"; cat "$tmp/rel-git.json"; exit 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
