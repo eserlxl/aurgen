@@ -25,6 +25,11 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
+# Git's setup trace names physical directories, while TMPDIR may hold a symlink or a
+# redundant slash. Keep tmp unchanged until the path resolves, so cleanup can remove it.
+physical_tmp="$(realpath -e -- "$tmp")" && [[ -n "$physical_tmp" && -d "$physical_tmp" ]] \
+    || { echo "could not resolve the scratch directory $tmp" >&2; exit 1; }
+tmp="$physical_tmp"
 
 export HOME="$tmp/home"
 export XDG_CONFIG_HOME="$tmp/config"
@@ -188,6 +193,9 @@ grep -Fxq "Next: aurgen -d local" "$tmp/ready.out" || fail "a configured ready r
 unrelated="$XDG_DATA_HOME/aurgen/unrelated"
 git init -q "$unrelated" || fail "could not create unrelated repository"
 ln -s ../unrelated "$XDG_DATA_HOME/aurgen/aur/clone-alias"
+# The control proves a Git command there is recorded under the path the loop looks for.
+GIT_TRACE_SETUP="$tmp/unrelated.trace" git -C "$unrelated" status >/dev/null || fail "could not trace the unrelated repository"
+grep -Fq "$unrelated" "$tmp/unrelated.trace" || fail "the setup trace names the unrelated repository by another path" "$tmp/unrelated.trace"
 for name in ../unrelated clone-alias; do
     printf 'package:\n  name: %s\n' "$name" >| "$tmp/clone-name.yaml"
     : >| "$tmp/clone.trace"

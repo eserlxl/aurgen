@@ -213,6 +213,8 @@ set -euo pipefail
 source "$(dirname "$(realpath "$0")")/fixture-env.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
+physical_tmp="$(realpath -e -- "$tmp")" || { echo "could not resolve the scratch directory $tmp" >&2; exit 1; }
+tmp="$physical_tmp"
 git init -q "$tmp/repo"
 GIT_TRACE_SETUP="$tmp/private.trace" git -C "$tmp/repo" status >/dev/null
 grep -Fq -- "$tmp/repo" "$tmp/private.trace"
@@ -259,6 +261,30 @@ for log_state in missing existing; do
         fi
         if ! output="$(diff -r -- "$caller_traces.expected" "$caller_traces" 2>&1)"; then
             printf '%s changed the %s Git traces its caller exported.\n%s\n' "$name" "$log_state" "$output" >&2
+            exit 1
+        fi
+    done
+done
+
+# Git's setup trace names physical directories, so the checks that read one must pass however
+# the caller spells TMPDIR. test-doctor.sh is cut after its trace checks: the later sections
+# do not read a trace. Its copy finds the tree under test through the symlinks.
+mkdir -p "$tmp/doctor-trace/tests" "$tmp/spelled"
+ln -s -- "$root/bin" "$root/lib" "$tmp/doctor-trace/"
+ln -s -- "$tests_dir/fixture-env.sh" "$tmp/doctor-trace/tests/"
+ln -s spelled "$tmp/spelled-link"
+sed '/^# 3\. /,$d' "$tests_dir/test-doctor.sh" > "$tmp/doctor-trace/tests/test-doctor.sh"
+printf 'echo "trace checks done"\n' >> "$tmp/doctor-trace/tests/test-doctor.sh"
+if ! grep -Fq -- 'grep -Fq "$unrelated" "$tmp/clone.trace"' "$tmp/doctor-trace/tests/test-doctor.sh" \
+    || cmp -s -- <(sed '$d' "$tmp/doctor-trace/tests/test-doctor.sh") "$tests_dir/test-doctor.sh"; then
+    printf 'test-doctor.sh was not cut after its trace checks.\n' >&2
+    exit 1
+fi
+for spelling in "$tmp/spelled" "$tmp/spelled-link" "$tmp/spelled/"; do
+    for entry in "$tmp/trace-suite/test-private-trace.sh" "$tmp/doctor-trace/tests/test-doctor.sh"; do
+        if ! output="$(TMPDIR="$spelling" PATH="$caller_path" bash "$entry" </dev/null 2>&1)" \
+            || [[ "$entry" == */test-doctor.sh && "$output" != *"trace checks done" ]]; then
+            printf 'The trace checks of %s failed with TMPDIR=%s.\n%s\n' "${entry##*/}" "$spelling" "$output" >&2
             exit 1
         fi
     done
