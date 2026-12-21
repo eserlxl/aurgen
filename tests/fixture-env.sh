@@ -16,6 +16,11 @@ while IFS= read -r fixture_git_var; do
 done <<< "$fixture_git_vars"
 unset fixture_git_vars fixture_git_var
 
+# A scratch directory may sit inside a checkout, such as a project-local TMPDIR. Stop the
+# search for a repository there, so a fixture outside Git does not find that checkout.
+# Repositories the test creates below it are still found. A bound from run.sh stays.
+export GIT_CEILING_DIRECTORIES="${TMPDIR:-/tmp}${GIT_CEILING_DIRECTORIES:+:$GIT_CEILING_DIRECTORIES}"
+
 # Keep scratch-repo commits and tags unsigned after clearing GIT_CONFIG_COUNT.
 export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 export GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false

@@ -36,6 +36,8 @@ git_local_vars=$(git rev-parse --local-env-vars) || exit 1
 while IFS= read -r git_var; do
     unset -v "$git_var" || exit 1
 done <<< "$git_local_vars"$'\nGIT_TEMPLATE_DIR'
+# Nor may they find a checkout that encloses the scratch root.
+export GIT_CEILING_DIRECTORIES="$state_root"
 export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
 : > "$GIT_CONFIG_GLOBAL" || exit 1
 unset SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO

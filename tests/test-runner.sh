@@ -790,6 +790,81 @@ if [[ -n "$offenders" ]]; then
     exit 1
 fi
 
+# A project-local TMPDIR puts the scratch tree inside a checkout. A fixture outside Git must
+# not find that checkout, run alone or under run.sh, while repositories a test creates are
+# still found.
+enclosing="$tmp/co"
+mkdir -p "$enclosing/t" "$enclosing/suite"
+if ! (
+    # shellcheck source=fixture-env.sh
+    source "$tests_dir/fixture-env.sh" || exit 1
+    git init -q "$enclosing" || exit 1
+    [[ "$(git -C "$enclosing/t" rev-parse --show-toplevel)" == "$(realpath -- "$enclosing")" ]]
+); then
+    printf 'The enclosing checkout is not found from its scratch directory.\n' >&2
+    exit 1
+fi
+cp -- "$tests_dir/run.sh" "$tests_dir/fixture-env.sh" "$enclosing/suite/"
+cat > "$enclosing/suite/test-discovery.sh" <<'EOF'
+set -euo pipefail
+source "$(dirname "$(realpath "$0")")/fixture-env.sh"
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+tmp="$(realpath -- "$tmp")"
+fail() { printf '%s\n' "$1"; exit 1; }
+export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" XDG_STATE_HOME="$tmp/state"
+export XDG_CACHE_HOME="$tmp/cache" GNUPGHOME="$tmp/gnupg" AURGEN_LOG="$tmp/out.log" AURGEN_ERROR_LOG="$tmp/err.log"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/plain/sub"
+mkdir -m 700 "$GNUPGHOME"
+
+for dir in "$tmp" "$tmp/plain/sub"; do
+    ! found="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || fail "$dir found $found"
+done
+cd "$tmp/plain"
+! "$DISCOVERY_CLI" -n doctor > "$tmp/doctor.out" 2>&1 || fail "doctor passed outside a repository"
+grep -Fq '[FAIL] Git repository:' "$tmp/doctor.out" || fail "doctor found a repository: $(cat "$tmp/doctor.out")"
+! "$DISCOVERY_CLI" --json doctor > "$tmp/doctor.json" 2>/dev/null || fail "--json doctor passed outside a repository"
+python3 - "$tmp/doctor.json" <<'PY' || fail "--json doctor found a repository: $(cat "$tmp/doctor.json")"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    checks = json.load(fh)["checks"]
+assert [c["level"] for c in checks if c["label"] == "Git repository"] == ["FAIL"], checks
+PY
+
+git init -q "$tmp/outer"
+git -C "$tmp/outer" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
+git init -q "$tmp/outer/inner"
+git -C "$tmp/outer" worktree add -q --detach "$tmp/linked"
+git init -q --bare "$tmp/remote.git"
+mkdir "$tmp/outer/sub" "$tmp/outer/inner/sub" "$tmp/linked/sub"
+for repo in outer outer/inner linked; do
+    [[ "$(git -C "$tmp/$repo/sub" rev-parse --show-toplevel)" == "$tmp/$repo" ]] || fail "$repo/sub did not find $repo"
+done
+[[ "$(git -C "$tmp/remote.git/refs" rev-parse --absolute-git-dir)" == "$tmp/remote.git" ]] || fail "the bare remote was not found"
+EOF
+# run.sh bounds the search for the directories it creates too, before and after a test file
+# sources fixture-env.sh.
+cat > "$enclosing/suite/test-runner-bound.sh" <<'EOF'
+[[ -n "${AURGEN_TEST_STATE_ROOT:-}" ]] || exit 1
+check() {
+    local dir
+    for dir in "$HOME" "$TMPDIR"; do
+        ! git -C "$dir" rev-parse --show-toplevel 2>/dev/null || exit 1
+    done
+}
+check
+source "$(dirname "$(realpath "$0")")/fixture-env.sh" || exit 1
+check
+EOF
+for entry in test-discovery.sh run.sh; do
+    if ! output="$(unset GIT_CEILING_DIRECTORIES
+        TMPDIR="$enclosing/t" PATH="$caller_path" DISCOVERY_CLI="$root/bin/aurgen" \
+            bash "$enclosing/suite/$entry" </dev/null 2>&1)"; then
+        printf '%s failed with TMPDIR inside a checkout.\n%s\n' "$entry" "$output" >&2
+        exit 1
+    fi
+done
+
 # An exported source tree ships bin, lib and tests but not the paths .gitattributes
 # export-ignores. Each test file that reads one of them passes there, naming the absent
 # path on a SKIP line; run where the path exists, it prints no exported-tree SKIP line.
@@ -799,13 +874,14 @@ cp -a -- "$root/bin" "$root/lib" "$root/tests" "$exported/"
 rm -f -- "$exported/tests/.shellcheckrc"
 # Each file runs under a copy of run.sh, so it gets the same isolated HOME, XDG and TMPDIR
 # as in the suite and passes the runner-isolation checks of test-cli.sh. The symlink keeps
-# the file's own ROOT on the tree under test.
+# the file's own ROOT on the tree under test. TMPDIR is inside the checkout made above, so
+# rows that need a directory outside Git, such as the lint fallback, are checked there too.
 isolated_run() {
     local tree="$1" test_file="$2" runner
     runner="$(mktemp -d)" || exit 1
     cp -- "$tests_dir/run.sh" "$tree/tests/fixture-env.sh" "$runner/"
     ln -s -- "$tree/tests/$test_file" "$runner/$test_file"
-    PATH="$caller_path" bash "$runner/run.sh" </dev/null 2>&1
+    TMPDIR="$enclosing/t" PATH="$caller_path" bash "$runner/run.sh" </dev/null 2>&1
 }
 while read -r test_file absent; do
     for tree in "$exported" "$root"; do

@@ -123,6 +123,8 @@ printf '#!/bin/bash\nif\n' >| "$plain/aur/ignored.sh"
 printf '#!/bin/bash\nif\n' >| "$plain/Backups/ignored.sh"
 printf '#!/bin/bash\nprintf ok\n' >| "$plain/tool"
 chmod +x "$plain/tool"
+# Only the filesystem walk lints broken.sh below: Git enumeration would skip an ignored file.
+printf 'broken.sh\n' >| "$plain/.gitignore"
 
 IFS=: read -r -a path_dirs <<< "$PATH"
 for dir in "${path_dirs[@]}"; do
