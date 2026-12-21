@@ -394,6 +394,7 @@ cmd="\${*: -1}"
 case "\$cmd" in
     "git-receive-pack '/demopkg.git'"|"git-upload-pack '/demopkg.git'") exec "\${cmd%% *}" "$sib/demopkg.git" ;;
     "git-receive-pack '/demopkg-git.git'"|"git-upload-pack '/demopkg-git.git'") exec "\${cmd%% *}" "$sib/demopkg-git.git" ;;
+    "git-receive-pack '/my.tool.git'"|"git-upload-pack '/my.tool.git'") exec "\${cmd%% *}" "$sib/my.tool.git" ;;
 esac
 exit 1
 EOF
@@ -659,6 +660,151 @@ EOF
     done
     retry_case pkgbase:demopkg pkgbase:demopkg demopkg-git explicit pinned "$alt_cfg" "$sib/alt-clones" || exit 1
     retry_case absent absent demopkg-git explicit pinned "$alt_cfg" "$sib/alt-clones" || exit 1
+
+    # A package base outside the sibling pair (a hand-written pkgbase=my.tool) that aur/.SRCINFO
+    # already names is retried and rolled back without a regeneration, which would rebuild the
+    # reviewed aur/PKGBUILD and delete the release assets. The documented check is literal, so
+    # metadata naming myxtool never passes for my.tool, and a `Nothing to push` preview leads to a
+    # remote check of the commit, not to another clone.
+    # Usage: first_span <text> <prefix>; prints the first backticked span of <text> starting with <prefix>.
+    first_span() {
+        local span
+        while IFS= read -r span; do
+            [[ "$span" == "$2"* ]] && { printf '%s\n' "$span"; return 0; }
+        done < <(backticked "$1")
+        return 1
+    }
+    # Run a documented grep or git command for <package> from $sib, where aur/.SRCINFO is $SRCINFO.
+    # Returns 3 for shell syntax the documentation should not need.
+    # Usage: run_doc_check <command> <package>
+    run_doc_check() {
+        local cmd="$1" raw repo_dir
+        raw=${cmd//"<package>"/}
+        raw=${raw//"<aur_repo_dir>"/}
+        if [[ "$raw" == *[\;\|\&\$\`\<\>\(\)]* || ( "$cmd" != 'grep '* && "$cmd" != 'git '* ) ]]; then
+            echo "Unexpected documented check: $cmd"
+            return 3
+        fi
+        printf -v repo_dir '%q' "$sib/clones"
+        cmd=${cmd//"<package>"/"$2"}
+        cmd=${cmd//"<aur_repo_dir>"/"$repo_dir"}
+        (cd -- "$sib" && bash -c "$cmd")
+    }
+    behind_entry=$(awk '$0 == "**AUR clone is behind origin**" { on = 1 } on && /^$/ { exit } on { print }' "$integ")
+    other_line=$(grep -m 1 -F -- '- When the refused package is neither the configured package' <<< "$behind_entry") \
+        || { echo "$integ AUR clone is behind origin has no recovery for another package base"; exit 1; }
+    usage_rb=""
+    if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+        usage_rb=$(awk '$0 == "#### `--rollback`" { on = 1; next } on && /^(#|```)/ { exit } on { print }' "$ROOT/doc/USAGE.md")
+        [[ -n "$usage_rb" ]] || { echo "doc/USAGE.md has no --rollback section"; exit 1; }
+    fi
+    if grep -Fq 'means it picks another clone' <<< "$bare_line"; then
+        echo "$integ still reads Nothing to push as a sign of another clone: $bare_line"
+        exit 1
+    fi
+    for passage in bare_line other_line usage_rb; do
+        [[ -n "${!passage}" ]] || continue
+        check=$(first_span "${!passage}" "grep -Fx 'pkgbase = <package>'") \
+            || { echo "The $passage passage has no literal aur/.SRCINFO check: ${!passage}"; exit 1; }
+        first=$(grep -m 1 -F 'pkgbase = <package>' < <(backticked "${!passage}"))
+        [[ "$first" == "$check" ]] || { echo "The $passage passage offers $first before its literal check"; exit 1; }
+        grep -Fq 'do not regenerate' <<< "${!passage}" \
+            || { echo "The $passage passage does not keep an already selected package: ${!passage}"; exit 1; }
+        write_srcinfo pkgbase:myxtool || exit 1
+        run_doc_check "$check" my.tool >|"$tmp/check.out" 2>&1
+        status=$?
+        (( status == 1 )) || { echo "The $passage check '$check' accepted myxtool for my.tool (status $status)"; cat "$tmp/check.out"; exit 1; }
+        write_srcinfo pkgbase:my.tool || exit 1
+        run_doc_check "$check" my.tool >|"$tmp/check.out" 2>&1
+        status=$?
+        (( status == 0 )) || { echo "The $passage check '$check' rejected my.tool (status $status)"; cat "$tmp/check.out"; exit 1; }
+    done
+    pkgname_check=$(first_span "$other_line" "grep -m 1 -F 'pkgname = '") \
+        || { echo "$integ gives no check for pkgname-only metadata: $other_line"; exit 1; }
+    write_srcinfo pkgname:my.tool || exit 1
+    [[ "$(run_doc_check "$pkgname_check" my.tool)" == $'\tpkgname = my.tool' ]] \
+        || { echo "The pkgname-only check '$pkgname_check' did not print the first pkgname"; exit 1; }
+    fetch_doc=$(first_span "$bare_line" 'git -C <aur_repo_dir>/<package> fetch ') \
+        || { echo "$integ bare retry does not fetch before checking the commit: $bare_line"; exit 1; }
+    published_doc=$(first_span "$bare_line" 'git -C <aur_repo_dir>/<package> merge-base --is-ancestor ') \
+        || { echo "$integ bare retry does not check the commit against the remote: $bare_line"; exit 1; }
+
+    third="$sib/clones/my.tool"
+    git init -q --bare -b master "$sib/my.tool.git" || exit 1
+    git clone -q "$sib/my.tool.git" "$third" 2>/dev/null || exit 1
+    git -C "$third" remote set-url origin "ssh://aur@aur.archlinux.org/my.tool.git" || exit 1
+    printf 'pkgbase=my.tool\n' >|"$third/PKGBUILD"
+    git -C "$third" add PKGBUILD || exit 1
+    git -C "$third" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init || exit 1
+    git -C "$third" push -q -u origin master 2>/dev/null || exit 1
+    printf 'pkgbase=my.tool # reviewed\n' >|"$AUR_DIR/PKGBUILD"
+    printf 'tarball\n' >|"$AUR_DIR/my.tool-1.0.tar.gz"
+    printf 'signature\n' >|"$AUR_DIR/my.tool-1.0.tar.gz.sig"
+    write_srcinfo pkgbase:my.tool || exit 1
+    kept_outputs() { cat -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/my.tool-1.0.tar.gz" "$AUR_DIR/my.tool-1.0.tar.gz.sig" "$SRCINFO"; }
+    kept=$(kept_outputs) || exit 1
+    pair_state() { git -C "$sib/clones/demopkg" show-ref; sibling_state; git -C "$sib/demopkg.git" show-ref; }
+    pair=$(pair_state)
+
+    printf '# release\n' >> "$third/PKGBUILD"
+    git -C "$third" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -am release || exit 1
+    third_head=$(git -C "$third" rev-parse HEAD) || exit 1
+    : >|"$sib/push-fails"
+    if ( unset AURGEN_CONFIG_FILE AURGEN_AUR_PACKAGE; mode_aur_push ) >|"$tmp/third-fail.out" 2>|"$tmp/third-fail.err" \
+        || ! grep -Fq '[aur-integration] Failed to push to AUR' "$tmp/third-fail.err"; then
+        echo "The push of my.tool did not fail"
+        cat "$tmp/third-fail.out" "$tmp/third-fail.err"
+        exit 1
+    fi
+    rm -f -- "$sib/push-fails"
+    # The push reached the AUR but its response was lost; a later fetch (aur-status) saw it.
+    git -C "$third" push -q "$sib/my.tool.git" HEAD:master || exit 1
+    git -C "$third" fetch -q origin 2>/dev/null || exit 1
+    run_doc_command "$bare_preview_doc" my.tool "" >|"$tmp/third-preview.out" 2>|"$tmp/third-preview.err"
+    status=$?
+    if (( status != 0 )) || ! grep -Fq '[aur-push] Nothing to push' "$tmp/third-preview.out"; then
+        echo "The documented preview '$bare_preview_doc' of a published my.tool commit did not print Nothing to push"
+        cat "$tmp/third-preview.out" "$tmp/third-preview.err"
+        exit 1
+    fi
+    check=$(first_span "$bare_line" "grep -Fx 'pkgbase = <package>'") || exit 1
+    run_doc_check "$check" my.tool >|"$tmp/third-check.out" 2>&1 \
+        || { echo "The documented check did not find my.tool selected"; cat "$tmp/third-check.out"; exit 1; }
+    for doc_cmd in "$fetch_doc" "$published_doc"; do
+        run_doc_check "$doc_cmd" my.tool >|"$tmp/third-published.out" 2>&1 \
+            || { echo "The documented '$doc_cmd' did not confirm the published my.tool commit"; cat "$tmp/third-published.out"; exit 1; }
+    done
+    if [[ "$(git -C "$sib/my.tool.git" rev-parse master)" != "$third_head" || "$(kept_outputs)" != "$kept" \
+        || "$(pair_state)" != "$pair" ]]; then
+        echo "The published my.tool retry changed the AUR, the reviewed outputs or the sibling clones"
+        exit 1
+    fi
+
+    # An unpublished commit fails the same remote check, and the bare rollback the check allows
+    # resets only the my.tool clone.
+    printf '# unpublished\n' >> "$third/PKGBUILD"
+    git -C "$third" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -am unpublished || exit 1
+    printf 'draft\n' >|"$third/draft.patch"
+    run_doc_check "$fetch_doc" my.tool >|"$tmp/third-unpublished.out" 2>&1 || exit 1
+    run_doc_check "$published_doc" my.tool >>"$tmp/third-unpublished.out" 2>&1
+    status=$?
+    (( status == 1 )) || { echo "The documented '$published_doc' accepted an unpublished commit (status $status)"; exit 1; }
+    if ! ( unset AURGEN_AUR_PACKAGE; AURGEN_ROLLBACK=1 dry_run=1 mode_aur_deploy ) >|"$tmp/third-rb-preview.out" 2>|"$tmp/third-rb-preview.err" \
+        || ! grep -Fq "Would reset 1 unpushed commit(s) to origin/master in $third" "$tmp/third-rb-preview.out"; then
+        echo "The bare rollback preview did not name the my.tool clone"
+        cat "$tmp/third-rb-preview.out" "$tmp/third-rb-preview.err"
+        exit 1
+    fi
+    if ! ( unset AURGEN_AUR_PACKAGE; AURGEN_ROLLBACK=1 dry_run=0 mode_aur_deploy ) >|"$tmp/third-rb.out" 2>|"$tmp/third-rb.err" \
+        || [[ "$(git -C "$third" rev-parse HEAD)" != "$third_head" || -e "$third/draft.patch" ]]; then
+        echo "The bare rollback did not reset the my.tool clone"
+        cat "$tmp/third-rb.out" "$tmp/third-rb.err"
+        exit 1
+    fi
+    if [[ "$(kept_outputs)" != "$kept" || "$(pair_state)" != "$pair" ]]; then
+        echo "The my.tool rollback changed the reviewed outputs or the sibling clones"
+        exit 1
+    fi
 ) || exit 1
 
 cat >>"$stub_lib/aur-integration.sh" <<'STUB'

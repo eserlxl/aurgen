@@ -371,7 +371,7 @@ if [[ -f "$integ" && -f "$usage" && -f "$aur_ref" ]]; then
         grep -Fq -- "$want" <<< "$combined_line" || fail "$integ combined pull does not say: $want"
     done
     other_spans=$(backticked "$other_line")
-    grep -Fqx -- "grep -x 'pkgbase = <package>' aur/.SRCINFO" <<< "$other_spans" \
+    grep -Fqx -- "grep -Fx 'pkgbase = <package>' aur/.SRCINFO" <<< "$other_spans" \
         || fail "$integ other-base recovery does not check aur/.SRCINFO"
     preview_doc=$(grep -m 1 -Fx -- "$preview_doc" <<< "$other_spans") \
         || fail "$integ other-base recovery does not preview a bare aur-pull"

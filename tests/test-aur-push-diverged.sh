@@ -695,7 +695,7 @@ if [[ -f "$integ" ]]; then
     grep -Fq 'check that it names `<aur_repo_dir>/<package>`' <<< "$rb_line" \
         || fail "$integ does not say to check the clone the rollback preview names: $rb_line"
     outside_line=$(grep -E '^- When the refused package is neither' <<< "$behind_entry")
-    for want in "grep -x 'pkgbase = <package>' aur/.SRCINFO" 'only when the preview names `<aur_repo_dir>/<package>`'; do
+    for want in "grep -Fx 'pkgbase = <package>' aur/.SRCINFO" 'only when the preview names `<aur_repo_dir>/<package>`'; do
         grep -Fq -- "$want" <<< "$outside_line" \
             || fail "$integ does not say how to check aur/.SRCINFO before a rollback outside the sibling pair: $want"
     done
@@ -725,7 +725,7 @@ if [[ -f "$usage" ]]; then
     done
     for want in 'check that the preview names `<aur_repo_dir>/<package>`' \
         'the configured package `<name>` or its `<name>-git` sibling' \
-        "grep -x 'pkgbase = <package>' aur/.SRCINFO" \
+        "grep -Fx 'pkgbase = <package>' aur/.SRCINFO" \
         'only when the preview names `<aur_repo_dir>/<package>`'; do
         grep -Fq -- "$want" <<< "$rb_section" || fail "$usage --rollback section does not say: $want"
     done
