@@ -1215,24 +1215,40 @@ _aur_check_deploy_destination() {
     fi
 }
 
+# Print the step that deploys <pkgname> once its clone is up to date. aur mode reads pkgrel from
+# the updated clone, so a release package re-runs it with --deploy. git mode keeps the pkgrel of
+# PKGBUILD.0, which can be below the one a co-maintainer published: generate without --deploy,
+# compare the versions, and deploy the reviewed result.
+# Usage: _aur_redeploy_hint <pkgname>
+_aur_redeploy_hint() {
+    local next
+    next=$(aurgen_next_cmd)
+    if [[ "$1" == *-git ]]; then
+        printf 'run %s git, compare the versions with %s aur-status, then run %s aur-deploy' "$next" "$next" "$next"
+    else
+        printf 're-run %s aur --deploy' "$next"
+    fi
+}
+
 # Refuse a clone that is behind origin or has diverged from it, naming the command that fixes it.
 # Usage: _aur_check_deploy_upstream <aur_repo_path> <pkgname> [fetch|read-only]
 _aur_check_deploy_upstream() {
-    local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0 next
+    local aur_repo_path="$1" pkgname="$2" status=0 rerun_mode=aur own_commits=0 next redeploy
     aur_upstream_contained "$aur_repo_path" "$AUR_AUTO_PUSH" "${3:-fetch}" || status=$?
     (( status == 0 )) && return 0
     (( status == 1 || status == 3 )) || return 1
     next=$(aurgen_next_cmd)
-    # Rerun the generating mode, not aur-deploy alone: pkgrel is read from the updated clone.
+    redeploy=$(_aur_redeploy_hint "$pkgname")
+    # The mode that regenerates aur/.SRCINFO for this package.
     [[ "$pkgname" == *-git ]] && rerun_mode=git
     if (( status == 3 )); then
         # origin's tip is not in the clone. A HEAD the last fetched origin/master contains is
         # only behind, since the AUR refuses non-fast-forward pushes; otherwise the clone may
         # have been pushed without refreshing origin/master, so divergence stays unproven.
         if own_commits="$(aur_publish_ahead_count "$aur_repo_path")" && [[ "$own_commits" == 0 ]]; then
-            err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run $next $rerun_mode --deploy"
+            err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then $redeploy"
         else
-            err "[aur-integration] origin has commits not yet fetched into AUR clone $aur_repo_path, and the clone has commits the last fetched origin/master lacks, so the check cannot tell a fast-forward from a divergence; run $next aur-pull$(_aur_sibling_package_option "$pkgname"), which fetches them and refuses a diverged clone without changing it, then re-run $next $rerun_mode --deploy"
+            err "[aur-integration] origin has commits not yet fetched into AUR clone $aur_repo_path, and the clone has commits the last fetched origin/master lacks, so the check cannot tell a fast-forward from a divergence; run $next aur-pull$(_aur_sibling_package_option "$pkgname"), which fetches them and refuses a diverged clone without changing it, then $redeploy"
         fi
         return 1
     fi
@@ -1248,15 +1264,15 @@ _aur_check_deploy_upstream() {
         # clone, and is not printed as a command when no selector reaches it.
         local select saved
         if select=$(_aur_clone_selector "$pkgname"); then
-            err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$select, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
+            err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks); run $next aur-deploy --rollback$select, then git -C $(printf '%q' "$aur_repo_path") pull --ff-only and $redeploy"
         else
             saved=$(aur_package_name 2>/dev/null) && [[ -n "$saved" ]] || saved="another package"
             err "[aur-integration] AUR clone $aur_repo_path has diverged from origin (it has unpushed commits and origin has commits it lacks)"
             err "[aur-integration] aur-deploy --rollback cannot select it now: --package names only a sibling of the configured package, and aur/.SRCINFO names $saved, not $pkgname, so a rollback run now would reset the clone of $saved instead"
-            err "[aur-integration] Regenerate aur/.SRCINFO for $pkgname without --deploy ($next $rerun_mode), check that it names $pkgname, then roll back, git -C $(printf '%q' "$aur_repo_path") pull --ff-only and re-run $next $rerun_mode --deploy"
+            err "[aur-integration] Regenerate aur/.SRCINFO for $pkgname without --deploy ($next $rerun_mode), check that it names $pkgname, then roll back, git -C $(printf '%q' "$aur_repo_path") pull --ff-only and $redeploy"
         fi
     else
-        err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then re-run $next $rerun_mode --deploy"
+        err "[aur-integration] AUR clone $aur_repo_path is behind origin; run git -C $(printf '%q' "$aur_repo_path") pull --ff-only, then $redeploy"
     fi
     return 1
 }
@@ -2045,9 +2061,8 @@ aur_push_preconditions() {
 # inspected and not the one aur/.SRCINFO names; the re-run regenerates <pkgname>'s flavour.
 # Usage: _aur_report_push_divergence <repo> <remote> <pkgname>
 _aur_report_push_divergence() {
-    local repo="$1" remote="$2" pkgname="$3" rerun_mode=aur
-    [[ "$pkgname" == *-git ]] && rerun_mode=git
-    err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and re-run $(aurgen_next_cmd) $rerun_mode --deploy"
+    local repo="$1" remote="$2" pkgname="$3"
+    err "[aur-push] AUR clone $repo has diverged from $remote (it has unpushed commits and $remote has commits it lacks); run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then git -C $(printf '%q' "$repo") pull --ff-only and $(_aur_redeploy_hint "$pkgname")"
 }
 
 # Count commits ahead of origin's advertised master using only local history.
