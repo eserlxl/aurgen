@@ -367,7 +367,9 @@ hooked_deploy() {
     (cd "$1" && PATH="$hooked_stub:$aur_stub:$stub:$PATH" GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN \
         AURGEN_NON_INTERACTIVE=1 "$ROOT/bin/aurgen" -n --dry-run aur --deploy </dev/null) >"$tmp/$2.out" 2>&1
 }
-for own_mode in track configure; do
+# A custom ignore file never gets the package.install exception, so there the configured hook
+# is force-added ("custom-force") or re-included by the project's own rule ("custom-rule").
+for own_mode in track configure custom-force custom-rule; do
     hooked="$tmp/hooked-$own_mode"
     mkdir -p "$hooked/aur"
     printf '#!/bin/bash\necho hi\n' > "$hooked/tool"
@@ -389,6 +391,11 @@ for own_mode in track configure; do
     "$real_git" -C "$hooked" check-ignore -q -- aur/hooked.install ||
         fail "$own_mode: aur/.gitignore no longer ignores a generated hook; update the guides" "$hooked/aur/.gitignore"
     rm -f "$hooked/aur/.PKGBUILD.0.stamp"
+    if [[ "$own_mode" == custom-* ]]; then
+        printf '!keep-me\n' >> "$hooked/aur/.gitignore"
+        [[ "$own_mode" != custom-rule ]] || printf '!/hooked.install\n' >> "$hooked/aur/.gitignore"
+        cp "$hooked/aur/.gitignore" "$tmp/hooked-$own_mode-rules"
+    fi
     if [[ "$own_mode" == track ]]; then
         "$real_git" -C "$hooked" add -- aur
         "$real_git" -C "$hooked" add -f -- aur/PKGBUILD.0 aur/hooked.install
@@ -398,10 +405,17 @@ for own_mode in track configure; do
             fail "aurgen_init failed after naming the hook in package.install" "$tmp/hooked-$own_mode-config.err"
         "$real_git" -C "$hooked" add -- aur
         "$real_git" -C "$hooked" add -f -- aur/PKGBUILD.0
+        if [[ "$own_mode" == custom-force ]]; then
+            # The documented check reports the hook the custom rules still ignore.
+            if "$real_git" -C "$hooked" ls-files --error-unmatch aur/PKGBUILD.0 aur/hooked.install >/dev/null 2>&1; then
+                fail "$own_mode: git add aur staged a hook the custom rules ignore; update the guides" "$hooked/aur/.gitignore"
+            fi
+            "$real_git" -C "$hooked" add -f -- aur/hooked.install
+        fi
     fi
+    "$real_git" -C "$hooked" ls-files --error-unmatch aur/PKGBUILD.0 aur/hooked.install >/dev/null 2>&1 ||
+        fail "$own_mode: the documented steps did not track aur/PKGBUILD.0 and aur/hooked.install"
     "$real_git" -C "$hooked" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q -m own
-    "$real_git" -C "$hooked" ls-files --error-unmatch -- aur/hooked.install >/dev/null 2>&1 ||
-        fail "$own_mode: the documented steps did not commit aur/hooked.install"
     hooked_clone="$tmp/hooked-$own_mode-clone"
     "$real_git" clone -q -- "$hooked" "$hooked_clone"
     "$real_git" -C "$hooked_clone" remote set-url origin "https://github.com/example/hooked.git"
@@ -420,6 +434,10 @@ for own_mode in track configure; do
         fail "$own_mode: the deploy preview changed the committed hook" "$hooked_clone/aur/hooked.install"
     hooked_status=$("$real_git" -C "$hooked_clone" status --porcelain -- aur/PKGBUILD.0 aur/hooked.install aur/.gitignore)
     [[ -z "$hooked_status" ]] || fail "$own_mode: the fresh clone shows changes to tracked aur files: $hooked_status"
+    if [[ "$own_mode" == custom-* ]]; then
+        cmp -s "$tmp/hooked-$own_mode-rules" "$hooked_clone/aur/.gitignore" ||
+            fail "$own_mode: the ownership steps changed the custom rules" "$hooked_clone/aur/.gitignore"
+    fi
 done
 
 # Release archives before package.keep listed doc/ export-ignored the guides, so an exported
@@ -437,9 +455,21 @@ if [[ -f "$gen_guide" ]]; then
     [[ "$ignore_section" == *'git add -f aur/PKGBUILD.0 aur/demo.install'* &&
         "$ignore_section" == *'install: demo.install'* ]] ||
         fail "the aur/.gitignore section does not say how to keep the install scriptlet of a committed template"
+    # Only a managed ignore file gets the exception; a custom one needs a manual step.
+    configure_step=$(grep -F 'install: demo.install' <<<"$ignore_section")
+    [[ "$configure_step" == *'In a managed '*'A custom '*'git add -f aur/demo.install'*'!/demo.install'* &&
+        "$ignore_section" == *'git ls-files --error-unmatch aur/PKGBUILD.0 aur/demo.install'* ]] ||
+        fail "the aur/.gitignore section does not say how to track a configured scriptlet under custom ignore rules"
     listing=$(awk '/^##+ /{on = ($0 == "### aur/.gitignore")} on && /^```/{n++; next} on && n == 1' "$gen_guide")
     [[ "$listing" == "$(<"$managed_ignore")" ]] ||
         fail "the aur/.gitignore listing in doc/PKGBUILD-GENERATION.md differs from the managed template:"$'\n'"$listing"
 else
     printf 'SKIP: doc/PKGBUILD-GENERATION.md absent (exported source tree), guide rows not run\n'
+fi
+aur_guide="$ROOT/doc/AUR.md"
+if [[ -f "$aur_guide" ]]; then
+    grep -Eq 'force-add it, or name it in .*only in a managed .*git ls-files --error-unmatch' "$aur_guide" ||
+        fail "doc/AUR.md does not limit the package.install exception to a managed aur/.gitignore"
+else
+    printf 'SKIP: doc/AUR.md absent (exported source tree), guide row not run\n'
 fi
