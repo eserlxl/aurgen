@@ -25,7 +25,7 @@ ensure_id() {
     cat "$file"
 }
 
-action="" endpoint="" method=GET request_name=""
+action="" endpoint="" method=GET request_name="" accept=""
 if [[ "$1" == api ]]; then
     shift
 else
@@ -40,7 +40,7 @@ while (( $# )); do
     case "$1" in
         https://*) endpoint="$1"; shift ;;
         --method) method="$2"; shift 2 ;;
-        -H) shift 2 ;;
+        -H) [[ "$2" != "Accept: "* ]] || accept="${2#Accept: }"; shift 2 ;;
         --input) method=POST; files+=("$2"); shift 2 ;;
         -f) request_name="${2#name=}"; shift 2 ;;
         --silent) shift ;;
@@ -86,7 +86,15 @@ if [[ -n "$endpoint" ]]; then
                         rm -- "$release/assets/$name" "$id_file"
                         rm -f -- "$release/$name.starter"
                         ;;
-                    GET) [[ "$name" != "${GH_FAIL_DOWNLOAD:-}" ]] && cat "$release/assets/$name" ;;
+                    GET)
+                        [[ "$name" != "${GH_FAIL_DOWNLOAD:-}" ]] || exit 1
+                        # GitHub serves the asset bytes only for the binary media type.
+                        if [[ "$accept" == application/octet-stream ]]; then
+                            cat "$release/assets/$name"
+                        else
+                            printf '{"id":%s,"name":"%s","state":"uploaded"}\n' "${endpoint##*/}" "$name"
+                        fi
+                        ;;
                     *) exit 2 ;;
                 esac
                 exit $?
@@ -420,9 +428,15 @@ cmp -s "$AUR_DIR/$TARBALL" "$assets/$TARBALL" || fail "the archive was not stage
 AURGEN_OVERWRITE_ASSETS=1 expect_upload_failure
 if release_write_attempted; then fail "a retry changed an existing draft"; fi
 
+# NUL and trailing newline bytes make the restoration checks below byte-exact.
 reset_release existing
-echo 'old archive' > "$assets/$TARBALL"
-echo 'old signature' > "$assets/$sig"
+printf 'old\0archive\n\n' > "$assets/$TARBALL"
+printf 'old\0signature\n\n' > "$assets/$sig"
+cp -- "$assets/$TARBALL" "$tmp/original-archive" || exit 1
+cp -- "$assets/$sig" "$tmp/original-signature" || exit 1
+originals_restored() {
+    cmp -s "$tmp/original-archive" "$assets/$TARBALL" && cmp -s "$tmp/original-signature" "$assets/$sig"
+}
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_DOWNLOAD="$sig" expect_upload_failure
 if release_write_attempted; then fail "started replacement before both backups were saved"; fi
 
@@ -430,13 +444,18 @@ AURGEN_OVERWRITE_ASSETS=1 GH_JSON_FAIL_FROM=2 expect_upload_failure
 if release_write_attempted; then fail "started replacement after losing the public release inventory"; fi
 
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" expect_upload_failure
-[[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "failed overwrite did not restore both originals"
+originals_restored || fail "failed overwrite did not restore both originals"
 [[ "$(< "$assets/other.zip")" == unrelated && "$(< "$remote/draft")" == false ]] || fail "rollback changed an unrelated asset or release visibility"
 
 rm -f -- "$GH_STATE/upload-failed"
 AURGEN_OVERWRITE_ASSETS=1 GH_FAIL_UPLOAD="$sig" GH_LOSE_RESTORE_REPLY="$TARBALL" expect_upload_failure
-[[ "$(< "$assets/$TARBALL")" == 'old archive' && "$(< "$assets/$sig")" == 'old signature' ]] || fail "lost response interrupted recovery"
+originals_restored || fail "lost response interrupted recovery"
 if grep -Fq 'Manual recovery required' "$tmp/upload.err"; then fail "reported an already restored asset after a lost response"; fi
+
+# The API fixture must answer a request without the binary Accept header with metadata.
+asset_endpoint="https://api.github.com/repos/example/demo/releases/assets/$(< "$remote/$TARBALL.id")"
+"$stub/gh" api "$asset_endpoint" > "$tmp/asset.json" || fail "the asset metadata request failed"
+grep -Fq "\"name\":\"$TARBALL\"" "$tmp/asset.json" || fail "a request without the binary Accept header did not return metadata"
 
 # The missing signature must still be absent after a confirmed overwrite fails.
 reset_release existing

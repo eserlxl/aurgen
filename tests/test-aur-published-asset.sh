@@ -231,7 +231,7 @@ case "$1 $action" in
     "api "*)
         # ID-based asset calls against an inventory of "public<TAB>release id" followed by
         # "name<TAB>state<TAB>asset id" rows.
-        endpoint="" method=GET file="" name=""
+        endpoint="" method=GET file="" name="" accept=""
         shift
         while (( $# )); do
             case "$1" in
@@ -239,13 +239,15 @@ case "$1 $action" in
                 --method) method="$2"; shift 2 ;;
                 --input) method=POST; file="$2"; shift 2 ;;
                 -f) name="${2#name=}"; shift 2 ;;
-                -H|-q) shift 2 ;;
+                -H) [[ "$2" != "Accept: "* ]] || accept="${2#Accept: }"; shift 2 ;;
+                -q) shift 2 ;;
                 *) shift ;;
             esac
         done
         case "$endpoint" in
             https://uploads.github.com/repos/example/demo/releases/*/assets)
                 [[ "$method" == POST && -f "$file" && "${file##*/}" == "$name" ]] || exit 2
+                [[ "$name" != "${GH_FAIL_UPLOAD:-}" ]] || exit 1
                 release_id="${endpoint%/assets}"
                 release_id="${release_id##*/}"
                 for inventory in "$GH_STATE"/*.assets; do
@@ -272,7 +274,10 @@ case "$1 $action" in
                     [[ -n "$name" ]] || continue
                     case "$method" in
                         GET)
-                            if [[ "$name" == *.sig || "$name" == *.asc ]]; then
+                            # GitHub serves the asset bytes only for the binary media type.
+                            if [[ "$accept" != application/octet-stream ]]; then
+                                printf '{"id":%s,"name":"%s","state":"uploaded"}\n' "$id" "$name"
+                            elif [[ "$name" == *.sig || "$name" == *.asc ]]; then
                                 cat "$PUBLISHED_SIG"
                             else
                                 cat "$PUBLISHED_TARBALL"
@@ -586,6 +591,24 @@ cmp -s "$repo/aur/demo-1.0.0.tar.gz" "$GH_STATE/uploaded/demo-1.0.0.tar.gz" \
 if awk -F '\t' 'NR > 1 && $3 == 7 { found = 1 } END { exit !found }' "$GH_STATE/v1.0.0.assets"; then
     fail "the differing tarball is still listed on the release" "$GH_STATE/v1.0.0.assets"
 fi
+
+# When the signature upload fails, the same rerun puts the original tarball bytes back.
+rm -rf "$GH_STATE"
+mkdir -p "$GH_STATE"
+mark_release "v1.0.0" $'public\t42\ndemo-1.0.0.tar.gz\tuploaded\t7\nother.zip\tuploaded\t8'
+printf 'original\0published-tarball\n\n' >| "$PUBLISHED_TARBALL"
+reset_pkgbuild
+if AURGEN_OVERWRITE_ASSETS=1 CURL_HEAD_STATUS=22 GPG_STATUS=0 GH_FAIL_UPLOAD=demo-1.0.0.tar.gz.sig run_aur; then
+    fail "--overwrite-assets succeeded although the signature upload failed" "$tmp/aur.out"
+fi
+grep -Fxq 'delete 7' "$GH_LOG.actions" || fail "the failed overwrite never replaced the original tarball" "$GH_LOG.actions"
+cmp -s "$PUBLISHED_TARBALL" "$GH_STATE/uploaded/demo-1.0.0.tar.gz" \
+    || fail "a failed overwrite did not restore the original tarball bytes" "$tmp/aur.err"
+[[ "$(cut -f1 "$GH_STATE/v1.0.0.assets")" == $'public\nother.zip\ndemo-1.0.0.tar.gz' ]] \
+    || fail "a failed overwrite left the wrong release assets" "$GH_STATE/v1.0.0.assets"
+grep -Fxq $'other.zip\tuploaded\t8' "$GH_STATE/v1.0.0.assets" \
+    || fail "a failed overwrite replaced an unrelated asset" "$GH_STATE/v1.0.0.assets"
+assert_tmpdir_clean "failed overwrite recovery"
 
 # doc/AUR.md must describe what aur_upload_assets does when the tarball is published without
 # its signature: the overwrite prompt still runs, and a declined overwrite verifies the
