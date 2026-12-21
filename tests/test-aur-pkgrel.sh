@@ -613,13 +613,18 @@ grep -F -q "Ignoring" "$tmp/aur.out" && fail "an earlier aur recipe was ignored"
             seen_install=$((seen_install + 1))
         }
 
-        # Early return from load_aur_integration_config must still release .aurgen.lock.
+        # bin/aurgen passes its held lock in _AURGEN_LOCK_FD, and a load_aur_integration_config
+        # failure must release it. Call mode_aur in this shell: a subshell only closes its own copy.
         mkdir -p "$tmp/lock-lib-fail"
-        printf 'load_aur_integration_config() { return 1; }\n' >| "$tmp/lock-lib-fail/aur-integration.sh"
+        printf 'load_aur_integration_config() { echo "injected config failure" >&2; return 1; }\n' >| "$tmp/lock-lib-fail/aur-integration.sh"
         LIB_INSTALL_DIR="$tmp/lock-lib-fail"
-        if mode_aur 2>"$tmp/lock-aur-early.err"; then
+        exec {early_lock_fd}>>"$OUT_DIR/.aurgen.lock"
+        flock -n "$early_lock_fd" || fail "test failed to lock aur .aurgen.lock"
+        assert_lock_held "$OUT_DIR/.aurgen.lock" "the caller of mode_aur"
+        if _AURGEN_LOCK_FD="$early_lock_fd" mode_aur 2>"$tmp/lock-aur-early.err"; then
             fail "mode_aur should return non-zero when load_aur_integration_config fails"
         fi
+        grep -Fq "injected config failure" "$tmp/lock-aur-early.err" || fail "mode_aur failed before load_aur_integration_config"
         assert_lock_free "$OUT_DIR/.aurgen.lock" "mode_aur early return"
 
         # Two consecutive in-process calls prove fd release and no fd leak.
