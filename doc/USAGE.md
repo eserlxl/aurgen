@@ -907,6 +907,13 @@ correction:
 aurgen [-c <file>] aur-deploy     # Publish the reviewed aur/PKGBUILD
 ```
 
+The correction does not last. `aurgen git` writes the `pkgrel` of `aur/PKGBUILD.0` again, so every
+later `--deploy git` at the same `pkgver` is refused the same way until `pkgver` changes, and each
+such deploy needs this review again. With a hand-written `aur/PKGBUILD.0`, set the same `pkgrel` there
+too, and later runs keep it. A generated `aur/PKGBUILD.0` is rewritten at `pkgrel` `1` whenever an
+input it was generated from changes (the configuration, `README.md`, a scanned source file and the
+like), which drops a raised `pkgrel`: repeat the review after each such regeneration.
+
 ### Recovering a Refused Reviewed Deploy
 
 A standalone `aurgen aur-deploy` that is refused because the clone is behind or has diverged from
@@ -914,8 +921,11 @@ A standalone `aurgen aur-deploy` that is refused because the clone is behind or 
 PKGBUILD in a temporary file and keeps the saved `aur/.SRCINFO`, which still names the package of the
 last generation. This is unlike a refused `--deploy aur` or `--deploy git`, whose generation had
 already written `aur/.SRCINFO` (see **AUR clone is behind origin** in
-[AUR-INTEGRATION.md](AUR-INTEGRATION.md#common-issues)). Do not follow the error's
-`re-run aurgen aur --deploy`, and do not run `aurgen aur`, `aurgen git`, `--deploy` or `--pull`: they
+[AUR-INTEGRATION.md](AUR-INTEGRATION.md#common-issues)). Do not follow the error's ending:
+`re-run aurgen aur --deploy` for a release package, or, for a `-git` package,
+`run aurgen git, compare the versions with aurgen aur-status, then run aurgen aur-deploy` (with
+`aurgen -c <file>` when the run used `-c`), whose first step regenerates `aur/PKGBUILD` as well. Do
+not run `aurgen aur`, `aurgen git`, `--deploy` or `--pull` either: they
 regenerate `aur/PKGBUILD` from `aur/PKGBUILD.0` and drop the reviewed changes, a changed `pkgbase`
 included, so the original package would be published instead. Until `aur/.SRCINFO` is rewritten,
 `aur-pull` and `aur-deploy --rollback` without `--package` would act on the clone of the last

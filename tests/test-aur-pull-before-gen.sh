@@ -374,6 +374,38 @@ if [[ -f "$ROOT/doc/USAGE.md" ]]; then
             fail "$guide still deploys a pulled VCS package without a review: $stale"
         fi
     done
+    # Usage: section_prose <heading>; prints each prose paragraph of the doc/USAGE.md section on
+    # one line, so a phrase is found across line wraps.
+    section_prose() {
+        awk -v h="$1" '
+            function flush() { if (p != "") print p; p = "" }
+            $0 == h { on = 1; next }
+            on && /^```/ { flush(); code = !code; next }
+            on && !code && /^#/ { exit }
+            on && !code { if ($0 == "") flush(); else p = (p == "" ? $0 : p " " $0) }
+            END { flush() }
+        ' "$ROOT/doc/USAGE.md"
+    }
+    # git mode re-emits the template's pkgrel, so the refusal returns on every later deploy at the
+    # same pkgver: the review must say so, name PKGBUILD.0 as the lasting fix, and state its limit.
+    recurring=$(grep -F -- 'until `pkgver` changes' <<< "$(section_prose "$review_heading")") \
+        || fail "doc/USAGE.md '$review_heading' does not say the pkgrel refusal recurs"
+    for want in 'refused' 'hand-written `aur/PKGBUILD.0`' 'generated `aur/PKGBUILD.0` is rewritten at `pkgrel` `1`' \
+        'repeat the review'; do
+        grep -Fq -- "$want" <<< "$recurring" || fail "doc/USAGE.md '$review_heading' recurring refusal does not say: $want"
+    done
+    # The recovery of a refused reviewed deploy warns against the error's ending for both package
+    # kinds; a -git package gets the ending _aur_redeploy_hint prints for it.
+    recovery_heading='### Recovering a Refused Reviewed Deploy'
+    recovery_prose=$(section_prose "$recovery_heading")
+    git_hint=$(source "$ROOT/lib/aur-integration.sh" >/dev/null 2>&1 && _aur_redeploy_hint testpkg-git) \
+        && release_hint=$(source "$ROOT/lib/aur-integration.sh" >/dev/null 2>&1 && _aur_redeploy_hint testpkg) \
+        && [[ -n "$git_hint" && "$git_hint" != "$release_hint" ]] \
+        || fail "_aur_redeploy_hint does not give a -git ending of its own: [$git_hint] [$release_hint]"
+    for want in "$release_hint" "$git_hint"; do
+        grep -Fq -- "\`$want\`" <<< "$recovery_prose" \
+            || fail "doc/USAGE.md '$recovery_heading' does not quote the refusal's ending: $want"
+    done
 else
     printf 'SKIP: doc/USAGE.md absent (trimmed source tree), VCS review doc rows not run\n'
 fi
