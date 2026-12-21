@@ -15,7 +15,7 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pkgbuild0-stamp.XXXXXX")" && [[ -n "$tm
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data"
 export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache"
-unset RELEASE AURGEN_LIB_DIR
+unset RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_ERROR_LOG
 
 fail() {
     echo "$1"

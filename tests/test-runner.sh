@@ -160,7 +160,8 @@ fi
 # appends to AURGEN_LOG and AURGEN_ERROR_LOG, and namcap_report to TEST_LOG_FILE. A missing
 # log must stay absent and an existing one must keep its bytes.
 mkdir -p "$tmp/caller-logs" "$tmp"/caller-home/{config,data,state,cache}
-for test_file in test-aur-package-name.sh test-aur-repo-dir.sh test-aur-push-tag.sh test-aur-validate.sh; do
+for test_file in test-aur-package-name.sh test-aur-repo-dir.sh test-aur-push-tag.sh test-aur-validate.sh \
+    test-release-assets.sh test-source-kind.sh test-pkgbuild0-stamp.sh test-gen-pkgbuild.sh test-aur-gitignore.sh; do
     for log_state in missing existing; do
         caller_logs="$tmp/caller-logs/${test_file%.sh}-$log_state"
         mkdir "$caller_logs"
