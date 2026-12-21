@@ -511,12 +511,13 @@ chmod +x "$stub/gh" "$stub/gpg" "$stub/curl"
 repo="$tmp/src"
 mkdir -p "$repo"
 cp -a "$ROOT/tests/fixtures/tmpcleaner/." "$repo/"
+# commit_message differs from the built-in default, so a deploy that ignores it fails the message checks.
 cat >> "$repo/aur/aurgen.install.yaml" << EOF
 
 aur_integration:
   aur_repo_dir: $tmp/aur
   auto_push: false
-  commit_message: Update to version {version}
+  commit_message: Publish tmpCleaner build {version}
   git_user_name: AURGen Test
   git_user_email: test@example.com
   validate_before_push: false
@@ -619,7 +620,7 @@ fi
 if ! grep -E -q '^(---|\+\+\+) .*PKGBUILD' "$tmp/dry.out"; then
     fail "dry-run output has no PKGBUILD diff header"
 fi
-if ! grep -F -q "Update to version ${pkgver}-${pkgrel}" "$tmp/dry.out"; then
+if ! grep -F -q "Publish tmpCleaner build ${pkgver}-${pkgrel}" "$tmp/dry.out"; then
     fail "dry-run did not print the commit message"
 fi
 if grep -F -q "Successfully deployed" "$tmp/dry.out"; then
@@ -686,7 +687,7 @@ if grep -F -q "Regenerated .SRCINFO" "$tmp/handdry.out"; then
     fail "hand-edit dry-run regenerated .SRCINFO"
 fi
 # The preview is what a real run would publish: the regenerated pkgrel, not the stale one.
-grep -E -q 'Update to version [^ ]+-2$' "$tmp/handdry.out" || fail "hand-edit dry-run did not preview the regenerated pkgrel"
+grep -E -q 'Publish tmpCleaner build [^ ]+-2$' "$tmp/handdry.out" || fail "hand-edit dry-run did not preview the regenerated pkgrel"
 grep -F -q ".SRCINFO would be regenerated" "$tmp/handdry.out" || fail "hand-edit dry-run did not say .SRCINFO would be regenerated"
 grep -Fxq "[aur-integration] Deploying to AUR repository: $release_pkg" "$tmp/handdry.out" || fail "preview selected the wrong clone after a pkgbase rename"
 grep -Fxq 'new file: .SRCINFO' "$tmp/handdry.out" || fail "preview did not diff against the empty clone"
@@ -704,7 +705,7 @@ hand_rel=$(awk -F ' = ' '/^[[:space:]]*pkgrel[[:space:]]*=/ { print $2; exit }' 
 hand_ver=$(awk -F ' = ' '/^[[:space:]]*pkgver[[:space:]]*=/ { print $2; exit }' "$git_pkg/.SRCINFO") || exit 1
 [[ -n "$hand_ver" ]] || fail "clone .SRCINFO has no pkgver after hand-edit deploy"
 hand_msg=$(git -C "$git_pkg" log -1 --format=%s) || fail "no commit after hand-edit deploy"
-[[ "$hand_msg" == "Update to version ${hand_ver}-${hand_rel}" ]] || fail "commit message [$hand_msg] is not Update to version ${hand_ver}-${hand_rel}"
+[[ "$hand_msg" == "Publish tmpCleaner build ${hand_ver}-${hand_rel}" ]] || fail "commit message [$hand_msg] is not Publish tmpCleaner build ${hand_ver}-${hand_rel}"
 grep -F -q "Regenerated .SRCINFO" "$tmp/hand.out" || fail "hand-edit deploy did not log .SRCINFO regeneration"
 
 # --message replaces commit_message for one real commit, with its placeholders expanded; the next
@@ -733,7 +734,7 @@ check_deploy_message() {
 cp "$repo/aur/aurgen.install.yaml" "$tmp/config.message" || exit 1
 check_deploy_message message-override "Rebuild linux-tmpcleaner-git for libfoo 3 (${hand_ver}-${hand_rel}, ${hand_ver} rel ${hand_rel})" \
     --message 'Rebuild {pkgname} for libfoo 3 ({version}, {pkgver} rel {pkgrel})'
-check_deploy_message message-template "Update to version ${hand_ver}-${hand_rel}"
+check_deploy_message message-template "Publish tmpCleaner build ${hand_ver}-${hand_rel}"
 
 # A .SRCINFO with pkgver removed is stale. aur-deploy rewrites it from the
 # PKGBUILD before copying, so that file is not committed and pkgver is not reported missing.

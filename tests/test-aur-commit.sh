@@ -482,12 +482,13 @@ if ! grep -F -q "commit -m demopkg 1.2.3-4 e2 (2:1.2.3-4) {other}" "$GIT_ARGV_LO
 fi
 
 # AURGEN_COMMIT_MESSAGE (--message) replaces the template for one deploy, with the same placeholders.
+# The template differs from the built-in default, so falling back to the default is not a restore.
 printf 'pkgbase = %s\n\tpkgver = 1.0.0\n\tpkgrel = 1\n' "$PKGNAME" >| "$SRCINFO"
 cat >| "$AUR_DIR/aurgen.install.yaml" << EOF
 aur_integration:
   aur_repo_dir: $tmp/aur
   auto_push: false
-  commit_message: "Update to version {version}"
+  commit_message: "Publish demo build {version}"
   validate_before_push: false
 EOF
 cp -- "$AUR_DIR/aurgen.install.yaml" "$tmp/message-config.before"
@@ -498,7 +499,7 @@ if ! grep -F -q "commit -m Rebuild for libfoo 3 (1.0.0-1)" "$GIT_ARGV_LOG"; then
     cat "$GIT_ARGV_LOG" "$tmp/mode.err"
     exit 1
 fi
-if grep -F -q "Update to version" "$GIT_ARGV_LOG"; then
+if grep -F -q "Publish demo build" "$GIT_ARGV_LOG"; then
     echo "AURGEN_COMMIT_MESSAGE still committed the configured template"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -509,7 +510,7 @@ if ! cmp -s -- "$tmp/message-config.before" "$AUR_DIR/aurgen.install.yaml"; then
 fi
 : > "$GIT_ARGV_LOG"
 mode_aur_deploy >"$tmp/out" 2>"$tmp/mode.err" || true
-if ! grep -F -q "commit -m Update to version 1.0.0-1" "$GIT_ARGV_LOG"; then
+if ! grep -F -q "commit -m Publish demo build 1.0.0-1" "$GIT_ARGV_LOG"; then
     echo "without AURGEN_COMMIT_MESSAGE the configured template was not committed"
     cat "$GIT_ARGV_LOG" "$tmp/mode.err"
     exit 1
