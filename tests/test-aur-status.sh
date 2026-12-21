@@ -899,6 +899,49 @@ PY
 done
 rm -rf "$diff_clone"
 
+# The side-effect checks below prove nothing about a run that stopped early: require the
+# mode's report from its first fixture-specific line to its last one. doctor may exit 1, but
+# only for packaging tools this host lacks.
+# Usage: assert_ro_report <mode> <exit code> <output file> <doctor configuration detail>
+assert_ro_report() {
+    local mode="$1" rc="$2" out="$3" config_detail="$4" want_rc=0 fails=0 tool_fails=0 line
+    local -a needles=()
+    case "$mode" in
+        aur-status)
+            needles=('=== AUR Repository Status: demo ===' 'Status: Repository does not exist'
+                '=== AUR Integration Configuration ===' 'Prune Extra Files: false')
+            ;;
+        doctor)
+            fails=$(grep -c '^  \[FAIL\] ' "$out" || true)
+            tool_fails=$(grep -c -E '^  \[FAIL\] (makepkg|updpkgsums|jq): +missing \(required for packaging/AUR workflows\)$' "$out" || true)
+            if (( fails != tool_fails )); then
+                echo "$mode reported a failure other than a missing packaging tool"
+                cat "$out"
+                exit 1
+            fi
+            needles=("$config_detail" '=== Signing & AUR Integration ===' "warning(s), $fails failure(s)")
+            if (( fails > 0 )); then
+                want_rc=1
+                needles+=('Result: not ready')
+            else
+                needles+=('Result: ready')
+            fi
+            ;;
+    esac
+    if (( rc != want_rc )); then
+        echo "read-only $mode exited $rc, expected $want_rc"
+        cat "$out"
+        exit 1
+    fi
+    for line in "${needles[@]}"; do
+        if ! grep -F -q -- "$line" "$out"; then
+            echo "read-only $mode did not complete its report; missing: $line"
+            cat "$out"
+            exit 1
+        fi
+    done
+}
+
 # A read-only mode must not source an untrusted aur/PKGBUILD or write packaging files.
 for ro_mode in aur-status doctor; do
     ro_repo="$tmp/ro-$ro_mode"
@@ -909,8 +952,11 @@ for ro_mode in aur-status doctor; do
     git -C "$ro_repo" add -A
     git -C "$ro_repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
     git -C "$ro_repo" remote add origin "https://github.com/example/demo.git"
+    ro_rc=0
     (cd "$ro_repo" && env DEBUG_LEVEL=0 PATH="$stub:$PATH" XDG_STATE_HOME="$tmp/ro-state" XDG_DATA_HOME="$tmp/ro-data" \
-        "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/ro-$ro_mode.out" 2>&1 || true
+        "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/ro-$ro_mode.out" 2>&1 || ro_rc=$?
+    assert_ro_report "$ro_mode" "$ro_rc" "$tmp/ro-$ro_mode.out" \
+        'unimported aur/PKGBUILD found without aur/aurgen.install.yaml'
     if [[ -s "$SSH_ARGV_LOG" ]]; then
         echo "$ro_mode ran ssh on a read-only offline run"
         cat "$SSH_ARGV_LOG"
@@ -936,8 +982,11 @@ for ro_mode in aur-status doctor; do
     git -C "$noaur_repo" add -A
     git -C "$noaur_repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
     git -C "$noaur_repo" remote add origin "https://github.com/example/demo.git"
+    ro_rc=0
     (cd "$noaur_repo" && env DEBUG_LEVEL=0 PATH="$stub:$PATH" XDG_STATE_HOME="$tmp/ro-state" XDG_DATA_HOME="$tmp/ro-data" \
-        "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/noaur-$ro_mode.out" 2>&1 || true
+        "$ROOT/bin/aurgen" -n "$ro_mode") >"$tmp/noaur-$ro_mode.out" 2>&1 || ro_rc=$?
+    assert_ro_report "$ro_mode" "$ro_rc" "$tmp/noaur-$ro_mode.out" \
+        "missing ($noaur_repo/aur/aurgen.install.yaml); built-in defaults apply"
     if [[ -s "$SSH_ARGV_LOG" ]]; then
         echo "$ro_mode ran ssh on a read-only offline run"
         cat "$SSH_ARGV_LOG"
