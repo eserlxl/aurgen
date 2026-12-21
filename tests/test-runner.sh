@@ -19,6 +19,24 @@ chmod +x "$tmp/bin/gpgconf"
 caller_path="$PATH"
 export PATH="$tmp/bin:$PATH" TMPDIR="$tmp"
 
+# Stand in for a caller whose environment, global and system Git config all name trace files,
+# half of them missing. The end of this file checks that none of them changed.
+caller_git="$tmp/caller-git"
+mkdir "$caller_git"
+for trace in trace trace2 global; do printf 'caller %s\n' "$trace" > "$caller_git/$trace"; done
+printf '[trace2]\n\teventTarget = %s/global\n' "$caller_git" > "$caller_git/global.gitconfig"
+printf '[trace2]\n\tperfTarget = %s/system\n' "$caller_git" > "$caller_git/system.gitconfig"
+cp -R -- "$caller_git" "$caller_git.expected"
+unset GIT_CONFIG_NOSYSTEM
+export GIT_CONFIG_GLOBAL="$caller_git/global.gitconfig" GIT_CONFIG_SYSTEM="$caller_git/system.gitconfig"
+export GIT_TRACE="$caller_git/trace" GIT_TRACE_SETUP="$caller_git/setup" \
+    GIT_TRACE_PERFORMANCE="$caller_git/performance" GIT_TRACE2="$caller_git/trace2"
+
+# Git commands run here must not follow the caller's trace variables or system config. Each
+# one also names its own global config.
+unset -v "${!GIT_TRACE@}"
+export GIT_CONFIG_NOSYSTEM=1
+
 printf 'exit 0\n' > "$tmp/passing/test-pass.sh"
 cp -- "$tmp/passing/test-pass.sh" "$tmp/failing/"
 printf 'exit 1\n' > "$tmp/failing/test-fail.sh"
@@ -222,7 +240,7 @@ for log_state in missing existing; do
         cp -R -- "$caller_traces" "$caller_traces.expected"
         if [[ "$entry" == control ]]; then
             clean_git=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git)
-            "${clean_git[@]}" init -q "$caller_traces.repo"
+            GIT_CONFIG_GLOBAL=/dev/null "${clean_git[@]}" init -q "$caller_traces.repo"
             with_caller_traces "$caller_traces" "${clean_git[@]}" -C "$caller_traces.repo" status >/dev/null
             for trace in "${trace_names[@]}"; do
                 if [[ ! -s "$caller_traces/$trace" ]] || cmp -s -- "$caller_traces.expected/$trace" "$caller_traces/$trace"; then
@@ -1037,3 +1055,9 @@ for shell_opts in +e -e; do
         fi
     done
 done
+
+# Nothing above may have written to the trace files the caller named.
+if ! output="$(diff -r -- "$caller_git.expected" "$caller_git" 2>&1)"; then
+    printf 'test-runner.sh changed the Git traces its caller named.\n%s\n' "$output" >&2
+    exit 1
+fi
