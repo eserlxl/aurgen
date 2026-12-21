@@ -274,16 +274,22 @@ without a prompt (an SSH key the job can use, or `gh auth setup-git` for an HTTP
 run that cannot reach the remote ends non-zero. Before pulling, the script discards its own changes
 to a tracked `.gitattributes`: `aurgen aur` rewrites the export-ignore block there whenever the
 tracked files changed, and that local edit would otherwise stop the pull once upstream commits its
-own version; the next `aurgen aur` writes the block again. After generating a pending release, the script compares
-the packaged version with `release_pending` and stops non-zero, before deploying, when they differ
-(a `PKGBUILD.0` without a version stamp keeps a stale `pkgver=`). `release_pending` is only
+own version; the next `aurgen aur` writes the block again. Before releasing a pending version, the script
+previews it with `aurgen --dry-run aur`, which uploads nothing and leaves `aur/PKGBUILD` and
+`aur/.SRCINFO` alone, and compares two versions with `release_pending`: the one in the JSON output,
+which names the release tag and tarball, and the `pkgver` in `aur/dry-run/.SRCINFO`, which `makepkg`
+evaluated from the whole recipe. It stops non-zero, before any upload, when either differs (a
+`PKGBUILD.0` without a version stamp keeps a stale `pkgver=`, or a later line assigns `pkgver`
+again). After the real run it checks the JSON output and `aur/.SRCINFO` in the same way and stops
+before writing its marker or deploying; the GitHub release exists by then, so review it together
+with `aur/`. `release_pending` is only
 computed when the generated `aur/.SRCINFO` exists, so the script also regenerates when
 `generated_version` is null (after `aurgen clean`, for example); it then reads the expected version
 from `aurgen --json config detect` before generating, and a version taken from a tag or `VERSION`
-must match the packaged one in the same way. A detection it cannot read, a missing or unknown
+must match in the same way. A detection it cannot read, a missing or unknown
 version source, or a tag or `VERSION` source without a version ends the job non-zero before
 generating; an empty `VERSION` file and the fallback version name no release, so nothing is
-compared, as in `aur-status`. It keeps checksums of the release inputs it generated in
+previewed or compared, as in `aur-status`. It keeps checksums of the release inputs it generated in
 `aur/.scheduled-release` until `aur-deploy` succeeds, so a deploy that failed on an earlier run is
 retried rather than skipped. Those inputs are the files `aur-deploy` publishes or reads from `aur/`:
 the PKGBUILD, the `aurgen.install.yaml` configuration, the install scriptlets `.SRCINFO` names, and
@@ -330,6 +336,18 @@ release_inputs() {
         if [[ -f "aur/$name" ]]; then sha256sum -- "aur/$name" || return; else printf 'missing  aur/%s\n' "$name"; fi
     done
 }
+# Usage: check_version <aurgen --json aur output> <.SRCINFO it wrote>. The JSON version names the
+# release tag and tarball; the pkgver makepkg evaluated into .SRCINFO is what the AUR gets.
+check_version() {
+    local built effective
+    built=$(jq -r '.version // empty' <<< "$1") || return   # [epoch:]pkgver-pkgrel
+    built=${built#*:}
+    built=${built%-*}
+    effective=$(sed -n 's/^[[:space:]]*pkgver = //p' "$2") || return
+    [[ "$built" != "$expected" || "$effective" != "$expected" ]] || return 0
+    echo "aur packaged ${built:-no version} (pkgver ${effective:-missing} in $2), not $expected: stale or reassigned pkgver= in a PKGBUILD.0 without a version stamp?" >&2
+    return 1
+}
 inputs=""
 # aurgen aur rewrites a tracked .gitattributes; drop that edit so the pull can fast-forward.
 git diff --quiet HEAD -- .gitattributes || git restore --staged --worktree -- .gitattributes
@@ -356,14 +374,13 @@ if [[ -n "$pending" || -z "$generated" ]]; then
         esac
     fi
     # Keep the JSON in a variable: a file in the checkout could overwrite one the project tracks.
-    release=$(aurgen --non-interactive --no-wait --json aur)   # tag, tarball URL, uploads
-    built=$(jq -r '.version // empty' <<< "$release")   # [epoch:]pkgver-pkgrel
-    built=${built#*:}
-    built=${built%-*}
-    if [[ -n "$expected" && "$built" != "$expected" ]]; then
-        echo "aur packaged ${built:-no version}, not $expected: stale pkgver= in a PKGBUILD.0 without a version stamp?" >&2
-        exit 1
+    if [[ -n "$expected" ]]; then
+        # The real run uploads to GitHub, so check the version on a preview first.
+        preview=$(aurgen --non-interactive --no-wait --json --dry-run aur)
+        check_version "$preview" aur/dry-run/.SRCINFO
     fi
+    release=$(aurgen --non-interactive --no-wait --json aur)   # tag, tarball URL, uploads
+    if [[ -n "$expected" ]]; then check_version "$release" aur/.SRCINFO; fi
     inputs=$(release_inputs)
     printf '%s\n' "$inputs" >| "$marker"
 fi
