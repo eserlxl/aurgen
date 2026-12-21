@@ -199,6 +199,7 @@ for name in ../unrelated clone-alias; do
     else
         grep -Eq '\[FAIL\][[:space:]]+AUR clone:.*symlink' "$tmp/clone-name.out" || fail "doctor did not report the clone symlink" "$tmp/clone-name.out"
     fi
+    grep -Fq "$ready_repo" "$tmp/clone.trace" || fail "the setup trace did not record doctor's Git commands" "$tmp/clone.trace"
     if grep -Fq "$unrelated" "$tmp/clone.trace"; then
         fail "doctor inspected the unrelated repository through $name" "$tmp/clone.trace"
     fi

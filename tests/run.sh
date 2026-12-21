@@ -30,6 +30,11 @@ export TMPDIR="$state_root/tmp" TMP="$state_root/tmp" TEMP="$state_root/tmp"
 export AURGEN_LOG="$state_root/aurgen.log"
 export AURGEN_ERROR_LOG="$state_root/aurgen-error.log"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$TMPDIR" "$gnupg_home" || exit 1
+# Git appends to the trace files the caller's shell or Git config names, so drop both before
+# the first Git command. The prefix covers every trace variable, including later additions.
+unset -v "${!GIT_TRACE@}"
+export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
+: > "$GIT_CONFIG_GLOBAL" || exit 1
 # Child Git commands must discover their fixture's repository and index, and fixture
 # repositories must not copy hooks from the caller's Git template directory.
 git_local_vars=$(git rev-parse --local-env-vars) || exit 1
@@ -38,8 +43,6 @@ while IFS= read -r git_var; do
 done <<< "$git_local_vars"$'\nGIT_TEMPLATE_DIR'
 # Nor may they find a checkout that encloses the scratch root.
 export GIT_CEILING_DIRECTORIES="$state_root"
-export GIT_CONFIG_GLOBAL="$state_root/gitconfig" GIT_CONFIG_NOSYSTEM=1
-: > "$GIT_CONFIG_GLOBAL" || exit 1
 unset SSH_AUTH_SOCK SSH_AGENT_PID GPG_TTY GPG_AGENT_INFO
 # aurgen settings from the caller's shell, as listed in fixture-env.sh. A subshell reads the
 # list, so its Git exports (GIT_ALLOW_PROTOCOL=file) do not reach files that never source it.

@@ -184,6 +184,68 @@ for test_file in test-aur-package-name.sh test-aur-repo-dir.sh test-aur-push-tag
     done
 done
 
+# Git appends to every trace file its caller names, in GIT_TRACE* variables or the trace2
+# settings of the global config. A test file run alone, and run.sh with test files that use Git
+# with and without sourcing fixture-env.sh, must leave them alone, while a trace the test file
+# sets itself still records its repository. The control proves Git writes each caller trace.
+mkdir "$tmp/trace-suite"
+cp -- "$tests_dir/run.sh" "$tests_dir/fixture-env.sh" "$tmp/trace-suite/"
+cat > "$tmp/trace-suite/test-private-trace.sh" <<'EOF'
+set -euo pipefail
+source "$(dirname "$(realpath "$0")")/fixture-env.sh"
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+git init -q "$tmp/repo"
+GIT_TRACE_SETUP="$tmp/private.trace" git -C "$tmp/repo" status >/dev/null
+grep -Fq -- "$tmp/repo" "$tmp/private.trace"
+EOF
+cat > "$tmp/trace-suite/test-unsourced.sh" <<'EOF'
+[[ -n "${AURGEN_TEST_STATE_ROOT:-}" ]] || exit 1
+git init -q "$TMPDIR/unsourced"
+EOF
+trace_names=(trace setup performance event perf config)
+with_caller_traces() {
+    local dir="$1"
+    shift
+    GIT_CONFIG_GLOBAL="$dir.gitconfig" GIT_TRACE="$dir/trace" GIT_TRACE_SETUP="$dir/setup" \
+        GIT_TRACE_PERFORMANCE="$dir/performance" GIT_TRACE2_EVENT="$dir/event" GIT_TRACE2_PERF="$dir/perf" "$@"
+}
+for log_state in missing existing; do
+    for entry in control "$tests_dir/test-arch.sh" "$tmp/trace-suite/test-private-trace.sh" "$tmp/trace-suite/run.sh"; do
+        name="${entry##*/}"
+        caller_traces="$tmp/caller-traces-$name-$log_state"
+        mkdir "$caller_traces"
+        printf '[trace2]\n\tnormalTarget = %s/config\n' "$caller_traces" > "$caller_traces.gitconfig"
+        if [[ "$log_state" == existing ]]; then
+            for trace in "${trace_names[@]}"; do printf 'caller %s\n' "$trace" > "$caller_traces/$trace"; done
+        fi
+        cp -R -- "$caller_traces" "$caller_traces.expected"
+        if [[ "$entry" == control ]]; then
+            clean_git=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git)
+            "${clean_git[@]}" init -q "$caller_traces.repo"
+            with_caller_traces "$caller_traces" "${clean_git[@]}" -C "$caller_traces.repo" status >/dev/null
+            for trace in "${trace_names[@]}"; do
+                if [[ ! -s "$caller_traces/$trace" ]] || cmp -s -- "$caller_traces.expected/$trace" "$caller_traces/$trace"; then
+                    printf 'Git did not write the %s caller trace "%s", so the probe proves nothing.\n' "$log_state" "$trace" >&2
+                    exit 1
+                fi
+            done
+            continue
+        fi
+        if ! output="$(HOME="$tmp/caller-home" XDG_CONFIG_HOME="$tmp/caller-home/config" \
+            XDG_DATA_HOME="$tmp/caller-home/data" XDG_STATE_HOME="$tmp/caller-home/state" \
+            XDG_CACHE_HOME="$tmp/caller-home/cache" PATH="$caller_path" \
+            with_caller_traces "$caller_traces" bash "$entry" </dev/null 2>&1)"; then
+            printf '%s failed with %s caller traces.\n%s\n' "$name" "$log_state" "$output" >&2
+            exit 1
+        fi
+        if ! output="$(diff -r -- "$caller_traces.expected" "$caller_traces" 2>&1)"; then
+            printf '%s changed the %s Git traces its caller exported.\n%s\n' "$name" "$log_state" "$output" >&2
+            exit 1
+        fi
+    done
+done
+
 # A copy of run.sh without fixture-env.sh beside it cannot clear the caller's settings, so it
 # stops before running a test file and names the missing file.
 mkdir "$tmp/no-fixture-env"

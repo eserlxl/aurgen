@@ -9,6 +9,9 @@
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file
 # An inherited template directory would copy its hooks into every scratch repository.
 unset GIT_TEMPLATE_DIR
+# Git appends to the trace files a caller exports, so drop them before the first Git command.
+# A test that wants a trace sets its own after sourcing this file.
+unset -v "${!GIT_TRACE@}"
 # Repository settings inherited from a Git hook take precedence over git -C.
 fixture_git_vars=$(command git rev-parse --local-env-vars) || return 1
 while IFS= read -r fixture_git_var; do
