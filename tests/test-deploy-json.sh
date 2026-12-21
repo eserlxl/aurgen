@@ -96,7 +96,8 @@ run() {
 }
 
 # Usage: expect_json <name> <comma-separated keys> <key=json-value>...
-# stdout must be exactly one JSON line with exactly these keys and these values.
+# stdout must be exactly one JSON line with exactly these keys and these values. Types are
+# compared too: Python treats 0 and 1 as equal to false and true.
 expect_json() {
     local name="$1"
     shift
@@ -112,13 +113,28 @@ if list(doc) != keys.split(","):
     sys.exit(f"keys {list(doc)} are not {keys}")
 for pair in pairs:
     key, _, value = pair.partition("=")
-    if doc[key] != json.loads(value):
+    expected = json.loads(value)
+    if type(doc[key]) is not type(expected) or doc[key] != expected:
         sys.exit(f"{key} is {doc[key]!r}, expected {value}")
 PY
 }
 
 deploy_keys="package,version,committed,commit,pushed,dry_run"
 push_keys="package,commit,pushed,dry_run"
+
+# expect_json itself accepts genuine booleans and null, and refuses 0 or 1 in their place.
+# Usage: check_bool_doc <committed> <pushed> <dry_run>
+check_bool_doc() {
+    printf '{"committed":%s,"commit":null,"pushed":%s,"dry_run":%s}\n' "$@" >| "$tmp/bool.out"
+    expect_json bool committed,commit,pushed,dry_run committed=true commit=null pushed=false dry_run=true
+}
+check_bool_doc true false true
+for values in "1 false true" "true 0 true" "true false 1"; do
+    read -ra row <<< "$values"
+    if (check_bool_doc "${row[@]}") >/dev/null 2>&1; then
+        fail "expect_json accepted a number for a boolean" bool
+    fi
+done
 
 run git git || fail "aurgen git failed" git
 srcinfo="$repo/aur/.SRCINFO"

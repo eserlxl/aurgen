@@ -156,6 +156,7 @@ run() {
 # Usage: expect_json <name> <comma-separated keys> <path=json-value>...
 # stdout must be exactly one JSON line with exactly these top-level keys and these values;
 # a path is a key or deploy.<key>, and deploy.keys=<comma-separated keys> checks the nested keys.
+# Types are compared too: Python treats 0 and 1 as equal to false and true.
 expect_json() {
     local name="$1"
     shift
@@ -178,7 +179,8 @@ for pair in pairs:
             if list(node) != value.split(","):
                 sys.exit(f"deploy keys {list(node)} are not {value}")
             continue
-    if node[key] != json.loads(value):
+    expected = json.loads(value)
+    if type(node[key]) is not type(expected) or node[key] != expected:
         sys.exit(f"{pair.partition('=')[0]} is {node[key]!r}, expected {value}")
 PY
 }
@@ -208,6 +210,23 @@ srcinfo_version() {
 git_keys="package,version,branch,dry_run"
 aur_keys="package,version,release_tag,tarball_url,release,uploaded,dry_run"
 deploy_keys="package,version,committed,commit,pushed,dry_run"
+
+# expect_json itself accepts genuine booleans and null, and refuses 0 or 1 in their place,
+# at the top level and inside "deploy".
+# Usage: check_bool_doc <dry_run> <deploy.committed> <deploy.pushed> <deploy.dry_run>
+check_bool_doc() {
+    printf '{"branch":null,"dry_run":%s,"deploy":{"committed":%s,"commit":null,"pushed":%s,"dry_run":%s}}\n' \
+        "$@" >| "$tmp/bool.out"
+    expect_json bool branch,dry_run,deploy branch=null dry_run=false deploy.keys=committed,commit,pushed,dry_run \
+        deploy.committed=true deploy.commit=null deploy.pushed=false deploy.dry_run=true
+}
+check_bool_doc false true false true
+for values in "0 true false true" "false 1 false true" "false true 0 true" "false true false 1"; do
+    read -ra row <<< "$values"
+    if (check_bool_doc "${row[@]}") >/dev/null 2>&1; then
+        fail "expect_json accepted a number for a boolean" bool
+    fi
+done
 
 # --- --json git: one document; logs on stderr. ---
 run git-json --json git || fail "--json git failed" git-json
