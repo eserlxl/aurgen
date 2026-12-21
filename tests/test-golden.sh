@@ -82,12 +82,26 @@ source "$ROOT/lib/modes/golden.sh"
 mkdir -p "$GOLDEN_DIR"
 printf 'old git golden\n' >| "$GOLDEN_DIR/PKGBUILD.git.golden"
 # golden must not touch the published packaging files or their rollback copies.
-mkdir -p "$AUR_DIR"
-for f in PKGBUILD .SRCINFO PKGBUILD.prev; do printf 'published %s\n' "$f" >| "$AUR_DIR/$f"; done
+# Every run below is compared with this one snapshot, taken before the first run.
+published_files=(PKGBUILD .SRCINFO PKGBUILD.prev)
+mkdir -p "$AUR_DIR" "$tmp/published.before"
+for f in "${published_files[@]}"; do
+    printf 'published %s\n' "$f" >| "$AUR_DIR/$f"
+    cp -- "$AUR_DIR/$f" "$tmp/published.before/$f" || exit 1
+done
+
+# Fail unless the published files still have their original bytes after the run named $1.
+assert_published_unchanged() {
+    local f
+    for f in "${published_files[@]}"; do
+        cmp -s "$tmp/published.before/$f" "$AUR_DIR/$f" || { echo "$1 removed or changed aur/$f"; exit 1; }
+    done
+}
 
 status=0
 unset _AURGEN_OFFLINE_DRY_RUN
 ( mode_golden ) >| "$tmp/golden1.out" || status=$?
+assert_published_unchanged "the first golden run"
 for mode in local aur git; do
     grep -Fxq "stdout from $mode" "$AURGEN_LOG" || { echo "missing golden stdout from $mode"; exit 1; }
     grep -Fxq "stderr from $mode" "$AURGEN_ERROR_LOG" || { echo "missing golden stderr from $mode"; exit 1; }
@@ -96,9 +110,6 @@ done
 [[ "$(cat "$tmp/marker.log")" == $'local 1\naur 1\ngit 1' ]] || { echo "golden children did not get _AURGEN_OFFLINE_DRY_RUN=1"; cat "$tmp/marker.log"; exit 1; }
 [[ "$(cat "$GOLDEN_DIR/PKGBUILD.git.golden")" == "old git golden" ]] || exit 1
 grep -Fxq "Created $GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/golden1.out" || { echo "a first golden was not reported as Created"; cat "$tmp/golden1.out"; exit 1; }
-for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
-    [[ "$(cat "$AUR_DIR/$f" 2>/dev/null)" == "published $f" ]] || { echo "aurgen golden removed or changed aur/$f"; exit 1; }
-done
 for mode in local aur; do
     [[ ! -e "$AUR_DIR/../missed-published-$mode" ]] || { echo "golden moved the published files away from its $mode child"; exit 1; }
 done
@@ -116,6 +127,7 @@ done
 # A rerun reports each golden as Unchanged; a changed PKGBUILD is reported with its diff.
 touch -d '2001-01-01 00:00' "$GOLDEN_DIR/PKGBUILD.local.golden"
 ( mode_golden ) >| "$tmp/golden2.out" || true
+assert_published_unchanged "the unchanged golden rerun"
 grep -Fxq "Unchanged $GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/golden2.out" || { echo "an identical golden was not reported as Unchanged"; cat "$tmp/golden2.out"; exit 1; }
 if grep -Fq "Updated $GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/golden2.out"; then
     echo "an unchanged golden was also reported as Updated"
@@ -124,6 +136,7 @@ if grep -Fq "Updated $GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/golden2.out"; then
 fi
 [[ "$(stat -c %Y "$GOLDEN_DIR/PKGBUILD.local.golden")" == "$(date -d '2001-01-01 00:00' +%s)" ]] || { echo "an unchanged golden was rewritten"; exit 1; }
 ( GOLDEN_TEST_VER=2.0.0 mode_golden ) >| "$tmp/golden3.out" || true
+assert_published_unchanged "the changed golden rerun"
 grep -Fxq "Changed $GOLDEN_DIR/PKGBUILD.aur.golden:" "$tmp/golden3.out" || { echo "a changed golden was not reported as Changed"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "+pkgver=2.0.0" "$tmp/golden3.out" || { echo "a changed golden did not show its diff"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "pkgver=2.0.0" "$GOLDEN_DIR/PKGBUILD.aur.golden" || { echo "the changed golden was not written"; exit 1; }
@@ -132,10 +145,6 @@ grep -Fxq "pkgver=2.0.0" "$GOLDEN_DIR/PKGBUILD.aur.golden" || { echo "the change
 # Every child succeeds here, so only the injected read failure can make golden fail.
 cp -a -- "$GOLDEN_DIR" "$tmp/golden.before" || exit 1
 cp -a -- "$GOLDEN_DIR" "$tmp/golden-control" || exit 1
-mkdir -p "$tmp/published.before"
-for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
-    cp -- "$AUR_DIR/$f" "$tmp/published.before/$f" || exit 1
-done
 stage_fail_marker="$tmp/stage-fail.marker"
 
 # Run mode_golden on golden directory $1; when $2 is 1, reading a generated PKGBUILD fails.
@@ -157,6 +166,7 @@ run_staging_golden "$tmp/golden-control" 0 >| "$tmp/golden-stage-control.out" 2>
     cat "$tmp/golden-stage-control.out"
     exit 1
 }
+assert_published_unchanged "the staging control"
 [[ ! -e "$stage_fail_marker" ]] || { echo "the staging control injected a failure"; exit 1; }
 for mode in local aur git; do
     grep -Fxq "pkgver=3.0.0" "$tmp/golden-control/PKGBUILD.$mode.golden" || { echo "the staging control did not write the $mode golden"; exit 1; }
@@ -166,12 +176,10 @@ if run_staging_golden "$GOLDEN_DIR" 1 >| "$tmp/golden-stage-fail.out" 2>&1; then
     echo "golden succeeded although staging a golden failed"
     exit 1
 fi
+assert_published_unchanged "a failed golden staging"
 [[ -s "$stage_fail_marker" ]] || { echo "the injected staging failure was never reached"; cat "$tmp/golden-stage-fail.out"; exit 1; }
 for mode in local aur git; do
     cmp -s "$tmp/golden.before/PKGBUILD.$mode.golden" "$GOLDEN_DIR/PKGBUILD.$mode.golden" || { echo "a failed staging changed the $mode golden"; exit 1; }
-done
-for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
-    cmp -s "$tmp/published.before/$f" "$AUR_DIR/$f" || { echo "a failed golden removed or changed aur/$f"; exit 1; }
 done
 [[ -z "$(find "$GOLDEN_DIR" -name '.aurgen-golden.*')" ]] || { echo "a failed golden left its staging directory behind"; exit 1; }
 
