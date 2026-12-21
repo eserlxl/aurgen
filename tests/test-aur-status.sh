@@ -1404,8 +1404,9 @@ case " $* " in
     *" config show effective "*)
         (( ${SCHED_EFFECTIVE_RC:-0} == 0 )) || exit "$SCHED_EFFECTIVE_RC"
         jq -nc --arg local "${SCHED_LOCAL_SOURCES:-}" --arg extra "${SCHED_EXTRA_FILES:-}" \
+            --arg repo "${SCHED_REPO_DIR:-/clones/one}" --argjson push "${SCHED_AUTO_PUSH:-true}" \
             '{package: {local_sources: ($local | split(" ") | map(select(. != "")))},
-              aur_integration: {extra_files: ($extra | split(" ") | map(select(. != "")))}}'
+              aur_integration: {aur_repo_dir: $repo, auto_push: $push, extra_files: ($extra | split(" ") | map(select(. != "")))}}'
         exit 0 ;;
     *" aur "*)
         (( ${SCHED_AUR_RC:-0} == 0 )) || exit "$SCHED_AUR_RC"
@@ -1433,7 +1434,8 @@ STUB
     # and SCHED_VERSION_SOURCE set on the call reach the stubs; SCHED_DETECT_RC fails config
     # detect and SCHED_DETECT_JSON, even empty, replaces its output. SCHED_INSTALL names the
     # scriptlets the generated .SRCINFO lists, SCHED_EXTRA_FILES and SCHED_LOCAL_SOURCES the
-    # lists config show effective reports, and SCHED_EFFECTIVE_RC fails config show effective.
+    # lists config show effective reports, SCHED_REPO_DIR and SCHED_AUTO_PUSH the clone directory
+    # and push setting there, and SCHED_EFFECTIVE_RC fails config show effective.
     run_sched() {
         : >| "$SCHED_LOG"
         : >| "$SCHED_GIT_LOG"
@@ -1640,6 +1642,22 @@ ROWS
         run_sched 3 "$pending_json"
         expect_sched "regenerated-$label" 0 "aur-status aur effective aur-deploy aur-push "
         [[ ! -e "$sched_marker" ]] || { echo "recipe kept its deploy marker after deploying regenerated inputs"; exit 1; }
+    done
+    # Deploy settings can change while every file in aur/ stays the same (AURGEN_CONFIG_FILE or
+    # XDG_DATA_HOME): a retry must not deploy into another clone or with another push setting.
+    # Back at the recorded settings it deploys without releasing again.
+    for row in 'SCHED_REPO_DIR /clones/two aur_repo_dir' 'SCHED_AUTO_PUSH false auto_push'; do
+        read -r name value shown <<< "$row"
+        run_sched 3 "$pending_json" 1
+        expect_sched "failing-deploy-$shown" 1 "aur-status aur effective aur-deploy "
+        export "$name=$value"
+        run_sched 3 "$generated_json"
+        unset "$name"
+        expect_sched "changed-$shown" 1 "aur-status effective "
+        [[ -e "$sched_marker" ]] || { echo "recipe dropped its deploy marker after refusing a changed $shown"; exit 1; }
+        grep -Fq "> aur_integration.$shown " "$sched/out" || { echo "recipe did not name the changed $shown"; cat "$sched/out"; exit 1; }
+        run_sched 3 "$generated_json"
+        expect_sched "unchanged-$shown-retry" 0 "aur-status effective aur-deploy aur-push "
     done
     # A marker an earlier version of this job left is a copy of the PKGBUILD. While it matches
     # aur/PKGBUILD its inputs cannot be checked: the job stops before deploying, says how to

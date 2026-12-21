@@ -288,11 +288,15 @@ compared, as in `aur-status`. It keeps checksums of the release inputs it genera
 retried rather than skipped. Those inputs are the files `aur-deploy` publishes or reads from `aur/`:
 the PKGBUILD, the `aurgen.install.yaml` configuration, the install scriptlets `.SRCINFO` names, and
 the `extra_files` and `local_sources` the configuration lists (read with
-`aurgen --json config show effective`), hashed through symlinks. Other files in `aur/`, such as
-`PKGBUILD.HEADER` or a README, are not inputs, and `.SRCINFO` is left out because `aur-deploy`
-regenerates it from the PKGBUILD. A retry deploys only when all inputs still match. If a later
-update changed one of them, for example a tracked install scriptlet, while the PKGBUILD stayed the
-same, the old recipe would go out with files from another revision. The retry then stops non-zero,
+`aurgen --json config show effective`), hashed through symlinks. The marker also records the resolved
+`aur_integration` settings from that command, so a retry notices another clone directory or push
+setting even when it comes from outside `aur/`: a configuration selected with `AURGEN_CONFIG_FILE`,
+or a changed `XDG_DATA_HOME`. Other files in `aur/`, such as `PKGBUILD.HEADER` or a README, are not
+inputs, and `.SRCINFO` is left out because `aur-deploy` regenerates it from the PKGBUILD. A retry
+deploys only when all inputs and settings still match; a marker written before the settings were
+recorded does not match either. If a later update changed one of them, for example a tracked install
+scriptlet, while the PKGBUILD stayed the same, the old recipe would go out with files from another
+revision, and with other settings it could go to another clone. The retry then stops non-zero,
 keeps the marker and deploys nothing. Review `aur/`, deploy or regenerate by hand, then remove the
 marker. A new pending release replaces the marker by itself. A marker an earlier version of this
 script left holds a copy of the PKGBUILD instead of checksums; while it still matches
@@ -307,14 +311,16 @@ marker and let the next release regenerate:
 # `gh auth setup-git`), a usable GPG signing key, gh logged in to github.com, and SSH access to the
 # AUR (see AUR Setup Requirements below).
 set -euo pipefail
-marker=aur/.scheduled-release   # checksums of the release inputs this job generated, not yet deployed
+marker=aur/.scheduled-release   # inputs and deploy settings of the generated, not yet deployed release
 status=0
 # What aur-deploy publishes or reads from aur/: the PKGBUILD, the configuration, the install
 # scriptlets .SRCINFO names, and the configured extra files and local sources, hashed through
 # symlinks. A listed file that is missing is recorded as missing. Deploy regenerates .SRCINFO itself.
+# The resolved deploy settings come first: they select the clone, wherever they are configured.
 release_inputs() {
     local effective names name
     effective=$(aurgen --json config show effective) || return
+    jq -r '.aur_integration | to_entries[] | "aur_integration.\(.key) \(.value | tojson)"' <<< "$effective" || return
     names=$(jq -r '.package.local_sources[]?, .aur_integration.extra_files[]?' <<< "$effective") || return
     if [[ -f aur/.SRCINFO ]]; then
         names+=$'\n'$(sed -n 's/^[[:space:]]*install = //p' aur/.SRCINFO) || return
@@ -371,9 +377,9 @@ fi
 if [[ -f "$marker" && -f aur/PKGBUILD ]] && grep -Fxq -- "$(sha256sum -- aur/PKGBUILD)" "$marker"; then
     [[ -n "$inputs" ]] || inputs=$(release_inputs)
     if [[ "$inputs" != "$(< "$marker")" ]]; then
-        echo "aur/ changed since this job generated the release (a pulled install scriptlet, extra file or configuration?):" >&2
+        echo "aur/ or the deploy settings changed since this job generated the release (a pulled install scriptlet, extra file or configuration, or another clone directory?):" >&2
         diff -- "$marker" - <<< "$inputs" >&2 || true
-        echo "review aur/, deploy or regenerate by hand, then remove $marker" >&2
+        echo "review aur/ and the settings, deploy or regenerate by hand, then remove $marker" >&2
         exit 1
     fi
     aurgen --non-interactive aur-deploy   # a failure keeps the marker, so the next run retries
