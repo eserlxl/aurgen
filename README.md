@@ -58,7 +58,7 @@ aurgen aur-deploy
 
 ## Safety
 
-A generated config sets `auto_push: true`. `aurgen aur-deploy` then pushes to the AUR with `git push origin HEAD:master`. The local branch name does not matter.
+A generated config sets `auto_push: true`. `aurgen aur-deploy` then pushes the validated commit to the AUR by its id, with `git push origin <commit>:refs/heads/master`. A commit made in the clone after validation is not published. The local branch name does not matter.
 
 `aur-init` moves an existing local clone into `.aur-init-backup.XXXXXX` after a yes answer and removes that backup only after the new clone succeeds. A failed clone restores the previous path. `--dry-run` does not delete or clone.
 

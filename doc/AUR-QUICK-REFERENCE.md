@@ -76,7 +76,7 @@ Test: `ssh aur@aur.archlinux.org help`
 
 - ✅ **Validation**: PKGBUILD and .SRCINFO syntax checking
 - ✅ **Error Handling**: Comprehensive error checking
-- ✅ **Dry Run**: `--dry-run` prints the diff, each root `*.install` file that would be removed, and the commit message, and does not copy, commit, or push. A generated config has `auto_push: true`, so a real `aur-deploy` pushes with `git push origin HEAD:master`
+- ✅ **Dry Run**: `--dry-run` prints the diff, each root `*.install` file that would be removed, and the commit message, and does not copy, commit, or push. A generated config has `auto_push: true`, so a real `aur-deploy` pushes the validated commit by its id with `git push origin <commit>:refs/heads/master`. A commit made in the clone after validation is not published
 
 ## Troubleshooting
 

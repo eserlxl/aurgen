@@ -142,3 +142,20 @@ if ! grep -F -x -q push "$GIT_ARGV_LOG" || ! grep -F -x -q -- "$FAKE_HEAD:refs/h
     cat "$GIT_ARGV_LOG"
     exit 1
 fi
+
+# The guides name the refspec push_to_aur runs: the validated commit to refs/heads/master, not HEAD:master.
+for guide in README.md doc/USAGE.md doc/AUR-INTEGRATION.md doc/AUR-QUICK-REFERENCE.md; do
+    if [[ ! -f "$ROOT/$guide" ]]; then
+        printf 'SKIP: %s absent (trimmed source tree), push refspec doc row not run\n' "$guide"
+        continue
+    fi
+    if grep -F -q -e 'git push origin HEAD:master' -e 'push goes to `HEAD:master`' "$ROOT/$guide"; then
+        echo "$guide still describes the AUR push as HEAD:master"
+        exit 1
+    fi
+    if ! grep -F -q 'pushes the validated commit' "$ROOT/$guide" \
+        || ! grep -F -q 'git push origin <commit>:refs/heads/master' "$ROOT/$guide"; then
+        echo "$guide does not say the validated commit is pushed to refs/heads/master"
+        exit 1
+    fi
+done
