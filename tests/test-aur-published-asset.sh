@@ -27,7 +27,8 @@ export XDG_STATE_HOME="$tmp/state"
 export XDG_DATA_HOME="$tmp/data"
 export XDG_CONFIG_HOME="$tmp/config"
 export GNUPGHOME="$tmp/gnupg"
-export TMPDIR="$tmp/tmpdir"
+# A valid temporary path may contain spaces.
+export TMPDIR="$tmp/tmp dir"
 mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$TMPDIR"
 mkdir -m 700 "$GNUPGHOME"
 
@@ -45,6 +46,7 @@ mkdir -p "$stub"
 
 export UPD_LOG="$tmp/updpkgsums.log"
 export GPG_LOG="$tmp/gpg.log"
+export LOCAL_TARBALL="$tmp/repo/aur/demo-1.0.0.tar.gz"
 export CURL_LOG="$tmp/curl.log"
 export GH_LOG="$tmp/gh.log"
 export GH_STATE="$tmp/gh-state"
@@ -98,6 +100,9 @@ fi
 exit 0
 EOF
 
+# --verify takes exactly the downloaded signature and then the local release archive.
+# Anything else is refused without a status line. Accepted operands are logged, so a
+# rejected signature is not mistaken for a bad invocation.
 cat > "$stub/gpg" << 'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$GPG_LOG"
@@ -107,8 +112,29 @@ if [[ "$1" == --detach-sign ]]; then
     printf 'local-signature-bytes\n' >| "$2"
     exit
 fi
-if [[ "$*" == *--verify* && "${GPG_STATUS:-0}" == 0 ]]; then
-    printf '[GNUPG:] VALIDSIG AAAA 2026-01-01 0 4 0 1 10 00 %s\n' "${GPG_SIGNER:-$GPG_KEY_ID}"
+verify=0
+operands=()
+while (( $# > 0 )); do
+    case "$1" in
+        --verify) verify=1 ;;
+        --status-fd) shift ;;
+        -*) ;;
+        *) operands+=("$1") ;;
+    esac
+    shift
+done
+if (( verify )); then
+    if (( ${#operands[@]} != 2 )) ||
+        [[ "${operands[0]}" != "$TMPDIR"/*/demo-1.0.0.tar.gz.sig ]] ||
+        ! cmp -s "${operands[0]}" "$PUBLISHED_SIG" ||
+        [[ ! "${operands[1]}" -ef "$LOCAL_TARBALL" ]]; then
+        echo "gpg stub: --verify needs the downloaded signature and the local archive" >&2
+        exit 2
+    fi
+    echo 'verify-operands-ok' >> "$GPG_LOG"
+    if [[ "${GPG_STATUS:-0}" == 0 ]]; then
+        printf '[GNUPG:] VALIDSIG AAAA 2026-01-01 0 4 0 1 10 00 %s\n' "${GPG_SIGNER:-$GPG_KEY_ID}"
+    fi
 fi
 exit "${GPG_STATUS:-0}"
 EOF
@@ -399,6 +425,35 @@ fi
 [[ -s "$repo/aur/demo-1.0.0.tar.gz.sig" ]] || fail "initial aur run did not create a nonempty signature"
 cp -f "$repo/aur/demo-1.0.0.tar.gz" "$tmp/exact-local.tar.gz"
 
+# The gpg stub accepts only the downloaded signature followed by the local archive.
+download_dir="$TMPDIR/download"
+mkdir -p "$download_dir"
+downloaded_sig="$download_dir/demo-1.0.0.tar.gz.sig"
+downloaded_tarball="$download_dir/demo-1.0.0.tar.gz"
+cp -f "$PUBLISHED_SIG" "$downloaded_sig"
+cp -f "$LOCAL_TARBALL" "$downloaded_tarball"
+stub_verify() {
+    GPG_KEY_ID=0123456789ABCDEF "$stub/gpg" --status-fd 1 --verify "$@" 2>/dev/null
+}
+reject_verify() {
+    local label="$1" verdict
+    shift
+    if verdict="$(stub_verify "$@")" || [[ -n "$verdict" ]]; then
+        fail "the gpg stub accepted $label"
+    fi
+}
+[[ "$(stub_verify "$downloaded_sig" "$LOCAL_TARBALL")" == *VALIDSIG* ]] \
+    || fail "the gpg stub rejected the downloaded signature and local archive"
+reject_verify "no operands"
+reject_verify "a missing archive" "$downloaded_sig"
+reject_verify "swapped operands" "$LOCAL_TARBALL" "$downloaded_sig"
+reject_verify "the local signature" "$LOCAL_TARBALL.sig" "$LOCAL_TARBALL"
+reject_verify "the downloaded archive" "$downloaded_sig" "$downloaded_tarball"
+reject_verify "an extra operand" "$downloaded_sig" "$LOCAL_TARBALL" "$downloaded_tarball"
+printf 'local-signature-bytes\n' >| "$downloaded_sig"
+reject_verify "signature bytes that were not published" "$downloaded_sig" "$LOCAL_TARBALL"
+rm -r -- "$download_dir"
+
 # With a signing key, a checksum failure must still stop the release before .SRCINFO.
 rm -f "$repo/aur/.SRCINFO"
 if UPD_STATUS=1 CURL_HEAD_STATUS=22 run_aur; then
@@ -438,7 +493,7 @@ reset_pkgbuild
 if ! GPG_STATUS=0 run_aur; then
     fail "aur mode should succeed when published tarball matches and gpg --verify exits 0" "$tmp/aur.err"
 fi
-grep -F -q -- '--verify' "$GPG_LOG" || fail "aur mode should run gpg --verify on the published signature" "$GPG_LOG"
+grep -Fxq 'verify-operands-ok' "$GPG_LOG" || fail "aur mode should run gpg --verify on the published signature" "$GPG_LOG"
 [[ -s "$UPD_LOG" ]] || fail "updpkgsums should run after published assets verify" "$tmp/aur.out"
 grep -F -q 'https://github.com/example/demo/releases/download/v1.0.0/demo-1.0.0.tar.gz' "$repo/aur/PKGBUILD" \
     || fail "PKGBUILD should contain the verified release tarball URL" "$repo/aur/PKGBUILD"
@@ -490,6 +545,7 @@ reset_pkgbuild
 if GPG_STATUS=1 run_aur; then
     fail "aur mode should fail when gpg --verify rejects the published signature" "$tmp/aur.out"
 fi
+grep -Fxq 'verify-operands-ok' "$GPG_LOG" || fail "the rejected signature was not checked against the local archive" "$GPG_LOG"
 if [[ -s "$UPD_LOG" ]]; then
     fail "updpkgsums should not run when published signature verification fails" "$UPD_LOG"
 fi
@@ -561,7 +617,7 @@ if ! CURL_HEAD_STATUS=0 GPG_STATUS=0 run_aur; then
     fail "a rerun against a matching release failed" "$tmp/aur.err"
 fi
 grep -Fxq 'hashed-sig published-signature-bytes' "$UPD_LOG" || fail "updpkgsums did not hash the published signature" "$UPD_LOG"
-grep -E -q -- '--verify [^ ]*/tmp\.[^ ]*/demo-1\.0\.0\.tar\.gz\.sig ' "$GPG_LOG" || fail "gpg did not verify the downloaded signature" "$GPG_LOG"
+grep -Fxq 'verify-operands-ok' "$GPG_LOG" || fail "gpg did not verify the downloaded signature" "$GPG_LOG"
 
 # A published signature by another key stops the run before anything is pinned.
 reset_pkgbuild
