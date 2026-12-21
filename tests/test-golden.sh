@@ -42,7 +42,9 @@ case "$mode" in
         rm -f "$GOLDEN_DIR"/PKGBUILD.*.golden "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev"
         exit 0
         ;;
-    local|aur)
+    local|aur|git)
+        # The git child fails unless a scenario needs every child to succeed.
+        [[ "$mode" != git || "${GOLDEN_TEST_GIT_OK:-0}" == 1 ]] || exit 1
         # A real --dry-run child writes under aur/dry-run/ and leaves $PKGBUILD alone.
         # The published files stay in place, the same as under aurgen test.
         [[ -e "$AUR_DIR/PKGBUILD" && -e "$AUR_DIR/.SRCINFO" ]] || : >| "$AUR_DIR/../missed-published-$mode"
@@ -126,21 +128,50 @@ grep -Fxq "Changed $GOLDEN_DIR/PKGBUILD.aur.golden:" "$tmp/golden3.out" || { ech
 grep -Fxq "+pkgver=2.0.0" "$tmp/golden3.out" || { echo "a changed golden did not show its diff"; cat "$tmp/golden3.out"; exit 1; }
 grep -Fxq "pkgver=2.0.0" "$GOLDEN_DIR/PKGBUILD.aur.golden" || { echo "the changed golden was not written"; exit 1; }
 
-# If staging a golden fails, the published files and the previous golden stay as they were.
-cp -- "$GOLDEN_DIR/PKGBUILD.local.golden" "$tmp/local-golden.before" || exit 1
-if (
+# If staging a golden fails, the published files and the previous goldens stay as they were.
+# Every child succeeds here, so only the injected read failure can make golden fail.
+cp -a -- "$GOLDEN_DIR" "$tmp/golden.before" || exit 1
+cp -a -- "$GOLDEN_DIR" "$tmp/golden-control" || exit 1
+mkdir -p "$tmp/published.before"
+for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
+    cp -- "$AUR_DIR/$f" "$tmp/published.before/$f" || exit 1
+done
+stage_fail_marker="$tmp/stage-fail.marker"
+
+# Run mode_golden on golden directory $1; when $2 is 1, reading a generated PKGBUILD fails.
+run_staging_golden() (
+    GOLDEN_DIR="$1"
+    inject="$2"
     cat() {
-        [[ "$1" == "$AUR_DIR/dry-run/PKGBUILD" ]] && return 1
+        if [[ "$inject" == 1 && "$1" == "$AUR_DIR/dry-run/PKGBUILD" ]]; then
+            printf 'injected\n' >> "$stage_fail_marker"
+            return 1
+        fi
         command cat "$@"
     }
-    GOLDEN_TEST_VER=3.0.0 mode_golden
-) >| "$tmp/golden-stage-fail.out" 2>&1; then
+    GOLDEN_TEST_GIT_OK=1 GOLDEN_TEST_VER=3.0.0 mode_golden
+)
+
+run_staging_golden "$tmp/golden-control" 0 >| "$tmp/golden-stage-control.out" 2>&1 || {
+    echo "golden failed without an injected staging failure"
+    cat "$tmp/golden-stage-control.out"
+    exit 1
+}
+[[ ! -e "$stage_fail_marker" ]] || { echo "the staging control injected a failure"; exit 1; }
+for mode in local aur git; do
+    grep -Fxq "pkgver=3.0.0" "$tmp/golden-control/PKGBUILD.$mode.golden" || { echo "the staging control did not write the $mode golden"; exit 1; }
+done
+
+if run_staging_golden "$GOLDEN_DIR" 1 >| "$tmp/golden-stage-fail.out" 2>&1; then
     echo "golden succeeded although staging a golden failed"
     exit 1
 fi
-cmp -s "$tmp/local-golden.before" "$GOLDEN_DIR/PKGBUILD.local.golden" || { echo "a failed staging changed the local golden"; exit 1; }
+[[ -s "$stage_fail_marker" ]] || { echo "the injected staging failure was never reached"; cat "$tmp/golden-stage-fail.out"; exit 1; }
+for mode in local aur git; do
+    cmp -s "$tmp/golden.before/PKGBUILD.$mode.golden" "$GOLDEN_DIR/PKGBUILD.$mode.golden" || { echo "a failed staging changed the $mode golden"; exit 1; }
+done
 for f in PKGBUILD .SRCINFO PKGBUILD.prev; do
-    [[ "$(cat "$AUR_DIR/$f" 2>/dev/null)" == "published $f" ]] || { echo "a failed golden removed or changed aur/$f"; exit 1; }
+    cmp -s "$tmp/published.before/$f" "$AUR_DIR/$f" || { echo "a failed golden removed or changed aur/$f"; exit 1; }
 done
 [[ -z "$(find "$GOLDEN_DIR" -name '.aurgen-golden.*')" ]] || { echo "a failed golden left its staging directory behind"; exit 1; }
 
