@@ -635,8 +635,16 @@ repo="$(new_repo nocheck-build)"
 commit_makefile "$repo" $'all:\n\t@true\n'
 git -C "$repo" tag v1.0.0
 write_config "$repo" "make missing-target"
+[[ ! -e "$repo/aur/PKGBUILD" ]] || fail "the --build-only --nocheck fixture should start without a PKGBUILD"
 build_only=1 nocheck=1 run_aur "$repo"
+status=$?
 grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" && fail "--build-only --nocheck should skip the check() target check"
+if (( status != 0 )); then
+    fail "--build-only --nocheck with a missing check() target should succeed, got $status"
+fi
+grep -Fq "[aur] Preparation complete." "$tmp/run.out" || fail "--build-only --nocheck should finish preparing the recipe"
+grep -Fxq 'pkgver=1.0.0' "$repo/aur/PKGBUILD" || fail "--build-only --nocheck should write the PKGBUILD for v1.0.0"
+grep -Fq 'make missing-target' "$repo/aur/PKGBUILD" || fail "the prepared PKGBUILD should keep check() with the missing target"
 nocheck=1 run_aur "$repo" && fail "--nocheck without --build-only should still check targets"
 grep -Fq "$(refuse_msg missing-target)" "$tmp/run.err" || fail "expected the missing target without --build-only"
 
