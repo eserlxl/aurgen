@@ -1303,9 +1303,9 @@ _aur_pkgrel_lower() {
 # Refuse a pkgrel below the one origin's master publishes for the same epoch and pkgver: pacman
 # takes it as older, so users never get the update. HEAD is not the reference, since an unpushed
 # commit is not published. Without a clone, a fetched master or its .SRCINFO, nothing is compared.
-# Usage: _aur_check_deploy_pkgrel <aur_repo_path> <epoch> <pkgver> <pkgrel>
+# Usage: _aur_check_deploy_pkgrel <aur_repo_path> <pkgname> <epoch> <pkgver> <pkgrel>
 _aur_check_deploy_pkgrel() {
-    local aur_repo_path="$1" epoch="$2" pkgver="$3" pkgrel="$4" published pub_epoch pub_pkgver pub_pkgrel
+    local aur_repo_path="$1" pkgname="$2" epoch="$3" pkgver="$4" pkgrel="$5" published pub_epoch pub_pkgver pub_pkgrel
     # git -C in a stray directory would read the repository above it.
     aur_is_clone_root "$aur_repo_path" || return 0
     # A dry run must not fetch a partial clone's missing objects.
@@ -1317,6 +1317,13 @@ _aur_check_deploy_pkgrel() {
     [[ "${epoch:-0}" == "${pub_epoch:-0}" && "$pkgver" == "$pub_pkgver" ]] || return 0
     _aur_pkgrel_lower "$pkgrel" "$pub_pkgrel" || return 0
     err "[aur-integration] Refusing to deploy ${epoch:+${epoch}:}${pkgver}-${pkgrel}: origin's master in $aur_repo_path already publishes ${pub_epoch:+${pub_epoch}:}${pub_pkgver}-${pub_pkgrel}, and pacman treats the lower pkgrel as older"
+    # A dry run skips the upstream check, so the clone can still lack the fetched master: the real
+    # run sends it to a pull and a regeneration, which drops a hand-raised pkgrel.
+    if ! GIT_NO_LAZY_FETCH="${dry_run:-0}" _aur_clone_git "$aur_repo_path" \
+        merge-base --is-ancestor "$AUR_PUBLISH_REF" HEAD 2>/dev/null; then
+        err "[aur-integration] AUR clone $aur_repo_path lacks commits of the last fetched origin/master; run $(aurgen_next_cmd) aur-pull$(_aur_sibling_package_option "$pkgname"), then $(_aur_redeploy_hint "$pkgname")"
+        return 1
+    fi
     err "[aur-integration] Raise pkgrel above ${pub_pkgrel} in aur/PKGBUILD, then run '$(aurgen_next_cmd) aur-deploy'; generating again can drop that edit"
     return 1
 }
@@ -1801,7 +1808,7 @@ _aur_deploy_to_repo() {
         _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
     # A dry run compares with the last fetched state.
-    _aur_check_deploy_pkgrel "$aur_repo_path" "$src_epoch" "$src_pkgver" "$src_pkgrel" || return 1
+    _aur_check_deploy_pkgrel "$aur_repo_path" "$pkgname" "$src_epoch" "$src_pkgver" "$src_pkgrel" || return 1
 
     local stale
     local -a stale_files=()

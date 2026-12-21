@@ -864,7 +864,9 @@ Only `aur` mode derives `pkgrel` from the published package. `aurgen git` keeps 
 raised the published `pkgrel`, the generated one is lower for the same `pkgver`, and pacman would
 treat it as older. `--deploy git` and `aur-deploy` refuse that: a `pkgrel` below the one on `origin`'s
 `master` at the same `epoch` and `pkgver` stops the deploy before anything is copied, and the error
-names both versions. A dry run and an offline deploy compare with the last fetched `master`. An equal
+names both versions. A dry run and an offline deploy compare with the last fetched `master`; when the
+clone lacks commits of that `master`, the refusal names `aurgen aur-pull` instead of raising `pkgrel`,
+since the real deploy refuses a behind clone and the pull and regeneration drop a hand edit. An equal
 `pkgrel` with changed content, an older `pkgver` and an older `epoch` are not refused, so still pull
 and generate without `--deploy`, then compare the versions:
 

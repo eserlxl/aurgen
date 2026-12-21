@@ -435,6 +435,24 @@ pkgrel_refused lower-pull 1.0.0-1 1.0.0-2 aurgen --pull --deploy git
 pkgrel_refused lower-deploy 1.0.0-1 1.0.0-2 aurgen aur-deploy
 pkgrel_refused lower-dry 1.0.0-1 1.0.0-2 aurgen --dry-run aur-deploy
 pkgrel_refused lower-cfg 1.0.0-1 1.0.0-2 "$stray_next" -c "$stray_cfg" aur-deploy
+# A dry run skips the behind check: a clone behind the fetched master is sent to aur-pull, since the
+# real deploy refuses it as behind and the pull and regeneration would drop a hand-raised pkgrel.
+git -C "$git_clone" reset -q --hard HEAD^ || exit 1
+behind_head=$(git -C "$git_clone" rev-parse HEAD)
+behind_remote=$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')
+if run lower-behind --dry-run aur-deploy; then
+    fail "lower-behind: a dry run accepted 1.0.0-1 over 1.0.0-2" lower-behind
+fi
+grep -Fq "Refusing to deploy 1.0.0-1: origin's master in $git_clone already publishes 1.0.0-2," "$tmp/lower-behind.err" \
+    || fail "lower-behind: the refusal does not name 1.0.0-1 and 1.0.0-2" lower-behind
+grep -Fq "AUR clone $git_clone lacks commits of the last fetched origin/master; run aurgen aur-pull --package testpkg-git, then run aurgen git" "$tmp/lower-behind.err" \
+    || fail "lower-behind: the refusal does not name aur-pull" lower-behind
+! grep -Fq "Raise pkgrel above" "$tmp/lower-behind.err" || fail "lower-behind: a behind clone was told to raise pkgrel" lower-behind
+[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$behind_head" ]] || fail "lower-behind moved the clone's HEAD" lower-behind
+[[ -z "$(git -C "$git_clone" status --porcelain)" ]] || fail "lower-behind changed files in the clone" lower-behind
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')" == "$behind_remote" ]] \
+    || fail "lower-behind changed the AUR remote" lower-behind
+git -C "$git_clone" reset -q --hard "$comaint" || exit 1
 new_pkgrel=3
 review_step review-fix "${review_cmds[@]:3:3}" || fail "the documented correction and preview failed" review-fix
 grep -Fq "Deploying to AUR repository: $git_clone" "$tmp/review-fix.out" || fail "review-fix: the preview does not name $git_clone" review-fix
