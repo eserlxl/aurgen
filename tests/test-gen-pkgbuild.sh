@@ -1319,10 +1319,11 @@ if ! (
     # shellcheck source=../lib/project-metadata.sh
     source "$ROOT/lib/project-metadata.sh"
     mapfile -t desc_lines < <(cd "$other_cwd" && detect_project_description "$desc_root" somepkg 1)
-    [[ "${desc_lines[0]}" == github ]]
-    [[ "$(realpath "${desc_lines[1]}")" == "$(realpath "$desc_root")" ]]
+    # errexit is off inside an if condition, so each assertion must exit by itself.
+    [[ "${desc_lines[0]}" == github ]] || exit 1
+    [[ "$(realpath "${desc_lines[1]}")" == "$(realpath "$desc_root")" ]] || exit 1
 ); then
-    echo "detect_project_description queried gh outside the given root"
+    echo "detect_project_description did not report a github description queried from the given root"
     exit 1
 fi
 
