@@ -7,7 +7,8 @@
 # See the LICENSE file in the project root for details.
 
 # aurgen --pull aur and --pull git fast-forward a behind AUR clone before aur/ is cleaned, so aur
-# reads the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command. A
+# reads the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command. git keeps
+# the template's pkgrel, so the documented VCS review must catch and correct a lower one. A
 # diverged or dirty clone stops the run before aur/ or any release is touched, a missing clone is
 # skipped, --dry-run changes neither the clone nor aur/, and --json keeps one document on stdout.
 
@@ -322,7 +323,8 @@ mv "$tmp/clone-real" "$clone"
 # --- 9. --pull --deploy git pulls the <name>-git clone. ---
 git_clone="$clones/testpkg-git"
 setup_aur testpkg-git "$AUR_FAKE_REMOTE_GIT"
-comaint=$(comaint_push testpkg-git 2 "git co-maintainer edit") || exit 1
+# These edits keep pkgrel 1, the generated one; section 9b covers a rebuild that raised it.
+comaint=$(comaint_push testpkg-git 1 "git co-maintainer edit") || exit 1
 aur_head=$(git -C "$clone" rev-parse HEAD)
 run git --pull --deploy git || fail "--pull --deploy git failed with a behind clone" git
 grep -Fq "[aur-pull] Fast-forwarded $git_clone by 1 commit(s)" "$tmp/git.out" || fail "git: the -git clone was not pulled" git
@@ -332,10 +334,94 @@ grep -Fq "[aur-pull] Fast-forwarded $git_clone by 1 commit(s)" "$tmp/git.out" ||
 [[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "git: the testpkg clone changed" git
 
 # --json --pull --deploy git prints one document as well.
-comaint_push testpkg-git 3 "git co-maintainer edit 2" >/dev/null || exit 1
+comaint_push testpkg-git 1 "git co-maintainer edit 2" >/dev/null || exit 1
 run git-json --json --pull --deploy git || fail "--json --pull --deploy git failed" git-json
 jq -e --slurp 'length == 1 and .[0].package == "testpkg-git" and .[0].deploy.pushed == true' "$tmp/git-json.out" >/dev/null \
     || fail "git-json: stdout is not one deploy document" git-json
+
+# --- 9b. A co-maintainer's rebuild raised the -git pkgrel at the same pkgver. git mode keeps the
+# template's pkgrel, so doc/USAGE.md gives a review: pull and generate without deploying, compare
+# the versions, correct aur/PKGBUILD and deploy it alone. The guide must give exactly these
+# commands, which run here in order; the published pkgrel must never go down. ---
+review_heading='### Reviewing a Pulled VCS Release'
+# shellcheck disable=SC2016 # The guide's lines, expanded only when review_step runs them.
+review_cmds=(
+    'aurgen [-c <file>] --pull git'
+    'aurgen [-c <file>] aur-status'
+    'vercmp <generated> <published>'
+    'root=$(git rev-parse --show-toplevel) &&'
+    "sed -i 's/^pkgrel=.*/pkgrel=<pkgrel>/' \"\$root/aur/PKGBUILD\" &&"
+    'aurgen [-c <file>] --dry-run aur-deploy'
+    'aurgen [-c <file>] aur-deploy'
+)
+if [[ -f "$ROOT/doc/USAGE.md" ]]; then
+    # The code lines of the section, without their trailing comments.
+    review_doc=$(awk -v h="$review_heading" '
+        $0 == h { on = 1; next }
+        on && /^```/ { code = !code; next }
+        on && !code && /^#/ { exit }
+        on && code { sub(/[[:space:]]+# .*/, ""); print }
+    ' "$ROOT/doc/USAGE.md")
+    [[ "$review_doc" == "$(printf '%s\n' "${review_cmds[@]}")" ]] \
+        || fail "doc/USAGE.md '$review_heading' does not give the commands this test runs: $review_doc"
+    for guide in "$ROOT/doc/USAGE.md" "$ROOT/doc/AUR.md" "$ROOT/doc/AUR-INTEGRATION.md"; do
+        [[ -f "$guide" ]] || continue
+        grep -Fq '#reviewing-a-pulled-vcs-release)' "$guide" || fail "$guide does not link the VCS version review"
+        # Deploying a pulled VCS package without the review is what lowers the published pkgrel.
+        if stale=$(grep -Eno -e '^aurgen .*--pull --deploy git' -e '`aurgen \[-c <file>\] --pull --deploy git`' \
+            -e '--deploy aur` \(or `(--deploy )?git`\)' "$guide"); then
+            fail "$guide still deploys a pulled VCS package without a review: $stale"
+        fi
+    done
+else
+    printf 'SKIP: doc/USAGE.md absent (trimmed source tree), VCS review doc rows not run\n'
+fi
+generated="" published="" new_pkgrel=""
+# Usage: review_step <name> <documented line>...; runs the lines without -c, placeholders filled in.
+review_step() {
+    local name="$1" script
+    shift
+    script=$(printf '%s\n' "$@")
+    script="${script//' [-c <file>]'/}"
+    script="${script//'<generated>'/"$generated"}"
+    script="${script//'<published>'/"$published"}"
+    script="${script//'<pkgrel>'/"$new_pkgrel"}"
+    (
+        cd "$repo" || exit 1
+        # shellcheck disable=SC2329 # Called by the documented lines.
+        aurgen() { "$ROOT/bin/aurgen" -n "$@" </dev/null; }
+        eval "$script"
+    ) >|"$tmp/$name.out" 2>|"$tmp/$name.err"
+}
+comaint=$(comaint_push testpkg-git 2 "git co-maintainer rebuild") || exit 1
+review_step review-gen "${review_cmds[0]}" || fail "the documented pull and generation failed" review-gen
+[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$comaint" ]] || fail "review-gen: the -git clone is not at the co-maintainer's commit" review-gen
+review_status=0
+review_step review-status "${review_cmds[1]}" || review_status=$?
+(( review_status == 3 )) || fail "review-status: aur-status exited $review_status, not 3 for a pending deploy" review-status
+version_line=$(grep -m 1 -E '^Version: AUR [^ ]+, generated [^ ]+ ' "$tmp/review-status.out") \
+    || fail "review-status: no Version line" review-status
+read -r _ _ published _ generated _ <<< "$version_line"
+published="${published%,}"
+[[ "$published" == 1.0.0-2 ]] || fail "review-status: the published version is $published, not the pulled 1.0.0-2" review-status
+review_step review-cmp "${review_cmds[2]}" || fail "the documented vercmp failed" review-cmp
+# Only 1 passes the review uncorrected; a pkgrel that is not above the published one must not.
+[[ "$(<"$tmp/review-cmp.out")" =~ ^(0|-1)$ ]] || fail "review-cmp: the review lets $generated through over $published" review-cmp
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$comaint" ]] \
+    || fail "review: something was published before the review" review-gen
+new_pkgrel=3
+review_step review-fix "${review_cmds[@]:3:3}" || fail "the documented correction and preview failed" review-fix
+grep -Fq "Deploying to AUR repository: $git_clone" "$tmp/review-fix.out" || fail "review-fix: the preview does not name $git_clone" review-fix
+grep -qx -- '+pkgrel=3' "$tmp/review-fix.out" || fail "review-fix: the preview does not raise pkgrel" review-fix
+[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$comaint" ]] || fail "review-fix: the preview committed" review-fix
+review_step review-deploy "${review_cmds[6]}" || fail "the documented standalone deploy failed" review-deploy
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse 'refs/heads/master^')" == "$comaint" ]] \
+    || fail "review-deploy: the deploy commit is not on the co-maintainer's commit" review-deploy
+git -C "$AUR_FAKE_REMOTE_GIT" show refs/heads/master:.SRCINFO > "$tmp/review.srcinfo" || exit 1
+git -C "$AUR_FAKE_REMOTE_GIT" show refs/heads/master:PKGBUILD > "$tmp/review.pkgbuild" || exit 1
+[[ "$(srcinfo_pkgrel "$tmp/review.srcinfo")" == 3 ]] || fail "review-deploy: the published .SRCINFO lost the reviewed pkgrel" review-deploy
+grep -qx 'pkgrel=3' "$tmp/review.pkgbuild" || fail "review-deploy: the published PKGBUILD lost the reviewed pkgrel" review-deploy
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$aur_head" ]] || fail "review: the testpkg clone changed" review-deploy
 
 # --- 10. A hand-written recipe with another pkgbase publishes to that clone, which --pull never
 # names: the documented recovery checks aur/.SRCINFO, previews and runs a bare aur-pull, then
@@ -366,7 +452,7 @@ if [[ -f "$integ" && -f "$usage" && -f "$aur_ref" ]]; then
     # The combined command is tied to the configured package's clones and sends another pkgbase
     # to the standalone pull.
     for want in '`aurgen [-c <file>] --pull --deploy aur` when the refused clone is `<aur_repo_dir>/<name>`' \
-        '`aurgen [-c <file>] --pull --deploy git` when it is `<aur_repo_dir>/<name>-git`' \
+        'When it is `<aur_repo_dir>/<name>-git`' '`aurgen [-c <file>] --pull git` and review the version' \
         'never from the recipe' '`pkgbase` differs' 'standalone pull'; do
         grep -Fq -- "$want" <<< "$combined_line" || fail "$integ combined pull does not say: $want"
     done
