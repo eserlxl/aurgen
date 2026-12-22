@@ -355,14 +355,17 @@ grep -Fxq '  #   - "shellcheck"' "$opt_repo/aur/aurgen.install.yaml" || \
 run_aurgen "$opt_repo" "$tmp/opt-val.out" "$tmp/opt-val.err" config validate || \
     fail_with "config validate rejected config init output with optdepends lines" "$tmp/opt-val.out" "$tmp/opt-val.err"
 
-# config init and config generate write system paths for FHS-mirroring lib, etc and share trees.
+# config init and config generate write system paths for FHS-mirroring lib, etc and share trees,
+# also with files beside them that do not ship (untracked, or dropped by the source filter).
 fhs_repo="$tmp/fhs-repo"
 mkdir -p "$fhs_repo/share/applications" "$fhs_repo/share/fhs-init" "$fhs_repo/etc/fhs-init" "$fhs_repo/lib/systemd/system"
 git -C "$fhs_repo" init -q -b main
 git -C "$fhs_repo" remote add origin "https://github.com/example/fhs-init.git"
 touch "$fhs_repo/share/applications/x.desktop" "$fhs_repo/share/fhs-init/d.conf" \
     "$fhs_repo/etc/fhs-init/x.conf" "$fhs_repo/lib/systemd/system/x.service"
+touch "$fhs_repo/share/README.md"
 git -C "$fhs_repo" add share etc lib
+touch "$fhs_repo/share/notes.txt~"
 fhs_cfg="$fhs_repo/aur/aurgen.install.yaml"
 for action in init generate; do
     rm -f "$fhs_cfg"

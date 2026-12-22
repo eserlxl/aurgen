@@ -411,6 +411,13 @@ run_aurgen "$fhs_repo" "$tmp/fhs-show.out" "$tmp/fhs-show.err" config show || \
 for line in "lib: usr/lib (read-only)" "etc: etc (read-only)" "share: usr/share (read-only)"; do
     grep -Fxq "$line" "$tmp/fhs-show.out" || fail_with "config show lacks '$line'" "$tmp/fhs-show.out"
 done
+# Files that do not ship (untracked, or dropped by the source filter) change nothing.
+touch "$fhs_repo/share/notes.txt~" "$fhs_repo/share/README.md"
+git -C "$fhs_repo" add share/README.md
+run_aurgen "$fhs_repo" "$tmp/fhs-stray.out" "$tmp/fhs-stray.err" config detect || \
+    fail_with "config detect failed with unshipped files in share/" "$tmp/fhs-stray.out" "$tmp/fhs-stray.err"
+grep -Fxq "  copy_dirs: lib -> usr/lib (644), etc -> etc (644), share -> usr/share (644)" "$tmp/fhs-stray.out" || \
+    fail_with "unshipped files changed the detected destination" "$tmp/fhs-stray.out"
 loose_repo="$tmp/loose-repo"
 mkdir -p "$loose_repo/share"
 git -C "$loose_repo" init -q -b main

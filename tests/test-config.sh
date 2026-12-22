@@ -1143,6 +1143,45 @@ if ! (
     done
     build_file=""
 
+    # In a Git work tree only tracked files that the source filter keeps count.
+    # expect_git_dest <destination> <label>: the share destination of the current tree.
+    expect_git_dest() {
+        load_aurgen_config || exit 1
+        if [[ "$COPY_RULES_SHARE" != "$1:read-only:" ]]; then
+            echo "share in a Git work tree, $2: expected $1, got $COPY_RULES_SHARE" >&2
+            exit 1
+        fi
+    }
+    rm -rf "$PROJECT_ROOT"
+    share="$PROJECT_ROOT/share"
+    mkdir -p "$share/applications" "$share/fhsdemo" "$share/doc/fhsdemo" "$share/private"
+    git -C "$PROJECT_ROOT" init -q -b main
+    touch "$share/applications/x.desktop" "$share/fhsdemo/data" "$share/doc/fhsdemo/notes.txt"
+    expect_git_dest 'usr/share/$pkgname' "nothing tracked"
+    git -C "$PROJECT_ROOT" add share
+    expect_git_dest usr/share "tracked FHS layout"
+    touch "$share/notes.txt~" "$share/fhsdemo.conf" "$share/private/x" "$share/doc/loose"
+    expect_git_dest usr/share "untracked entries"
+    touch "$share/README.md" "$share/.hidden"
+    git -C "$PROJECT_ROOT" add share/README.md share/.hidden
+    expect_git_dest usr/share "tracked entries the filter drops"
+    for entry in fhsdemo.conf private/x doc/loose; do
+        git -C "$PROJECT_ROOT" add "share/$entry"
+        expect_git_dest 'usr/share/$pkgname' "tracked $entry"
+        git -C "$PROJECT_ROOT" rm -q --cached "share/$entry"
+    done
+    ln -s ../target "$share/man"
+    git -C "$PROJECT_ROOT" add share/man
+    expect_git_dest 'usr/share/$pkgname' "tracked symlink"
+    git -C "$PROJECT_ROOT" rm -q --cached share/man
+    # A linked share/ is judged by the files of its target.
+    git -C "$PROJECT_ROOT" rm -rq --cached share
+    mv "$share" "$PROJECT_ROOT/data"
+    ln -s data "$share"
+    git -C "$PROJECT_ROOT" add share data/applications data/fhsdemo
+    expect_git_dest usr/share "linked share/"
+    rm -rf "$PROJECT_ROOT"
+
     # A configured destination is never changed.
     mkdir -p "$AUR_DIR" "$PROJECT_ROOT/share/applications"
     printf 'data:\n  source: share\n  destination: usr/share/$pkgname\n  permissions: read-only\n' > "$AUR_DIR/aurgen.install.yaml"

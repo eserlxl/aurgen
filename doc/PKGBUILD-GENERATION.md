@@ -194,10 +194,12 @@ aur_integration:
 
 **FHS layouts in `lib/`, `etc/` and `share/`:** when one of these directories already mirrors the system tree, its default destination is the parent directory instead of `<parent>/$pkgname`. `share/applications/x.desktop` then installs as `usr/share/applications/x.desktop`, and `share/<pkgname>/d.conf` as `usr/share/<pkgname>/d.conf`. This applies when all of these hold:
 
-- Every top-level entry is a real directory (no loose files or symlinks, hidden ones included).
+- Every top-level entry is a real directory (no loose files or symlinks).
 - At least one has the package name or a system-wide name from the table.
 - Every other one has an accompanying name from the table. `share/doc` and `share/licenses` count only when they hold nothing but a `<pkgname>/` directory.
 - The build system does not install the project itself. CMake, Meson, Python, Node and a Makefile with an `install` rule do, so their own installer writes the system paths.
+
+In a Git work tree only the files that ship count: tracked files that the source filter keeps. An untracked editor backup, an ignored file or a filtered `share/README.md` does not change the destination. Outside a Git work tree every entry on disk counts, hidden ones included.
 
 | Source | System-wide names | Accompanying names | Destination |
 |--------|-------------------|--------------------|-------------|

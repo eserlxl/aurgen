@@ -450,26 +450,64 @@ aurgen_config_file() {
     fi
 }
 
+# Source project-metadata.sh unless <function>, one of its functions, is already defined.
+# Usage: _config_load_project_metadata <function>
+_config_load_project_metadata() {
+    local lib_dir
+    declare -F "$1" >/dev/null 2>&1 && return 0
+    lib_dir="${LIB_INSTALL_DIR:-}"
+    if [[ -z "$lib_dir" || ! -f "$lib_dir/project-metadata.sh" ]]; then
+        lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+    fi
+    # shellcheck source=project-metadata.sh
+    # shellcheck disable=SC1091
+    . "$lib_dir/project-metadata.sh"
+}
+
 # Whether the detected build system installs the project itself. Its installer then writes
 # the system paths, and python -m installer refuses a file that copy_tree wrote first.
 # Usage: _buildsys_installs_project <project_root>
 _buildsys_installs_project() {
-    local root="$1" lib_dir
-    if ! declare -F detect_buildsys >/dev/null 2>&1; then
-        lib_dir="${LIB_INSTALL_DIR:-}"
-        if [[ -z "$lib_dir" || ! -f "$lib_dir/project-metadata.sh" ]]; then
-            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
-        fi
-        # shellcheck source=project-metadata.sh
-        # shellcheck disable=SC1091
-        . "$lib_dir/project-metadata.sh"
-    fi
+    local root="$1"
+    _config_load_project_metadata detect_buildsys
     case "$(detect_buildsys "$root")" in
         cmake|meson|python|python-pep517|node) return 0 ;;
         make) makefile_has_install_rule "$root/Makefile" ;;
         # Rust and Go install only a binary; copy rules install the rest.
         *) return 1 ;;
     esac
+}
+
+# Print the paths below the project directory <tree>, relative to it, one per line; a
+# directory ends in a slash. In a Git work tree these are the tracked files the source
+# filter ships, so an untracked, ignored or filtered file never counts. Elsewhere they are
+# the first two levels of the directory.
+# Usage: _copy_source_paths <tree>
+_copy_source_paths() {
+    local dir="$PROJECT_ROOT/$1" root real prefix="" file
+    [[ -d "$dir" ]] || return 0
+    if [[ "$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null || true)" != true ]]; then
+        find "$dir/" -mindepth 1 -maxdepth 2 \( -type d -printf '%P/\n' -o -printf '%P\n' \) 2>/dev/null
+        return
+    fi
+    # Git lists the files of a linked tree under its target. copy_tree refuses a target
+    # outside the project.
+    root="$(realpath -e -- "$PROJECT_ROOT")" || return 1
+    real="$(realpath -e -- "$dir")" || return 1
+    if [[ "$real" != "$root" ]]; then
+        [[ "$real" == "$root"/* ]] || return 0
+        prefix="${real#"$root"/}/"
+    fi
+    _config_load_project_metadata filter_pkgbuild_sources
+    aurgen_ls_files "$PROJECT_ROOT" -- ":(literal)${prefix:-.}" | filter_pkgbuild_sources |
+        while IFS= read -r file; do
+            file="${file#"$prefix"}"
+            # Git lists a submodule without a trailing slash.
+            if [[ -d "$real/$file" && ! -L "$real/$file" ]]; then
+                file+="/"
+            fi
+            printf '%s\n' "$file"
+        done
 }
 
 # Print the default destination of the project's lib, etc or share directory. A directory
@@ -479,7 +517,7 @@ _buildsys_installs_project() {
 # layout, and a project its build system installs, keeps <tree>/$pkgname.
 # Usage: _default_copy_destination <lib|etc|share>
 _default_copy_destination() {
-    local tree="$1" rule="" known="" standard="" dest name path entry mirrors=0
+    local tree="$1" rule="" known="" standard="" dest name paths path entry mirrors=0
     # A known name marks a system tree; a standard name may only accompany one.
     case "$tree" in
         lib)
@@ -504,25 +542,26 @@ _default_copy_destination() {
         # The first load runs before PKGNAME is set from the lowercased REPO_NAME.
         name="${PKG_NAME:-${REPO_NAME:-${PKGNAME:-}}}"
         name="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-        for path in "$PROJECT_ROOT/$tree"/* "$PROJECT_ROOT/$tree"/.[!.]* "$PROJECT_ROOT/$tree"/..?*; do
-            [[ -e "$path" || -L "$path" ]] || continue
-            entry="${path##*/}"
+        paths="$(_copy_source_paths "$tree")" || true
+        while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            entry="${path%%/*}"
             # copy_tree installs a symlink as a link, so a linked directory is a loose entry.
-            if [[ -d "$path" && ! -L "$path" ]]; then
+            if [[ "$path" == */* ]]; then
                 if [[ "$entry" == "$name" || " $known " == *" $entry "* ]]; then
                     mirrors=1
                     continue
                 elif [[ " $standard " == *" $entry "* ]]; then
                     continue
                 elif [[ "$tree/$entry" == share/doc || "$tree/$entry" == share/licenses ]] &&
-                    [[ -z "$(find "$path" -mindepth 1 -maxdepth 1 ! \( -type d -name "$name" \) -print -quit)" ]]; then
+                    [[ "$path" == "$entry/" || "$path" == "$entry/$name/"* ]]; then
                     # Both hold one directory per package.
                     continue
                 fi
             fi
             mirrors=0
             break
-        done
+        done <<< "$paths"
     fi
     if (( mirrors )) && ! _buildsys_installs_project "$PROJECT_ROOT"; then
         dest="${dest%/\$pkgname}"
