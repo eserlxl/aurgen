@@ -530,7 +530,8 @@ detect_buildsys() {
 # Print "none" for a project without a build system whose files are scripts, configs, docs or
 # data (installed as they are), else "unknown" (placeholder build steps). A helper script such
 # as autogen.sh does not make a project with compiled sources a no-build one, but a script
-# project stays no-build when its only compiled sources are test, example, contrib or doc files.
+# or data project stays no-build when its only compiled sources are test, example, contrib or
+# doc files.
 # gen_pkgbuild0, doctor and config detect all use it, so they agree.
 # Usage: nobuild_kind <project_root> <aur_dir>
 # Usage: _nobuild_has <root> <aur_dir> <find tests...>
@@ -544,15 +545,10 @@ _nobuild_has() {
 
 nobuild_kind() {
     local root="$1" aur_dir="$2"
-    if _nobuild_has "$root" "$aur_dir" \( -executable -name "*.sh" \) -o -name "*.py" -o -name "*.pl" -o -name "*.rb" -o -name "*.js"; then
-        if _has_compiled_source "$root" main; then
-            printf 'unknown\n'
-        else
-            printf 'none\n'
-        fi
-    elif project_compiles "$root"; then
+    if project_compiles "$root"; then
         printf 'unknown\n'
-    elif _nobuild_has "$root" "$aur_dir" -name "*.conf" -o -name "*.cfg" -o -name "*.ini" -o -name "*.json" -o -name "*.yaml" -o -name "*.yml" -o -name "*.toml" \
+    elif _nobuild_has "$root" "$aur_dir" \( -executable -name "*.sh" \) -o -name "*.py" -o -name "*.pl" -o -name "*.rb" -o -name "*.js" \
+        || _nobuild_has "$root" "$aur_dir" -name "*.conf" -o -name "*.cfg" -o -name "*.ini" -o -name "*.json" -o -name "*.yaml" -o -name "*.yml" -o -name "*.toml" \
         || _nobuild_has "$root" "$aur_dir" -name "*.md" -o -name "*.txt" -o -name "*.rst" -o -name "*.html" \
         || _nobuild_has "$root" "$aur_dir" -name "*.dat" -o -name "*.csv" -o -name "*.xml" -o -name "*.sql"; then
         printf 'none\n'
@@ -572,25 +568,26 @@ _is_side_path() {
     return 1
 }
 
-# Whether the packaged tracked files include a C, C++, Rust, Go or Vala source. With "main",
-# sources in such side directories do not count.
-# Usage: _has_compiled_source <root> [main]
+# Whether the packaged tracked files include a C, C++, Rust, Go or Vala source outside such
+# side directories.
+# Usage: _has_compiled_source <root>
 _has_compiled_source() {
-    local root="$1" scope="${2:-}" tracked
+    local root="$1" tracked
     git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
     while IFS= read -r tracked; do
         case "$tracked" in
             *.c|*.cc|*.cpp|*.cxx|*.c++|*.rs|*.go|*.vala) ;;
             *) continue ;;
         esac
-        [[ "$scope" == main ]] && _is_side_path "$tracked" && continue
+        _is_side_path "$tracked" && continue
         return 0
     done < <(aurgen_ls_files "$root" | filter_pkgbuild_sources)
     return 1
 }
 
 # A Makefile can drive a shell project. arch=any unless a compiler is involved:
-# a compiled build system, or a tracked C, C++, Rust, Go or Vala source.
+# a compiled build system, or a tracked C, C++, Rust, Go or Vala source that is not a test,
+# example, contrib or doc file. nobuild_kind asks the same, so arch and build system agree.
 project_compiles() {
     local root="${1:-${PROJECT_ROOT:-}}"
     local buildsys

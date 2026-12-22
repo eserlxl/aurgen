@@ -1667,6 +1667,11 @@ mkdir -p "$cc_repo/tests/fixtures"
 git -C "$cc_repo" mv src/main.c tests/fixtures/sample.c
 run_cc_doctor cc-fixture || fail "doctor called a script project with a C fixture not ready" "$tmp/cc-fixture.out"
 grep -Eq '\[PASS\][[:space:]]+Build system:[[:space:]]+none' "$tmp/cc-fixture.out" || fail "a C fixture made the script project compiled for doctor" "$tmp/cc-fixture.out"
+# Without the executable script only documents and data are left, and the verdict is the same.
+chmod -x "$cc_repo/autogen.sh"
+run_cc_doctor cc-data || fail "doctor called a data project with a C fixture not ready" "$tmp/cc-data.out"
+grep -Eq '\[PASS\][[:space:]]+Build system:[[:space:]]+none' "$tmp/cc-data.out" || fail "a C fixture made the data project compiled for doctor" "$tmp/cc-data.out"
+chmod +x "$cc_repo/autogen.sh"
 mkdir -p "$cc_repo/src"
 git -C "$cc_repo" mv tests/fixtures/sample.c src/main.c
 # A valid stamp-less PKGBUILD.0 is hand-written: aur uses it, so doctor only warns.

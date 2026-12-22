@@ -1173,12 +1173,12 @@ for helper in autogen.sh tools/gen.py; do
     ) || exit 1
 done
 
-# A script project stays no-build when its only compiled sources are test, example or contrib
-# files, and a real git run accepts its recipe. The same file under src/, or without a script,
-# still counts as a compiled source.
+# A script or data project stays no-build with arch=any when its only compiled sources are test,
+# example or contrib files, and a real git run accepts its recipe. The same file under src/ is a
+# compiled source and the run is refused. Without any payload the project is unknown.
 n=0
 for pair in run.sh:tests/fixtures/sample.c app.py:FIXTURES/x.cpp app.pl:Examples/hello.go \
-    app.rb:contrib/helper.rs app.js:pkg/testdata/x.vala; do
+    app.rb:contrib/helper.rs app.js:pkg/testdata/x.vala red.yaml:examples/demo.c; do
     payload="${pair%%:*}" stray="${pair#*:}"
     stray_repo="$tmp/stray-$((n += 1))"
     mkdir -p "$stray_repo/aur" "$stray_repo/${stray%/*}" "$stray_repo/src"
@@ -1196,20 +1196,32 @@ for pair in run.sh:tests/fixtures/sample.c app.py:FIXTURES/x.cpp app.pl:Examples
         # shellcheck source=../lib/gen-pkgbuild0.sh
         source "$ROOT/lib/gen-pkgbuild0.sh"
         got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
-        [[ "$got" == none ]] || { echo "$stray made the script project with $payload compiled: [$got]"; exit 1; }
+        [[ "$got" == none ]] || { echo "$stray made the project with $payload compiled: [$got]"; exit 1; }
         gen_pkgbuild0 > "$tmp/out-stray.log" 2>&1 || { echo "generation failed beside $stray"; cat "$tmp/out-stray.log"; exit 1; }
         : >| "$AUR_DIR/.PKGBUILD.0.stamp"
         export PKGBUILD0="$AUR_DIR/PKGBUILD.0"
+        grep -Fxq "arch=('any')" "$PKGBUILD0" \
+            || { echo "$stray made the project with $payload arch-specific"; grep '^arch=' "$PKGBUILD0"; exit 1; }
         dry_run=0
         pkgbuild0_refuse_placeholder git > "$tmp/out-stray.log" 2>&1 \
-            || { echo "git refused a script project with $stray"; cat "$tmp/out-stray.log"; exit 1; }
+            || { echo "git refused the project with $payload and $stray"; cat "$tmp/out-stray.log"; exit 1; }
         cp "$stray_repo/$stray" "$stray_repo/src/"
         git -C "$stray_repo" add src
         got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
         [[ "$got" == unknown ]] || { echo "src/${stray##*/} beside $payload is not a compiled source: [$got]"; exit 1; }
+        dry_run=1
+        gen_pkgbuild0 > "$tmp/out-stray.log" 2>&1 || { echo "generation failed with src/${stray##*/}"; cat "$tmp/out-stray.log"; exit 1; }
+        : >| "$AUR_DIR/.PKGBUILD.0.stamp"
+        grep -Fxq "arch=('x86_64' 'aarch64')" "$PKGBUILD0" \
+            || { echo "src/${stray##*/} did not make the project arch-specific"; grep '^arch=' "$PKGBUILD0"; exit 1; }
+        dry_run=0
+        if pkgbuild0_refuse_placeholder git > "$tmp/out-stray.log" 2>&1; then
+            echo "git accepted the placeholder recipe of a project with src/${stray##*/}"
+            exit 1
+        fi
         git -C "$stray_repo" rm -qrf src "$payload"
         got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
-        [[ "$got" == unknown ]] || { echo "$stray without a script is not a compiled source: [$got]"; exit 1; }
+        [[ "$got" == unknown ]] || { echo "$stray without a payload is not unknown: [$got]"; exit 1; }
     ) || exit 1
 done
 

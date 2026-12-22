@@ -407,6 +407,33 @@ run_aurgen "$src_repo" "$tmp/src-fixture.out" "$tmp/src-fixture.err" config dete
     fail_with "config detect failed on a script project with a C fixture" "$tmp/src-fixture.out" "$tmp/src-fixture.err"
 grep -Fxq "  build_system: none" "$tmp/src-fixture.out" || fail_with "a C fixture made the script project compiled" "$tmp/src-fixture.out"
 grep -Fxq "  install_mode: copy-rules" "$tmp/src-fixture.out" || fail_with "a C fixture changed the copy-rules install_mode" "$tmp/src-fixture.out"
+grep -Fxq "  arch: any (script/data)" "$tmp/src-fixture.out" || fail_with "a C fixture made the script project arch-specific" "$tmp/src-fixture.out"
+# A Makefile that drives the same scripts does not change arch; the same file under src/ does.
+printf 'all:\n\t@true\n' >| "$src_repo/Makefile"
+git -C "$src_repo" add Makefile
+run_aurgen "$src_repo" "$tmp/make-fixture.out" "$tmp/make-fixture.err" config detect || \
+    fail_with "config detect failed on a Makefile project with a C fixture" "$tmp/make-fixture.out" "$tmp/make-fixture.err"
+grep -Fxq "  build_system: make" "$tmp/make-fixture.out" || fail_with "expected the make build_system" "$tmp/make-fixture.out"
+grep -Fxq "  arch: any (script/data)" "$tmp/make-fixture.out" || fail_with "a C fixture made the Makefile project arch-specific" "$tmp/make-fixture.out"
+mkdir -p "$src_repo/src"
+git -C "$src_repo" mv tests/fixtures/sample.c src/sample.c
+run_aurgen "$src_repo" "$tmp/make-src.out" "$tmp/make-src.err" config detect || \
+    fail_with "config detect failed on a Makefile project with a C source" "$tmp/make-src.out" "$tmp/make-src.err"
+grep -Fxq "  arch: x86_64 aarch64 (compiled)" "$tmp/make-src.out" || fail_with "src/sample.c is not a compiled source" "$tmp/make-src.out"
+# One example source does not turn a data project into an undetected build system.
+data_repo="$tmp/data-repo"
+mkdir -p "$data_repo/share/data-demo/themes" "$data_repo/examples"
+git -C "$data_repo" init -q -b main
+git -C "$data_repo" remote add origin "https://github.com/example/data-demo.git"
+printf 'color: red\n' >| "$data_repo/share/data-demo/themes/red.yaml"
+printf '# data-demo\n' >| "$data_repo/README.md"
+printf 'int main(void) { return 0; }\n' >| "$data_repo/examples/demo.c"
+git -C "$data_repo" add share README.md examples
+run_aurgen "$data_repo" "$tmp/data.out" "$tmp/data.err" config detect || \
+    fail_with "config detect failed on a data project with a C example" "$tmp/data.out" "$tmp/data.err"
+grep -Fxq "  build_system: none" "$tmp/data.out" || fail_with "a C example hid the data project" "$tmp/data.out"
+grep -Fxq "  install_mode: copy-rules" "$tmp/data.out" || fail_with "a C example changed the copy-rules install_mode" "$tmp/data.out"
+grep -Fxq "  arch: any (script/data)" "$tmp/data.out" || fail_with "a C example made the data project arch-specific" "$tmp/data.out"
 
 # 11. FHS-mirroring lib, etc and share trees are reported at their system paths, by detect
 # and by config show without a configuration file. A share/ of loose files is not.
