@@ -534,8 +534,9 @@ detect_buildsys() {
 _nobuild_has() {
     local root="$1" aur_dir="$2"
     shift 2
-    find "$root" -maxdepth 5 \( -path "$root/.git" -o -path "$aur_dir" \) -prune -o \
-        -type f \( "$@" \) -print -quit 2>/dev/null | grep -q .
+    # Only the output counts: find also exits non-zero for an unreadable directory.
+    [[ -n "$(find "$root" -maxdepth 5 \( -path "$root/.git" -o -path "$aur_dir" \) -prune -o \
+        -type f \( "$@" \) -print -quit 2>/dev/null)" ]]
 }
 
 nobuild_kind() {

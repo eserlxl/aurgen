@@ -769,9 +769,9 @@ mkdir -p "$tmp/pt-extract"
 tar -xzf "$pinned_tag/aur/demo-1.0.0.tar.gz" -C "$tmp/pt-extract"
 [[ "$(cat "$tmp/pt-extract/src.txt")" == "from-tag-c1" ]] || fail "retagged release archived moved commit content" "$tmp/pt-extract/src.txt"
 [[ "$(stat -c %Y "$tmp/pt-extract/src.txt")" == "1700001100" ]] || fail "retagged release used moved commit timestamp"
-grep -F 'release create v1.0.0 ' "$tmp/pt.gh" | grep -Fq -- "--target $tag_c1" \
+grep -Fq -- "--target $tag_c1" < <(grep -F 'release create v1.0.0 ' "$tmp/pt.gh") \
     || fail "retagged release did not target original commit $tag_c1" "$tmp/pt.gh"
-if grep -F 'release create' "$tmp/pt.gh" | grep -Fq -- "--target $tag_c2"; then
+if grep -Fq -- "--target $tag_c2" < <(grep -F 'release create' "$tmp/pt.gh"); then
     fail "retagged release targeted moved commit $tag_c2" "$tmp/pt.gh"
 fi
 
@@ -815,9 +815,9 @@ mkdir -p "$tmp/ph-extract"
 tar -xzf "$pinned_head/aur/demo-1.0.0.tar.gz" -C "$tmp/ph-extract"
 [[ "$(cat "$tmp/ph-extract/src.txt")" == "from-head-c1" ]] || fail "concurrent HEAD commit archived newer content" "$tmp/ph-extract/src.txt"
 [[ "$(stat -c %Y "$tmp/ph-extract/src.txt")" == "1700001200" ]] || fail "concurrent HEAD commit used newer timestamp"
-grep -F 'release create 1.0.0 ' "$tmp/ph.gh" | grep -Fq -- "--target $head_c1" \
+grep -Fq -- "--target $head_c1" < <(grep -F 'release create 1.0.0 ' "$tmp/ph.gh") \
     || fail "concurrent HEAD commit did not target original commit $head_c1" "$tmp/ph.gh"
-if grep -F 'release create' "$tmp/ph.gh" | grep -Fq -- "--target $head_c2"; then
+if grep -Fq -- "--target $head_c2" < <(grep -F 'release create' "$tmp/ph.gh"); then
     fail "concurrent HEAD commit targeted moved commit $head_c2" "$tmp/ph.gh"
 fi
 

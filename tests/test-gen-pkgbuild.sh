@@ -225,7 +225,7 @@ if ! grep -F -x -q -- "pkgdesc='${payload}'" "$pkgbuild"; then
     cat "$pkgbuild"
     exit 1
 fi
-if ! grep -F "copy_tree" "$pkgbuild" | grep -F -q -- "'${payload}'"; then
+if ! grep -F -q -- "'${payload}'" < <(grep -F "copy_tree" "$pkgbuild"); then
     echo "exclude pattern was not emitted as a single-quoted argument"
     cat "$pkgbuild"
     exit 1
@@ -383,7 +383,7 @@ if ! (
     cat "$tmp/gen-pkgname.err"
     exit 1
 fi
-if ! grep -F 'copy_tree' "$repo/aur/PKGBUILD.0" | grep -F -q '"usr/lib/$pkgname"'; then
+if ! grep -F -q '"usr/lib/$pkgname"' < <(grep -F 'copy_tree' "$repo/aur/PKGBUILD.0"); then
     echo "\$pkgname was not kept in the copy destination"
     cat "$repo/aur/PKGBUILD.0"
     exit 1
@@ -1121,7 +1121,20 @@ grep -Fq 'This script is a library and must be sourced, not executed.' "$tmp/met
     done
     is_base_devel_package gcc || { echo "is_base_devel_package missed gcc"; exit 1; }
     ! is_base_devel_package ripgrep || { echo "is_base_devel_package accepted ripgrep"; exit 1; }
-    echo "main.c" | filter_pkgbuild_sources | grep -Fqx "main.c" || { echo "standalone filter_pkgbuild_sources failed"; exit 1; }
+    grep -Fqx "main.c" < <(echo "main.c" | filter_pkgbuild_sources) || { echo "standalone filter_pkgbuild_sources failed"; exit 1; }
+) || exit 1
+
+# A match counts even when find exits non-zero, as it does after an unreadable directory.
+mkdir -p "$tmp/nobuild-kind/aur" "$tmp/nobuild-empty/aur"
+printf 'demo\n' > "$tmp/nobuild-kind/README.md"
+(
+    set -euo pipefail
+    source "$ROOT/lib/project-metadata.sh"
+    find() { command find "$@"; return 1; }
+    got="$(nobuild_kind "$tmp/nobuild-kind" "$tmp/nobuild-kind/aur")"
+    [[ "$got" == none ]] || { echo "nobuild_kind lost a match when find failed: [$got]"; exit 1; }
+    got="$(nobuild_kind "$tmp/nobuild-empty" "$tmp/nobuild-empty/aur")"
+    [[ "$got" == unknown ]] || { echo "nobuild_kind found a file in an empty project: [$got]"; exit 1; }
 ) || exit 1
 
 (

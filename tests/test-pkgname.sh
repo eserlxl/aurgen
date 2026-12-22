@@ -146,7 +146,7 @@ assert_pkg "$named" named linux-tmpcleaner
 git_pkg="$named/aur/PKGBUILD"
 grep -qFx 'pkgname=linux-tmpcleaner-git' "$git_pkg" || fail "git pkgname should stay the configured name" "$git_pkg"
 grep -qF 'git+https://github.com/example/tmpCleaner.git#branch=' "$git_pkg" || fail "git source URL should use the repo name" "$git_pkg"
-sed -n '/^pkgver() {/,/^}/p' "$git_pkg" | grep -qF 'cd "$srcdir/tmpCleaner"' || fail "pkgver() should cd into the repo clone" "$git_pkg"
+grep -qF 'cd "$srcdir/tmpCleaner"' < <(sed -n '/^pkgver() {/,/^}/p' "$git_pkg") || fail "pkgver() should cd into the repo clone" "$git_pkg"
 
 # package.name ends up in file paths, so a traversal name must be refused.
 dotted="$tmp/dotted"

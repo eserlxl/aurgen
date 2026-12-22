@@ -661,7 +661,7 @@ fi
 msg=$(git -C "$git_pkg" log -1 --format=%s) || fail "no commit in linux-tmpcleaner-git"
 # Tag v9.8.7 above; the message must carry that version, not one read from .SRCINFO.
 [[ "$msg" == *'9.8.7-1'* ]] || fail "commit message [$msg] does not contain 9.8.7-1"
-git -C "$git_pkg" show HEAD:PKGBUILD | grep -qx 'pkgname=linux-tmpcleaner-git' || fail "committed PKGBUILD is not the -git package"
+grep -qx 'pkgname=linux-tmpcleaner-git' < <(git -C "$git_pkg" show HEAD:PKGBUILD) || fail "committed PKGBUILD is not the -git package"
 
 if git -C "$release_pkg" rev-parse --verify HEAD >"$tmp/release.head" 2>"$tmp/release.err"; then
     fail "linux-tmpcleaner received a commit"
@@ -832,7 +832,7 @@ if ! (
     fail "deploy from an up-to-date clone failed"
 fi
 git -C "$git_pkg" merge-base --is-ancestor origin/master HEAD || fail "up-to-date deploy did not build on origin"
-git -C "$git_pkg" show HEAD:PKGBUILD | grep -qx '# local change' || fail "up-to-date deploy did not commit the PKGBUILD"
+grep -qx '# local change' < <(git -C "$git_pkg" show HEAD:PKGBUILD) || fail "up-to-date deploy did not commit the PKGBUILD"
 if grep -F -q "Cannot fetch origin" "$tmp/uptodate.out"; then
     fail "up-to-date deploy warned about fetch"
 fi
@@ -915,7 +915,7 @@ if ! (
     fail "deploy with a failing fetch was refused"
 fi
 grep -F -q "Cannot fetch origin in $git_pkg" "$tmp/offline.out" || { cat "$tmp/offline.out"; fail "failing fetch did not warn"; }
-git -C "$git_pkg" show HEAD:PKGBUILD | grep -qx '# offline change' || fail "offline deploy did not commit the PKGBUILD"
+grep -qx '# offline change' < <(git -C "$git_pkg" show HEAD:PKGBUILD) || fail "offline deploy did not commit the PKGBUILD"
 
 # Bring origin back empty. A broken configured upstream must still block deployment.
 git init -q --bare -b master "$tmp/missing.git" || exit 1

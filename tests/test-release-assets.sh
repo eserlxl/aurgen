@@ -818,10 +818,10 @@ branch_tip="$(git -C "$repo" rev-parse HEAD)"
 if ! CURL_STATUS=22 GH_AUTH_FAIL=0 run_aur; then
     fail "release creation with local tag failed" "$tmp/aur.err"
 fi
-if ! grep -F 'release create' "$GH_LOG" | grep -F -q -- "--target $tag_commit"; then
+if ! grep -F -q -- "--target $tag_commit" < <(grep -F 'release create' "$GH_LOG"); then
     fail "release create should target the local tag's commit $tag_commit" "$GH_LOG"
 fi
-if grep -F 'release create' "$GH_LOG" | grep -F -q -- "--target $branch_tip"; then
+if grep -F -q -- "--target $branch_tip" < <(grep -F 'release create' "$GH_LOG"); then
     fail "release create should not target the default branch tip $branch_tip" "$GH_LOG"
 fi
 
