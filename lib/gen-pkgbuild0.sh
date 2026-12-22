@@ -1141,6 +1141,7 @@ _pkgbuild0_emit_package() {
             return 1
         fi
         # A separate status check preserves errexit inside copy_tree when makepkg enables it.
+        # _git_write_pkgbuild recognizes the call by its first two lines: keep them in step.
         copy_calls+="$({
             printf '    copy_tree "%s" "%s" "%s"' "$src_dir" "$dest_dir" "$permissions"
             if [[ -n "$excludes" ]]; then

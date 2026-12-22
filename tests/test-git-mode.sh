@@ -1360,6 +1360,119 @@ PKG_SOURCE=signed-tag check_flat "stamped signed-tag template" '    cd "$srcdir/
     cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"
     cd "$srcdir/src"'
 
+# The copy rules of a generated template install to the paths of the release package in the -git
+# package too. The license directory stays per package.
+prepare_repo "$tmp/copy-dest" main origin
+git -C "$PROJECT_ROOT" remote add origin https://github.com/example/demo.git
+mkdir -p "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices"
+printf 'echo common\n' > "$PROJECT_ROOT/lib/common.sh"
+printf '#!/bin/bash\n. /usr/lib/demo/common.sh\n' > "$PROJECT_ROOT/bin/demo"
+printf 'notice\n' > "$PROJECT_ROOT/notices/NOTICE"
+printf 'license text\n' > "$PROJECT_ROOT/LICENSE"
+cat > "$AUR_DIR/aurgen.install.yaml" <<'YAML'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+libraries:
+  source: lib
+  destination: usr/lib/$pkgname
+  permissions: read-only
+  exclude: [$pkgname]
+nested:
+  source: lib
+  destination: opt/$pkgname/$pkgname-data
+  permissions: read-only
+notices:
+  source: notices
+  destination: usr/share/licenses/$pkgname
+  permissions: read-only
+YAML
+git -C "$PROJECT_ROOT" add lib bin notices LICENSE aur/aurgen.install.yaml
+git -C "$PROJECT_ROOT" commit -q -m payload
+# Usage: generate_copy_template <package>
+generate_copy_template() {
+    rm -f "$PKGBUILD0" "$AUR_DIR/.PKGBUILD.0.stamp"
+    (
+        export PKGNAME="$1" REPO_NAME=demo LIB_INSTALL_DIR="$ROOT/lib" AURGEN_MODE=test
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
+        load_aurgen_config || exit 1
+        gen_pkgbuild0
+    ) >"$tmp/gen.out" 2>"$tmp/gen.err" || { cat "$tmp/gen.err"; fail "gen_pkgbuild0 failed for $1"; }
+    [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" ]] || fail "the generated template of $1 has no stamp"
+}
+# Usage: staged_paths <recipe> <srcdir>; runs package() and lists the files it installs.
+staged_paths() {
+    rm -rf "$tmp/copy-pkg"
+    mkdir -p "$tmp/copy-pkg"
+    # shellcheck disable=SC2016 # The child shell expands these.
+    (cd "$2" && bash --noprofile --norc -c 'srcdir=$PWD pkgdir=$2; source "$1" && package' bash "$1" "$tmp/copy-pkg") >&2 || return 1
+    (cd "$tmp/copy-pkg" && find . -type f | LC_ALL=C sort)
+}
+generate_copy_template demo
+cp "$PKGBUILD0" "$tmp/copy-release"
+grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD0" || fail "the release template changed its copy destination"
+run_git || fail "mode_git failed on a generated template with copy rules"
+cmp -s "$PKGBUILD0" "$tmp/copy-release" || fail "mode_git changed the release template"
+grep -Fqx '    copy_tree "lib" "usr/lib/${pkgname%-git}" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the -git copy destination or exclude is wrong"
+grep -Fqx '    copy_tree "bin" "usr/bin" "755"' "$PKGBUILD" || fail "a destination without \$pkgname changed"
+mkdir -p "$tmp/copy-src/demo"
+cp -R "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices" "$PROJECT_ROOT/LICENSE" "$tmp/copy-src/demo/"
+release_paths="$(staged_paths "$PKGBUILD0" "$tmp/copy-src/demo")" || fail "package() of the release template failed"
+git_paths="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the -git recipe failed"
+grep -Fqx ./usr/lib/demo/common.sh <<<"$git_paths" || fail "the -git package does not install usr/lib/demo/common.sh: $git_paths"
+grep -Fqx ./usr/share/licenses/demo-git/LICENSE <<<"$git_paths" || fail "the -git package lost its own license directory: $git_paths"
+[[ "${git_paths//licenses\/demo-git\//licenses/demo/}" == "$release_paths" ]] ||
+    fail "the -git package installs '$git_paths', the release package '$release_paths'"
+! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a template without own lines got the copy destination warning"
+# A configured line that names $pkgname may use the copied files, so both stay below demo-git.
+cp "$AUR_DIR/aurgen.install.yaml" "$tmp/copy-rules.yaml"
+# Usage: check_own_line <kept|base> <package key> <line>
+check_own_line() {
+    local want='usr/lib/${pkgname%-git}'
+    [[ "$1" == base ]] || want='usr/lib/$pkgname'
+    { cat "$tmp/copy-rules.yaml"; printf 'package:\n  %s:\n    - %s\n' "$2" "$3"; } > "$AUR_DIR/aurgen.install.yaml"
+    generate_copy_template demo
+    grep -Fqx "    $3" "$PKGBUILD0" || fail "the template lacks the $2 line: $3"
+    run_git || fail "mode_git failed with the $2 line: $3"
+    grep -Fqx "    $3" "$PKGBUILD" || fail "mode_git changed the $2 line: $3"
+    grep -Fq "    copy_tree \"lib\" \"$want\" \"644\"" "$PKGBUILD" || fail "expected the copy destination $want with the $2 line: $3"
+    if [[ "$1" == base ]]; then
+        ! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "unexpected copy destination warning with the $2 line: $3"
+    else
+        grep -Fq 'names $pkgname' "$tmp/git.out" || fail "missing copy destination warning with the $2 line: $3"
+    fi
+}
+check_own_line kept post_package 'chmod 755 "$pkgdir/usr/lib/$pkgname/common.sh" || return 1'
+staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "a post_package chmod misses the copied file in the -git package"
+check_own_line kept post_package 'ln -s "/usr/lib/$pkgname/common.sh" "$pkgdir/usr/bin/demo-common"'
+staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "package() with a post_package symlink failed"
+[[ -f "$tmp/copy-pkg$(readlink "$tmp/copy-pkg/usr/bin/demo-common")" ]] || fail "the post_package symlink dangles in the -git package"
+check_own_line kept post_package 'install -Dm755 bin/demo "$pkgdir/usr/lib/${pkgname}/demo"'
+got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() with a post_package install failed"
+[[ "$got" == *./usr/lib/demo-git/common.sh*./usr/lib/demo-git/demo* ]] || fail "the -git package splits its files: $got"
+check_own_line kept prepare 'sed -i "s|/usr/lib/demo/|/usr/lib/$pkgname/|" bin/demo'
+check_own_line kept build 'make LIBDIR="/usr/lib/$pkgname"'
+# Lines that cannot name the directory of a copy rule keep the release paths.
+check_own_line base post_package 'chmod 755 "$pkgdir/usr/lib/${pkgname%-git}/common.sh" || return 1'
+staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "a post_package chmod of the base path misses the copied file"
+check_own_line base post_package 'install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/EXTRA"'
+cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
+generate_copy_template demo
+# A copy_tree call the generator did not write, and every call of a hand-written template, stays.
+sed -i '$d' "$PKGBUILD0"
+printf '    copy_tree "lib" "srv/$pkgname" "0644"\n}\n' >> "$PKGBUILD0"
+run_git || fail "mode_git failed on a configured copy_tree line"
+grep -Fqx '    copy_tree "lib" "srv/$pkgname" "0644"' "$PKGBUILD" || fail "a configured copy_tree line was rewritten"
+rm -f "$AUR_DIR/.PKGBUILD.0.stamp"
+run_git || fail "mode_git failed on a stamp-less template with copy rules"
+grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the copy destination of a stamp-less template was rewritten"
+# A release package that is itself named demo-git has the same name, and so the same paths.
+generate_copy_template demo-git
+PKGNAME=demo-git REPO_NAME=demo run_git || fail "mode_git failed for a package named demo-git"
+grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the copy destination of a package named demo-git was rewritten"
+
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a
 # clone the template's pkgrel stays. The offline dry runs of test and golden never read the clone.

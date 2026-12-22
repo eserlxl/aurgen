@@ -211,7 +211,7 @@ Any other layout keeps `<parent>/$pkgname`, for example a `share/` with loose fi
 
 **Configuration files under `/etc`:** on an upgrade pacman overwrites a file the user edited unless `backup=()` names it. When `config init` writes an `etc` copy rule, it therefore lists every tracked regular file that the rule installs in the release package under `package.backup`, for example `backup: [etc/mytool/mytool.conf]`. A `$pkgname` in the destination is written as the package name. While `package.backup` is unset, `config detect` prints the same list as `backup` (also in `--json`), without the files under the rule's `exclude` directories. Neither lists anything when the build system installs the project or the destination is outside `etc/`.
 
-The list is written once: add a later `etc/` file to `package.backup` yourself. `config generate` and the first run write no `backup`. The `-git` package uses the same list, so it does not cover a destination of `etc/$pkgname`, which is `etc/<name>-git` there; keep the files in `etc/<name>/` in the repository to cover both packages.
+The list is written once: add a later `etc/` file to `package.backup` yourself. `config generate` and the first run write no `backup`. The list covers the `-git` package too: in a generated recipe a destination of `etc/$pkgname` is `etc/<name>` in both packages, unless a `prepare`, `build`, `check` or `post_package` line names `$pkgname` (see "Copy destinations in `git` mode" in [AUR.md](AUR.md)).
 
 ### AUR Integration Configuration
 

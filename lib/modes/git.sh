@@ -312,11 +312,40 @@ _git_depends_has_git() {
     ' "$src_pkgbuild"
 }
 
+# Return 0 when the template has a copy rule below $pkgname and a line of its own, configured
+# (prepare, build, check, post_package) or added by hand, that names $pkgname too. Such a line may
+# use the files the rule installs. ${pkgname%-git}, the license directory and a source directory
+# below $srcdir never name the directory of a copy rule in the -git package.
+# Usage: _git_own_line_names_package <pkgbuild>
+_git_own_line_names_package() {
+    LC_ALL=C awk -v sq="'" "${_GIT_AWK_PKGBUILD_HELPERS}"'
+        function names_package(s) {
+            gsub(/\$\{pkgname%-git\}/, "", s)
+            gsub(/usr\/share\/licenses(\/\$pkgname|\/\$\{pkgname\}|\$\{pkgname:\+\/\$pkgname\})/, "", s)
+            gsub(/\$(srcdir|\{srcdir\})\/\$(pkgname|\{pkgname\})/, "", s)
+            return (s ~ /\$\{?[!#]?pkg(name|base)([^A-Za-z0-9_]|$)/)
+        }
+        { in_scope = scope_line($0) }
+        # The status line after a copy_tree call marks one the generator wrote for a copy rule.
+        held {
+            if ($0 == "    copy_status=$?") rule = 1
+            else own = 1
+            held = 0
+        }
+        !in_scope || /^[[:space:]]*#/ { next }
+        names_package($0) {
+            if ($0 ~ /^    copy_tree "[^"]*" "/) held = 1
+            else own = 1
+        }
+        END { exit((rule && own) ? 0 : 1) }
+    ' "$1"
+}
+
 # Rewrite PKGBUILD.0 into a VCS (-git) PKGBUILD at $2.
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6" local_entries="" local_skips="" local_names="" local_name flat=0
+    local depends_has_git="$6" local_entries="" local_skips="" local_names="" local_name flat=0 base_dest=0
     # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
     for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         local_entries+=" '$local_name'"
@@ -328,10 +357,20 @@ _git_write_pkgbuild() {
     if [[ -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" && "${PKG_SOURCE:-release}" == release ]]; then
         flat=1
     fi
+    # The copy rules of any generated template install where the release package does. A release
+    # package that is itself named <name>-git already uses the name this recipe gets.
+    if [[ -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" && "$(_git_pkgbuild_value "$src_pkgbuild" pkgname)" != *-git ]]; then
+        base_dest=1
+        # Moving only the copied files would leave such a line with a path that does not exist.
+        if _git_own_line_names_package "$src_pkgbuild"; then
+            base_dest=0
+            warn "[git] A prepare, build, check or post_package line names \$pkgname, so the copy rules keep installing below $pkgname_short-git in the -git package. Write \${pkgname%-git} in those lines to install to the paths of the release package."
+        fi
+    fi
     LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
-        -v local_names="$local_names" -v flat="$flat" \
+        -v local_names="$local_names" -v flat="$flat" -v base_dest="$base_dest" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
         # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
         # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
@@ -442,6 +481,24 @@ _git_write_pkgbuild() {
             }
             return out
         }
+        # Name the base package in the destination of a copy_tree call, so that it expands to the path
+        # of the release package. The license directory stays per package, and $pkgname before a word
+        # character is another variable.
+        function base_copy_dest(line,    out, part, dir) {
+            if (!match(line, /^    copy_tree "[^"]*" "/)) return line
+            out = substr(line, 1, RLENGTH)
+            line = substr(line, RLENGTH + 1)
+            dir = "/" substr(line, 1, index(line, "\"") - 1) "/"
+            while (gsub(/\/\.?\//, "/", dir)) { }
+            if (dir ~ /^\/usr\/share\/licenses\//) return out line
+            while (match(line, /^[^"$]*\$(pkgname|\{pkgname\})/)) {
+                part = substr(line, 1, RLENGTH)
+                line = substr(line, RLENGTH + 1)
+                if (part ~ /\}$/ || line !~ /^[A-Za-z0-9_]/) sub(/\$\{?pkgname\}?$/, "${pkgname%-git}", part)
+                out = out part
+            }
+            return out line
+        }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
         # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
         # template (its first command) is the source cd; a later one is left alone. A braced
@@ -482,6 +539,8 @@ _git_write_pkgbuild() {
             for (i = 1; i <= nbuf; i++) {
                 line = (flat ? map_srcdir(buf[i], bquote[i]) : buf[i])
                 if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
+                # The status line after it marks a call the generator wrote for a copy rule.
+                if (base_dest && fphase && bcode[i] && buf[i + 1] == "    copy_status=$?") line = base_copy_dest(line)
                 print line
                 if (i == insert_at) {
                     print "    cd \"$srcdir/" repo_name "\""
