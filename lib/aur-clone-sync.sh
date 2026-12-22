@@ -21,9 +21,11 @@ set -euo pipefail
 
 # Fast-forward an AUR clone to origin's master, the branch every push publishes. A clone that is
 # current or only ahead is left alone and a diverged one is refused. A dry run reads origin's
-# master with ls-remote and writes nothing to the clone. The results are left in AUR_PULL_BEFORE
-# and AUR_PULL_AFTER (HEAD before and after; empty on an unborn branch), AUR_PULL_COMMITS (the
-# commits the fast-forward takes; empty when a preview cannot count them) and AUR_PULL_UPDATED.
+# master with ls-remote and writes nothing to the clone; on an unborn branch it also fetches the
+# commits into a scratch directory, to name the ignored files they would replace. The results are
+# left in AUR_PULL_BEFORE and AUR_PULL_AFTER (HEAD before and after; empty on an unborn branch),
+# AUR_PULL_COMMITS (the commits the fast-forward takes; empty when a preview cannot count them)
+# and AUR_PULL_UPDATED.
 # Usage: pull_from_aur <pkgname>
 pull_from_aur() {
     AUR_PULL_BEFORE="" AUR_PULL_AFTER="" AUR_PULL_COMMITS=0 AUR_PULL_UPDATED=false
@@ -175,6 +177,42 @@ _aur_fetch_publish_ref() {
         2>>"${AURGEN_ERROR_LOG:-/dev/null}"
 }
 
+# Git replaces ignored files without a word when it merges into an unborn branch, even with
+# --no-overwrite-ignore, so a pull that takes origin's master as the first commit checks them
+# itself. For a tip a preview has not fetched, pass the git command words: its commits then go to a
+# scratch object directory, and the clone stays as it is.
+# Usage: _aur_check_unborn_pull <aur_repo_path> <tip> <label> [_aur_clone_git <aur_repo_path> <git options...>]
+_aur_check_unborn_pull() (
+    local repo="$1" tip="$2" label="$3" collisions="" scratch="" objects="" clone_objects=""
+    shift 3
+    if (( $# )); then
+        if ! scratch=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-pull-preview.XXXXXX"); then
+            err "$label Could not create a scratch directory to check the ignored files in $repo"
+            exit 1
+        fi
+        trap 'rm -rf -- "$scratch"' EXIT
+        [[ "$scratch" == /* ]] || scratch="$PWD/$scratch"
+        objects="$scratch/objects"
+        if ! clone_objects=$(_aur_clone_git "$repo" rev-parse --path-format=absolute --git-path objects 2>>"${AURGEN_ERROR_LOG:-/dev/null}") \
+            || ! mkdir -p -- "$objects/info" || ! printf '%s\n' "$clone_objects" >| "$objects/info/alternates" \
+            || ! _aur_in_clone_env env GIT_OBJECT_DIRECTORY="$objects" git -C "${@:2}" \
+                -c gc.auto=0 -c maintenance.auto=false -c fetch.writeCommitGraph=false \
+                fetch -q --refmap= --no-tags --no-prune --no-prune-tags --no-write-fetch-head --no-recurse-submodules \
+                origin refs/heads/master >/dev/null 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
+            err "$label Cannot fetch master from origin to check the ignored files in $repo"
+            exit 1
+        fi
+    fi
+    if ! collisions=$(_aur_rollback_ignored_collisions "$repo" "$tip" "$objects"); then
+        err "$label Failed to check ignored files in $repo against origin's master"
+        exit 1
+    fi
+    [[ -n "$collisions" ]] || exit 0
+    err "$label Refusing to fast-forward $repo to origin's master: it would overwrite these ignored local files; move them aside and retry:"
+    printf '%s\n' "$collisions" | sed 's/^/  /' >&2
+    exit 1
+)
+
 # A pull queries origin with the AUR SSH key and fast-forwards to what it serves, so the
 # effective fetch URL of origin, after insteadOf rewrites, must be the AUR repository of
 # <pkgname>. Git fetches from the first remote.origin.url only; later entries are push-only.
@@ -277,6 +315,9 @@ _aur_pull_repo() {
             return 1
         fi
     elif ! _aur_clone_git "$aur_repo_path" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+        if [[ -z "$before" ]]; then
+            _aur_check_unborn_pull "$aur_repo_path" "$tip" "$label" "${git_cmd[@]}" || return 1
+        fi
         _aur_preview_unfetched_pull "$aur_repo_path" "$pkgname" "$before" "$tip"
         return $?
     fi
@@ -307,6 +348,9 @@ _aur_pull_repo() {
         err "$label AUR clone $aur_repo_path has diverged from origin (it has $ahead unpushed commit(s) and origin has $behind commit(s) it lacks); preview the reset with $(_aur_pull_preview_command "$pkgname" aur-deploy --rollback --dry-run), then run $(_aur_pull_command "$pkgname" aur-deploy --rollback) to drop the local commits, then re-run $(_aur_pull_command "$pkgname" aur-pull)"
         return 1
     fi
+    if [[ -z "$before" ]]; then
+        _aur_check_unborn_pull "$aur_repo_path" "$tip" "$label" || return 1
+    fi
     # shellcheck disable=SC2034 # result variable read by mode_aur_pull
     AUR_PULL_COMMITS="$behind"
     if (( ${dry_run:-0} )); then
@@ -314,7 +358,8 @@ _aur_pull_repo() {
         return 0
     fi
     # An unborn branch takes origin's master as its first commit. Like a deploy, never replace
-    # an ignored local file (a patch being prepared) with an incoming one.
+    # an ignored local file (a patch being prepared) with an incoming one. Git honors
+    # --no-overwrite-ignore only on a branch with a commit; _aur_check_unborn_pull covers the other.
     if ! _aur_clone_git "$aur_repo_path" merge --ff-only --no-overwrite-ignore -q "$tip"; then
         err "[aur-pull] Failed to fast-forward $aur_repo_path to origin's master; if Git named local files the incoming commits would overwrite, move them aside and retry"
         return 1
@@ -343,12 +388,17 @@ rollback_aur_repo() {
 # any ignored file the target commit tracks, holds as a directory, or nests under one of its files.
 # Ignored files are listed one by one (traditional mode with -uall), so an ignored directory of build
 # output collides only through a file the target also tracks, never through other files beside it.
-# Usage: _aur_rollback_ignored_collisions <clone> <commit>; prints one colliding path per line.
+# A pull into an unborn branch overwrites the same files and uses this check too; its preview names
+# the scratch object directory that holds the commit.
+# Usage: _aur_rollback_ignored_collisions <clone> <commit> [object-dir]; prints one colliding path per line.
 _aur_rollback_ignored_collisions() {
-    local aur_repo_path="$1" tip="$2" entry meta path parent
-    local -a tree_entries=() ignored_entries=()
+    local aur_repo_path="$1" tip="$2" objects="${3:-}" entry meta path parent
+    local -a tree_entries=() ignored_entries=() tree_git=(_aur_clone_git "$aur_repo_path")
     local -A tracked=()
-    mapfile -d '' -t tree_entries < <(_aur_clone_git "$aur_repo_path" ls-tree -r -t -z --full-tree "$tip" 2>/dev/null)
+    if [[ -n "$objects" ]]; then
+        tree_git=(_aur_in_clone_env env GIT_OBJECT_DIRECTORY="$objects" git -C "$aur_repo_path")
+    fi
+    mapfile -d '' -t tree_entries < <("${tree_git[@]}" ls-tree -r -t -z --full-tree "$tip" 2>/dev/null)
     wait "$!" || return 1
     for entry in "${tree_entries[@]}"; do
         meta="${entry%%$'\t'*}"

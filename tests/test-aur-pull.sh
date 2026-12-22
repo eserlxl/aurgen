@@ -337,6 +337,48 @@ other_git="$tmp/other-git"
 git clone -q "$upstream_git" "$other_git" 2>/dev/null
 other_commit "$other_git" "pkgname=demo-git"
 git_tip=$(git -C "$upstream_git" rev-parse master)
+# Git ignores --no-overwrite-ignore on an unborn branch, so aur-pull itself refuses to replace an
+# ignored draft: in a preview that has not fetched the tip, in the real run, and in a preview that
+# holds the tip. Ignored build output origin does not track blocks nothing.
+cp -a "$clone_git" "$tmp/unborn.aside"
+printf 'PKGBUILD\n*.pkg.tar.*\n' >> "$clone_git/.git/info/exclude"
+printf 'local draft\n' > "$clone_git/PKGBUILD"
+printf 'built\n' > "$clone_git/demo-git-1-1-any.pkg.tar.zst"
+mkdir "$tmp/preview-tmp"
+git_dir_state() {
+    find "$clone_git/.git" -printf '%p %s %T@\n' | LC_ALL=C sort
+}
+for unborn_case in unfetched:1 real:0 fetched:1; do
+    unborn_dry="${unborn_case#*:}"
+    unborn_out="$tmp/unborn-ignored-${unborn_case%:*}"
+    state=$(git_dir_state)
+    if ( TMPDIR="$tmp/preview-tmp" AURGEN_AUR_PACKAGE=demo-git dry_run=$unborn_dry mode_aur_pull ) >"$unborn_out.out" 2>"$unborn_out.err"; then
+        fail "aur-pull ($unborn_case) accepted an unborn clone with an ignored draft PKGBUILD" "$unborn_out.out"
+    fi
+    grep -Fq "it would overwrite these ignored local files; move them aside and retry" "$unborn_out.err" \
+        || fail "aur-pull ($unborn_case) did not explain the unborn ignored-file refusal" "$unborn_out.err"
+    grep -Fxq "  PKGBUILD" "$unborn_out.err" || fail "aur-pull ($unborn_case) did not name the ignored draft PKGBUILD" "$unborn_out.err"
+    if grep -Fq 'pkg.tar' "$unborn_out.err"; then
+        fail "aur-pull ($unborn_case) named an ignored file origin does not track" "$unborn_out.err"
+    fi
+    [[ "$(<"$clone_git/PKGBUILD")" == "local draft" ]] || fail "aur-pull ($unborn_case) replaced the ignored draft PKGBUILD"
+    if git -C "$clone_git" rev-parse -q --verify HEAD >/dev/null; then
+        fail "aur-pull ($unborn_case) created a commit while refusing an ignored file"
+    fi
+    if (( unborn_dry )); then
+        [[ "$(git_dir_state)" == "$state" ]] || fail "aur-pull ($unborn_case) wrote to the clone's Git directory"
+    fi
+    [[ -z "$(ls -A "$tmp/preview-tmp")" ]] || fail "aur-pull ($unborn_case) left its scratch directory behind"
+done
+mv "$clone_git/PKGBUILD" "$tmp/draft.aside"
+for unborn_dry in 1 0; do
+    ( AURGEN_AUR_PACKAGE=demo-git dry_run=$unborn_dry mode_aur_pull ) >"$tmp/unborn-moved-$unborn_dry.out" 2>"$tmp/unborn-moved-$unborn_dry.err" \
+        || fail "aur-pull (dry_run=$unborn_dry) refused the unborn clone once the draft moved aside" "$tmp/unborn-moved-$unborn_dry.err"
+done
+[[ "$(git -C "$clone_git" rev-parse HEAD)" == "$git_tip" ]] || fail "aur-pull did not take origin's master once the draft moved aside"
+[[ "$(<"$clone_git/demo-git-1-1-any.pkg.tar.zst")" == built ]] || fail "aur-pull removed ignored build output from the unborn clone"
+rm -rf "$clone_git"
+mv "$tmp/unborn.aside" "$clone_git"
 ( AURGEN_AUR_PACKAGE=demo-git dry_run=1 mode_aur_pull ) >"$tmp/unborn-preview.out" 2>"$tmp/unborn-preview.err" || fail "preview refused an unborn clone" "$tmp/unborn-preview.err"
 grep -Fq "Would fetch origin's master ${git_tip:0:12}" "$tmp/unborn-preview.out" || fail "unborn preview did not name the tip" "$tmp/unborn-preview.out"
 if git -C "$clone_git" rev-parse -q --verify HEAD >/dev/null; then
@@ -849,7 +891,7 @@ GIT_TEMPLATE_DIR="$tmp/git-template" git init -q "$tmp/template-control" || fail
 # aur-integration.sh alone keeps the functions an earlier source defined, and fails without them.
 bash "$ROOT/lib/aur-clone-sync.sh" >/dev/null 2>&1 && fail "executing aur-clone-sync.sh directly succeeded"
 clone_sync_fns="pull_from_aur aur_pull_if_present _aur_with_pull_lock _aur_pull_command
-    _aur_pull_preview_command _aur_preview_unfetched_pull _aur_fetch_publish_ref
+    _aur_pull_preview_command _aur_preview_unfetched_pull _aur_fetch_publish_ref _aur_check_unborn_pull
     _aur_verify_fetch_origin _aur_verify_fetch_origin_untraced _aur_verify_rollback_origin
     _aur_verify_rollback_origin_untraced _aur_pull_repo rollback_aur_repo
     _aur_rollback_ignored_collisions _aur_rollback_repo"
