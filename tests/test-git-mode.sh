@@ -1495,10 +1495,32 @@ got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() with a post
 [[ "$got" == *./usr/lib/demo-git/common.sh*./usr/lib/demo-git/demo* ]] || fail "the -git package splits its files: $got"
 check_own_line kept prepare 'sed -i "s|/usr/lib/demo/|/usr/lib/$pkgname/|" bin/demo'
 check_own_line kept build 'make LIBDIR="/usr/lib/$pkgname"'
+check_own_line kept post_package 'copy_tree "bin" "usr/lib/extra" "755" && chmod 755 "$pkgdir/usr/lib/$pkgname/common.sh"'
 # Lines that cannot name the directory of a copy rule keep the release paths.
 check_own_line base post_package 'chmod 755 "$pkgdir/usr/lib/${pkgname%-git}/common.sh" || return 1'
 staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "a post_package chmod of the base path misses the copied file"
 check_own_line base post_package 'install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/EXTRA"'
+# A $pkgname in an exclude alone is no copy rule below $pkgname, so no line has to change.
+cat > "$AUR_DIR/aurgen.install.yaml" <<'YAML'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+  exclude: [$pkgname-debug]
+libraries:
+  source: lib
+  destination: usr/lib/shx
+  permissions: read-only
+package:
+  post_package:
+    - install -Dm644 notices/NOTICE "$pkgdir/usr/share/doc/$pkgname/NOTICE"
+YAML
+generate_copy_template demo
+grep -Fqx '    copy_tree "bin" "usr/bin" "755" '"'\$pkgname-debug'" "$PKGBUILD0" || fail "the template lacks the exclude that names \$pkgname"
+run_git || fail "mode_git failed with \$pkgname in an exclude"
+! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a \$pkgname in an exclude got the copy destination warning"
+[[ "$(grep -F '    copy_tree "' "$PKGBUILD")" == "$(grep -F '    copy_tree "' "$PKGBUILD0")" ]] ||
+    fail "mode_git changed a copy_tree line whose destination does not name \$pkgname"
 cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
 generate_copy_template demo
 # A copy_tree call the generator did not write, and every call of a hand-written template, stays.

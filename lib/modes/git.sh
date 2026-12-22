@@ -327,16 +327,20 @@ _git_own_line_names_package() {
         }
         { in_scope = scope_line($0) }
         # The status line after a copy_tree call marks one the generator wrote for a copy rule.
-        held {
-            if ($0 == "    copy_status=$?") rule = 1
-            else own = 1
-            held = 0
+        # Only its destination moves (see base_copy_dest): a source or an exclude is no copy rule path.
+        held != "" {
+            if ($0 != "    copy_status=$?") { if (names_package(held)) own = 1 }
+            else if (names_package(held_dest)) rule = 1
+            held = ""
         }
         !in_scope || /^[[:space:]]*#/ { next }
-        names_package($0) {
-            if ($0 ~ /^    copy_tree "[^"]*" "/) held = 1
-            else own = 1
+        match($0, /^    copy_tree "[^"]*" "/) {
+            held = $0
+            held_dest = substr($0, RLENGTH + 1)
+            sub(/".*/, "", held_dest)
+            next
         }
+        names_package($0) { own = 1 }
         END { exit((rule && own) ? 0 : 1) }
     ' "$1"
 }
