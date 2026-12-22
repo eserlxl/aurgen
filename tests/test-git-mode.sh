@@ -1285,6 +1285,81 @@ for sub in build-sub check-sub package-sub; do
 done
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"
 
+# The tarball of a generated (stamped) release template is flat, so a configured "$srcdir/<path>"
+# names a project file, which the clone holds in $srcdir/<repo>. Without the stamp the leading cd
+# names the tarball directory; a stamped archive or signed-tag template has its own source cd.
+prepare_repo "$tmp/flat-release" main origin
+# Usage: check_flat <label> <phase body> <expected body>; PKG_SOURCE and PKG_LOCAL_SOURCES apply.
+check_flat() {
+    local fn body
+    write_pkgbuild0 "$PKGBUILD0"
+    for fn in prepare build package; do
+        printf '\n%s() {\n%s\n}\n' "$fn" "$2" >> "$PKGBUILD0"
+    done
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed: $1"
+    bash -n "$PKGBUILD" || fail "$1: the PKGBUILD failed bash -n"
+    for fn in prepare build package; do
+        body="$(fn_body "$fn")"
+        [[ "$body" == "$3" ]] || fail "$1: expected ${fn}() '$3', got '$body'"
+    done
+}
+flat_body='    cd "$srcdir/src"
+    test -f Makefile
+    test -f "$srcdir/src/hello"'
+check_flat "unstamped template" "$flat_body" '    cd "$srcdir/upstream-demo"
+    test -f Makefile
+    test -f "$srcdir/src/hello"'
+: > "$AUR_DIR/.PKGBUILD.0.stamp"
+check_flat "stamped release template" "$flat_body" '    cd "$srcdir/upstream-demo"
+    cd "$srcdir/upstream-demo/src"
+    test -f Makefile
+    test -f "$srcdir/upstream-demo/src/hello"'
+# The generated phases really find the project files in the checkout.
+mkdir -p "$tmp/flat-src/upstream-demo/src"
+: > "$tmp/flat-src/upstream-demo/src/Makefile"
+: > "$tmp/flat-src/upstream-demo/src/hello"
+for fn in prepare build package; do
+    # shellcheck disable=SC2016 # The child shell expands these.
+    (cd "$tmp/flat-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
+        fail "${fn}() of a stamped release template failed in the checkout"
+done
+check_flat "stamped release path forms" '    make -C "${srcdir}/src" PATH="$srcdir/bin:$srcdir/sbin"
+    cp "$srcdir"/doc/* $srcdir/a "$srcdir/${pkgname%-git}/b" "$srcdir/$pkgver"
+    awk '\''
+        # "$srcdir/text"
+    '\'' "$srcdir/src/x"' '    cd "$srcdir/upstream-demo"
+    make -C "${srcdir}/upstream-demo/src" PATH="$srcdir/upstream-demo/bin:$srcdir/upstream-demo/sbin"
+    cp "$srcdir"/upstream-demo/doc/* $srcdir/upstream-demo/a "$srcdir/upstream-demo/${pkgname%-git}/b" "$srcdir/upstream-demo/$pkgver"
+    awk '\''
+        # "$srcdir/text"
+    '\'' "$srcdir/upstream-demo/src/x"'
+flat_kept='    cd "$srcdir"
+    cd src
+    cp "$srcdir/upstream-demo/x" "$srcdir/../y" "${srcdir%/}/vendor" "\$srcdir/z"
+    executable=$(<"$srcdir/.aurgen-cargo-executable") || return 1
+    echo '\''"$srcdir/text"'\'' # "$srcdir/text"
+    cat <<EOF
+"$srcdir/text"
+EOF'
+check_flat "stamped release lines that stay" "$flat_kept" '    cd "$srcdir/upstream-demo"
+'"$flat_kept"
+# makepkg puts package.local_sources into $srcdir itself; a directory is never one of them.
+# shellcheck disable=SC2034 # Read by lib/modes/git.sh
+PKG_LOCAL_SOURCES=(fix.patch demo.service)
+check_flat "stamped release local sources" '    patch -Np1 -i "$srcdir/fix.patch"
+    cat "$srcdir"/*.patch "$srcdir/${pkgname%-git}.service" "$srcdir/other.patch"
+    cd "$srcdir/$dir"' '    cd "$srcdir/upstream-demo"
+    patch -Np1 -i "$srcdir/fix.patch"
+    cat "$srcdir"/*.patch "$srcdir/${pkgname%-git}.service" "$srcdir/upstream-demo/other.patch"
+    cd "$srcdir/upstream-demo/$dir"'
+unset PKG_LOCAL_SOURCES
+PKG_SOURCE=archive check_flat "stamped archive template" '    cd "$srcdir/demo-$pkgver"
+    cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"
+    cd "$srcdir/src"'
+PKG_SOURCE=signed-tag check_flat "stamped signed-tag template" '    cd "$srcdir/$pkgname"
+    cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"
+    cd "$srcdir/src"'
+
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a
 # clone the template's pkgrel stays. The offline dry runs of test and golden never read the clone.
