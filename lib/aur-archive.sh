@@ -279,10 +279,12 @@ aurgen_template_source_dir() {
     [[ -f "$template" ]] || return 0
     # A cd into the source root counts (its first component names the version or
     # the package), else build()'s own leading cd "$srcdir/<dir>" of a hand-written
-    # template; a prepare() line such as cd "$srcdir/vendor" does not.
+    # template; a prepare() line such as cd "$srcdir/vendor" does not. In a generated
+    # (stamped) template that leading cd is a package.build line, which enters a project
+    # subdirectory of the flat tarball.
     # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
     cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$template" || true)
-    if [[ -z "$cd_line" ]]; then
+    if [[ -z "$cd_line" && ! -f "${template%/*}/.PKGBUILD.0.stamp" ]]; then
         cd_line=$(awk '
             /^build\(\)/ { in_build = 1; next }
             in_build && /^}/ { exit }

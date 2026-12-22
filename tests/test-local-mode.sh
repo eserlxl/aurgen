@@ -285,6 +285,12 @@ run_local || fail "literal build() cd mode_local failed"
 list_tar "$tmp/literal-dir" || fail "literal build() cd tar -tzf failed"
 grep -qx 'mytool/payload.txt' "$tmp/list" || fail "a literal cd \"\$srcdir/mytool\" in build() should prefix the tarball with mytool/"
 
+# In a generated (stamped) template the same line comes from package.build, so the tarball stays flat.
+: > "$tmp/literal-dir/aur/.PKGBUILD.0.stamp"
+run_local || fail "stamped literal build() cd mode_local failed"
+list_tar "$tmp/literal-dir" || fail "stamped literal build() cd tar -tzf failed"
+grep -qx 'payload.txt' "$tmp/list" || fail "a package.build cd \"\$srcdir/mytool\" should keep the generated tarball flat"
+
 # $srcdir itself and its parent name no directory, so the tarball stays flat.
 for dot_dir in . ..; do
     prepare_repo "$tmp/dot-dir$dot_dir" "    cd \"\$srcdir/$dot_dir\""
