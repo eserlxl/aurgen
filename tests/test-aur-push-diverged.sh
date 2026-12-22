@@ -208,18 +208,18 @@ if grep -Fq -- '--package' "$tmp/dirty.err"; then
 fi
 git -C "$clone" checkout -q -- PKGBUILD
 
-# A -git sibling is generated and reviewed before aur-deploy, and -c keeps the config in every
-# command.
+# A -git sibling is regenerated and deployed by git mode, which reads pkgrel from the pulled clone,
+# and -c keeps the config in every command.
 # shellcheck source=../lib/aur-integration.sh
 source "$ROOT/lib/aur-integration.sh"
 ( AURGEN_AUR_PACKAGE=demo-git AURGEN_CONFIG_FILE="$tmp/my conf.yaml" _aur_report_push_divergence "$tmp/aur/demo-git" origin demo-git ) 2>"$tmp/div-git.err"
 cfg_cmd="aurgen -c $(printf '%q' "$tmp/my conf.yaml")"
 grep -Fq "run $cfg_cmd aur-deploy --rollback --package demo-git to drop the local commits" "$tmp/div-git.err" \
     || fail "the -git divergence hint lost -c or --package" "$tmp/div-git.err"
-grep -Fq "pull --ff-only and run $cfg_cmd git, compare the versions with $cfg_cmd aur-status, then run $cfg_cmd aur-deploy" "$tmp/div-git.err" \
-    || fail "the -git divergence hint did not name the version review" "$tmp/div-git.err"
-if grep -Fq 'git --deploy' "$tmp/div-git.err"; then
-    fail "the -git divergence hint still names git --deploy" "$tmp/div-git.err"
+grep -Fq "pull --ff-only and re-run $cfg_cmd git --deploy" "$tmp/div-git.err" \
+    || fail "the -git divergence hint did not name git --deploy" "$tmp/div-git.err"
+if grep -Fq 'aur --deploy' "$tmp/div-git.err"; then
+    fail "the -git divergence hint names aur --deploy" "$tmp/div-git.err"
 fi
 
 # The real fetch made the remote tip available for a conclusive preview.
@@ -247,9 +247,9 @@ grep -Fq "run aurgen aur-deploy --rollback --package demo, then" "$tmp/dep-div-p
     || fail "deploy_to_aur did not pin the sibling clone in the rollback" "$tmp/dep-div-pkg.err"
 grep -Fq "re-run aurgen aur --deploy" "$tmp/dep-div-pkg.err" || fail "deploy_to_aur named the wrong re-run" "$tmp/dep-div-pkg.err"
 
-# A -git clone, diverged or only behind, is generated without --deploy and reviewed before
-# aur-deploy: git mode keeps PKGBUILD.0's pkgrel, which a co-maintainer's release can outrank.
-git_steps="run $cfg_cmd git, compare the versions with $cfg_cmd aur-status, then run $cfg_cmd aur-deploy"
+# A -git clone, diverged or only behind, is regenerated and deployed by git mode in one step: it
+# reads pkgrel from the updated clone, so a co-maintainer's release is not outranked.
+git_steps="re-run $cfg_cmd git --deploy"
 if ( PKGNAME=demo AURGEN_CONFIG_FILE="$tmp/my conf.yaml" _aur_check_deploy_upstream "$clone" demo-git ) \
     >"$tmp/dep-div-git.out" 2>"$tmp/dep-div-git.err"; then
     fail "the deploy check accepted a diverged -git clone"
@@ -257,7 +257,7 @@ fi
 grep -Fq "run $cfg_cmd aur-deploy --rollback --package demo-git, then" "$tmp/dep-div-git.err" \
     || fail "the diverged -git deploy hint lost -c or --package from the rollback" "$tmp/dep-div-git.err"
 grep -Fq "pull --ff-only and $git_steps" "$tmp/dep-div-git.err" \
-    || fail "the diverged -git deploy hint did not name the version review" "$tmp/dep-div-git.err"
+    || fail "the diverged -git deploy hint did not name git --deploy" "$tmp/dep-div-git.err"
 behind="$tmp/aur-behind/demo-git"
 git clone -q "$upstream" "$behind" || fail "cloning the behind -git fixture failed"
 git -C "$behind" reset -q --hard HEAD~1 || fail "rewinding the behind -git fixture failed"
@@ -266,9 +266,18 @@ if ( PKGNAME=demo AURGEN_CONFIG_FILE="$tmp/my conf.yaml" _aur_check_deploy_upstr
     fail "the deploy check accepted a -git clone behind origin"
 fi
 grep -Fq "is behind origin; run git -C $(printf '%q' "$behind") pull --ff-only, then $git_steps" "$tmp/dep-behind-git.err" \
-    || fail "the behind -git deploy hint did not name the version review" "$tmp/dep-behind-git.err"
-if grep -Fq 'git --deploy' "$tmp/dep-div-git.err" "$tmp/dep-behind-git.err"; then
-    fail "a -git deploy hint still names git --deploy" "$tmp/dep-div-git.err"
+    || fail "the behind -git deploy hint did not name git --deploy" "$tmp/dep-behind-git.err"
+if grep -Fq 'aur --deploy' "$tmp/dep-div-git.err" "$tmp/dep-behind-git.err"; then
+    fail "a -git deploy hint names aur --deploy" "$tmp/dep-div-git.err"
+fi
+# git mode reconciles only pkgrel, and the deploy compares pkgrel only at the same pkgver: a pulled
+# release with another pkgver still needs the version review before the one-step deploy.
+git_review="$git_steps (if the pulled release has another epoch or pkgver, run $cfg_cmd git first and check the versions $cfg_cmd aur-status prints)"
+for err_file in "$tmp/div-git.err" "$tmp/dep-div-git.err" "$tmp/dep-behind-git.err"; do
+    grep -Fq "$git_review" "$err_file" || fail "a -git hint lost the review for another pkgver" "$err_file"
+done
+if grep -Fq 'another epoch or pkgver' "$tmp/dep-div-pkg.err"; then
+    fail "a release-package hint names the -git version review" "$tmp/dep-div-pkg.err"
 fi
 
 # aur-status names the rollback for the same diverged clone. Under -c it keeps the config,

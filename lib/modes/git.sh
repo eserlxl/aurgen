@@ -645,14 +645,63 @@ _git_restore_pkgbuild() {
     fi
 }
 
+# The value of the first top-level <key>= line of a PKGBUILD, unquoted; empty when absent.
+# Usage: _git_pkgbuild_value <pkgbuild> <key>
+_git_pkgbuild_value() {
+    local line
+    line=$(awk -v key="$2" '$0 ~ "^[[:space:]]*" key "[[:space:]]*=" { sub(/^[^=]*=/, ""); print; exit }' "$1") || return 1
+    [[ -n "$line" ]] || return 0
+    _pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$line")")"
+}
+
+# Take pkgrel from the AUR clone <pkgbuild> deploys to, as aur mode does: at the published pkgver
+# an unchanged recipe keeps the published pkgrel and a changed one, or any recipe under
+# AURGEN_BUMP_PKGREL=1, gets the next; another pkgver starts at 1. A template pkgrel above that at
+# the published pkgver is a hand-raised rebuild and stays. Without a clone that publishes a
+# version, the template's pkgrel stays. Only the clone is read, never the AUR RPC, and the offline
+# dry runs of test and golden skip it, so their output does not depend on the clones of the host
+# they run on.
+# Usage: _git_reconcile_pkgrel <pkgbuild>
+_git_reconcile_pkgrel() {
+    local recipe="$1" aur_name="" aur_clone old_pkgver="" old_pkgrel="" new_pkgver new_pkgrel template_pkgrel
+    [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]] && return 0
+    [[ -f "${LIB_INSTALL_DIR:-}/aur-integration.sh" ]] || return 0
+    # shellcheck disable=SC1091
+    . "$LIB_INSTALL_DIR/aur-integration.sh" || return 1
+    load_aur_repo_dir_config || return 1
+    # The deploy publishes to the recipe's pkgbase, which a hand-written PKGBUILD.0 can set.
+    aur_recipe_package_base "$recipe" aur_name || return 1
+    aur_clone="$AUR_REPO_DIR/$aur_name"
+    if ! aur_clone_published_version "$aur_clone" old_pkgver old_pkgrel || [[ -z "$old_pkgver" || -z "$old_pkgrel" ]]; then
+        log "[git] pkgrel source: PKGBUILD.0 (no published version in AUR clone $aur_clone)"
+        return 0
+    fi
+    new_pkgver=$(_git_pkgbuild_value "$recipe" pkgver) || return 1
+    template_pkgrel=$(_git_pkgbuild_value "$recipe" pkgrel) || return 1
+    new_pkgrel=$(aur_next_pkgrel "$old_pkgver" "$old_pkgrel" "$new_pkgver") || return 1
+    if [[ "$old_pkgver" != "$new_pkgver" ]]; then
+        log "[git] pkgrel source: AUR clone $aur_clone/.SRCINFO; pkgver changed ($old_pkgver -> $new_pkgver), setting pkgrel to 1"
+    elif [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
+        log "[git] pkgrel source: AUR clone $aur_clone/.SRCINFO; AURGEN_BUMP_PKGREL=1: bumping pkgrel to $new_pkgrel although the PKGBUILD may be unchanged"
+    elif aur_pkgbuild_unchanged "$recipe" "$aur_clone/PKGBUILD" "$old_pkgrel"; then
+        new_pkgrel="$old_pkgrel"
+        log "[git] pkgrel source: AUR clone $aur_clone/.SRCINFO; PKGBUILD unchanged since the published release, keeping pkgrel=$new_pkgrel"
+    else
+        log "[git] pkgrel source: AUR clone $aur_clone/.SRCINFO; pkgver unchanged ($new_pkgver), bumping pkgrel to $new_pkgrel"
+    fi
+    if [[ "$old_pkgver" == "$new_pkgver" ]] && _aur_pkgrel_lower "$new_pkgrel" "$template_pkgrel"; then
+        log "[git] PKGBUILD.0 sets pkgrel=$template_pkgrel, above the $new_pkgrel the AUR clone gives; keeping pkgrel=$template_pkgrel"
+        new_pkgrel="$template_pkgrel"
+    fi
+    aur_set_pkgrel "$recipe" "$new_pkgrel"
+}
+
 # [epoch:]pkgver-pkgrel as written in a PKGBUILD; prints nothing without pkgver or pkgrel.
 # Usage: _git_written_version <pkgbuild>
 _git_written_version() {
-    local file="$1" key line value epoch="" pkgver="" pkgrel=""
+    local file="$1" key value epoch="" pkgver="" pkgrel=""
     for key in epoch pkgver pkgrel; do
-        line=$(awk -v key="$key" '$0 ~ "^[[:space:]]*" key "[[:space:]]*=" { sub(/^[^=]*=/, ""); print; exit }' "$file") || return 1
-        [[ -n "$line" ]] || continue
-        value=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$line")")")
+        value=$(_git_pkgbuild_value "$file" "$key") || return 1
         printf -v "$key" '%s' "$value"
     done
     [[ -n "$pkgver" && -n "$pkgrel" ]] || return 0
@@ -725,6 +774,7 @@ mode_git() {
         pin_local_source_sums "$out/PKGBUILD.git" || { exec {lock_fd}>&-; exit 1; }
     fi
     _git_insert_pkgver "$out/PKGBUILD.git" "$repo_name" || { exec {lock_fd}>&-; exit 1; }
+    _git_reconcile_pkgrel "$out/PKGBUILD.git" || { exec {lock_fd}>&-; exit 1; }
     PKGBUILD_TEMPLATE="$out/PKGBUILD.git"
     cp -f "$PKGBUILD_TEMPLATE" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }
     log "[git] PKGBUILD.git generated and copied to PKGBUILD."

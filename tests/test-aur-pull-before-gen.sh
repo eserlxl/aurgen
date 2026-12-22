@@ -7,9 +7,10 @@
 # See the LICENSE file in the project root for details.
 
 # aurgen --pull aur and --pull git fast-forward a behind AUR clone before aur/ is cleaned, so aur
-# reads the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command. git keeps
-# the template's pkgrel, so the documented VCS review must catch and correct a lower one, and a
-# deploy that would lower the published pkgrel at the same version is refused. A diverged or dirty
+# and git read the pkgrel a co-maintainer pushed and --deploy commits and pushes in one command.
+# git reconciles only pkgrel, so the documented VCS review must catch and correct a lower version
+# after a build, and a deploy that would lower the published pkgrel at the same version is
+# refused. A diverged or dirty
 # clone stops the run before aur/ or any release is touched, a missing clone is skipped, --dry-run
 # changes neither the clone nor aur/, and --json keeps one document on stdout.
 
@@ -203,8 +204,10 @@ comaint_push() {
     if git -C "$dir" rev-parse -q --verify refs/remotes/origin/master >/dev/null; then
         git -C "$dir" reset -q --hard origin/master || return 1
     fi
-    printf 'pkgname=%s\npkgver=1.0.0\npkgrel=%s\n# %s\n' "$pkgname" "$pkgrel" "$note" > "$dir/PKGBUILD"
-    printf 'pkgbase = %s\n\tpkgver = 1.0.0\n\tpkgrel = %s\n\npkgname = %s\n' "$pkgname" "$pkgrel" "$pkgname" > "$dir/.SRCINFO"
+    # COMAINT_PKGVER publishes another pkgver, as a co-maintainer's build of a -git package does.
+    local pkgver="${COMAINT_PKGVER:-1.0.0}"
+    printf 'pkgname=%s\npkgver=%s\npkgrel=%s\n# %s\n' "$pkgname" "$pkgver" "$pkgrel" "$note" > "$dir/PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = %s\n\tpkgrel = %s\n\npkgname = %s\n' "$pkgname" "$pkgver" "$pkgrel" "$pkgname" > "$dir/.SRCINFO"
     git -C "$dir" add PKGBUILD .SRCINFO
     git -C "$dir" commit -q -m "$note"
     git -C "$dir" push -q origin HEAD:master || return 1
@@ -324,10 +327,12 @@ mv "$tmp/clone-real" "$clone"
 # --- 9. --pull --deploy git pulls the <name>-git clone. ---
 git_clone="$clones/testpkg-git"
 setup_aur testpkg-git "$AUR_FAKE_REMOTE_GIT"
-# These edits keep pkgrel 1, the generated one; section 9b covers a rebuild that raised it.
+# git reads pkgrel 1 from the pulled clone and deploys its changed recipe at 2; section 9b covers a
+# rebuild that raised it.
 comaint=$(comaint_push testpkg-git 1 "git co-maintainer edit") || exit 1
 aur_head=$(git -C "$clone" rev-parse HEAD)
 run git --pull --deploy git || fail "--pull --deploy git failed with a behind clone" git
+[[ "$(srcinfo_pkgrel "$git_clone/.SRCINFO")" == 2 ]] || fail "git: the deploy did not raise the pulled pkgrel 1 to 2" git
 grep -Fq "[aur-pull] Fast-forwarded $git_clone by 1 commit(s)" "$tmp/git.out" || fail "git: the -git clone was not pulled" git
 [[ "$(git -C "$git_clone" rev-parse HEAD^)" == "$comaint" ]] || fail "git: the deploy commit is not on the co-maintainer's commit" git
 [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$(git -C "$git_clone" rev-parse HEAD)" ]] \
@@ -340,13 +345,15 @@ run git-json --json --pull --deploy git || fail "--json --pull --deploy git fail
 jq -e --slurp 'length == 1 and .[0].package == "testpkg-git" and .[0].deploy.pushed == true' "$tmp/git-json.out" >/dev/null \
     || fail "git-json: stdout is not one deploy document" git-json
 
-# --- 9b. A co-maintainer's rebuild raised the -git pkgrel at the same pkgver. git mode keeps the
-# template's pkgrel, so doc/USAGE.md gives a review: pull and generate without deploying, compare
-# the versions, correct aur/PKGBUILD and deploy it alone. The guide must give exactly these
-# commands, which run here in order; the published pkgrel must never go down. ---
+# --- 9b. A co-maintainer's rebuild raised the -git pkgrel at the same pkgver. git mode reads it from
+# the pulled clone, so doc/USAGE.md deploys in one command. Only pkgrel is reconciled, so a release
+# with another pkgver gets a review: pull and generate without deploying, compare the versions,
+# correct aur/PKGBUILD and deploy it alone. The guide must give exactly these commands, which run
+# here in order; the published pkgrel must never go down. ---
 review_heading='### Reviewing a Pulled VCS Release'
 # shellcheck disable=SC2016 # The guide's lines, expanded only when review_step runs them.
 review_cmds=(
+    'aurgen [-c <file>] --pull --deploy git'
     'aurgen [-c <file>] --pull git'
     'aurgen [-c <file>] aur-status'
     'vercmp <generated> <published>'
@@ -368,10 +375,12 @@ if [[ -f "$ROOT/doc/USAGE.md" ]]; then
     for guide in "$ROOT/doc/USAGE.md" "$ROOT/doc/AUR.md" "$ROOT/doc/AUR-INTEGRATION.md"; do
         [[ -f "$guide" ]] || continue
         grep -Fq '#reviewing-a-pulled-vcs-release)' "$guide" || fail "$guide does not link the VCS version review"
-        # Deploying a pulled VCS package without the review is what lowers the published pkgrel.
-        if stale=$(grep -Eno -e '^aurgen .*--pull --deploy git' -e '`aurgen \[-c <file>\] --pull --deploy git`' \
-            -e '--deploy aur` \(or `(--deploy )?git`\)' "$guide"); then
-            fail "$guide still deploys a pulled VCS package without a review: $stale"
+        # git mode reads the published pkgrel now; a guide must not send a -git package through a
+        # manual pkgrel review because of the template's pkgrel.
+        if stale=$(grep -Fno -e 'never reads the published' -e 'never derived from the published' \
+            -e 'mode keeps the `pkgrel`' -e 'git` keeps the `pkgrel`' -e 'compare the versions with' \
+            -e 'and the same review' -e 'and review the version' "$guide"); then
+            fail "$guide still says git mode keeps the template's pkgrel: $stale"
         fi
     done
     # Usage: section_prose <heading>; prints each prose paragraph of the doc/USAGE.md section on
@@ -386,13 +395,12 @@ if [[ -f "$ROOT/doc/USAGE.md" ]]; then
             END { flush() }
         ' "$ROOT/doc/USAGE.md"
     }
-    # git mode re-emits the template's pkgrel, so the refusal returns on every later deploy at the
-    # same pkgver: the review must say so, name PKGBUILD.0 as the lasting fix, and state its limit.
-    recurring=$(grep -F -- 'until `pkgver` changes' <<< "$(section_prose "$review_heading")") \
-        || fail "doc/USAGE.md '$review_heading' does not say the pkgrel refusal recurs"
-    for want in 'refused' 'hand-written `aur/PKGBUILD.0`' 'generated `aur/PKGBUILD.0` is rewritten at `pkgrel` `1`' \
-        'repeat the review'; do
-        grep -Fq -- "$want" <<< "$recurring" || fail "doc/USAGE.md '$review_heading' recurring refusal does not say: $want"
+    # The review states what git mode reconciles, from where, and when it keeps the template's pkgrel.
+    reconcile=$(grep -F -- 'takes `pkgrel` from the AUR clone it deploys to' <<< "$(section_prose "$review_heading")") \
+        || fail "doc/USAGE.md '$review_heading' does not say git mode takes pkgrel from the clone"
+    for want in 'unchanged' 'gets the next' 'starts at `1`' 'never the AUR RPC' 'keeps the `pkgrel` of `PKGBUILD.0`' \
+        'never read the clone'; do
+        grep -Fq -- "$want" <<< "$reconcile" || fail "doc/USAGE.md '$review_heading' reconciliation does not say: $want"
     done
     # The recovery of a refused reviewed deploy warns against the error's ending for both package
     # kinds; a -git package gets the ending _aur_redeploy_hint prints for it.
@@ -427,23 +435,19 @@ review_step() {
     ) >|"$tmp/$name.out" 2>|"$tmp/$name.err"
 }
 comaint=$(comaint_push testpkg-git 2 "git co-maintainer rebuild") || exit 1
-review_step review-gen "${review_cmds[0]}" || fail "the documented pull and generation failed" review-gen
-[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$comaint" ]] || fail "review-gen: the -git clone is not at the co-maintainer's commit" review-gen
-review_status=0
-review_step review-status "${review_cmds[1]}" || review_status=$?
-(( review_status == 3 )) || fail "review-status: aur-status exited $review_status, not 3 for a pending deploy" review-status
-version_line=$(grep -m 1 -E '^Version: AUR [^ ]+, generated [^ ]+ ' "$tmp/review-status.out") \
-    || fail "review-status: no Version line" review-status
-read -r _ _ published _ generated _ <<< "$version_line"
-published="${published%,}"
-[[ "$published" == 1.0.0-2 ]] || fail "review-status: the published version is $published, not the pulled 1.0.0-2" review-status
-review_step review-cmp "${review_cmds[2]}" || fail "the documented vercmp failed" review-cmp
-# Only 1 passes the review uncorrected; a pkgrel that is not above the published one must not.
-[[ "$(<"$tmp/review-cmp.out")" =~ ^(0|-1)$ ]] || fail "review-cmp: the review lets $generated through over $published" review-cmp
-[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$comaint" ]] \
-    || fail "review: something was published before the review" review-gen
-# The review is not the only guard: a deploy of the lower pkgrel is refused, with the clone and the
-# AUR remote unchanged.
+review_step review-pull-deploy "${review_cmds[0]}" || fail "the documented one-step pull and deploy failed" review-pull-deploy
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse 'refs/heads/master^')" == "$comaint" ]] \
+    || fail "review-pull-deploy: the deploy commit is not on the co-maintainer's commit" review-pull-deploy
+git -C "$AUR_FAKE_REMOTE_GIT" show refs/heads/master:.SRCINFO > "$tmp/pull-deploy.srcinfo" || exit 1
+[[ "$(srcinfo_pkgrel "$tmp/pull-deploy.srcinfo")" == 3 ]] \
+    || fail "review-pull-deploy: git did not deploy pkgrel 3 over the pulled 2" review-pull-deploy
+deployed=$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)
+# Regenerating the published recipe keeps its pkgrel, so the deploy has nothing new to publish.
+run unchanged --deploy git || fail "--deploy git failed on the published recipe" unchanged
+[[ "$(srcinfo_pkgrel "$repo/aur/.SRCINFO")" == 3 ]] || fail "unchanged: git did not keep the published pkgrel 3" unchanged
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$deployed" ]] \
+    || fail "unchanged: the published recipe was deployed again" unchanged
+# The deploy still refuses a hand-lowered pkgrel, with the clone and the AUR remote unchanged.
 # Usage: pkgrel_refused <label> <staged version> <published version> <aurgen command> <aurgen args...>
 pkgrel_refused() {
     local label="$1" staged="$2" live="$3" next="$4" head_before remote_before
@@ -462,35 +466,66 @@ pkgrel_refused() {
     [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')" == "$remote_before" ]] \
         || fail "$label changed the AUR remote" "$label"
 }
-pkgrel_refused lower-generate 1.0.0-1 1.0.0-2 aurgen --deploy git
-pkgrel_refused lower-pull 1.0.0-1 1.0.0-2 aurgen --pull --deploy git
-pkgrel_refused lower-deploy 1.0.0-1 1.0.0-2 aurgen aur-deploy
-pkgrel_refused lower-dry 1.0.0-1 1.0.0-2 aurgen --dry-run aur-deploy
-pkgrel_refused lower-cfg 1.0.0-1 1.0.0-2 "$stray_next" -c "$stray_cfg" aur-deploy
+sed -i 's/^pkgrel=.*/pkgrel=1/' "$repo/aur/PKGBUILD" || exit 1
+pkgrel_refused lower-deploy 1.0.0-1 1.0.0-3 aurgen aur-deploy
+pkgrel_refused lower-dry 1.0.0-1 1.0.0-3 aurgen --dry-run aur-deploy
+pkgrel_refused lower-cfg 1.0.0-1 1.0.0-3 "$stray_next" -c "$stray_cfg" aur-deploy
 # A dry run skips the behind check: a clone behind the fetched master is sent to aur-pull, since the
 # real deploy refuses it as behind and the pull and regeneration would drop a hand-raised pkgrel.
 git -C "$git_clone" reset -q --hard HEAD^ || exit 1
 behind_head=$(git -C "$git_clone" rev-parse HEAD)
 behind_remote=$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')
 if run lower-behind --dry-run aur-deploy; then
-    fail "lower-behind: a dry run accepted 1.0.0-1 over 1.0.0-2" lower-behind
+    fail "lower-behind: a dry run accepted 1.0.0-1 over 1.0.0-3" lower-behind
 fi
-grep -Fq "Refusing to deploy 1.0.0-1: origin's master in $git_clone already publishes 1.0.0-2," "$tmp/lower-behind.err" \
-    || fail "lower-behind: the refusal does not name 1.0.0-1 and 1.0.0-2" lower-behind
-grep -Fq "AUR clone $git_clone lacks commits of the last fetched origin/master; run aurgen aur-pull --package testpkg-git, then run aurgen git" "$tmp/lower-behind.err" \
+grep -Fq "Refusing to deploy 1.0.0-1: origin's master in $git_clone already publishes 1.0.0-3," "$tmp/lower-behind.err" \
+    || fail "lower-behind: the refusal does not name 1.0.0-1 and 1.0.0-3" lower-behind
+grep -Fq "AUR clone $git_clone lacks commits of the last fetched origin/master; run aurgen aur-pull --package testpkg-git, then re-run aurgen git --deploy" "$tmp/lower-behind.err" \
     || fail "lower-behind: the refusal does not name aur-pull" lower-behind
 ! grep -Fq "Raise pkgrel above" "$tmp/lower-behind.err" || fail "lower-behind: a behind clone was told to raise pkgrel" lower-behind
 [[ "$(git -C "$git_clone" rev-parse HEAD)" == "$behind_head" ]] || fail "lower-behind moved the clone's HEAD" lower-behind
 [[ -z "$(git -C "$git_clone" status --porcelain)" ]] || fail "lower-behind changed files in the clone" lower-behind
 [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" for-each-ref --format='%(refname) %(objectname)')" == "$behind_remote" ]] \
     || fail "lower-behind changed the AUR remote" lower-behind
-git -C "$git_clone" reset -q --hard "$comaint" || exit 1
+git -C "$git_clone" reset -q --hard "$deployed" || exit 1
+# A co-maintainer's build published a pkgver that a plain git run does not write: the documented
+# review finds the older version, and after a --build-only rebuild, whose pkgver() run makes
+# makepkg reset pkgrel to 1, the same pkgver at a lower pkgrel that the correction raises.
+built=1.0.0.r2.gabc1234
+comaint=$(COMAINT_PKGVER="$built" comaint_push testpkg-git 2 "git co-maintainer build") || exit 1
+# Usage: review_versions <name>; runs the documented aur-status and vercmp lines into published,
+# generated and $tmp/<name>-cmp.out.
+review_versions() {
+    local review_status=0 version_line
+    review_step "$1-status" "${review_cmds[2]}" || review_status=$?
+    (( review_status == 3 )) || fail "$1-status: aur-status exited $review_status, not 3 for a pending deploy" "$1-status"
+    version_line=$(grep -m 1 -E '^Version: AUR [^ ]+, generated [^ ]+ ' "$tmp/$1-status.out") \
+        || fail "$1-status: no Version line" "$1-status"
+    read -r _ _ published _ generated _ <<< "$version_line"
+    published="${published%,}"
+    [[ "$published" == "$built-2" ]] || fail "$1-status: the published version is $published, not the pulled $built-2" "$1-status"
+    review_step "$1-cmp" "${review_cmds[3]}" || fail "the documented vercmp failed" "$1-cmp"
+    # Only 1 passes the review uncorrected.
+    [[ "$(<"$tmp/$1-cmp.out")" == -1 ]] || fail "$1-cmp: the review lets $generated through over $published" "$1-cmp"
+}
+review_step review-gen "${review_cmds[1]}" || fail "the documented pull and generation failed" review-gen
+[[ "$(git -C "$git_clone" rev-parse HEAD)" == "$comaint" ]] || fail "review-gen: the -git clone is not at the co-maintainer's commit" review-gen
+review_versions review
+[[ "$generated" == 1.0.0-1 ]] || fail "review: a new pkgver did not start at pkgrel 1: $generated" review-status
+[[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse refs/heads/master)" == "$comaint" ]] \
+    || fail "review: something was published before the review" review-gen
+# Stand in for the --build-only rebuild: makepkg writes the built pkgver and pkgrel 1 back.
+sed -i -e "s/^pkgver=.*/pkgver=$built/" -e 's/^pkgrel=.*/pkgrel=1/' "$repo/aur/PKGBUILD" || exit 1
+(cd "$repo/aur" && makepkg --printsrcinfo) >| "$repo/aur/.SRCINFO" || exit 1
+review_versions review-built
+[[ "$generated" == "$built-1" ]] || fail "review-built: the rebuilt version is $generated, not $built-1" review-built-status
+pkgrel_refused lower-built "$built-1" "$built-2" aurgen --dry-run aur-deploy
 new_pkgrel=3
-review_step review-fix "${review_cmds[@]:3:3}" || fail "the documented correction and preview failed" review-fix
+review_step review-fix "${review_cmds[@]:4:3}" || fail "the documented correction and preview failed" review-fix
 grep -Fq "Deploying to AUR repository: $git_clone" "$tmp/review-fix.out" || fail "review-fix: the preview does not name $git_clone" review-fix
 grep -qx -- '+pkgrel=3' "$tmp/review-fix.out" || fail "review-fix: the preview does not raise pkgrel" review-fix
 [[ "$(git -C "$git_clone" rev-parse HEAD)" == "$comaint" ]] || fail "review-fix: the preview committed" review-fix
-review_step review-deploy "${review_cmds[6]}" || fail "the documented standalone deploy failed" review-deploy
+review_step review-deploy "${review_cmds[7]}" || fail "the documented standalone deploy failed" review-deploy
 [[ "$(git -C "$AUR_FAKE_REMOTE_GIT" rev-parse 'refs/heads/master^')" == "$comaint" ]] \
     || fail "review-deploy: the deploy commit is not on the co-maintainer's commit" review-deploy
 git -C "$AUR_FAKE_REMOTE_GIT" show refs/heads/master:.SRCINFO > "$tmp/review.srcinfo" || exit 1
@@ -569,7 +604,7 @@ if [[ -f "$integ" && -f "$usage" && -f "$aur_ref" ]]; then
     # The combined command is tied to the configured package's clones and sends another pkgbase
     # to the standalone pull.
     for want in '`aurgen [-c <file>] --pull --deploy aur` when the refused clone is `<aur_repo_dir>/<name>`' \
-        'When it is `<aur_repo_dir>/<name>-git`' '`aurgen [-c <file>] --pull git` and review the version' \
+        'When it is `<aur_repo_dir>/<name>-git`' 'run `aurgen [-c <file>] --pull --deploy git`' \
         'never from the recipe' '`pkgbase` differs' 'standalone pull'; do
         grep -Fq -- "$want" <<< "$combined_line" || fail "$integ combined pull does not say: $want"
     done

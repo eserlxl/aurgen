@@ -50,6 +50,25 @@ aur_next_pkgrel() {
     fi
 }
 
+# Set the first pkgrel= line of <pkgbuild> to <pkgrel>.
+# Usage: aur_set_pkgrel <pkgbuild> <pkgrel>
+aur_set_pkgrel() {
+    awk -v new_pkgrel="$2" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$1" >| "$1.tmp" &&
+        mv "$1.tmp" "$1"
+}
+
+# The pkgver and pkgrel an AUR clone publishes, read from its .SRCINFO into <pkgver-var> and
+# <pkgrel-var> (empty when the field is missing). Fails, setting nothing, without that .SRCINFO.
+# Usage: aur_clone_published_version <clone> <pkgver-var> <pkgrel-var>
+aur_clone_published_version() {
+    local _acpv_srcinfo="$1/.SRCINFO" _acpv_pkgver _acpv_pkgrel
+    [[ -f "$_acpv_srcinfo" ]] || return 1
+    _acpv_pkgver=$(aur_srcinfo_field pkgver "$_acpv_srcinfo") || _acpv_pkgver=""
+    _acpv_pkgrel=$(aur_srcinfo_field pkgrel "$_acpv_srcinfo") || _acpv_pkgrel=""
+    printf -v "$2" '%s' "$_acpv_pkgver"
+    printf -v "$3" '%s' "$_acpv_pkgrel"
+}
+
 # Hash by content so rotating PKGBUILD to PKGBUILD.prev preserves its digest.
 _aur_install_hashes() {
     sha256sum < "$1" && sha256sum < "$2"
@@ -1108,9 +1127,7 @@ _aur_resolve_published_version() {
             if [[ -f "$aur_clone/.SRCINFO" ]]; then
                 log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel; a golden recorded beside it by an earlier aurgen may hold its pkgrel, run aurgen golden once to refresh it."
             fi
-        elif [[ -f "$aur_clone/.SRCINFO" ]]; then
-            OLD_PKGVER=$(aur_srcinfo_field pkgver "$aur_clone/.SRCINFO") || OLD_PKGVER=""
-            OLD_PKGREL=$(aur_srcinfo_field pkgrel "$aur_clone/.SRCINFO") || OLD_PKGREL=""
+        elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL; then
             pkgrel_source="AUR clone $aur_clone/.SRCINFO"
             published_pkgbuild="$aur_clone/PKGBUILD"
         elif [[ -d "$aur_clone" ]]; then
@@ -1367,8 +1384,7 @@ _aur_prepare_recipe() {
         if [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
             log "[aur] AURGEN_BUMP_PKGREL=1: bumping pkgrel although the PKGBUILD may be unchanged"
         elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL" "$published_install_baseline"; then
-            awk -v new_pkgrel="$OLD_PKGREL" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$PKGBUILD" >| "$PKGBUILD.tmp" || return 1
-            mv "$PKGBUILD.tmp" "$PKGBUILD" || return 1
+            aur_set_pkgrel "$PKGBUILD" "$OLD_PKGREL" || return 1
             final_pkgrel="$OLD_PKGREL"
             log "[aur] PKGBUILD unchanged since the published release, keeping pkgrel=$OLD_PKGREL"
         fi
@@ -1517,7 +1533,7 @@ mode_aur() {
     else
         log "[aur] No published version found, setting pkgrel to 1. (locked)"
     fi
-    if ! awk -v new_pkgrel="$NEW_PKGREL" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$PKGBUILD" >| "$PKGBUILD.tmp" || ! mv "$PKGBUILD.tmp" "$PKGBUILD"; then
+    if ! aur_set_pkgrel "$PKGBUILD" "$NEW_PKGREL"; then
         exec {lock_fd}>&-
         exit 1
     fi

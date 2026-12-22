@@ -155,6 +155,22 @@ load_aur_extra_files_config() {
     parse_aur_integration_config "$aur_config_file" extra_files
 }
 
+# Set AUR_REPO_DIR from aur_integration.aur_repo_dir alone (else its default), leaving every
+# other AUR_* setting as it is. git mode reads the published pkgrel from a clone there, and a bad
+# deploy-only value must not block a git run that does not deploy.
+# Usage: load_aur_repo_dir_config
+load_aur_repo_dir_config() {
+    local aur_config_file
+    aur_config_file="$(_aur_integration_config_path)" || return 1
+    AUR_REPO_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/aurgen/aur"
+    [[ -f "$aur_config_file" ]] || return 0
+    if [[ ! -r "$aur_config_file" ]]; then
+        err "[aur-integration] AUR configuration file is not readable: $aur_config_file"
+        return 1
+    fi
+    parse_aur_integration_config "$aur_config_file" aur_repo_dir
+}
+
 load_aur_integration_config() {
     local aur_config_file
     aur_config_file="$(_aur_integration_config_path)" || return 1
@@ -1215,16 +1231,18 @@ _aur_check_deploy_destination() {
     fi
 }
 
-# Print the step that deploys <pkgname> once its clone is up to date. aur mode reads pkgrel from
-# the updated clone, so a release package re-runs it with --deploy. git mode keeps the pkgrel of
-# PKGBUILD.0, which can be below the one a co-maintainer published: generate without --deploy,
-# compare the versions, and deploy the reviewed result.
+# Print the step that deploys <pkgname> once its clone is up to date. aur and git mode both read
+# pkgrel from the updated clone, so the mode that generates the package re-runs with --deploy:
+# git for a -git package, aur for a release package. git mode reconciles only pkgrel and writes
+# the pkgver of the local checkout, which can be below one a co-maintainer's build published, and
+# the deploy compares pkgrel only at the same pkgver: a -git hint names the review for that case.
 # Usage: _aur_redeploy_hint <pkgname>
 _aur_redeploy_hint() {
     local next
     next=$(aurgen_next_cmd)
     if [[ "$1" == *-git ]]; then
-        printf 'run %s git, compare the versions with %s aur-status, then run %s aur-deploy' "$next" "$next" "$next"
+        printf 're-run %s git --deploy (if the pulled release has another epoch or pkgver, run %s git first and check the versions %s aur-status prints)' \
+            "$next" "$next" "$next"
     else
         printf 're-run %s aur --deploy' "$next"
     fi

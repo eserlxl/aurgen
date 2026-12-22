@@ -1216,3 +1216,58 @@ for sub in build-sub check-sub package-sub; do
     grep -Fqx "    cd \"\$srcdir/demo/$sub\"" "$PKGBUILD" || fail "a root cd after a nested helper was not rewritten ($sub)"
 done
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"
+
+# pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
+# the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a
+# clone the template's pkgrel stays. The offline dry runs of test and golden never read the clone.
+prepare_repo "$tmp/reconcile" main origin
+sed -i 's/^pkgrel=.*/pkgrel=2/' "$PKGBUILD0"
+reconcile_clone="$XDG_DATA_HOME/aurgen/aur/demo-git"
+# Usage: run_reconcile [offline]; mode_git with the AUR integration library and aur mode loaded, as
+# an offline dry run of test and golden when <offline> is 1.
+run_reconcile() {
+    (
+        export LIB_INSTALL_DIR="$ROOT/lib" _AURGEN_OFFLINE_DRY_RUN="${1:-0}"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh" || exit 1
+        mode_git
+    ) >"$tmp/git.out" 2>"$tmp/git.err"
+}
+# Usage: check_pkgrel <expected> <label>
+check_pkgrel() {
+    grep -qx "pkgrel=$1" "$PKGBUILD" || fail "$2: PKGBUILD does not have pkgrel=$1"
+    grep -qx "pkgrel=$1" "$AUR_DIR/PKGBUILD.git" || fail "$2: PKGBUILD.git does not have pkgrel=$1"
+}
+# Usage: publish_clone <pkgver> <pkgrel>; the clone publishes the last generated recipe at that version.
+publish_clone() {
+    mkdir -p "$reconcile_clone" || exit 1
+    sed -e "s/^pkgver=.*/pkgver=$1/" -e "s/^pkgrel=.*/pkgrel=$2/" "$PKGBUILD" >| "$reconcile_clone/PKGBUILD" || exit 1
+    printf 'pkgbase = demo-git\n\tpkgver = %s\n\tpkgrel = %s\n\npkgname = demo-git\n' "$1" "$2" >| "$reconcile_clone/.SRCINFO" || exit 1
+}
+run_reconcile || fail "mode_git failed without an AUR clone"
+check_pkgrel 2 "no clone"
+publish_clone 1.0.0 3
+run_reconcile || fail "mode_git failed with an unchanged recipe in the AUR clone"
+check_pkgrel 3 "unchanged recipe"
+grep -Fq "keeping pkgrel=3" "$tmp/git.out" || fail "unchanged recipe: the log does not say the published pkgrel is kept"
+run_reconcile 1 || fail "mode_git failed in an offline dry run"
+check_pkgrel 2 "offline dry run"
+! grep -Fq "$reconcile_clone" "$tmp/git.out" "$tmp/git.err" || fail "offline dry run: the AUR clone was read"
+sed -i "s/^pkgdesc=.*/pkgdesc='demo, changed'/" "$PKGBUILD0"
+run_reconcile || fail "mode_git failed with a changed recipe"
+check_pkgrel 4 "changed recipe"
+publish_clone 0.9.0 3
+run_reconcile || fail "mode_git failed with a new pkgver"
+check_pkgrel 1 "new pkgver"
+# At the published pkgver, AURGEN_BUMP_PKGREL=1 bumps an unchanged recipe as aur mode does, and a
+# pkgrel raised in PKGBUILD.0 above the clone's is a rebuild that stays.
+publish_clone 1.0.0 3
+AURGEN_BUMP_PKGREL=1 run_reconcile || fail "mode_git failed under AURGEN_BUMP_PKGREL=1"
+check_pkgrel 4 "AURGEN_BUMP_PKGREL=1"
+sed -i 's/^pkgrel=.*/pkgrel=5/' "$PKGBUILD0"
+run_reconcile || fail "mode_git failed with a raised template pkgrel"
+check_pkgrel 5 "raised template pkgrel"
+grep -Fq "keeping pkgrel=5" "$tmp/git.out" || fail "raised template pkgrel: the log does not say the raised pkgrel is kept"
+sed -i 's/^pkgrel=.*/pkgrel=2/' "$PKGBUILD0"
+run_reconcile || fail "mode_git failed with a template pkgrel below the clone's"
+check_pkgrel 3 "template pkgrel below the clone's"
