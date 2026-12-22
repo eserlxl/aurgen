@@ -362,10 +362,32 @@ _git_write_pkgbuild() {
             if (!phase) return primary_root(CD_COMP)
             return (CD_COMP ~ /pkgver/ || CD_COMP == "$pkgname" || CD_COMP == "${pkgname}")
         }
+        # Split a cd into the relative release directory, such as cd "$pkgname-$pkgver", into the
+        # CD_PRE and CD_REST of the matching cd "$srcdir/<repo>". Quotes are optional, and a path
+        # below the directory stays in CD_REST.
+        function rel_cd_parts(line,    i, n, c, d, inq, comp) {
+            if (!match(line, /^[[:space:]]*cd[[:space:]]+/)) return 0
+            n = length(line); d = 0; inq = 0; comp = ""
+            for (i = RLENGTH + 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (c == "\"") { inq = !inq; continue }
+                if (d == 0 && (c == "/" || (!inq && c ~ /[[:space:];&|()<>]/))) break
+                if (c == "{" && substr(line, i - 1, 1) == "$") d++
+                else if (c == "}" && d > 0) d--
+                comp = comp c
+            }
+            if (comp !~ /pkgver/ || !primary_root(comp)) return 0
+            match(line, /^[[:space:]]*/)
+            CD_PRE = substr(line, 1, RLENGTH) "cd \"$srcdir/"
+            CD_REST = (inq ? "" : "\"") substr(line, i)
+            return 1
+        }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
         # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
         # template (its first command) is the source cd; a later one is left alone. A braced
-        # root cd only stands for the entry cd when it runs unconditionally at body level.
+        # root cd only stands for the entry cd when it runs unconditionally at body level. The
+        # same holds for a relative release cd, which is a root cd only as the first cd of a
+        # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names.
         # Helpers only get their root cds rewritten.
         function flush_func(    i, has_cd, insert_at, line, rw) {
             has_cd = 0
@@ -374,6 +396,15 @@ _git_write_pkgbuild() {
                     rw[i] = 1
                     if (!CD_BRACED || (bdepth[i] == 1 && !bcond[i])) has_cd = 1
                 }
+            }
+            for (i = 1; fphase && i <= nbuf; i++) {
+                if (!bcode[i] || buf[i] !~ /^[[:space:]]*cd([[:space:];&|]|$)/) continue
+                if (buf[i] ~ /^[[:space:]]*cd[[:space:]]+"?\$(srcdir|\{srcdir\})"?\/?"?[[:space:]]*([;&|#]|$)/) continue
+                if (rel_cd_parts(buf[i])) {
+                    rw[i] = 1
+                    if (bdepth[i] == 1 && !bcond[i]) has_cd = 1
+                }
+                break
             }
             if (fphase && !has_cd) {
                 for (i = (fopen ? fopen + 1 : 2); i <= nbuf; i++) {
@@ -389,7 +420,7 @@ _git_write_pkgbuild() {
             if (fphase && !has_cd) insert_at = (fopen ? fopen : 1)
             for (i = 1; i <= nbuf; i++) {
                 line = buf[i]
-                if (rw[i] && cd_parts(line)) line = CD_PRE repo_name CD_REST
+                if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
                 print line
                 if (i == insert_at) {
                     print "    cd \"$srcdir/" repo_name "\""

@@ -1123,6 +1123,74 @@ braced_sourced=$(bash --noprofile --norc -c '
 ' bash "$PKGBUILD") || fail "braced srcdir PKGBUILD: ${braced_sourced}"
 [[ "$braced_sourced" == "arm.patch armsum" ]] || fail "real aarch64 source and checksum pair was lost: ${braced_sourced}"
 
+# A phase that enters the release directory by its relative name runs in the clone instead, with or
+# without braces, quotes, a trailing slash or a subdirectory. Only the first cd is the source cd.
+# Usage: check_relative_cd <phase body> <expected body>
+check_relative_cd() {
+    local fn body
+    {
+        cat <<'PKG'
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('x86_64')
+url='https://github.com/example/demo'
+license=('GPL-3.0-or-later')
+depends=()
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+b2sums=('SKIP')
+PKG
+        for fn in prepare build package; do
+            printf '\n%s() {\n%s\n}\n' "$fn" "$1"
+        done
+    } >| "$PKGBUILD0"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on a relative release cd: $1"
+    for fn in prepare build package; do
+        body="$(fn_body "$fn")"
+        [[ "$body" == "$2" ]] || fail "${fn}() with a relative release cd: expected '$2', got '$body'"
+    done
+}
+for rel_dir in '"$pkgname-$pkgver"' '"${pkgname}-${pkgver}"' '$pkgname-$pkgver' '"$pkgname"-"$pkgver"'; do
+    check_relative_cd "    cd $rel_dir" '    cd "$srcdir/upstream-demo"'
+done
+check_relative_cd '    cd "$pkgname-$pkgver/"' '    cd "$srcdir/upstream-demo/"'
+check_relative_cd '    cd ${pkgname}-${pkgver}/ || return 1' '    cd "$srcdir/upstream-demo"/ || return 1'
+check_relative_cd '    cd "$pkgname-$pkgver/src/lib" && make' '    cd "$srcdir/upstream-demo/src/lib" && make'
+check_relative_cd '    cd "$pkgname-$pkgver"/src' '    cd "$srcdir/upstream-demo"/src'
+# Text outside the cd stays, and so does a cd that is relative to another directory.
+check_relative_cd '    # cd "$pkgname-$pkgver"
+    echo "$pkgname-$pkgver"
+    cd "$srcdir"
+    cd "$pkgname-$pkgver"
+    install -Dm644 x "$pkgdir/usr/share/$pkgname-$pkgver/x"' '    # cd "$pkgname-$pkgver"
+    echo "$pkgname-$pkgver"
+    cd "$srcdir"
+    cd "$srcdir/upstream-demo"
+    install -Dm644 x "$pkgdir/usr/share/$pkgname-$pkgver/x"'
+check_relative_cd '    cd "$pkgdir/opt"
+    cd "$pkgname-$pkgver"' '    cd "$srcdir/upstream-demo"
+    cd "$pkgdir/opt"
+    cd "$pkgname-$pkgver"'
+check_relative_cd '    cd "stage-$pkgver"' '    cd "$srcdir/upstream-demo"
+    cd "stage-$pkgver"'
+# A conditional cd does not stand for the entry cd.
+check_relative_cd '    if true; then
+        cd "$pkgname-$pkgver"
+    fi' '    cd "$srcdir/upstream-demo"
+    if true; then
+        cd "$srcdir/upstream-demo"
+    fi'
+# The generated phases really run in the checkout.
+check_relative_cd '    cd "$pkgname-$pkgver" && pwd' '    cd "$srcdir/upstream-demo" && pwd'
+mkdir -p "$tmp/rel-src/upstream-demo"
+for fn in prepare build package; do
+    # shellcheck disable=SC2016 # The child shell expands these.
+    got=$(cd "$tmp/rel-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1" && "$2"' bash "$PKGBUILD" "$fn") ||
+        fail "${fn}() with a relative release cd failed"
+    [[ "$got" == "$tmp/rel-src/upstream-demo" ]] || fail "${fn}() with a relative release cd ran in ${got}"
+done
+
 # A double-quoted string ending in $ holds a literal $, not a $" locale string, so each phase
 # still closes at its own } and every later phase archive cd enters the clone.
 cat >| "$PKGBUILD0" <<'PKG'
