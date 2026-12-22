@@ -1341,7 +1341,10 @@ check_flat "stamped release source root" '    cd src
     test -f "$(cd "${srcdir}" && pwd)/src/hello"
     cd "$srcdir/" && test -f src/Makefile
     test -f "$(find "$srcdir"/ -name hello)"
-    test -f ${srcdir}/src/hello -a -d ${srcdir}' '    cd "$srcdir/upstream-demo"
+    test -f ${srcdir}/src/hello -a -d ${srcdir}
+    (PATH="$srcdir:$PATH"; [[ "${PATH%%:*}" -ef . ]])
+    (PATH="$PATH:${srcdir}/:$srcdir/bin":$srcdir; [[ "${PATH##*:}" -ef . ]])
+    test -f "`cd $srcdir; pwd`/src/hello" -a -n "`ls $srcdir`"' '    cd "$srcdir/upstream-demo"
     cd src
     cd "$srcdir/upstream-demo"
     test -f src/Makefile
@@ -1349,7 +1352,11 @@ check_flat "stamped release source root" '    cd src
     test -f "$(cd "${srcdir}/upstream-demo" && pwd)/src/hello"
     cd "$srcdir/upstream-demo/" && test -f src/Makefile
     test -f "$(find "$srcdir/upstream-demo"/ -name hello)"
-    test -f ${srcdir}/upstream-demo/src/hello -a -d ${srcdir}/upstream-demo'
+    test -f ${srcdir}/upstream-demo/src/hello -a -d ${srcdir}/upstream-demo
+    (PATH="$srcdir/upstream-demo:$PATH"; [[ "${PATH%%:*}" -ef . ]])
+    (PATH="$PATH:${srcdir}/upstream-demo/:$srcdir/upstream-demo/bin":$srcdir/upstream-demo; [[ "${PATH##*:}" -ef . ]])
+    test -f "`cd $srcdir/upstream-demo; pwd`/src/hello" -a -n "`ls $srcdir/upstream-demo`"'
+! grep -Fq 'package.local_sources' "$tmp/git.out" || fail "a template without local sources got the bare \$srcdir warning"
 for fn in prepare build package; do
     # shellcheck disable=SC2016 # The child shell expands these.
     (cd "$tmp/flat-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
@@ -1374,6 +1381,16 @@ check_flat "stamped release local sources" '    patch -Np1 -i "$srcdir/fix.patch
     patch -Np1 -i "$srcdir/fix.patch"
     cat "$srcdir"/*.patch "$srcdir/${pkgname%-git}.service" "$srcdir/upstream-demo/other.patch"
     cd "$srcdir/upstream-demo/$dir"'
+check_flat "stamped release lines that stay with local sources" "$flat_kept" '    cd "$srcdir/upstream-demo"
+'"$flat_kept"
+! grep -Fq 'package.local_sources' "$tmp/git.out" || fail "lines that stay got the bare \$srcdir warning"
+# A bare $srcdir names the clone, but the local sources are beside it: one warning names the line.
+check_flat "stamped release bare srcdir with local sources" '    cd "$srcdir"
+    install -Dm644 demo.service "$pkgdir/demo.service"' '    cd "$srcdir/upstream-demo"
+    cd "$srcdir/upstream-demo"
+    install -Dm644 demo.service "$pkgdir/demo.service"'
+got="$(grep -F 'package.local_sources' "$tmp/git.out")" || fail "missing bare \$srcdir warning"
+[[ "$got" == '[git] '*'Write "${srcdir%/}"'*': cd "$srcdir"' ]] || fail "wrong bare \$srcdir warning: $got"
 unset PKG_LOCAL_SOURCES
 PKG_SOURCE=archive check_flat "stamped archive template" '    cd "$srcdir/demo-$pkgver"
     cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"

@@ -345,7 +345,7 @@ _git_own_line_names_package() {
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6" local_entries="" local_skips="" local_names="" local_name flat=0 base_dest=0
+    local depends_has_git="$6" local_entries="" local_skips="" local_names="" local_name flat=0 base_dest=0 bare_lines
     # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
     for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         local_entries+=" '$local_name'"
@@ -367,7 +367,8 @@ _git_write_pkgbuild() {
             warn "[git] A prepare, build, check or post_package line names \$pkgname, so the copy rules keep installing below $pkgname_short-git in the -git package. Write \${pkgname%-git} in those lines to install to the paths of the release package."
         fi
     fi
-    LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
+    # map_srcdir reports each line whose bare $srcdir it moved away from the local sources on fd 3.
+    bare_lines=$(LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
         -v local_names="$local_names" -v flat="$flat" -v base_dest="$base_dest" \
@@ -460,8 +461,14 @@ _git_write_pkgbuild() {
                     q = sq
                 } else if (c == "#" && q == "" && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:];&|()]/)) {
                     return out substr(line, i)
-                } else if (c == "$" && substr(line, i) ~ /^\$(srcdir|\{srcdir\})("|\/|"\/|\/")?([[:space:];&|)<>]|$)/) {
-                    # The word ends here, at most after a slash: the source root itself.
+                } else if (c == "$" && substr(line, i) ~ /^\$(srcdir|\{srcdir\})("|\/|"\/|\/")?([[:space:];&|)<>:`]|$)/) {
+                    # The path ends here, at most after a slash: the source root itself.
+                    if (local_names != "" && !(line in BARE)) {
+                        BARE[line] = 1
+                        comp = line
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", comp)
+                        print comp > "/dev/fd/3"
+                    }
                     match(substr(line, i), /^\$(srcdir|\{srcdir\})/)
                     c = substr(line, i, RLENGTH) "/" repo_name
                     i += RLENGTH - 1
@@ -737,7 +744,10 @@ _git_write_pkgbuild() {
             if (in_arr) flush_arr()
             if (in_func) flush_func()
         }
-    ' "$src_pkgbuild" "$src_pkgbuild" >| "$dest"
+    ' "$src_pkgbuild" "$src_pkgbuild" 3>&1 >| "$dest") || return
+    if [[ -n "$bare_lines" ]]; then
+        warn "[git] A bare \$srcdir becomes \$srcdir/$repo_name in the -git package, but package.local_sources are in \$srcdir itself. Write \"\${srcdir%/}\" for the directory that holds the local sources and the clone. Changed: ${bare_lines//$'\n'/; }"
+    fi
 }
 
 # Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them.
