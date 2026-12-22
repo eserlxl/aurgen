@@ -2422,6 +2422,54 @@ EOF
         exit 1
     fi
 
+    # Case 2b: a git rm that edits old.install and then fails rolls back the copies, drops
+    # new.install and keeps the edit, since a stale file git rm refused keeps its edits.
+    rb_head=$("$real_git" -C "$rb_clone" rev-parse HEAD) || exit 1
+    rb_head_pkgbuild=$("$real_git" -C "$rb_clone" show HEAD:PKGBUILD) || exit 1
+    rb_head_srcinfo=$("$real_git" -C "$rb_clone" show HEAD:.SRCINFO) || exit 1
+    rb_tmp="$rb_dir/rm-tmp"
+    mkdir -p "$rb_tmp" || exit 1
+    cat > "$rb_dir/bin/git" << EOF
+#!/bin/bash
+args=("\$@")
+if [[ "\${args[0]:-}" == "-C" ]]; then
+    args=("\${args[@]:2}")
+fi
+if [[ "\${args[0]:-}" == "rm" ]]; then
+    printf 'hand edit\n' >> "$rb_clone/old.install"
+    exit 1
+fi
+exec "$real_git" "\$@"
+EOF
+    chmod +x "$rb_dir/bin/git"
+    if PATH="$rb_dir/bin:$clean_path" TMPDIR="$rb_tmp" dry_run=0 deploy_to_aur demopkg >"$rb_dir/rm.out" 2>"$rb_dir/rm.err"; then
+        echo "deploy_to_aur succeeded when git rm old.install failed"
+        exit 1
+    fi
+    if ! grep -Fq "Failed to remove old.install from $rb_clone" "$rb_dir/rm.err"; then
+        echo "failed git rm did not report the removal failure"
+        cat "$rb_dir/rm.err"
+        exit 1
+    fi
+    if [[ "$("$real_git" -C "$rb_clone" rev-parse HEAD)" != "$rb_head" ]] \
+        || [[ "$(<"$rb_clone/PKGBUILD")" != "$rb_head_pkgbuild" ]] \
+        || [[ "$(<"$rb_clone/.SRCINFO")" != "$rb_head_srcinfo" ]] \
+        || [[ -e "$rb_clone/new.install" ]]; then
+        echo "failed git rm moved HEAD, left the new PKGBUILD/.SRCINFO or leaked new.install"
+        "$real_git" -C "$rb_clone" status --porcelain
+        exit 1
+    fi
+    if [[ "$(tail -n 1 "$rb_clone/old.install")" != 'hand edit' ]] \
+        || [[ "$("$real_git" -C "$rb_clone" status --porcelain)" != ' M old.install' ]]; then
+        echo "failed git rm did not keep the edit to old.install as the only change"
+        "$real_git" -C "$rb_clone" status --porcelain
+        exit 1
+    fi
+    if compgen -G "$rb_tmp/aurgen-deploy-index.*" >/dev/null; then
+        echo "failed git rm left the deploy index behind"
+        exit 1
+    fi
+
     # Case 3: unborn HEAD preserves pre-existing untracked notes.txt while rolling back copied/staged files.
     unborn_clone="$rb_dir/repo/unbornpkg"
     "$real_git" init -q "$unborn_clone" || exit 1
