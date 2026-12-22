@@ -1418,10 +1418,8 @@ _aur_check_deploy_targets() {
     shift 3
     if (( ! ${dry_run:-0} )); then
         local -a _aur_dt_entries=()
-        mapfile -d '' -t _aur_dt_entries < <(
-            GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$_aur_dt_repo" ls-files -v -z -- "$@"
-        )
-        wait "$!" || return 1
+        GIT_LITERAL_PATHSPECS=1 aurgen_read_records _aur_dt_entries \
+            _aur_clone_git "$_aur_dt_repo" ls-files -v -z -- "$@" || return 1
         for _aur_dt_entry in "${_aur_dt_entries[@]}"; do
             _aur_dt_name="${_aur_dt_entry:2}"
             # H is an ordinary tracked entry. h, S and s can hide local edits from status.
@@ -1839,12 +1837,10 @@ _aur_deploy_to_repo() {
 
     local stale
     local -a stale_files=()
-    mapfile -d '' -t stale_files < <(aur_stale_install_files "$aur_repo_path" "${install_files[0]:-}" "$srcinfo_src" -z)
-    wait "$!" || return 1  # mapfile only reports whether it read the list.
+    aurgen_read_records stale_files aur_stale_install_files "$aur_repo_path" "${install_files[0]:-}" "$srcinfo_src" -z || return 1
     # prune_extra_files: dropped extra files too. Names already listed are passed as kept.
     local -a pruned_files=()
-    mapfile -d '' -t pruned_files < <(aur_pruned_extra_files "$aur_repo_path" "$srcinfo_src" "${install_files[@]}" "${extra_files[@]}" "${stale_files[@]}")
-    wait "$!" || return 1
+    aurgen_read_records pruned_files aur_pruned_extra_files "$aur_repo_path" "$srcinfo_src" "${install_files[@]}" "${extra_files[@]}" "${stale_files[@]}" || return 1
     stale_files+=("${pruned_files[@]}")
     _aur_keep_staged_files stale_files "${extra_files[@]}"
     # Each staged name goes with the file it copies, so pinned checksums are checked against those bytes.

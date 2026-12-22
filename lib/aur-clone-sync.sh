@@ -398,17 +398,14 @@ _aur_rollback_ignored_collisions() {
     if [[ -n "$objects" ]]; then
         tree_git=(_aur_in_clone_env env GIT_OBJECT_DIRECTORY="$objects" git -C "$aur_repo_path")
     fi
-    mapfile -d '' -t tree_entries < <("${tree_git[@]}" ls-tree -r -t -z --full-tree "$tip" 2>/dev/null)
-    wait "$!" || return 1
+    aurgen_read_records tree_entries "${tree_git[@]}" ls-tree -r -t -z --full-tree "$tip" 2>/dev/null || return 1
     for entry in "${tree_entries[@]}"; do
         meta="${entry%%$'\t'*}"
         meta="${meta#* }"
         tracked["${entry#*$'\t'}"]="${meta%% *}"
     done
-    mapfile -d '' -t ignored_entries < <(
-        GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" status --porcelain --ignored=traditional -uall -z 2>/dev/null
-    )
-    wait "$!" || return 1
+    GIT_OPTIONAL_LOCKS=0 aurgen_read_records ignored_entries \
+        _aur_clone_git "$aur_repo_path" status --porcelain --ignored=traditional -uall -z 2>/dev/null || return 1
     for entry in "${ignored_entries[@]}"; do
         [[ "$entry" == '!! '* ]] || continue
         path="${entry:3}"
@@ -549,10 +546,8 @@ _aur_rollback_repo() (
     if [[ -n "$git_status" ]]; then
         local -a ignored_paths=()
         local path literal char i
-        mapfile -d '' -t ignored_paths < <(
-            GIT_OPTIONAL_LOCKS=0 _aur_clone_git "$aur_repo_path" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null
-        )
-        if ! wait "$!"; then
+        if ! GIT_OPTIONAL_LOCKS=0 aurgen_read_records ignored_paths \
+            _aur_clone_git "$aur_repo_path" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null; then
             err "[aur-integration] Failed to list ignored files in $aur_repo_path"
             return 1
         fi

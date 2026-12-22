@@ -651,8 +651,7 @@ aur_stale_install_files() {
     # ignored local files inside it, so it is never stale. A conflicted path appears once
     # per stage; print it once.
     local -a index_entries=()
-    mapfile -d '' -t index_entries < <(_aur_clone_git "$aur_repo_path" ls-files -s -z -- ':(top,glob)*.install')
-    if ! wait "$!"; then
+    if ! aurgen_read_records index_entries _aur_clone_git "$aur_repo_path" ls-files -s -z -- ':(top,glob)*.install'; then
         err "[aur-integration] Failed to list install files in $aur_repo_path"
         return 1
     fi
@@ -737,8 +736,7 @@ aur_pruned_extra_files() {
     # which git rm would remove along with ignored local files inside it, so it is never
     # pruned. A conflicted path appears once per stage; print it once.
     local -a index_entries=()
-    mapfile -d '' -t index_entries < <(_aur_clone_git "$aur_repo_path" ls-files -s -z -- ':(top,glob)*')
-    if ! wait "$!"; then
+    if ! aurgen_read_records index_entries _aur_clone_git "$aur_repo_path" ls-files -s -z -- ':(top,glob)*'; then
         err "[aur-integration] Failed to list tracked files in $aur_repo_path"
         return 1
     fi

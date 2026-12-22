@@ -52,6 +52,26 @@ debug() {
     fi
 }
 
+# Fill <array> with the NUL-terminated records a command prints, and return 1 with an empty
+# array when the command fails. mapfile does not report the command's status, and waiting for
+# a process substitution can fail with 127 although it succeeded, so the status travels as
+# the last record. Only that one is read as the status; equal records before it are data.
+# Usage: aurgen_read_records <array> <command> [arg ...]
+aurgen_read_records() {
+    local -n _aurgen_records_out="$1"
+    shift
+    _aurgen_records_out=()
+    mapfile -d '' -t _aurgen_records_out < <(
+        if "$@"; then printf 'ok\0'; else printf 'failed\0'; fi
+    )
+    local _aurgen_records_last=$(( ${#_aurgen_records_out[@]} - 1 ))
+    if (( _aurgen_records_last < 0 )) || [[ "${_aurgen_records_out[_aurgen_records_last]}" != ok ]]; then
+        _aurgen_records_out=()
+        return 1
+    fi
+    unset "_aurgen_records_out[$_aurgen_records_last]"
+}
+
 # --- Tool Hint and Requirement Helpers ---
 hint() {
     local tool="$1"

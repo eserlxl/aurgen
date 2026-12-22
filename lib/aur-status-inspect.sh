@@ -266,6 +266,11 @@ _aur_st_version() {
     printf '%s\n' "${epoch:+${epoch}:}${pkgver}-${pkgrel}"
 }
 
+# _aur_recipe_hook_references prints one number per line; aurgen_read_records reads NUL records.
+_aur_st_recipe_uses() {
+    _aur_recipe_hook_references "$@" | tr '\n' '\0'
+}
+
 _aur_st_inspect_deployment() {
     local repo="$1" name src dest details="" changed=""
     local missing_hook=0 hook_difference="install scriptlet differs or is missing"
@@ -284,11 +289,10 @@ _aur_st_inspect_deployment() {
         AUR_ST_FILES+=("${install_files[@]}")
         # Only the incoming metadata lists every scriptlet or source the clone must keep.
         if [[ -n "$srcinfo" ]]; then
-            mapfile -d '' -t AUR_ST_STALE_FILES < <(aur_stale_install_files "$repo" "${install_files[0]:-}" "$srcinfo" -z)
-            wait "$!" || details="cannot determine stale install scriptlets"
+            aurgen_read_records AUR_ST_STALE_FILES aur_stale_install_files "$repo" "${install_files[0]:-}" "$srcinfo" -z \
+                || details="cannot determine stale install scriptlets"
             # prune_extra_files: deploy also deletes dropped extra files; listed names are kept.
-            mapfile -d '' -t pruned_files < <(aur_pruned_extra_files "$repo" "$srcinfo" "${install_files[@]}" "${AUR_ST_STALE_FILES[@]}")
-            if wait "$!"; then
+            if aurgen_read_records pruned_files aur_pruned_extra_files "$repo" "$srcinfo" "${install_files[@]}" "${AUR_ST_STALE_FILES[@]}"; then
                 for name in "${pruned_files[@]}"; do
                     pruned_names["$name"]=1
                 done
@@ -351,9 +355,7 @@ _aur_st_inspect_deployment() {
     local -a recipe_uses=() confirmed=()
     local -A unconfirmed=()
     if (( ${#AUR_ST_STALE_FILES[@]} )) && [[ -f "$pkgbuild_src" ]]; then
-        mapfile -t recipe_uses < <(_aur_recipe_hook_references "$pkgbuild_src" "${AUR_ST_STALE_FILES[@]}")
-        if ! wait "$!"; then
-            recipe_uses=()
+        if ! aurgen_read_records recipe_uses _aur_st_recipe_uses "$pkgbuild_src" "${AUR_ST_STALE_FILES[@]}"; then
             for i in "${!AUR_ST_STALE_FILES[@]}"; do
                 recipe_uses+=("$((i + 1))")
             done

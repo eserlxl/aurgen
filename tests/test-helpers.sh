@@ -353,3 +353,44 @@ if [[ "$(<"$tmp/literal-color.err")" != $'\033[31m'"[ERROR] $literal"$'\033[0m' 
     exit 1
 fi
 
+# aurgen_read_records returns the command's records and its success without wait, whose status
+# for a finished process substitution is not reliable; the wait stub fails like bash does then.
+(
+    set -e
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    # shellcheck disable=SC2329 # Called only if the helper goes back to wait.
+    wait() { return 127; }
+    # expect_records <what> <expected-status> <expected-record-count> <record>... -- <command>...
+    expect_records() {
+        local what="$1" want_status="$2" count="$3" got_status=0
+        local -a want=("${@:4:count}") got=(left over)
+        shift "$((3 + count))"
+        aurgen_read_records got "$@" || got_status=$?
+        if (( got_status != want_status )) || [[ "${got[*]@Q}" != "${want[*]@Q}" || ${#got[@]} != "$count" ]]; then
+            echo "aurgen_read_records, $what: status $got_status, ${#got[@]} record(s): ${got[*]@Q}"
+            exit 1
+        fi
+    }
+    # shellcheck disable=SC2329 # Run through expect_records.
+    print_then() { local status="$1"; shift; (( $# == 0 )) || printf '%s\0' "$@"; return "$status"; }
+    # shellcheck disable=SC2329 # Run through expect_records.
+    print_then_exit() { printf '%s\0' "$@"; exit 0; }
+
+    expect_records "items" 0 3 'a b' '' $'new\nline' print_then 0 'a b' '' $'new\nline'
+    expect_records "no output" 0 0 print_then 0
+    expect_records "failure without output" 1 0 print_then 3
+    expect_records "failure after items" 1 0 print_then 3 a b
+    # Items equal to an end record are data, whatever the command's status.
+    expect_records "end records as items" 0 4 ok failed ok ok print_then 0 ok failed ok ok
+    expect_records "a last item equal to the failure record" 0 1 failed print_then 0 failed
+    expect_records "failure after an item equal to the end record" 1 0 print_then 3 a ok
+    expect_records "a producer that ends without an end record" 1 0 print_then_exit a b
+) || exit 1
+# Every library that lists files this way goes through the helper.
+# shellcheck disable=SC2016 # The literal text is searched for.
+if grep -nF 'wait "$!"' "$ROOT"/lib/*.sh "$ROOT"/lib/modes/*.sh; then
+    echo "a library waits for a process substitution; use aurgen_read_records"
+    exit 1
+fi
+
