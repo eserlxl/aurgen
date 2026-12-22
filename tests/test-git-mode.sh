@@ -1521,6 +1521,19 @@ run_git || fail "mode_git failed with \$pkgname in an exclude"
 ! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a \$pkgname in an exclude got the copy destination warning"
 [[ "$(grep -F '    copy_tree "' "$PKGBUILD")" == "$(grep -F '    copy_tree "' "$PKGBUILD0")" ]] ||
     fail "mode_git changed a copy_tree line whose destination does not name \$pkgname"
+# These rules leave the rewrite on, so only the missing status line keeps a copy_tree call added by hand.
+sed -i '$d' "$PKGBUILD0"
+printf '    copy_tree "lib" "srv/$pkgname" "0644"\n}\n' >> "$PKGBUILD0"
+run_git || fail "mode_git failed on a copy_tree line added by hand"
+! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a copy_tree line added by hand got the copy destination warning"
+grep -Fqx '    copy_tree "lib" "srv/$pkgname" "0644"' "$PKGBUILD" || fail "a copy_tree line without a status line was rewritten"
+# The cd "$srcdir/$pkgname" of a signed-tag phase enters the source, so it is no own line.
+{ cat "$tmp/copy-rules.yaml"; printf 'package:\n  source: signed-tag\n'; } > "$AUR_DIR/aurgen.install.yaml"
+generate_copy_template demo
+grep -Fqx '    cd "$srcdir/$pkgname"' "$PKGBUILD0" || fail "the signed-tag template has no source cd"
+PKG_SOURCE=signed-tag run_git || fail "mode_git failed on a signed-tag template with copy rules"
+grep -Fqx '    copy_tree "lib" "usr/lib/${pkgname%-git}" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the -git copy destination of a signed-tag template is wrong"
+! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "the source cd of a signed-tag template got the copy destination warning"
 cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
 generate_copy_template demo
 # A copy_tree call the generator did not write, and every call of a hand-written template, stays.
