@@ -663,7 +663,7 @@ _git_pkgbuild_value() {
 # they run on.
 # Usage: _git_reconcile_pkgrel <pkgbuild>
 _git_reconcile_pkgrel() {
-    local recipe="$1" aur_name="" aur_clone old_pkgver="" old_pkgrel="" new_pkgver new_pkgrel template_pkgrel
+    local recipe="$1" aur_name="" aur_clone old_pkgver="" old_pkgrel="" new_pkgver new_pkgrel template_pkgrel clone_rc=0
     [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]] && return 0
     [[ -f "${LIB_INSTALL_DIR:-}/aur-integration.sh" ]] || return 0
     # shellcheck disable=SC1091
@@ -672,7 +672,10 @@ _git_reconcile_pkgrel() {
     # The deploy publishes to the recipe's pkgbase, which a hand-written PKGBUILD.0 can set.
     aur_recipe_package_base "$recipe" aur_name || return 1
     aur_clone="$AUR_REPO_DIR/$aur_name"
-    if ! aur_clone_published_version "$aur_clone" old_pkgver old_pkgrel || [[ -z "$old_pkgver" || -z "$old_pkgrel" ]]; then
+    aur_clone_published_version "$aur_clone" old_pkgver old_pkgrel || clone_rc=$?
+    # 2 is a refused version; a clone without a .SRCINFO is only unpublished.
+    (( clone_rc != 2 )) || return 1
+    if (( clone_rc != 0 )) || [[ -z "$old_pkgver" || -z "$old_pkgrel" ]]; then
         log "[git] pkgrel source: PKGBUILD.0 (no published version in AUR clone $aur_clone)"
         return 0
     fi

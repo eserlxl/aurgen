@@ -50,21 +50,54 @@ aur_next_pkgrel() {
     fi
 }
 
-# Set the first pkgrel= line of <pkgbuild> to <pkgrel>.
+# makepkg's pkgrel: N or N.M. Anything else could run as code once a PKGBUILD holding it is sourced.
+# Usage: _aur_pkgrel_valid <pkgrel>
+_aur_pkgrel_valid() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+}
+
+# Refuse a published version that is not plain text: a co-maintainer writes it, and its pkgrel goes
+# into a PKGBUILD that makepkg sources, dry runs included. An empty field is a missing one and
+# passes. %q in the C locale keeps the value's control characters off the terminal.
+# Usage: _aur_check_published_version <source> <pkgver> <pkgrel>
+_aur_check_published_version() {
+    local LC_ALL=C quoted
+    # Characters makepkg allows in a pkgver, without the shell's metacharacters.
+    local pkgver_re='^[A-Za-z0-9._+~^@%,=]+$'
+    if [[ -n "$2" && ! "$2" =~ $pkgver_re ]]; then
+        printf -v quoted '%q' "$2"
+        err "[aur] Refusing the published pkgver $quoted from $1: it holds a character a pkgver cannot have; review and correct it there first"
+        return 1
+    fi
+    if [[ -n "$3" ]] && ! _aur_pkgrel_valid "$3"; then
+        printf -v quoted '%q' "$3"
+        err "[aur] Refusing the published pkgrel $quoted from $1: a pkgrel is a number such as 2 or 2.1; review and correct it there first"
+        return 1
+    fi
+}
+
+# Set the first pkgrel= line of <pkgbuild> to <pkgrel>, which must be N or N.M.
 # Usage: aur_set_pkgrel <pkgbuild> <pkgrel>
 aur_set_pkgrel() {
+    if ! _aur_pkgrel_valid "$2"; then
+        err "[aur] Refusing to write a pkgrel that is not a number to $1"
+        return 1
+    fi
     awk -v new_pkgrel="$2" 'BEGIN{done=0} /^[[:space:]]*pkgrel[[:space:]]*=/ && !done {print "pkgrel=" new_pkgrel; done=1; next} {print}' "$1" >| "$1.tmp" &&
         mv "$1.tmp" "$1"
 }
 
 # The pkgver and pkgrel an AUR clone publishes, read from its .SRCINFO into <pkgver-var> and
-# <pkgrel-var> (empty when the field is missing). Fails, setting nothing, without that .SRCINFO.
+# <pkgrel-var> (empty when the field is missing). Sets nothing and returns 1 without that .SRCINFO,
+# or 2, after an error, when _aur_check_published_version refuses what it holds.
 # Usage: aur_clone_published_version <clone> <pkgver-var> <pkgrel-var>
 aur_clone_published_version() {
     local _acpv_srcinfo="$1/.SRCINFO" _acpv_pkgver _acpv_pkgrel
     [[ -f "$_acpv_srcinfo" ]] || return 1
     _acpv_pkgver=$(aur_srcinfo_field pkgver "$_acpv_srcinfo") || _acpv_pkgver=""
     _acpv_pkgrel=$(aur_srcinfo_field pkgrel "$_acpv_srcinfo") || _acpv_pkgrel=""
+    _aur_check_published_version "$_acpv_srcinfo" "$_acpv_pkgver" "$_acpv_pkgrel" || return 2
     printf -v "$2" '%s' "$_acpv_pkgver"
     printf -v "$3" '%s' "$_acpv_pkgrel"
 }
@@ -1098,7 +1131,7 @@ _aur_fallback_is_aur_recipe() {
 # Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
 # published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
-    local pkgrel_source="local fallback" published="" published_version="" aur_name="" rpc_name=""
+    local pkgrel_source="local fallback" published="" published_version="" aur_name="" rpc_name="" clone_rc=0
     if [[ -f "$LIB_INSTALL_DIR/aur-integration.sh" ]]; then
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/aur-integration.sh"
@@ -1127,7 +1160,8 @@ _aur_resolve_published_version() {
             if [[ -f "$aur_clone/.SRCINFO" ]]; then
                 log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel; a golden recorded beside it by an earlier aurgen may hold its pkgrel, run aurgen golden once to refresh it."
             fi
-        elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL; then
+        elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL || clone_rc=$?; (( clone_rc != 1 )); then
+            (( clone_rc == 0 )) || { exec {lock_fd}>&-; return 1; }
             pkgrel_source="AUR clone $aur_clone/.SRCINFO"
             published_pkgbuild="$aur_clone/PKGBUILD"
         elif [[ -d "$aur_clone" ]]; then
@@ -1138,6 +1172,7 @@ _aur_resolve_published_version() {
                 published_version="${published_version#*:}"
                 OLD_PKGVER="${published_version%-*}"
                 OLD_PKGREL="${published_version##*-}"
+                _aur_check_published_version "the $pkgrel_source" "$OLD_PKGVER" "$OLD_PKGREL" || { exec {lock_fd}>&-; return 1; }
             else
                 pkgrel_source="AUR RPC ($rpc_name, unpublished)"
             fi
@@ -1165,6 +1200,8 @@ _aur_resolve_published_version() {
             OLD_PKGVER=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgver_line")")")
             old_pkgrel_line=$(awk '/^[[:space:]]*pkgrel[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
             OLD_PKGREL=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgrel_line")")")
+            # This file's pkgver is the maintainer's own and only compared; its pkgrel can be written.
+            _aur_check_published_version "$published" "" "$OLD_PKGREL" || { exec {lock_fd}>&-; return 1; }
             published_pkgbuild="$published"
             published_install_baseline="${published%/*}/.aurgen-install.sha256"
         fi

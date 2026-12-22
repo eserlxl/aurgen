@@ -1271,3 +1271,40 @@ grep -Fq "keeping pkgrel=5" "$tmp/git.out" || fail "raised template pkgrel: the 
 sed -i 's/^pkgrel=.*/pkgrel=2/' "$PKGBUILD0"
 run_reconcile || fail "mode_git failed with a template pkgrel below the clone's"
 check_pkgrel 3 "template pkgrel below the clone's"
+publish_clone 1.0.0 2.1
+run_reconcile || fail "mode_git failed with a minor pkgrel in the AUR clone"
+check_pkgrel 2.1 "minor pkgrel"
+
+# A co-maintainer's pkgrel or pkgver that is not plain text stops a real and a dry run before it
+# reaches a file makepkg sources, and the error shows no raw control character.
+cp "$PKGBUILD" "$tmp/good-recipe"
+# Usage: check_refused <label> <pkgver> <pkgrel>
+check_refused() {
+    local dry
+    # The clone's recipe differs from the new one only in pkgrel, so its pkgrel would be kept.
+    rel="$3" awk '/^pkgrel=/ { print "pkgrel=" ENVIRON["rel"]; next } { print }' "$tmp/good-recipe" >| "$reconcile_clone/PKGBUILD" || exit 1
+    printf 'pkgbase = demo-git\n\tpkgver = %s\n\tpkgrel = %s\n' "$2" "$3" >| "$reconcile_clone/.SRCINFO" || exit 1
+    for dry in 0 1; do
+        rm -f "$PKGBUILD" "$AUR_DIR/PKGBUILD.git"
+        if (
+            # Source the recipe as makepkg does.
+            generate_srcinfo() { bash -c '. "$1"' _ "$PKGBUILD"; }
+            dry_run="$dry" run_reconcile
+        ); then
+            fail "$1 (dry_run=$dry): mode_git accepted the clone's version"
+        fi
+        [[ ! -e "$tmp/marker" ]] || fail "$1 (dry_run=$dry): the clone's text was run"
+        grep -Fq "from $reconcile_clone/.SRCINFO" <<< "$(grep -F "Refusing the published" "$tmp/git.err")" ||
+            fail "$1 (dry_run=$dry): the error does not name the clone's .SRCINFO"
+        ! grep -Fqs "$tmp/marker" "$PKGBUILD" "$AUR_DIR/PKGBUILD.git" || fail "$1 (dry_run=$dry): the clone's text reached a PKGBUILD"
+        ! grep -Fq $'\033' "$tmp/git.out" "$tmp/git.err" || fail "$1 (dry_run=$dry): a raw escape character was printed"
+    done
+}
+check_refused "command in pkgrel" 1.0.0 "1;touch $tmp/marker"
+check_refused "escape in pkgrel" 1.0.0 $'3\033[2J'
+check_refused "command in pkgver" "1.0.0;touch $tmp/marker" 3
+check_refused "hyphen in pkgver" 1.0-0 3
+# A clone without a .SRCINFO is still only an unpublished one.
+rm -f "$reconcile_clone/.SRCINFO"
+run_reconcile || fail "mode_git failed with a clone without a .SRCINFO"
+check_pkgrel 2 "clone without a .SRCINFO"

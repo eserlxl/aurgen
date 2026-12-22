@@ -120,6 +120,18 @@ if [[ "$got" != 1 ]]; then
     fail "missing published pkgrel should start at 1, got ${got}"
 fi
 
+write_pkgbuild "$tmp/set-pkgrel" 1.0.0 1
+for rel in 2 2.1; do
+    aur_set_pkgrel "$tmp/set-pkgrel" "$rel" || fail "aur_set_pkgrel refused $rel"
+    [[ "$(pkgrel_of "$tmp/set-pkgrel")" == "$rel" ]] || fail "aur_set_pkgrel did not write $rel"
+done
+for rel in '' '1;touch x' '1.' '1.2.3' -1 $'1\ntouch x'; do
+    if aur_set_pkgrel "$tmp/set-pkgrel" "$rel" 2>/dev/null; then
+        fail "aur_set_pkgrel accepted '$rel'"
+    fi
+    [[ "$(pkgrel_of "$tmp/set-pkgrel")" == 2.1 ]] || fail "aur_set_pkgrel changed the recipe for '$rel'"
+done
+
 printf '%s\n' 'pkgname=demo' 'pkgver=1.0.0' 'pkgrel=2' 'pkgdesc=demo' >| "$tmp/unchanged-candidate"
 printf '%s\n' 'pkgname=demo' 'pkgver=1.0.0' 'pkgrel=1' 'pkgdesc=demo' >| "$tmp/unchanged-published"
 if ! aur_pkgbuild_unchanged "$tmp/unchanged-candidate" "$tmp/unchanged-published" 1; then
@@ -424,6 +436,42 @@ check_published_pkgrel 4 "AUR clone $clone_root/release-demo/.SRCINFO"
 printf 'post_upgrade() { :; }\n' >> "$AUR_DIR/demo.install"
 check_published_pkgrel 5 "AUR clone $clone_root/release-demo/.SRCINFO"
 rm -f "$clone_root/release-demo/PKGBUILD" "$clone_root/release-demo/demo.install" "$AUR_DIR/demo.install"
+
+# A published version that is not plain text stops a real and a dry run before it reaches a file
+# makepkg sources, whichever source gives it, and the error shows no raw control character.
+# Usage: check_refused <label> <source the error names> [dry_run values]
+check_refused() {
+    local dry
+    for dry in ${3:-0 1}; do
+        rm -f "$PKGBUILD"
+        if (
+            # Source the recipe as makepkg does.
+            generate_srcinfo() { bash -c '. "$1"' _ "$PKGBUILD"; }
+            dry_run="$dry" run_aur "$tmp/refused.err"
+        ); then
+            fail "$1 (dry_run=$dry): mode_aur accepted the published version"
+        fi
+        [[ ! -e "$tmp/marker" ]] || fail "$1 (dry_run=$dry): the published text was run"
+        grep -F -q "from $2" <<< "$(grep -F "Refusing the published" "$tmp/refused.err")" ||
+            fail "$1 (dry_run=$dry): the error does not name $2: $(<"$tmp/refused.err")"
+        ! grep -F -q -s "$tmp/marker" "$PKGBUILD" || fail "$1 (dry_run=$dry): the published text reached aur/PKGBUILD"
+        ! grep -F -q $'\033' "$tmp/aur.out" "$tmp/refused.err" || fail "$1 (dry_run=$dry): a raw escape character was printed"
+    done
+}
+write_pkgbuild "$PKGBUILD0" 1.0.0 1
+clone_srcinfo="$clone_root/release-demo/.SRCINFO"
+for version in "1.0.0|1;touch $tmp/marker" $'1.0.0|4\033[2J' "1.0.0;touch $tmp/marker|4" '1.0-0|4'; do
+    # The clone's recipe differs from the new one only in pkgrel, so its pkgrel would be kept.
+    write_pkgbuild "$clone_root/release-demo/PKGBUILD" 1.0.0 "${version#*|}"
+    printf 'pkgbase = release-demo\n\tpkgver = %s\n\tpkgrel = %s\n' "${version%%|*}" "${version#*|}" >| "$clone_srcinfo"
+    check_refused "AUR clone" "$clone_srcinfo"
+done
+printf 'pkgbase = release-demo\n\tpkgver = 1.0.0\n\tpkgrel = 2.1\n' >| "$clone_srcinfo"
+write_pkgbuild "$clone_root/release-demo/PKGBUILD" 1.0.0 2.1
+check_published_pkgrel 2.1 "AUR clone $clone_srcinfo"
+printf 'pkgbase = release-demo\n\tpkgver = 1.0.0\n\tpkgrel = 4\n' >| "$clone_srcinfo"
+rm -f "$clone_root/release-demo/PKGBUILD"
+
 write_pkgbuild "$PKGBUILD0" 2.0.0 1
 check_published_pkgrel 1 "AUR clone $clone_root/release-demo/.SRCINFO"
 write_pkgbuild "$PKGBUILD0" 1.0.0 1
@@ -470,6 +518,9 @@ check_published_pkgrel 5 "AUR RPC (release-demo)"
 write_pkgbuild "$PKGBUILD0" 2.0.0 1
 check_published_pkgrel 1 "AUR RPC (release-demo)"
 write_pkgbuild "$PKGBUILD0" 1.0.0 1
+# A dry run never asks the RPC.
+printf '{"resultcount":1,"results":[{"Version":"1.0.0;x-4"}]}\n' >| "$AUR_RPC_RESPONSE"
+check_refused "AUR RPC" "the AUR RPC (release-demo)" 0
 
 # Without .SRCINFO the clone comes from the recipe's pkgbase, but the RPC looks up its first
 # pkgname: the AUR serves pkgname=demo under pkgbase=release-demo as /info/demo. A
@@ -505,6 +556,9 @@ for tool in awk tr cp flock mv cmp rm cat jq grep; do
     ln -s "$(command -v "$tool")" "$no_curl/$tool"
 done
 PATH="$no_curl" check_published_pkgrel 10 "local fallback $AUR_DIR/PKGBUILD.prev"
+
+write_pkgbuild "$AUR_DIR/PKGBUILD.prev" 1.0.0 "1;touch $tmp/marker"
+check_refused "local fallback" "$AUR_DIR/PKGBUILD.prev"
 
 # An unchanged PKGBUILD keeps the fallback pkgrel, so repeated offline or dry runs do not climb.
 write_pkgbuild "$AUR_DIR/PKGBUILD.prev" 1.0.0 9
@@ -792,6 +846,8 @@ EOF
 cat >| "$art_stub/makepkg" <<'EOF'
 #!/bin/bash
 if [[ "$*" == *"--printsrcinfo"* ]]; then
+    # Source the recipe as makepkg does.
+    [[ ! -f PKGBUILD ]] || . ./PKGBUILD || exit 1
     exit "${STUB_PRINTSRCINFO_RC:-0}"
 fi
 exit 0
@@ -812,7 +868,7 @@ run_artifact_aur() {
             GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 \
             AURGEN_LOG="$tmp/$name.log" \
             AURGEN_ERROR_LOG="$tmp/$name.errlog" \
-            "$ROOT/bin/aurgen" -n --no-wait aur "$@"
+            "$ROOT/bin/aurgen" -n --no-wait "${artifact_mode:-aur}" "$@"
     ) >|"$tmp/$name.out" 2>|"$tmp/$name.err"
 }
 
@@ -905,6 +961,32 @@ check_hook_retry --deploy 5 '[aur-deploy] Could not regenerate .SRCINFO'
 
 sed -i 's/^pkgrel=.*/pkgrel=7/' "$art_repo/aur/PKGBUILD"
 check_hook_pkgrel 8 "a hook baseline saved for a different recipe"
+
+# The CLI itself refuses a clone whose pkgrel holds a command, in both modes and their dry runs.
+for artifact_mode in aur git; do
+    art_name=artifactkeep
+    [[ "$artifact_mode" == aur ]] || art_name=artifactkeep-git
+    art_clone="$XDG_DATA_HOME/aurgen/aur/$art_name"
+    mkdir -p "$art_clone"
+    for option in --dry-run --no-wait; do
+        # Publish the recipe this mode generates, so its pkgrel would be kept.
+        rm -f "$art_clone/.SRCINFO"
+        run_artifact_aur cli-good "$option" || { cat "$tmp/cli-good.err"; fail "$artifact_mode $option failed with an unpublished clone"; }
+        art_out="$art_repo/aur"
+        [[ "$option" != --dry-run ]] || art_out="$art_repo/aur/dry-run"
+        rel="1;touch $tmp/marker" awk '/^pkgrel=/ { print "pkgrel=" ENVIRON["rel"]; next } { print }' "$art_out/PKGBUILD" >| "$art_clone/PKGBUILD"
+        cp "$art_hook" "$art_clone/custom.install"
+        printf 'pkgbase = %s\n\tpkgver = 1.0.0\n\tpkgrel = 1;touch %s\n' "$art_name" "$tmp/marker" >| "$art_clone/.SRCINFO"
+        if run_artifact_aur cli-refused "$option"; then
+            fail "$artifact_mode $option accepted a command in the clone's pkgrel"
+        fi
+        [[ ! -e "$tmp/marker" ]] || fail "$artifact_mode $option ran the command in the clone's pkgrel"
+        grep -F -q "from $art_clone/.SRCINFO" "$tmp/cli-refused.err" || { cat "$tmp/cli-refused.err"; fail "$artifact_mode $option did not name the clone's .SRCINFO"; }
+        ! grep -r -F -q "$tmp/marker" "$art_repo/aur" || fail "$artifact_mode $option left the clone's pkgrel under aur/"
+    done
+    rm -rf "$art_clone"
+done
+unset artifact_mode
 
 # In-process mode_aur (bypassing startup cleanup) with $out/$TARBALL and its .sig
 # already present and a later step failing must keep both files and leave
