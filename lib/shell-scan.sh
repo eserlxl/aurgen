@@ -27,6 +27,27 @@ _is_shell_keyword() {
     return 1
 }
 
+# True when a variable name says it holds sudo, doas or the like. Such a variable
+# may be empty, and the word after it is the command.
+_shell_is_privilege_var() {
+    case "${1,,}" in
+        *sudo*|*doas*|*pkexec*|run0*|*as_root*|*asroot*|*elevate*|priv|priv_*) return 0 ;;
+    esac
+    return 1
+}
+
+# Classify the ${...} that starts a word: 2 names a privilege variable, 3 expands to
+# several words ("${opts[@]}"), 1 is any other. Usage: _shell_expansion_kind <text> <result>
+_shell_expansion_kind() {
+    local -n _ek_out="$2"
+    _ek_out=1
+    if [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*) ]] && _shell_is_privilege_var "${BASH_REMATCH[1]}"; then
+        _ek_out=2
+    elif [[ "$1" =~ ^\$\{([A-Za-z_][A-Za-z0-9_]*\[@\]|@) ]]; then
+        _ek_out=3
+    fi
+}
+
 _shell_push_frame() {
     local -n _pf_kind="$1" _pf_test="$2" _pf_arith="$3" _pf_depth="$4" _pf_case="$5" _pf_at="$6"
     _pf_kind+=("$7")
@@ -62,6 +83,9 @@ _shell_refresh_case_pattern() {
 # backslash-escaped quote. $(...) stays visible in or out of double quotes, and
 # backticks inside double quotes stay visible: those commands run. Quotes in the
 # body use the same rules, and a double-quoted opener resumes at its closer.
+# A word that is only a variable expansion becomes ASCII GS where its text is hidden,
+# so its argument does not move into command position; a privilege variable leaves nothing.
+# GS and @ stand for one that expands to several words, such as the options of a wrapper.
 _shell_visible_line() {
     local LC_ALL=C
     local -n _sq=$1
@@ -69,11 +93,12 @@ _shell_visible_line() {
     local -n _vis=$3
     # Parallel stacks: p is a $(...) opened in double quotes, u an unquoted substitution,
     # b is a backtick one in double quotes, v outside them, s a plain subshell,
-    # a is arithmetic opened in double quotes.
+    # a is arithmetic opened in double quotes, e a ${...} opened in them, x an unquoted ${...}.
     # _sub_case counts open `case` blocks; only a case or esac in command
     # position changes it.
-    # _sub_at is 1 when the next word there is a command. _sub_cont is 1 when
-    # a trailing backslash joins this line to the next.
+    # _sub_at is 1 when the next word there is a command. For e and x it is the
+    # _shell_expansion_kind of an expansion that starts a word, else 0.
+    # _sub_cont is 1 when a trailing backslash joins this line to the next.
     local -n _kind=$4
     local -n _depth=$5
     local -n _sub_case=$6
@@ -97,6 +122,9 @@ _shell_visible_line() {
     local pattern_close='\)[[:space:]]*$'
     local case_subshell_open='(^|;|[[:space:]]in)[[:space:]]*$'
     local quoted_path="^(['\"])(/[A-Za-z0-9._+/-]+)\\1([[:space:];|&()<>\`]|$)"
+    local word_start='[[:space:];|&()`]' word_end='([[:space:];|&)<>`]|$)'
+    local lone_var="^(\"?)\\\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*])\\1$word_end"
+    local at
     # A newline separates commands inside $(...). A continued line does not.
     if (( ! _sq && ! _dq && ! _sub_cont && ${#_kind[@]} )); then
         if [[ "${_kind[-1]}" == p || "${_kind[-1]}" == u || "${_kind[-1]}" == s ]]; then
@@ -153,32 +181,75 @@ _shell_visible_line() {
                 _dq=0
             elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
                 # "${var//"'"/}": quotes inside the expansion pair up on their own.
+                at=0
+                # Only an expansion right after an opening quote at a word start can be a whole word.
+                if (( i > 0 && ! _arith[-1] )) && [[ "${line:i-1:1}" == '"' ]] \
+                    && { (( i == 1 )) || [[ "${line:i-2:1}" =~ $word_start ]]; } \
+                    && { (( ! ${#_kind[@]} )) || [[ "${_kind[-1]}" != [ex] ]]; }; then
+                    _shell_expansion_kind "${line:i}" at
+                fi
                 i=$((i + 1))
-                _shell_push_frame "${_frame_refs[@]}" e 1 0
+                _shell_push_frame "${_frame_refs[@]}" e 1 "$at"
                 _dq=0
             fi
             continue
         fi
-        # Inside an e frame, a ${...} opened in double quotes, the text is data and a '
-        # is literal. A " opens a nested string, ${ nests, and the closing } resumes
-        # the outer double quotes. $( and backticks fall through and still run.
+        # Inside an e or x frame the text is data: a " opens a nested string and ${ nests.
+        # In e, opened in double quotes, a ' is literal and the closing } resumes the
+        # quotes; in x a ' quotes. $( and backticks fall through and still run.
         # shellcheck disable=SC2016 # literal $( text
-        if (( ${#_kind[@]} && ! _arith[-1] )) && [[ "${_kind[-1]}" == e ]] \
+        if (( ${#_kind[@]} && ! _arith[-1] )) && [[ "${_kind[-1]}" == [ex] ]] \
             && [[ "$c" != '`' && "${line:i:2}" != '$(' ]]; then
             if [[ "$c" == "\\" ]]; then
                 i=$((i + 1))
+                # At the end of the line it joins the next one.
+                (( i < len )) || esc=1
             elif [[ "$c" == '"' ]]; then
                 _dq=1
+            elif [[ "$c" == "'" && "${_kind[-1]}" == x ]]; then
+                _sq=1
+                # $'...' lets a backslash escape the closing quote.
+                if (( i > 0 )) && [[ "${line:i-1:1}" == '$' ]]; then
+                    _sq=2
+                fi
             elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
                 _depth[-1]=$((_depth[-1] + 1))
                 i=$((i + 1))
             elif [[ "$c" == '}' ]]; then
                 _depth[-1]=$((_depth[-1] - 1))
                 if (( ! _depth[-1] )); then
+                    at="${_sub_at[-1]}"
+                    if [[ "${_kind[-1]}" == e ]]; then
+                        _dq=1
+                        [[ "${line:i+1}" =~ ^\"$word_end ]] || at=0
+                    elif (( at )) && ! [[ "${line:i+1}" =~ ^$word_end ]]; then
+                        # Part of a longer word: ${prefix}gcc is not gcc.
+                        out+="\${}"
+                        at=0
+                    fi
+                    # Marked at the end, so that it also covers a $(...) inside the expansion.
+                    case "$at" in
+                        1) out+=$'\035' ;;
+                        3) out+=$'\035@' ;;
+                    esac
                     _shell_pop_frame "${_frame_refs[@]}"
-                    _dq=1
                 fi
             fi
+            continue
+        fi
+        # An unquoted ${...} is data too: the "(" in ${x#*(} opens nothing.
+        if [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+            at=0
+            if (( ! _arith[-1] )); then
+                (( ${#_kind[@]} )) && _sub_at[-1]=0
+                if (( i == 0 )) || [[ "${line:i-1:1}" =~ $word_start ]]; then
+                    _shell_expansion_kind "${line:i}" at
+                else
+                    out+="\${}"
+                fi
+            fi
+            i=$((i + 1))
+            _shell_push_frame "${_frame_refs[@]}" x 1 "$at"
             continue
         fi
         if (( _arith[-1] > 0 )); then
@@ -330,6 +401,19 @@ _shell_visible_line() {
             out+="${BASH_REMATCH[2]}"
             i=$((i + ${#BASH_REMATCH[2]} + 1))
             continue
+        fi
+        if [[ "$c" == '"' || "$c" == '$' ]] && { (( i == 0 )) || [[ "${line:i-1:1}" =~ $word_start ]]; } \
+            && [[ "${line:i}" =~ $lone_var ]]; then
+            at=$((2 * ${#BASH_REMATCH[1]} + ${#BASH_REMATCH[2]}))
+            if _shell_is_privilege_var "${BASH_REMATCH[2]}"; then
+                i=$((i + at))
+                continue
+            elif [[ "$c" == '"' ]]; then
+                out+=$'\035'
+                [[ "${BASH_REMATCH[2]}" == @ ]] && out+=@
+                i=$((i + at))
+                continue
+            fi
         fi
         if [[ "$c" == "'" ]]; then
             _sq=1
@@ -567,19 +651,24 @@ _shell_queue_heredocs() {
             i=$((i + 1))
             continue
         fi
-        # Inside ${...} opened in double quotes (2) or nested in one (3), a ' is literal,
-        # a " opens a nested string and } closes the expansion.
+        # Inside ${...} opened in double quotes (2) or nested in one (3), a ' is literal;
+        # in an unquoted one (4) it quotes. A " opens a nested string and } closes the expansion.
         if (( ${#subst[@]} )) && (( subst[-1] >= 2 )); then
             if [[ "$c" == "\\" ]]; then
                 i=$((i + 2))
                 continue
             elif [[ "$c" == '"' ]]; then
                 dq=1
+            elif [[ "$c" == "'" ]] && (( subst[-1] == 4 )); then
+                sq=1
+                if (( i > 0 )) && [[ "${line:i-1:1}" == '$' ]]; then
+                    sq=2
+                fi
             elif [[ "$c" == '}' ]]; then
                 (( subst[-1] == 2 )) && dq=1
                 unset 'subst[-1]'
             elif [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
-                subst+=(3)
+                subst+=("$(( subst[-1] == 4 ? 4 : 3 ))")
                 i=$((i + 2))
                 continue
             elif [[ "$c" == '$' && "${line:i+1:1}" == '(' ]]; then
@@ -588,6 +677,11 @@ _shell_queue_heredocs() {
                 continue
             fi
             i=$((i + 1))
+            continue
+        fi
+        if [[ "$c" == '$' && "${line:i+1:1}" == '{' ]]; then
+            subst+=(4)
+            i=$((i + 2))
             continue
         fi
         if (( ${#subst[@]} )); then
@@ -746,6 +840,7 @@ _shell_command_text() {
     local LC_ALL=C
     local segment="$1" system_bin="$2"
     local word wrapper rest is_query
+    local case_subject=$'^\035@?[[:space:]]+(in([[:space:]].*)?)$'
     segment="${segment#"${segment%%[![:space:]]*}"}"
     [[ -z "$segment" ]] && return 0
     while true; do
@@ -762,6 +857,13 @@ _shell_command_text() {
             segment="${segment#"${segment%%[![:space:]]*}"}"
             [[ -z "$segment" ]] && return 0
             continue
+        fi
+        # A hidden variable word is an unknown command, except as the subject of case.
+        if [[ "$segment" =~ $case_subject ]]; then
+            segment="${BASH_REMATCH[1]}"
+        elif [[ "$segment" == $'\035'* ]]; then
+            printf '$\n'
+            return 0
         fi
         word="${segment%%[[:space:]]*}"
         # The word after for/select is a loop variable (for file in ...), never a command.
@@ -876,7 +978,8 @@ _shell_command_text() {
                         elif [[ ( "$wrapper" == sudo || "$wrapper" == env ) && "$word" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
                             segment="${segment#"$word"}"
                             segment="${segment#"${segment%%[![:space:]]*}"}"
-                        elif [[ "$word" == -* ]]; then
+                        # env "${opts[@]}" jq: an array after a wrapper holds its options.
+                        elif [[ "$word" == -* || "$word" == $'\035@' ]]; then
                             segment="${segment#"$word"}"
                             segment="${segment#"${segment%%[![:space:]]*}"}"
                         else
@@ -900,7 +1003,8 @@ _shell_command_text() {
         segment="${segment#"${segment%%[![:space:]]*}"}"
         [[ -z "$segment" ]] && return 0
     done
-    printf '%s\n' "$segment"
+    segment="${segment//$'\035@'/}"
+    printf '%s\n' "${segment//$'\035'/}"
 }
 
 _shell_walk_segments() {

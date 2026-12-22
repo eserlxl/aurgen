@@ -187,6 +187,77 @@ if ! (
     exit 1
 fi
 
+# A command word that is only a variable is an unknown command: its argument is not one.
+# A variable that holds sudo or the like is the exception. Every rsync and patch is data.
+cat >| "$tmp/variable-command.sh" <<'EOF'
+"$engine" rsync
+"$git_bin" patch
+$engine rsync
+${engine} rsync
+"${engine:-docker}" rsync
+"${engine:-$(uname a)}" rsync
+${engine:-$(uname b)} rsync
+"${cmd[0]}" rsync
+"$@" rsync
+if ! "$engine" rsync; then "$engine" patch || zip a; fi
+exec "$engine" rsync
+"$engine" \
+    rsync
+x=$("$engine" rsync); ("$engine" patch)
+"$SUDO" tar a
+$SUDO tar b
+"${SUDO:-}" tar c
+${SUDO:+sudo} tar d
+"${sudo_cmd[@]}" tar e
+"$DOAS" tar f
+A="$x" B=${y:-a rsync} jq a
+exec -a "$name" jq b
+timeout "$limit" jq c
+timeout ${limit} jq d
+nice "$engine" rsync
+env "$@" jq e
+sudo "${opts[@]}" jq f
+case "$x" in a) curl a ;; "$b"|"$c") "$engine" rsync ;; esac
+case "${x:-$(uname c)}" in a) curl b ;; esac
+case ${x#*(} in a) curl c ;; esac
+${prefix}rsync a
+${prefix}/usr/bin/rsync a
+x=${a:-$(sort f)} gzip a
+x=${y:-'}('} gzip b
+x=${y:-$'\'}('} gzip c
+x=${y:-"}("} gzip d
+x=$(( ${y#*(} + ${z:-1<<2} )); gzip e
+n=${#list[@]}; cat <<END
+rsync is only text here
+END
+list=(${x%)*}
+    rsync
+)
+xz a
+EOF
+# The "(" of ${y#*(} does not keep the subshell open, so its guard ends with it.
+cat >| "$tmp/expansion-parenthesis.sh" <<'EOF'
+( command -v jq || exit 0; x=${y#*(}; jq . f )
+jq . g
+EOF
+
+if ! (
+    # shellcheck source=../lib/detect-deps.sh
+    source "$ROOT/lib/detect-deps.sh" || exit 1
+    cmds="$(_shell_commands "$tmp/variable-command.sh")" || exit 1
+    printf '%s\n' "$cmds"
+    [[ "$(tr '\n' ' ' <<< "$cmds")" == "uname uname zip tar tar tar tar tar tar jq jq timeout jq timeout jq nice env jq sudo jq curl uname curl curl sort gzip gzip gzip gzip gzip cat xz " ]] || exit 1
+    usage="$(_shell_command_usage "$tmp/expansion-parenthesis.sh")" || exit 1
+    printf '%s\n' "$usage"
+    [[ "$usage" == $'call command\ncall exit\nguarded jq\ncall jq\noptional jq' ]] || exit 1
+    exit 0
+) >|"$tmp/src-variable-command.out" 2>|"$tmp/src-variable-command.err"; then
+    echo "the argument of a variable command became a command, or an expansion's parenthesis kept a subshell open"
+    cat "$tmp/src-variable-command.out"
+    cat "$tmp/src-variable-command.err"
+    exit 1
+fi
+
 # A [[ test after a case pattern or after several keywords still hides its regex
 # alternation, so the middle alternatives never come out as commands.
 cat >| "$tmp/test-after-keywords.sh" <<'EOF'
