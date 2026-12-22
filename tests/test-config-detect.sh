@@ -429,4 +429,53 @@ run_aurgen "$loose_repo" "$tmp/loose.out" "$tmp/loose.err" config detect || \
 grep -Fxq "  copy_dirs: share -> usr/share/\$pkgname (644)" "$tmp/loose.out" || \
     fail_with "loose share/ files lost their package directory" "$tmp/loose.out"
 
+# 12. Names the runtime scan cannot map to a package are shown, so depends does not look complete.
+py_repo="$tmp/py-repo"
+mkdir -p "$py_repo/bin" "$py_repo/custom"
+git -C "$py_repo" init -q -b main
+git -C "$py_repo" remote add origin "https://github.com/example/py-demo.git"
+cat >| "$py_repo/pyproject.toml" <<'EOF'
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "py-demo"
+version = "0.1.0"
+dependencies = ["requests>=2", "click", "tomli; python_version < '3.11'"]
+EOF
+git -C "$py_repo" add pyproject.toml
+
+# assert_unmapped LABEL TEXT COMMANDS PYPROJECT [aurgen options]: check the text line and the JSON lists.
+assert_unmapped() {
+    local label="$1" text="$2" commands="$3" pyproject="$4"
+    shift 4
+    run_aurgen "$py_repo" "$tmp/unmapped.out" "$tmp/unmapped.err" "$@" config detect || \
+        fail_with "config detect failed: $label" "$tmp/unmapped.out" "$tmp/unmapped.err"
+    [[ "$(grep -A1 '^  depends: ' "$tmp/unmapped.out" | tail -n 1)" == "  unmapped: $text" ]] || \
+        fail_with "expected 'unmapped: $text' under depends: $label" "$tmp/unmapped.out"
+    run_aurgen "$py_repo" "$tmp/unmapped.json" "$tmp/unmapped.err" --json "$@" config detect || \
+        fail_with "--json config detect failed: $label" "$tmp/unmapped.json" "$tmp/unmapped.err"
+    python3 - "$tmp/unmapped.json" "$commands" "$pyproject" <<'PY' || fail_with "wrong depends.unmapped: $label" "$tmp/unmapped.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["depends"]["unmapped"] == {"commands": sys.argv[2].split(), "pyproject": sys.argv[3].split()}, d
+assert "python-requests" in d["depends"]["packages"], d
+PY
+}
+assert_unmapped "pyproject" "click tomli (pyproject dependencies)" "" "click tomli"
+
+printf 'package:\n  depends: [python-click]\n' >| "$py_repo/custom/covered.yaml"
+assert_unmapped "configured depends" "tomli (pyproject dependencies)" "" "tomli" -c custom/covered.yaml
+printf 'package:\n  depends: ["!python-tomli"]\n  optdepends: ["python-click: CLI"]\n' >| "$py_repo/custom/covered.yaml"
+assert_unmapped "optdepends and !name" "none" "" "" -c custom/covered.yaml
+
+printf '#!/bin/bash\nxdotool key a\ninotifywait .\n' >| "$py_repo/bin/py-demo"
+chmod +x "$py_repo/bin/py-demo"
+git -C "$py_repo" add bin/py-demo
+assert_unmapped "commands and pyproject" "inotifywait xdotool (commands); click tomli (pyproject dependencies)" \
+    "inotifywait xdotool" "click tomli"
+[[ ! -e "$py_repo/aur" ]] || fail_with "config detect created aur/ on a pyproject repo"
+
 echo "PASS test-config-detect.sh"

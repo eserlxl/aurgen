@@ -407,6 +407,8 @@ _config_collect_detected() {
     _CFG_DETECT_COPY_RULES_DISPLAY=""
     _CFG_DETECT_NEXT=""
     _CFG_DETECT_OPT_ITEMS=()
+    _CFG_DETECT_UNMAPPED_COMMANDS=()
+    _CFG_DETECT_UNMAPPED_PYPROJECT=()
     _CFG_DETECT_UNIT_ITEMS=()
     _CFG_DETECT_MAKEDEPENDS_ITEMS=()
     _CFG_DETECT_CONFIGURED_MAKEDEPENDS_ITEMS=()
@@ -528,6 +530,11 @@ _config_collect_detected() {
                 opt_list+=("$opt_line")
             fi
         done < <(sed -n 's/.*\[detect_runtime_deps\] optdepends suggestion: //p' "$rt_err_file" | sort -u || true)
+        # The names the scan could not map, without the advice in parentheses after them.
+        read -ra _CFG_DETECT_UNMAPPED_COMMANDS <<< \
+            "$(sed -n 's/.*\[detect_runtime_deps\] no package mapping for: \(.*\)(add .*/\1/p' "$rt_err_file")"
+        read -ra _CFG_DETECT_UNMAPPED_PYPROJECT <<< \
+            "$(sed -n 's/.*\[detect_runtime_deps\] no package mapping for pyproject dependencies: \(.*\)(add .*/\1/p' "$rt_err_file")"
     fi
     rm -f "$rt_err_file"
 
@@ -679,6 +686,14 @@ _config_print_detect() {
         md_line+="; configured: $_CFG_DETECT_CONFIGURED_MAKEDEPENDS"
     fi
 
+    local unmapped_line=""
+    if (( ${#_CFG_DETECT_UNMAPPED_COMMANDS[@]} )); then
+        unmapped_line="${_CFG_DETECT_UNMAPPED_COMMANDS[*]} (commands)"
+    fi
+    if (( ${#_CFG_DETECT_UNMAPPED_PYPROJECT[@]} )); then
+        unmapped_line+="${unmapped_line:+; }${_CFG_DETECT_UNMAPPED_PYPROJECT[*]} (pyproject dependencies)"
+    fi
+
     printf 'Detected project settings:\n'
     printf '  pkgname: %s\n' "$_CFG_DETECT_PKGNAME"
     printf '  config: %s (%s)\n' "$cfg_state" "$_CFG_DETECT_CONFIG_FILE"
@@ -691,6 +706,7 @@ _config_print_detect() {
     printf '  arch: %s (%s)\n' "$_CFG_DETECT_ARCH" "$_CFG_DETECT_ARCH_SOURCE"
     printf '  check: %s\n' "$check_line"
     printf '  depends: %s (scan: %s)\n' "${_CFG_DETECT_DEPENDS:-none}" "$_CFG_DETECT_DEPENDS_SOURCE"
+    printf '  unmapped: %s\n' "${unmapped_line:-none}"
     printf '  optdepends_suggestions: %s\n' "${_CFG_DETECT_OPTDEPENDS_SUGGESTIONS:-none}"
     printf '  makedepends: %s\n' "$md_line"
     printf '  systemd_units: %s\n' "${_CFG_DETECT_SYSTEMD_UNITS:-none}"
@@ -750,7 +766,11 @@ _config_print_detect_json() {
         "$(_aurgen_json_nullable_string "$_CFG_DETECT_CONFIGURED_CHECK")"
     printf '"depends": {"packages": '
     _config_json_array "${depends_arr[@]+"${depends_arr[@]}"}"
-    printf ', "source": "%s"}, ' "$(_aurgen_json_escape "$_CFG_DETECT_DEPENDS_SOURCE")"
+    printf ', "source": "%s", "unmapped": {"commands": ' "$(_aurgen_json_escape "$_CFG_DETECT_DEPENDS_SOURCE")"
+    _config_json_array "${_CFG_DETECT_UNMAPPED_COMMANDS[@]+"${_CFG_DETECT_UNMAPPED_COMMANDS[@]}"}"
+    printf ', "pyproject": '
+    _config_json_array "${_CFG_DETECT_UNMAPPED_PYPROJECT[@]+"${_CFG_DETECT_UNMAPPED_PYPROJECT[@]}"}"
+    printf '}}, '
     printf '"optdepends_suggestions": '
     _config_json_array "${_CFG_DETECT_OPT_ITEMS[@]+"${_CFG_DETECT_OPT_ITEMS[@]}"}"
     printf ', '
