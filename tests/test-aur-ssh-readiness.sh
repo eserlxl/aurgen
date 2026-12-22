@@ -14,7 +14,8 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-ssh-readiness.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
+# The name holds -i on purpose: a temp path in the Git argv log must not read as an -i argument.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-aur-ssh-identity.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 export LC_ALL=C
@@ -203,7 +204,7 @@ if ! push_to_aur "$PKGNAME" >|"$tmp/push-fallback.out" 2>|"$tmp/push-fallback.er
     exit 1
 fi
 expect_line "$tmp/push-fallback.out" "[aur-integration] ssh_key $AUR_SSH_KEY does not exist; using the ssh configuration"
-if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -q -- '-i' "$GIT_ARGV_LOG"; then
+if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -x -q -- '-i' "$GIT_ARGV_LOG"; then
     echo "push_to_aur passed an identity flag for a key present only under caller cwd"
     cat "$GIT_ARGV_LOG"
     exit 1

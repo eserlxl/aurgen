@@ -11,7 +11,8 @@ set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
 # shellcheck source=fixture-env.sh
 source "$ROOT/tests/fixture-env.sh" || exit 1
-tmp="$(mktemp -d)" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
+# The name holds -i on purpose: a temp path in the Git argv log must not read as an -i argument.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/aurgen-integration.XXXXXX")" && [[ -n "$tmp" && -d "$tmp" ]] || exit 1
 trap 'rm -rf "$tmp"' EXIT
 
 export HOME="$tmp/home"
@@ -126,7 +127,7 @@ if ! push_to_aur "demopkg" > "$tmp/missing.out" 2> "$tmp/missing.err"; then
     cat "$tmp/missing.err"
     exit 1
 fi
-if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -q -- '-i' "$GIT_ARGV_LOG"; then
+if grep -F -q 'core.sshCommand' "$GIT_ARGV_LOG" || grep -F -x -q -- '-i' "$GIT_ARGV_LOG"; then
     echo "missing spaced ssh_key passed -i or core.sshCommand"
     cat "$GIT_ARGV_LOG"
     exit 1

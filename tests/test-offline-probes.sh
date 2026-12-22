@@ -61,6 +61,9 @@ stub="$tmp/bin"
 mkdir -p "$stub"
 for tool in makepkg updpkgsums gpg jq namcap; do
     printf '#!/bin/bash\nexit 0\n' >| "$stub/$tool"
+    chmod +x "$stub/$tool"
+    # A stub that is not executable is skipped, and the host's tool would run instead.
+    [[ "$(PATH="$stub:$PATH" type -P "$tool")" == "$stub/$tool" ]] || fail "the $tool stub does not shadow the host's $tool"
 done
 
 # Every gh or curl call appends "<tool> mode=<AURGEN_MODE> <argv>" to the sentinel.
