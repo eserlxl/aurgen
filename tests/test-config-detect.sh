@@ -359,4 +359,15 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 assert d["arch"] == {"value": "x86_64 aarch64", "source": "compiled"}, d
 PY
 
+# 9. A Makefile rule listing several targets counts as an install rule; a
+# target-specific variable on the same targets does not.
+printf 'all:\n\tcc -o c-demo main.c\ninstall uninstall check-paths:\n\t@true\n' >| "$c_repo/Makefile"
+run_aurgen "$c_repo" "$tmp/multi.out" "$tmp/multi.err" config detect || \
+    fail_with "config detect failed on a multi-target install rule" "$tmp/multi.out" "$tmp/multi.err"
+grep -Fxq "  install_mode: build-system" "$tmp/multi.out" || fail_with "multi-target install rule not reported" "$tmp/multi.out"
+printf 'all:\n\tcc -o c-demo main.c\ninstall uninstall: export X := y\n' >| "$c_repo/Makefile"
+run_aurgen "$c_repo" "$tmp/tsv.out" "$tmp/tsv.err" config detect || \
+    fail_with "config detect failed on a target-specific variable" "$tmp/tsv.out" "$tmp/tsv.err"
+grep -Fxq "  install_mode: copy-rules" "$tmp/tsv.out" || fail_with "target-specific variable reported as an install rule" "$tmp/tsv.out"
+
 echo "PASS test-config-detect.sh"

@@ -701,18 +701,15 @@ pkgbuild0_input_stamp() {
     fi
 }
 
-# Goal a bare `make` would run. .DEFAULT_GOAL wins; otherwise the first rule
-# target that does not start with "." and contains neither % nor =.
-# Make is not executed: an install-only Makefile must not be run in build().
-# Lines inside `define ... endef` bodies are text, never rules or .DEFAULT_GOAL.
-makefile_default_goal() {
+# Makefile lines that can hold a rule, an assignment or a directive, one per line:
+# continued lines are joined, comments and outer blanks are stripped, and recipe
+# lines and `define ... endef` blocks (text, never rules) are left out.
+_makefile_statements() {
     local LC_ALL=C
     local file="$1"
-    local line target default_goal="" first_goal=""
+    local line
     local define_depth=0
-    [[ -f "$file" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%$'\r'}"
         [[ "$line" == $'\t'* ]] && continue
         if (( define_depth > 0 )); then
             # As in GNU Make, a body line nests or ends the block only when its
@@ -729,14 +726,60 @@ makefile_default_goal() {
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [[ -z "$line" ]] && continue
-        while [[ "$line" =~ ^(export|override|private)[[:space:]]+(.*)$ ]]; do
-            line="${BASH_REMATCH[2]}"
-        done
         # `define NAME [op]` opens a block; `define := x` assigns a variable named define.
-        if [[ "$line" =~ ^define([[:space:]]|$) && ! "$line" =~ ^define[[:space:]]*[:?+!]*= ]]; then
+        if [[ "$line" =~ ^((export|override|private)[[:space:]]+)*define([[:space:]]|$) &&
+            ! "$line" =~ ^((export|override|private)[[:space:]]+)*define[[:space:]]*[:?+!]*= ]]; then
             define_depth=1
             continue
         fi
+        printf '%s\n' "$line"
+    done < <(LC_ALL=C sed -E ':a; s/\r$//; /(^|[^\\])(\\\\)*\\$/{N; s/\\\n/ /; ba}' -- "$file")
+}
+
+# Return 0 when the Makefile has an explicit rule with `install` among its targets
+# (`install:`, `install::`, `all install: deps`). An assignment and a target-specific
+# variable (`install: export X := y`) define no rule. Make is not executed.
+# Usage: makefile_has_install_rule <file>
+makefile_has_install_rule() {
+    local LC_ALL=C
+    local file="$1"
+    local line targets rest found=0
+    local assign_re='^[[:space:]]*((export|unexport|override|private)[[:space:]]+)*[^[:space:]:=]*[[:space:]]*(:{0,3}|[?+!])='
+    local directive_re='^(export|unexport|vpath|-?include|sinclude|ifn?eq|ifn?def|else)[[:space:]]'
+    [[ -f "$file" ]] || return 1
+    while IFS= read -r line; do
+        [[ "$line" == *install*:* ]] || continue
+        # A variable reference can hold colons, blanks and `=`: $(SRC:.c=.o).
+        while [[ "$line" =~ \$(\([^()]*\)|\{[^{}]*\}) ]]; do
+            line="${line/"${BASH_REMATCH[0]}"/_}"
+        done
+        [[ "$line" == *:* ]] || continue
+        [[ "$line" =~ $assign_re || "$line" =~ $directive_re ]] && continue
+        targets="${line%%:*}"
+        # `install all &:` is a grouped target list.
+        targets="${targets%&}"
+        [[ "$targets" =~ (^|[[:space:]])install([[:space:]]|$) ]] || continue
+        rest="${line#*:}"
+        rest="${rest#:}"
+        # Text after `;` is a recipe, where NAME=value is shell.
+        [[ "${rest%%;*}" =~ $assign_re ]] && continue
+        found=1
+    done < <(_makefile_statements "$file")
+    (( found ))
+}
+
+# Goal a bare `make` would run. .DEFAULT_GOAL wins; otherwise the first rule
+# target that does not start with "." and contains neither % nor =.
+# Make is not executed: an install-only Makefile must not be run in build().
+makefile_default_goal() {
+    local LC_ALL=C
+    local file="$1"
+    local line target default_goal="" first_goal=""
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r line; do
+        while [[ "$line" =~ ^(export|override|private)[[:space:]]+(.*)$ ]]; do
+            line="${BASH_REMATCH[2]}"
+        done
         if [[ "$line" =~ ^\.DEFAULT_GOAL[[:space:]]*[:?+!]*=[[:space:]]*([^[:space:]]+) ]]; then
             default_goal="${BASH_REMATCH[1]}"
             continue
@@ -757,7 +800,7 @@ makefile_default_goal() {
             fi
             first_goal="$target"
         fi
-    done < "$file"
+    done < <(_makefile_statements "$file")
     if [[ -n "$default_goal" ]]; then
         printf '%s\n' "$default_goal"
     else

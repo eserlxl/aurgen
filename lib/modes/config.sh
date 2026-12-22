@@ -466,7 +466,7 @@ _config_collect_detected() {
 
     local buildsys has_make_install=0 install_mode="copy-rules"
     buildsys="$(detect_buildsys "$project_root" || true)"
-    if [[ "$buildsys" == "make" && -f "$project_root/Makefile" ]] && grep -E -q '^install:' "$project_root/Makefile"; then
+    if [[ "$buildsys" == "make" ]] && makefile_has_install_rule "$project_root/Makefile"; then
         has_make_install=1
     fi
     if [[ -n "$buildsys" && ( "$buildsys" != "make" || "$has_make_install" -eq 1 ) ]]; then

@@ -1098,7 +1098,7 @@ _project_has_payload() {
 _pkgbuild0_emit_package() {
     # A Makefile install target owns the layout; copy rules would install the same files twice.
     local use_make_install=0
-    if [[ "$BUILDSYS" == make && -f "$PROJECT_ROOT/Makefile" ]] && grep -E -q '^install:' "$PROJECT_ROOT/Makefile"; then
+    if [[ "$BUILDSYS" == make ]] && makefile_has_install_rule "$PROJECT_ROOT/Makefile"; then
         use_make_install=1
     fi
 
@@ -1347,7 +1347,7 @@ EOB
             # Makefiles default PREFIX to /usr/local. Arch packages install under
             # /usr, with install_vars appended. No install target means the
             # copy_tree rules above are the install step; make is not run to
-            # discover the target (a ^install: rule).
+            # discover the target (see makefile_has_install_rule).
             if (( use_make_install )); then
                 # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
                 local make_install='make install DESTDIR="$pkgdir" PREFIX=/usr'
@@ -1442,6 +1442,10 @@ EOB
     if (( require_payload )); then
         local payload_msg
         payload_msg="No package payload was installed outside usr/share/licenses/. Check the copy rule sources (${copy_sources[*]:-none}) or package.post_package in aurgen.install.yaml."
+        # A make project gets this guard only when it has no install rule.
+        if [[ "$BUILDSYS" == make ]]; then
+            payload_msg+=" The Makefile has no install rule for package() to run."
+        fi
         if (( ${#PKG_POST_PACKAGE[@]} )); then
             cat >> "$PKGBUILD0" <<'EOB'
     local _aurgen_post_status=$?

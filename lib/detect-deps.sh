@@ -692,8 +692,7 @@ _runtime_try_install() {
     local makefile="$PROJECT_ROOT/Makefile"
     local install_var path
     local -a make_args=()
-    [[ -f "$makefile" ]] || return 1
-    grep -E -q '^install:' "$makefile" || return 1
+    makefile_has_install_rule "$makefile" || return 1
     # The project's Makefile runs at generation time, outside makepkg and fakeroot. Run it
     # only in a bubblewrap sandbox: read-only root, writable copy and DESTDIR, no network.
     if ! command -v bwrap >/dev/null 2>&1; then

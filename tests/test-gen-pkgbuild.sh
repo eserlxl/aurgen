@@ -1116,7 +1116,7 @@ grep -Fq 'This script is a library and must be sourced, not executed.' "$tmp/met
     set -euo pipefail
     unset PKG_KEEP
     source "$ROOT/lib/project-metadata.sh"
-    for fn in detect_license_spdx filter_pkgbuild_sources generate_gitattributes_from_filter detect_buildsys project_compiles default_check_command pkgbuild0_input_stamp makefile_default_goal detect_project_version detect_project_description detect_project_license is_base_devel_package; do
+    for fn in detect_license_spdx filter_pkgbuild_sources generate_gitattributes_from_filter detect_buildsys project_compiles default_check_command pkgbuild0_input_stamp makefile_default_goal makefile_has_install_rule detect_project_version detect_project_description detect_project_license is_base_devel_package; do
         declare -F "$fn" >/dev/null || { echo "missing $fn in standalone project-metadata.sh"; exit 1; }
     done
     is_base_devel_package gcc || { echo "is_base_devel_package missed gcc"; exit 1; }
@@ -2851,5 +2851,99 @@ for doc_variant in none-docs unknown-docs; do
         exit 1
     fi
 done
+
+# An install rule may list several targets; a target-specific variable, an assignment,
+# a recipe line, a comment and define text are not rules.
+(
+    set -euo pipefail
+    source "$ROOT/lib/project-metadata.sh"
+    mk="$tmp/install-rule.mk"
+    while IFS= read -r row; do
+        printf '%b' "$row" >| "$mk"
+        makefile_has_install_rule "$mk" || { echo "install rule not recognised: $row"; exit 1; }
+    done <<'EOF'
+install:\n\ttrue\n
+install::\n\ttrue\n
+install : all\n
+install:
+install uninstall check-paths:\n\ttrue\n
+all install: deps\n
+all\tinstall:\n
+install all&: deps\n
+install \\\n  uninstall:\n\ttrue\n
+all \\\r\n  install: deps\r\n
+$(BINS:.c=.o) install: deps\n
+install: $(SRC:.c=.o)\n
+install: ; DESTDIR=/x true\n
+install: export X := y\ninstall: all\n
+define HELP\ntext\nendef\ninstall:\n
+EOF
+    while IFS= read -r row; do
+        printf '%b' "$row" >| "$mk"
+        ! makefile_has_install_rule "$mk" || { echo "not an install rule: $row"; exit 1; }
+    done <<'EOF'
+all:\n\ttrue\n
+install uninstall: export DESTDIR := x\n
+install uninstall: X = y\n
+install:: private X ?= y\n
+install \\\n  uninstall: export X := y\n
+install_file = a: b\n
+install := x\n
+install ::= x: y\n
+export install := x\n
+all:\n\techo \\\ninstall: x\n
+all:\n\tinstall: x\n
+# install:\n
+# note \\\ninstall: x\n
+install-man:\n
+all: install\n
+.PHONY: install\n
+install$(SUFFIX): deps\n
+$(info install: x)\n
+vpath %.sh install :scripts\n
+define HELP\ninstall: x\nendef\n
+EOF
+    ! makefile_has_install_rule "$tmp/no-such.mk" || { echo "a missing Makefile has an install rule"; exit 1; }
+    # The default goal reads a continued target list as one rule too.
+    printf 'all \\\n  install:\n\ttrue\n' >| "$mk"
+    goal="$(makefile_default_goal "$mk")"
+    [[ "$goal" == all ]] || { echo "continued target list: expected goal all, got '$goal'"; exit 1; }
+) || exit 1
+
+# package() runs make install for a multi-target install rule. Without an install rule
+# the payload guard stops the package and names the missing rule.
+multi_repo="$tmp/multi-target-repo"
+init_nonscript_repo "$multi_repo" multipkg
+printf '#!/bin/sh\necho hello\n' >| "$multi_repo/hello.sh"
+chmod +x "$multi_repo/hello.sh"
+printf 'install uninstall check-paths:\n\tinstall -Dm755 hello.sh "$(DESTDIR)$(PREFIX)/bin/$@"\n' >| "$multi_repo/Makefile"
+git -C "$multi_repo" add hello.sh Makefile LICENSE
+git -C "$multi_repo" commit -q -m init
+gen_payload_case "$multi_repo" multipkg multi-target
+grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr' "$multi_repo/aur/PKGBUILD.0" || {
+    echo "package() has no make install for a multi-target install rule"
+    cat "$multi_repo/aur/PKGBUILD.0"
+    exit 1
+}
+if ! run_payload_case "$multi_repo" "$tmp/pkg-multi-target" multi-target || [[ ! -x "$tmp/pkg-multi-target/usr/bin/install" ]]; then
+    echo "package() did not stage the files of a multi-target install rule"
+    cat "$tmp/pkg-multi-target.err"
+    exit 1
+fi
+printf 'all:\n\ttrue\ninstall uninstall: export X := y\n' >| "$multi_repo/Makefile"
+gen_payload_case "$multi_repo" multipkg no-install-rule
+if grep -q '^    make install' "$multi_repo/aur/PKGBUILD.0"; then
+    echo "a target-specific variable line was read as an install rule"
+    exit 1
+fi
+if run_payload_case "$multi_repo" "$tmp/pkg-no-install-rule" no-install-rule; then
+    echo "make package without an install rule succeeded with only its license"
+    exit 1
+fi
+grep -Fq 'The Makefile has no install rule' "$tmp/pkg-no-install-rule.err" || {
+    echo "make payload error does not name the missing install rule"
+    cat "$tmp/pkg-no-install-rule.err"
+    exit 1
+}
 
 
