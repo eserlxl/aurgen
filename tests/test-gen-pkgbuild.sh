@@ -1137,6 +1137,82 @@ printf 'demo\n' > "$tmp/nobuild-kind/README.md"
     [[ "$got" == unknown ]] || { echo "nobuild_kind found a file in an empty project: [$got]"; exit 1; }
 ) || exit 1
 
+# A helper script alone is a no-build project; beside tracked compiled sources it changes
+# nothing, and a real git run refuses the placeholder recipe.
+for helper in autogen.sh tools/gen.py; do
+    helper_repo="$tmp/helper-${helper##*.}"
+    mkdir -p "$helper_repo/aur" "$helper_repo/src" "$helper_repo/tools"
+    printf '#!/bin/sh\n' > "$helper_repo/$helper"
+    chmod +x "$helper_repo/$helper"
+    git -C "$helper_repo" init -q
+    git -C "$helper_repo" remote add origin "https://example.com/testuser/helperpkg.git"
+    git -C "$helper_repo" add "$helper"
+    (
+        set -uo pipefail
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$helper_repo" AUR_DIR="$helper_repo/aur"
+        export PKGNAME=helperpkg AURGEN_ERROR_LOG="$tmp/err-helper.log" AURGEN_MODE=test
+        export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        got="$(nobuild_kind "$helper_repo" "$AUR_DIR")"
+        [[ "$got" == none ]] || { echo "a project with only $helper is not no-build: [$got]"; exit 1; }
+        printf 'int x;\n' > "$helper_repo/src/x.c"
+        git -C "$helper_repo" add src/x.c
+        got="$(nobuild_kind "$helper_repo" "$AUR_DIR")"
+        [[ "$got" == unknown ]] || { echo "$helper hid the compiled sources: [$got]"; exit 1; }
+        gen_pkgbuild0 > "$tmp/out-helper.log" 2>&1 || { echo "generation failed beside $helper"; cat "$tmp/out-helper.log"; exit 1; }
+        : >| "$AUR_DIR/.PKGBUILD.0.stamp"
+        export PKGBUILD0="$AUR_DIR/PKGBUILD.0"
+        dry_run=0
+        if pkgbuild0_refuse_placeholder git > "$tmp/out-helper.log" 2>&1; then
+            echo "git accepted the placeholder recipe of a compiled project with $helper"
+            exit 1
+        fi
+        grep -Fq '[git] No build system was detected for this compiled project' "$tmp/out-helper.log" \
+            || { echo "the refusal beside $helper has another reason"; cat "$tmp/out-helper.log"; exit 1; }
+    ) || exit 1
+done
+
+# A script project stays no-build when its only compiled sources are test, example or contrib
+# files, and a real git run accepts its recipe. The same file under src/, or without a script,
+# still counts as a compiled source.
+n=0
+for pair in run.sh:tests/fixtures/sample.c app.py:FIXTURES/x.cpp app.pl:Examples/hello.go \
+    app.rb:contrib/helper.rs app.js:pkg/testdata/x.vala; do
+    payload="${pair%%:*}" stray="${pair#*:}"
+    stray_repo="$tmp/stray-$((n += 1))"
+    mkdir -p "$stray_repo/aur" "$stray_repo/${stray%/*}" "$stray_repo/src"
+    printf '#!/bin/sh\n' > "$stray_repo/$payload"
+    chmod +x "$stray_repo/$payload"
+    printf 'x\n' > "$stray_repo/$stray"
+    git -C "$stray_repo" init -q
+    git -C "$stray_repo" remote add origin "https://example.com/testuser/straypkg.git"
+    git -C "$stray_repo" add "$payload" "$stray"
+    (
+        set -uo pipefail
+        export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$stray_repo" AUR_DIR="$stray_repo/aur"
+        export PKGNAME=straypkg AURGEN_ERROR_LOG="$tmp/err-stray.log" AURGEN_MODE=test
+        export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0
+        # shellcheck source=../lib/gen-pkgbuild0.sh
+        source "$ROOT/lib/gen-pkgbuild0.sh"
+        got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
+        [[ "$got" == none ]] || { echo "$stray made the script project with $payload compiled: [$got]"; exit 1; }
+        gen_pkgbuild0 > "$tmp/out-stray.log" 2>&1 || { echo "generation failed beside $stray"; cat "$tmp/out-stray.log"; exit 1; }
+        : >| "$AUR_DIR/.PKGBUILD.0.stamp"
+        export PKGBUILD0="$AUR_DIR/PKGBUILD.0"
+        dry_run=0
+        pkgbuild0_refuse_placeholder git > "$tmp/out-stray.log" 2>&1 \
+            || { echo "git refused a script project with $stray"; cat "$tmp/out-stray.log"; exit 1; }
+        cp "$stray_repo/$stray" "$stray_repo/src/"
+        git -C "$stray_repo" add src
+        got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
+        [[ "$got" == unknown ]] || { echo "src/${stray##*/} beside $payload is not a compiled source: [$got]"; exit 1; }
+        git -C "$stray_repo" rm -qrf src "$payload"
+        got="$(nobuild_kind "$stray_repo" "$AUR_DIR")"
+        [[ "$got" == unknown ]] || { echo "$stray without a script is not a compiled source: [$got]"; exit 1; }
+    ) || exit 1
+done
+
 (
     set -euo pipefail
     export LIB_INSTALL_DIR="$ROOT/lib"
@@ -1197,7 +1273,9 @@ if ! (
     exit 1
 fi
 
-# Second test: add non-executable .py -> none (script payload)
+# Second test: only a non-executable .py -> none (script payload). Without main.c, which would
+# decide the kind before any payload file is looked at, here and in the third test.
+git -C "$unknown_prune_repo" rm -q main.c
 printf 'print("hello")\n' > "$unknown_prune_repo/main.py"
 chmod -x "$unknown_prune_repo/main.py"
 if ! (
@@ -1237,7 +1315,7 @@ if ! (
     gen_pkgbuild0 > "$tmp/out-prune3.log" 2> "$tmp/err-prune3.log" || exit 1
     grep -F -q "(unknown)" "$tmp/out-prune3.log" && grep -F -q "placeholder build steps" "$tmp/err-prune3.log"
 ) ; then
-    echo "Failed: repo with main.c and aur/aurgen.install.yaml resulted in BUILDSYS none (aur/ not pruned)"
+    echo "Failed: repo with only aur/aurgen.install.yaml resulted in BUILDSYS none (aur/ not pruned)"
     cat "$tmp/out-prune3.log"
     cat "$tmp/err-prune3.log"
     exit 1

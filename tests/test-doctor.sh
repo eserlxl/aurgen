@@ -1656,6 +1656,19 @@ grep -Fq -- "$cc_hint" "$tmp/cc.out" || fail "doctor did not hint at package.bui
 grep -Fq 'post_package: [":"]' "$tmp/cc.out" || fail "doctor did not name the copy-rule confirmation" "$tmp/cc.out"
 grep -Fq 'Result: not ready' "$tmp/cc.out" || fail "doctor did not report the refused project as not ready" "$tmp/cc.out"
 [[ ! -e "$cc_repo/aur" ]] || fail "doctor created aur/ in the compiled project"
+# A helper script beside the sources does not make it a no-build project.
+printf '#!/bin/sh\nautoreconf -fi\n' > "$cc_repo/autogen.sh"
+chmod +x "$cc_repo/autogen.sh"
+git -C "$cc_repo" add autogen.sh
+if run_cc_doctor cc-helper; then fail "doctor called a compiled project with autogen.sh ready" "$tmp/cc-helper.out"; fi
+grep -Eq '\[FAIL\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc-helper.out" || fail "autogen.sh hid the compiled sources from doctor" "$tmp/cc-helper.out"
+# A script project whose only compiled source is a test fixture stays a no-build project.
+mkdir -p "$cc_repo/tests/fixtures"
+git -C "$cc_repo" mv src/main.c tests/fixtures/sample.c
+run_cc_doctor cc-fixture || fail "doctor called a script project with a C fixture not ready" "$tmp/cc-fixture.out"
+grep -Eq '\[PASS\][[:space:]]+Build system:[[:space:]]+none' "$tmp/cc-fixture.out" || fail "a C fixture made the script project compiled for doctor" "$tmp/cc-fixture.out"
+mkdir -p "$cc_repo/src"
+git -C "$cc_repo" mv tests/fixtures/sample.c src/main.c
 # A valid stamp-less PKGBUILD.0 is hand-written: aur uses it, so doctor only warns.
 mkdir -p "$cc_repo/aur"
 cat > "$cc_repo/aur/PKGBUILD.0" <<'EOF'

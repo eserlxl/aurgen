@@ -392,6 +392,21 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 assert d["build_system"] == "unknown", d
 assert d["install_mode"] == "placeholder", d
 PY
+# A helper script beside the sources changes nothing.
+mkdir -p "$src_repo/tools"
+printf 'print("x")\n' >| "$src_repo/tools/gen.py"
+git -C "$src_repo" add tools/gen.py
+run_aurgen "$src_repo" "$tmp/src-helper.out" "$tmp/src-helper.err" config detect || \
+    fail_with "config detect failed on compiled sources with a helper script" "$tmp/src-helper.out" "$tmp/src-helper.err"
+grep -Fxq "  build_system: unknown" "$tmp/src-helper.out" || fail_with "tools/gen.py hid the compiled sources" "$tmp/src-helper.out"
+grep -Fxq "  install_mode: placeholder" "$tmp/src-helper.out" || fail_with "tools/gen.py changed the placeholder install_mode" "$tmp/src-helper.out"
+# A script project whose only compiled source is a test fixture stays no-build.
+mkdir -p "$src_repo/tests/fixtures"
+git -C "$src_repo" mv src/main.c tests/fixtures/sample.c
+run_aurgen "$src_repo" "$tmp/src-fixture.out" "$tmp/src-fixture.err" config detect || \
+    fail_with "config detect failed on a script project with a C fixture" "$tmp/src-fixture.out" "$tmp/src-fixture.err"
+grep -Fxq "  build_system: none" "$tmp/src-fixture.out" || fail_with "a C fixture made the script project compiled" "$tmp/src-fixture.out"
+grep -Fxq "  install_mode: copy-rules" "$tmp/src-fixture.out" || fail_with "a C fixture changed the copy-rules install_mode" "$tmp/src-fixture.out"
 
 # 11. FHS-mirroring lib, etc and share trees are reported at their system paths, by detect
 # and by config show without a configuration file. A share/ of loose files is not.

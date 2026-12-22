@@ -423,7 +423,7 @@ Every other build system keeps the copy rules and then adds its own install comm
 
 #### Undetected build system
 
-A project with C, C++, Rust, Go or Vala sources but none of the detected build files (an Autotools project without a committed `Makefile`, for example) gets placeholder `build()` and `package()` steps and a warning. Such a template is not publishable as it is:
+A project with C, C++, Rust, Go or Vala sources but none of the detected build files (an Autotools project without a committed `Makefile`, for example) gets placeholder `build()` and `package()` steps and a warning. Helper scripts beside the sources, such as `autogen.sh`, do not change the verdict. A script project stays a no-build project when all its compiled sources lie below a test, example, sample, demo, `contrib/` or documentation directory (`tests/fixtures/sample.c`, for example). A placeholder template is not publishable as it is:
 
 - A real `aur` or `git` run stops before any tarball, signature or upload while `post_package` is empty, also when `build` or a copy rule is set. Set `build` (how to compile) and `post_package` (how to install) in the `package:` section, or write `PKGBUILD.0` by hand and delete `aur/.PKGBUILD.0.stamp` (then update `pkgver=` by hand before each `aurgen aur`). When the copy rules already install everything `build` produces, a `post_package` with the single line `":"` confirms that.
 - `package()` fails when it installed nothing outside `usr/share/licenses/$pkgname/`, so `local`, `--build-only` and `--verify-build` never produce a license-only package.
