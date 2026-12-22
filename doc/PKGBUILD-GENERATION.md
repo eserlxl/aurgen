@@ -422,6 +422,8 @@ A project with C, C++, Rust, Go or Vala sources but none of the detected build f
 - A real `aur` or `git` run stops before any tarball, signature or upload while `post_package` is empty, also when `build` or a copy rule is set. Set `build` (how to compile) and `post_package` (how to install) in the `package:` section, or write `PKGBUILD.0` by hand and delete `aur/.PKGBUILD.0.stamp` (then update `pkgver=` by hand before each `aurgen aur`). When the copy rules already install everything `build` produces, a `post_package` with the single line `":"` confirms that.
 - `package()` fails when it installed nothing outside `usr/share/licenses/$pkgname/`, so `local`, `--build-only` and `--verify-build` never produce a license-only package.
 
+`aurgen doctor` reports the refused case as a `[FAIL] Build system` check. With `post_package` set, or with a valid hand-written `PKGBUILD.0` (no stamp), the check is a warning, since `aur` and `git` accept both.
+
 `--dry-run` and `aurgen test` only print the warning. Projects without compiled sources, such as a dependency-only metapackage, are not refused.
 
 ### aur/.gitignore

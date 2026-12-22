@@ -1477,6 +1477,7 @@ EOF
 # Fail a real aur or git run whose generated template still has the placeholder install steps
 # of a compiled project: the published package would hold only its license. Dry runs, stamp-less
 # hand-written templates and projects without compiled sources (metapackages) pass.
+# doctor's Build system check predicts this refusal: keep the two in step.
 # Usage: pkgbuild0_refuse_placeholder <mode>
 pkgbuild0_refuse_placeholder() {
     (( ! ${dry_run:-0} )) || return 0

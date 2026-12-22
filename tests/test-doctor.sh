@@ -1643,16 +1643,59 @@ git -C "$cc_repo" -c user.name=t -c user.email=t@example.com -c commit.gpgsign=f
 cc_bin="$tmp/cc-bin"
 cp -a "$base_bin" "$cc_bin"
 ln -sf "$(command -v perl)" "$cc_bin/perl"
-(cd "$cc_repo" && PATH="$cc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/cc.out" 2>|"$tmp/cc.err" || true
-grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc.out" || fail "doctor called a compiled project without a build system no-build" "$tmp/cc.out"
+# Usage: run_cc_doctor <name>; writes doctor's report to $tmp/<name>.out
+run_cc_doctor() {
+    (cd "$cc_repo" && PATH="$cc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/$1.out" 2>|"$tmp/$1.err"
+}
+cc_hint='Set package.build and package.post_package'
+# A real aur or git run refuses the placeholder package(), so doctor must not call this ready.
+if run_cc_doctor cc; then fail "doctor called a project ready whose placeholder recipe aur refuses" "$tmp/cc.out"; fi
+grep -Eq '\[FAIL\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc.out" || fail "doctor did not fail a compiled project without install steps" "$tmp/cc.out"
 grep -Fq 'unknown (compiled sources found, but no build system detected)' "$tmp/cc.out" || fail "doctor did not say compiled sources were found" "$tmp/cc.out"
+grep -Fq -- "$cc_hint" "$tmp/cc.out" || fail "doctor did not hint at package.build and package.post_package" "$tmp/cc.out"
+grep -Fq 'post_package: [":"]' "$tmp/cc.out" || fail "doctor did not name the copy-rule confirmation" "$tmp/cc.out"
+grep -Fq 'Result: not ready' "$tmp/cc.out" || fail "doctor did not report the refused project as not ready" "$tmp/cc.out"
+[[ ! -e "$cc_repo/aur" ]] || fail "doctor created aur/ in the compiled project"
+# A valid stamp-less PKGBUILD.0 is hand-written: aur uses it, so doctor only warns.
+mkdir -p "$cc_repo/aur"
+cat > "$cc_repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=compiled-demo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Demo'
+url='https://github.com/example/compiled-demo'
+license=('MIT')
+source=()
+package() {
+    install -Dm755 demo "$pkgdir/usr/bin/demo"
+}
+EOF
+run_cc_doctor cc-hand || true
+grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown.*hand-written PKGBUILD\.0' "$tmp/cc-hand.out" || fail "doctor did not warn about the hand-written PKGBUILD.0" "$tmp/cc-hand.out"
+# With a stamp the same file is a generated one; an empty file is replaced by a generated one.
+: > "$cc_repo/aur/.PKGBUILD.0.stamp"
+run_cc_doctor cc-stamp || true
+grep -Eq '\[FAIL\][[:space:]]+Build system:' "$tmp/cc-stamp.out" || fail "doctor took a stamped PKGBUILD.0 for a hand-written one" "$tmp/cc-stamp.out"
+rm -f -- "$cc_repo/aur/.PKGBUILD.0.stamp"
+: >| "$cc_repo/aur/PKGBUILD.0"
+run_cc_doctor cc-empty || true
+grep -Eq '\[FAIL\][[:space:]]+Build system:' "$tmp/cc-empty.out" || fail "doctor accepted an empty PKGBUILD.0 that aur regenerates" "$tmp/cc-empty.out"
+rm -f -- "$cc_repo/aur/PKGBUILD.0"
+# package.build alone keeps the placeholder package(); post_package replaces it.
+printf 'package:\n  name: compiled-demo\n  build:\n    - cc -o demo src/main.c\n' > "$cc_repo/aur/aurgen.install.yaml"
+run_cc_doctor cc-build || true
+grep -Eq '\[FAIL\][[:space:]]+Build system:' "$tmp/cc-build.out" || fail "doctor accepted package.build without post_package" "$tmp/cc-build.out"
+printf '%s\n' '  post_package:' "    - 'install -Dm755 demo \"\$pkgdir/usr/bin/demo\"'" >> "$cc_repo/aur/aurgen.install.yaml"
+run_cc_doctor cc-post || fail "doctor failed a compiled project with post_package" "$tmp/cc-post.out"
+grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown.*package\.post_package is the install step' "$tmp/cc-post.out" || fail "doctor did not name package.post_package as the install step" "$tmp/cc-post.out"
+if grep -Fq -- "$cc_hint" "$tmp/cc-post.out"; then fail "doctor asked for the post_package that is already set" "$tmp/cc-post.out"; fi
 # Without compiled sources or payload files the detail still says nothing was found.
 bare_repo="$tmp/bare-repo"
 mkdir -p "$bare_repo"
 git -C "$bare_repo" init -q -b main
 git -C "$bare_repo" remote add origin "https://github.com/example/bare-demo.git"
 (cd "$bare_repo" && PATH="$cc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/bare.out" 2>|"$tmp/bare.err" || true
-grep -Fq 'unknown (no manifest or payload files found)' "$tmp/bare.out" || fail "doctor changed the build system detail of an empty project" "$tmp/bare.out"
+grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown \(no manifest or payload files found\)$' "$tmp/bare.out" || fail "doctor changed the build system detail of an empty project" "$tmp/bare.out"
 
 
 # A check() make target the Makefile lacks fails doctor, as aurgen aur would refuse it.

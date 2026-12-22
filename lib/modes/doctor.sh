@@ -46,6 +46,11 @@ _doctor_source_helpers() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/gen-pkgbuild0.sh"
     fi
+    if ! declare -F check_pkgbuild0 >/dev/null 2>&1; then
+        # shellcheck source=../check-pkgbuild0.sh
+        # shellcheck disable=SC1091
+        . "$LIB_INSTALL_DIR/check-pkgbuild0.sh"
+    fi
     if ! declare -F _import_recipe_unimported >/dev/null 2>&1; then
         # shellcheck source=../config-import.sh
         # shellcheck disable=SC1091
@@ -372,8 +377,19 @@ _doctor_check_config() {
         if [[ "$(nobuild_kind "$PROJECT_ROOT" "$AUR_DIR")" == none ]]; then
             _doctor_emit PASS "Build system" "none (no-build project)"
         elif project_compiles "$PROJECT_ROOT"; then
-            _doctor_emit WARN "Build system" "unknown (compiled sources found, but no build system detected)"
-            _doctor_hint "Set package.build and package.post_package in aurgen.install.yaml; otherwise placeholder build() and package() steps apply"
+            # The facts pkgbuild0_refuse_placeholder decides from, read before a template exists.
+            # A run keeps a stamp-less PKGBUILD.0 only when it passes check_pkgbuild0.
+            local unknown_build="unknown (compiled sources found, but no build system detected)"
+            if [[ -f "$pkgbuild0_file" && ! -f "${pkgbuild0_file%/*}/.PKGBUILD.0.stamp" ]] &&
+                check_pkgbuild0 "$pkgbuild0_file" >/dev/null 2>&1; then
+                _doctor_emit WARN "Build system" "$unknown_build; the hand-written PKGBUILD.0 is used as it is"
+            elif (( ${#PKG_POST_PACKAGE[@]} )); then
+                _doctor_emit WARN "Build system" "$unknown_build; package.post_package is the install step"
+            else
+                _doctor_emit FAIL "Build system" "$unknown_build; a real aur or git run refuses the placeholder package()"
+                _doctor_hint "Set package.build and package.post_package in aurgen.install.yaml; otherwise placeholder build() and package() steps apply"
+                _doctor_hint "When the copy rules already install everything, confirm it with post_package: [\":\"]"
+            fi
         else
             _doctor_emit WARN "Build system" "unknown (no manifest or payload files found)"
             _doctor_hint "Add source/script files or build manifest; otherwise placeholder build() steps apply"
