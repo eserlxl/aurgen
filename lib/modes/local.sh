@@ -16,7 +16,8 @@ fi
 
 init_error_trap
 
-if ! declare -F aurgen_write_artifact >/dev/null || ! declare -F aurgen_select_archive_files >/dev/null; then
+if ! declare -F aurgen_write_artifact >/dev/null || ! declare -F aurgen_select_archive_files >/dev/null ||
+    ! declare -F aurgen_template_source_dir >/dev/null; then
     _local_archive_dir="${LIB_INSTALL_DIR:-}"
     if [[ -z "$_local_archive_dir" || ! -f "$_local_archive_dir/aur-archive.sh" ]]; then
         _local_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
@@ -106,37 +107,12 @@ mode_local() {
         log "[local] Using commit date (epoch \"$COMMIT_EPOCH\") of \"$GIT_REF\" for tarball mtime."
     fi
     
-    # Archive and signed-tag build() cd into $srcdir/<dir>. A flat tarball leaves that directory missing.
+    # aur mode gives the release tarball the same directory, so this build tests its layout.
     local source_dir=""
-    local cd_line=""
     local -a prefix_args=()
-    # A cd into the source root counts (its first component names the version or
-    # the package), else build()'s own leading cd "$srcdir/<dir>" of a hand-written
-    # template; a prepare() line such as cd "$srcdir/vendor" does not.
-    # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
-    cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$PKGBUILD0" || true)
-    if [[ -z "$cd_line" ]]; then
-        cd_line=$(awk '
-            /^build\(\)/ { in_build = 1; next }
-            in_build && /^}/ { exit }
-            in_build && /^[[:space:]]*(#.*)?$/ { next }
-            in_build && /^[[:space:]]*\{[[:space:]]*$/ { next }
-            in_build {
-                if ($0 ~ /^[[:space:]]*cd[[:space:]]+"\$srcdir\/[^"]+"/) print
-                exit
-            }
-        ' "$PKGBUILD0")
-    fi
-    if [[ -n "$cd_line" ]]; then
-        source_dir=${cd_line#*\"\$srcdir/}
-        source_dir=${source_dir%%[\"/]*}
-        source_dir=${source_dir//\$\{pkgver\}/$PKGVER}
-        source_dir=${source_dir//\$pkgver/$PKGVER}
-        source_dir=${source_dir//\$\{pkgname\}/$PKGNAME}
-        source_dir=${source_dir//\$pkgname/$PKGNAME}
-        # S applies the rewrite to member names only, so symlink targets stay relative.
-        prefix_args=(--transform "s,^,$source_dir/,S")
-    fi
+    source_dir=$(aurgen_template_source_dir "$PKGBUILD0") || exit 1
+    # S applies the rewrite to member names only, so symlink targets stay relative.
+    [[ -z "$source_dir" ]] || prefix_args=(--transform "s,^,$source_dir/,S")
 
     local list_file=""
     local tar_status=0

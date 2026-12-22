@@ -285,6 +285,14 @@ run_local || fail "literal build() cd mode_local failed"
 list_tar "$tmp/literal-dir" || fail "literal build() cd tar -tzf failed"
 grep -qx 'mytool/payload.txt' "$tmp/list" || fail "a literal cd \"\$srcdir/mytool\" in build() should prefix the tarball with mytool/"
 
+# $srcdir itself and its parent name no directory, so the tarball stays flat.
+for dot_dir in . ..; do
+    prepare_repo "$tmp/dot-dir$dot_dir" "    cd \"\$srcdir/$dot_dir\""
+    run_local || fail "build() cd into \$srcdir/$dot_dir mode_local failed"
+    list_tar "$tmp/dot-dir$dot_dir" || fail "build() cd into \$srcdir/$dot_dir tar -tzf failed"
+    grep -qx 'payload.txt' "$tmp/list" || fail "a cd into \$srcdir/$dot_dir should keep the tarball flat"
+done
+
 prepare_repo "$tmp/leading-dash" '    true'
 printf '#!/bin/bash\n' >| "$tmp/leading-dash/-n.sh"
 git -C "$tmp/leading-dash" add -- -n.sh

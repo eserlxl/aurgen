@@ -8,9 +8,10 @@
 
 # Archive creation and source selection: the staged artifact writer, the maintainer
 # file names a release must not overwrite, the tracked-file selector shared by aur and
-# local mode, and the release tarball builder. A leaf
-# library sourced by lib/modes/aur.sh and lib/modes/local.sh; it reads the caller's
-# dynamic scope (PROJECT_ROOT, ARCHIVE_MTIME, AURGEN_ERROR_LOG) and never publishes anything.
+# local mode, the directory a template expects its tarball to unpack into, and the release
+# tarball builder. A leaf library sourced by lib/modes/aur.sh and lib/modes/local.sh; it
+# reads the caller's dynamic scope (PROJECT_ROOT, ARCHIVE_MTIME, AURGEN_ERROR_LOG, PKGNAME,
+# PKGVER) and never publishes anything.
 
 # Prevent direct execution
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -269,10 +270,47 @@ aurgen_check_release_collisions() {
     done
 }
 
-# Flat archive of one git ref. A release build() does not cd into a prefix directory,
-# and the published asset must be that ref, not the working tree.
+# Print the directory <template> expects its tarball to unpack into, or nothing for a flat
+# tarball. Archive, signed-tag and some hand-written build() functions cd into $srcdir/<dir>,
+# which a flat tarball leaves missing. local and aur mode both take their layout from here.
+# Usage: aurgen_template_source_dir <template>
+aurgen_template_source_dir() {
+    local template="$1" cd_line="" source_dir=""
+    [[ -f "$template" ]] || return 0
+    # A cd into the source root counts (its first component names the version or
+    # the package), else build()'s own leading cd "$srcdir/<dir>" of a hand-written
+    # template; a prepare() line such as cd "$srcdir/vendor" does not.
+    # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
+    cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$template" || true)
+    if [[ -z "$cd_line" ]]; then
+        cd_line=$(awk '
+            /^build\(\)/ { in_build = 1; next }
+            in_build && /^}/ { exit }
+            in_build && /^[[:space:]]*(#.*)?$/ { next }
+            in_build && /^[[:space:]]*\{[[:space:]]*$/ { next }
+            in_build {
+                if ($0 ~ /^[[:space:]]*cd[[:space:]]+"\$srcdir\/[^"]+"/) print
+                exit
+            }
+        ' "$template") || return 1
+    fi
+    [[ -n "$cd_line" ]] || return 0
+    source_dir=${cd_line#*\"\$srcdir/}
+    source_dir=${source_dir%%[\"/]*}
+    source_dir=${source_dir//\$\{pkgver\}/$PKGVER}
+    source_dir=${source_dir//\$pkgver/$PKGVER}
+    source_dir=${source_dir//\$\{pkgname\}/$PKGNAME}
+    source_dir=${source_dir//\$pkgname/$PKGNAME}
+    # $srcdir itself and its parent are not directories a tarball may create.
+    [[ "$source_dir" != . && "$source_dir" != .. ]] || return 0
+    printf '%s\n' "$source_dir"
+}
+
+# Archive of one git ref: the published asset must be that ref, not the working tree.
+# It is flat unless a source directory (aurgen_template_source_dir) is given to hold every member.
+# Usage: aur_create_tarball <ref> <output> [source dir]
 aur_create_tarball() {
-    aurgen_write_artifact "$2" _aur_write_tarball "$1"
+    aurgen_write_artifact "$2" _aur_write_tarball "$1" "${3:-}"
 }
 
 # Define filter_pkgbuild_sources when this file is sourced without the metadata helpers.
@@ -551,7 +589,7 @@ _aur_build_archive_exclusions() {
 }
 
 _aur_write_tarball() {
-    local out="$1" ref="$2"
+    local out="$1" ref="$2" prefix="${3:+$3/}"
     (
         set -euo pipefail
         unset CI TAR_OPTIONS PERL_UNICODE GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS GIT_LITERAL_PATHSPECS
@@ -570,39 +608,41 @@ _aur_write_tarball() {
         aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$object_id" || exit 1
         # shellcheck disable=SC2154 # mode_aur sets this from SOURCE_DATE_EPOCH or the ref commit time
         local mtime="$ARCHIVE_MTIME"
+        local -a archive_args=(--format=tar "$mtime")
+        [[ -z "$prefix" ]] || archive_args+=("--prefix=$prefix")
         if [[ ! -s "$scratch/selected" ]]; then
             tar "$mtime" -cf - --files-from=/dev/null | gzip -n >| "$out"
             exit $?
         fi
         if _aur_paths_fit_argv "$scratch/selected" "$mtime" "$object_id"; then
             mapfile -t paths < "$scratch/selected"
-            git --literal-pathspecs -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$object_id" -- "${paths[@]}" | gzip -n >| "$out"
+            git --literal-pathspecs -C "$PROJECT_ROOT" archive "${archive_args[@]}" "$object_id" -- "${paths[@]}" | gzip -n >| "$out"
             exit $?
         fi
         priv="$scratch/gitdir"
         _aur_build_archive_exclusions "$object_id" "$scratch/selected" "$scratch" "$priv" excl_status obj_dir || exit 1
         if [[ "$excl_status" == none ]]; then
-            git -C "$PROJECT_ROOT" archive --format=tar "$mtime" "$object_id" | gzip -n >| "$out"
+            git -C "$PROJECT_ROOT" archive "${archive_args[@]}" "$object_id" | gzip -n >| "$out"
             exit $?
         fi
         if [[ "$excl_status" == rules ]]; then
             (
                 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
                 GIT_OBJECT_DIRECTORY="$obj_dir" \
-                    git -C "$PROJECT_ROOT" --bare --git-dir="$priv" archive --format=tar "$mtime" "$object_id"
+                    git -C "$PROJECT_ROOT" --bare --git-dir="$priv" archive "${archive_args[@]}" "$object_id"
             ) | gzip -n >| "$out"
             exit $?
         fi
         (
             unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
             GIT_OBJECT_DIRECTORY="$obj_dir" \
-                git -C "$PROJECT_ROOT" --bare --git-dir="$priv" archive --format=tar "$mtime" "$object_id"
+                git -C "$PROJECT_ROOT" --bare --git-dir="$priv" archive "${archive_args[@]}" "$object_id"
         ) > "$scratch/archive" || exit 1
         # Fallback for exclusion rules exceeding Git's attributes line or file size limit.
         tar --quoting-style=literal -tf "$scratch/archive" |
-            LC_ALL=C awk 'FILENAME == "-" { drop[$0] = 1; next }
+            LC_ALL=C ARCHIVE_PREFIX="$prefix" awk 'FILENAME == "-" { drop[$0] = 1; next }
             {
-                path = $0
+                path = ENVIRON["ARCHIVE_PREFIX"] $0
                 delete drop[path]
                 delete drop[path "/"]
                 while (sub(/\/[^/]+$/, "", path) && (path "/" in drop)) delete drop[path "/"]

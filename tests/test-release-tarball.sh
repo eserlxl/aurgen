@@ -347,6 +347,32 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" "$ov_commit" -- \
         "${ov_ref_paths[@]}" | gzip -n | cmp - "$ov_out" \
         || fail "overflow fallback archive differs from Git's literal selection under PERL_UNICODE=S"
+
+    # A source directory prefixes every member the same way on all three selection paths.
+    prefix_out="$tmp/prefixed.tar.gz"
+    (
+        ulimit -S -s 512 || exit 1
+        PATH="$archive_bin" aur_create_tarball "$ov_commit" "$prefix_out" demo-1.0.0 || exit 1
+    ) || fail "prefixed overflow release archive failed" "$AURGEN_ERROR_LOG"
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" "$ov_commit" -- \
+        "${ov_ref_paths[@]}" | gzip -n | cmp - "$prefix_out" \
+        || fail "prefixed overflow archive differs from Git's literal selection"
+    filter_pkgbuild_sources() {
+        grep -vxF -e '.gitattributes' -e 'a-excluded.txt' -e 'big-excluded.bin' \
+            -e 'tools/dropped/file' -e 'outer/dropped' -e 'vendor/sub'
+    }
+    (
+        ulimit -S -s 512 || exit 1
+        PATH="$archive_bin" aur_create_tarball v6.0.0 "$prefix_out" demo-1.0.0 || exit 1
+    ) || fail "prefixed oversized release archive failed" "$AURGEN_ERROR_LOG"
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v6.0.0 -- \
+        "${oversized_ref_paths[@]}" | gzip -n | cmp - "$prefix_out" \
+        || fail "prefixed oversized archive differs from Git's literal selection"
+    PATH="$archive_bin" aur_create_tarball v5.0.0 "$prefix_out" demo-1.0.0 \
+        || fail "prefixed direct release archive failed" "$AURGEN_ERROR_LOG"
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v5.0.0 -- \
+        café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt |
+        gzip -n | cmp - "$prefix_out" || fail "prefixed direct archive differs from Git's literal selection"
 ) || exit 1
 
 # A tracked name with a newline would split into two archive paths; the archive is refused.
@@ -375,10 +401,12 @@ done
 printf '#!/bin/bash\nexit 1\n' > "$stub/curl"
 chmod +x "$stub/curl"
 
+# Usage: run_mode_aur_repo <repo> <stdout file> <stderr file> [aur|local]
 run_mode_aur_repo() {
     local target_repo="$1"
     local out_file="$2"
     local err_file="$3"
+    local mode="${4:-aur}"
     (
         unset SOURCE_DATE_EPOCH ARCHIVE_MTIME
         export PATH="$stub:$PATH"
@@ -395,7 +423,7 @@ run_mode_aur_repo() {
         export GH_USER=testuser
         export AURGEN_ERROR_LOG="$tmp/mode-aur.err.log"
         export AURGEN_LOG="$tmp/mode-aur.out.log"
-        export AURGEN_MODE=aur
+        export AURGEN_MODE="$mode"
         export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
         export color_enabled=0
         export dry_run=1
@@ -407,12 +435,83 @@ run_mode_aur_repo() {
         # shellcheck source=../lib/gen-pkgbuild0.sh
         source "$ROOT/lib/gen-pkgbuild0.sh"
         load_aurgen_config || exit 1
-        gen_pkgbuild0 || exit 1
-        # shellcheck source=../lib/modes/aur.sh
-        source "$ROOT/lib/modes/aur.sh"
-        mode_aur
+        # bin/aurgen keeps a valid hand-written template instead of generating one.
+        [[ "${HANDWRITTEN:-0}" == 1 ]] || gen_pkgbuild0 || exit 1
+        # shellcheck source=/dev/null
+        source "$ROOT/lib/modes/$mode.sh"
+        "mode_$mode"
     ) >"$out_file" 2>"$err_file"
 }
+
+# The release tarball has the layout local mode tests: a hand-written template that enters
+# $srcdir/$pkgname-$pkgver gets that directory, a generated one stays flat.
+layout_repo="$tmp/layout"
+mkdir -p "$layout_repo/aur" "$layout_repo/tools"
+git -C "$layout_repo" init -q
+git -C "$layout_repo" config user.email "t@example.com"
+git -C "$layout_repo" config user.name "t"
+git -C "$layout_repo" config commit.gpgsign false
+git -C "$layout_repo" config tag.gpgsign false
+git -C "$layout_repo" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n  check: false\n' > "$layout_repo/aur/aurgen.install.yaml"
+printf 'body\n' > "$layout_repo/src.txt"
+printf 'cafe\n' > "$layout_repo/café.txt"
+printf 'tool\n' > "$layout_repo/tools/run"
+ln -s run "$layout_repo/tools/link"
+git -C "$layout_repo" add src.txt café.txt tools
+git -C "$layout_repo" commit -q -m init
+git -C "$layout_repo" tag v1.0.0
+layout_files=(café.txt src.txt tools/link tools/run)
+layout_tarball="$layout_repo/aur/demo-1.0.0.tar.gz"
+for layout in generated handwritten; do
+    prefix="" handwritten=0
+    if [[ "$layout" == handwritten ]]; then
+        prefix=demo-1.0.0/ handwritten=1
+        rm -f -- "$layout_repo/aur/.PKGBUILD.0.stamp"
+        cat >| "$layout_repo/aur/PKGBUILD.0" <<'EOF'
+# Maintainer: T <t@example.com>
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('any')
+url='https://github.com/testuser/demo'
+license=('GPL-3.0-or-later')
+source=("https://github.com/testuser/demo/releases/download/v$pkgver/demo-$pkgver.tar.gz")
+b2sums=('SKIP')
+
+prepare() {
+    cd "$srcdir/$pkgname-$pkgver"
+    true
+}
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    true
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm644 src.txt "$pkgdir/usr/share/demo/src.txt"
+}
+EOF
+    fi
+    for mode in aur local; do
+        rm -f -- "$layout_tarball" "$layout_tarball.sig"
+        HANDWRITTEN="$handwritten" run_mode_aur_repo "$layout_repo" "$tmp/layout.out" "$tmp/layout.err" "$mode" \
+            || fail "mode_$mode failed with a $layout template" "$tmp/layout.err"
+        # git archive also lists directories; the file paths must be the same in both modes.
+        tar --quoting-style=literal -tzf "$layout_tarball" > "$tmp/layout.members" || fail "unreadable $layout $mode tarball"
+        if [[ -n "$prefix" ]] && grep -v "^$prefix" "$tmp/layout.members" >/dev/null; then
+            fail "the $layout $mode tarball has a member outside $prefix" "$tmp/layout.members"
+        fi
+        diff <(printf '%s\n' "${layout_files[@]/#/$prefix}") <(grep -v '/$' "$tmp/layout.members" | LC_ALL=C sort) > "$tmp/layout.diff" \
+            || fail "the $layout $mode tarball lists other files than expected" "$tmp/layout.diff"
+        tar --quoting-style=literal -tvzf "$layout_tarball" > "$tmp/layout.verbose"
+        grep -Fq -- "${prefix}tools/link -> run" "$tmp/layout.verbose" \
+            || fail "the $layout $mode tarball rewrote a symlink target"
+    done
+done
 
 tag_vs_branch="$tmp/tag-vs-branch"
 mkdir -p "$tag_vs_branch/aur"
