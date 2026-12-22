@@ -1408,11 +1408,11 @@ fi
 
 pkgbuild16="$repo16/aur/PKGBUILD.0"
 [[ -f "$pkgbuild16" ]] || fail "guard-scope PKGBUILD.0 was not written"
-if ! grep -F -q '[detect_runtime_deps] optdepends suggestion: jq jq' "$tmp/gen16.err"; then
-    echo "a guarded jq was not kept in the optdepends suggestions"
-    cat "$tmp/gen16.err"
-    exit 1
+if grep -F -q 'optdepends suggestion: jq ' "$tmp/gen16.err"; then
+    fail "jq is in depends and was suggested for optdepends too" "$tmp/gen16.err"
 fi
+[[ "$(grep -F -c "in depends although the scripts probe for them: jq (list a package in package.optdepends to make it optional, or add '!name' to package.depends to leave it out)" "$tmp/gen16.err")" == 1 ]] ||
+    fail "the probed jq in depends was not named once with its opt-outs" "$tmp/gen16.err"
 # shellcheck disable=SC1090,SC2154
 if ! (
     source "$pkgbuild16" || exit 1
@@ -2075,8 +2075,11 @@ guard_deps() (
     export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo24" AURGEN_ERROR_LOG="$tmp/err24.log" AURGEN_MODE=test color_enabled=0
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh" || exit 1
-    detect_runtime_deps
+    # shellcheck disable=SC2034
+    (( ${#guard_depends[@]} == 0 )) || PKG_DEPENDS=("${guard_depends[@]}")
+    detect_runtime_deps "$@"
 )
+guard_depends=()
 got24="$(guard_deps 2>"$tmp/guard24.err")" || fail "detect_runtime_deps failed on command -V/-pv guards" "$tmp/guard24.err"
 for guarded_pkg in gnupg jq curl; do
     [[ " $got24 " != *" $guarded_pkg "* ]] || fail "a command behind a command -V/-pv guard became a hard dependency: $guarded_pkg (got: $got24)"
@@ -2168,6 +2171,87 @@ got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed 
 grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "a tool skipped by || true and a bare exit lost its suggestion" "$tmp/guard24.err"
 grep -Fq 'optdepends suggestion: gnupg gpg' "$tmp/guard24.err" || fail "a tool skipped by || : and a bare return lost its suggestion" "$tmp/guard24.err"
 grep -Fq 'optdepends suggestion: curl curl' "$tmp/guard24.err" || fail "a tool skipped by && x || true and a bare exit lost its suggestion" "$tmp/guard24.err"
+
+# A failing exit reached only when every alternative is missing requires none of them,
+# in an elif chain, a nested check or a chain of ||.
+for chain in \
+    'if command -v curl >/dev/null; then curl -V; elif command -v wget >/dev/null; then wget -V; else exit 1; fi' \
+    'if ! command -v curl >/dev/null; then command -v wget >/dev/null || exit 1; fi' \
+    'command -v curl >/dev/null || command -v wget >/dev/null || exit 1'; do
+    printf '#!/bin/bash\n%s\n' "$chain" >| "$repo24/bin/run.sh"
+    got24="$(guard_deps --units 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on alternative tools" "$tmp/guard24.err"
+    [[ "$(head -n 1 <<< "$got24")" == "bash " ]] || fail "an alternative tool became a hard dependency: $chain (got: $got24)"
+    for guarded_pkg in curl wget; do
+        grep -Fq "optdepends suggestion: $guarded_pkg $guarded_pkg" "$tmp/guard24.err" || fail "an alternative tool lost its suggestion: $chain" "$tmp/guard24.err"
+    done
+    if grep -Fq 'in depends although' "$tmp/guard24.err"; then
+        fail "an optional alternative was reported as a hard dependency: $chain" "$tmp/guard24.err"
+    fi
+done
+
+# A tool whose absence alone reaches the failing exit stays required: each one of a joint
+# check, and one probed again after an attempt to install it.
+for chain in \
+    'if ! command -v curl >/dev/null || ! command -v wget >/dev/null; then exit 1; fi' \
+    'command -v curl >/dev/null && command -v wget >/dev/null || exit 1' \
+    'hash curl wget || exit 1' \
+    'command -v curl >/dev/null || exit 1; command -v wget >/dev/null || exit 1' \
+    'if ! command -v curl; then setup; command -v /usr/bin/curl || exit 1; fi; command -v wget || exit 1'; do
+    printf '#!/bin/bash\nsetup() { :; }\n%s\n' "$chain" >| "$repo24/bin/run.sh"
+    got24="$(guard_deps --units 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on joint checks" "$tmp/guard24.err"
+    [[ "$(head -n 1 <<< "$got24")" == "bash curl wget " ]] || fail "a required tool was left out of depends: $chain (got: $got24)"
+    grep -Fq 'in depends although the scripts probe for them: curl wget (' "$tmp/guard24.err" || fail "required tools were not named: $chain" "$tmp/guard24.err"
+    if grep -Fq 'optdepends suggestion:' "$tmp/guard24.err"; then
+        fail "a required tool was suggested for optdepends: $chain" "$tmp/guard24.err"
+    fi
+done
+
+# Alternatives that all come from one package keep that package required, also when the
+# conditions check other tools too.
+while IFS='|' read -r guarded_pkg chain; do
+    printf '#!/bin/bash\n%s\n' "$chain" >| "$repo24/bin/run.sh"
+    got24="$(guard_deps --units 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on alternatives of one package" "$tmp/guard24.err"
+    [[ "$(head -n 1 <<< "$got24")" == "bash $guarded_pkg " ]] || fail "alternatives of one package gave the wrong depends: $chain (got: $got24)"
+    grep -Fq "in depends although the scripts probe for them: $guarded_pkg (" "$tmp/guard24.err" || fail "the package of the alternatives was not named: $chain" "$tmp/guard24.err"
+    if grep -Fq "optdepends suggestion: $guarded_pkg " "$tmp/guard24.err"; then
+        fail "the package of the alternatives was suggested for optdepends too: $chain" "$tmp/guard24.err"
+    fi
+done <<'EOF'
+python|if command -v python3 >/dev/null; then PY=python3; elif command -v python >/dev/null; then PY=python; else exit 1; fi
+python|if ! command -v python3 >/dev/null; then command -v /usr/bin/python >/dev/null || exit 1; fi
+nodejs|if command -v node >/dev/null; then N=node; elif command -v nodejs >/dev/null; then N=nodejs; else exit 1; fi
+gawk|if ! command -v gawk >/dev/null; then command -v awk >/dev/null || exit 1; fi
+pkgconf|if command -v pkg-config >/dev/null; then P=pkg-config; elif command -v pkgconf >/dev/null; then P=pkgconf; else exit 1; fi
+imagemagick|if ! command -v convert >/dev/null; then command -v identify >/dev/null || exit 1; fi
+python|if ! hash python3 curl; then hash wget python || exit 1; fi
+EOF
+
+# One package behind only some of the alternatives, or behind a name the script defines
+# itself, is not required.
+for chain in \
+    'if command -v python3; then :; elif command -v python; then :; elif command -v curl; then :; else exit 1; fi' \
+    'python3() { :; }; if command -v python3; then :; elif command -v python; then :; else exit 1; fi'; do
+    printf '#!/bin/bash\n%s\n' "$chain" >| "$repo24/bin/run.sh"
+    got24="$(guard_deps --units 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on partly shared alternatives" "$tmp/guard24.err"
+    [[ "$(head -n 1 <<< "$got24")" == "bash " ]] || fail "a replaceable package became a hard dependency: $chain (got: $got24)"
+    grep -Fq 'optdepends suggestion: python python' "$tmp/guard24.err" || fail "a replaceable package lost its suggestion: $chain" "$tmp/guard24.err"
+done
+
+# A configured depend is neither suggested nor reported; a dropped one stays a suggestion.
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+if command -v curl >/dev/null; then curl -V; fi
+if command -v jq >/dev/null; then jq .; fi
+jq .
+EOF
+guard_depends=('curl>=8' '!jq')
+got24="$(guard_deps --units 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on configured depends" "$tmp/guard24.err"
+guard_depends=()
+[[ "$(head -n 1 <<< "$got24")" == "curl>=8 bash " ]] || fail "wrong dependencies with configured depends (got: $got24)"
+grep -Fq 'optdepends suggestion: jq jq' "$tmp/guard24.err" || fail "a dropped jq lost its suggestion" "$tmp/guard24.err"
+if grep -Eq 'optdepends suggestion: curl|in depends although' "$tmp/guard24.err"; then
+    fail "a configured curl was suggested or reported" "$tmp/guard24.err"
+fi
 
 cat >| "$repo24/bin/run.sh" <<'EOF'
 #!/bin/bash

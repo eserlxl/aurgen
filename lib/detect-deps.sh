@@ -896,8 +896,10 @@ _runtime_script_kind() {
 # otherwise tracked files except tests/, test/, doc/ and docs/. Each source mode scans
 # the files it ships: release the filtered tree, archive and signed-tag the checkout,
 # and only entries physically inside the project are opened. A presence check
-# suggests an optdepend unless its missing branch fails. Unguarded calls still
-# contribute depends. Configured PKG_DEPENDS are listed first.
+# suggests an optdepend unless its missing branch fails for want of that package alone
+# or depends holds the package anyway. Unguarded calls still contribute depends.
+# With --units, detected depends that the scripts also probe for are named on stderr.
+# Configured PKG_DEPENDS are listed first.
 # A !name entry in PKG_DEPENDS drops name from the detected set without
 # being emitted itself, and a detected package named in PKG_OPTDEPENDS is left out.
 # Space-separated, empty when there is nothing to emit.
@@ -907,10 +909,11 @@ _detect_runtime_deps_impl() {
     local -a merged=()
     local -A seen=()
     local -A dropped=()
-    local -A suggestions=()
+    local -A suggestions=() required=() in_depends=() probed_hard=()
     local -A file_defined=()
     local -A unmapped=() own_names=() unmapped_py=() configured=()
-    local path first prog kind pkg cmd usage mod base cfg
+    local -a conditions=()
+    local path first prog kind pkg cmd usage mod base cfg condition tool
 
     trap _runtime_install_cleanup EXIT
     _RUNTIME_COPY=""
@@ -957,9 +960,27 @@ _detect_runtime_deps_impl() {
                 case "$usage" in
                     optional) suggestions["${cmd##*/}"]=1; continue ;;
                     guarded) continue ;;
+                    anyof)
+                        # A package with a tool in every failed condition is needed whichever
+                        # of its names the script tries (python3, then python).
+                        read -ra conditions <<< "$cmd"
+                        while IFS= read -r pkg; do
+                            [[ -n "${seen[$pkg]:-}" ]] && continue
+                            seen["$pkg"]=1
+                            detected+=("$pkg")
+                        done < <(
+                            for condition in "${conditions[@]}"; do
+                                for tool in ${condition//,/ }; do
+                                    [[ -n "${file_defined[$tool]:-}" ]] || _resolved_package "${tool##*/}" || true
+                                done | sort -u
+                            done | sort | uniq -c | awk -v total="${#conditions[@]}" '$1 == total { print $2 }'
+                        )
+                        continue
+                        ;;
                 esac
                 [[ -n "${file_defined[$cmd]:-}" ]] && continue
                 cmd="${cmd##*/}"
+                [[ "$usage" == required ]] && required["$cmd"]=1
                 pkg="$(_resolved_package "$cmd")"
                 if [[ -z "$pkg" ]]; then
                     case "$(type -t -- "$cmd" 2>/dev/null)" in
@@ -982,12 +1003,6 @@ _detect_runtime_deps_impl() {
                 detected+=("$pkg")
             done < <(_python_modules "$path")
         fi
-    done
-
-    for cmd in "${!suggestions[@]}"; do
-        pkg="$(_resolved_package "$cmd")"
-        [[ -z "$pkg" || -n "${optional[$(pkg_dep_base "$pkg")]:-}" ]] && continue
-        warn "[detect_runtime_deps] optdepends suggestion: $pkg $cmd" >&2
     done
 
     if pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then
@@ -1038,7 +1053,25 @@ _detect_runtime_deps_impl() {
             base="$(pkg_dep_base "$pkg")"
             [[ -z "$base" || -n "${optional[$base]:-}" || -n "${dropped[$base]:-}" ]] && continue
             merged+=("$pkg")
+            in_depends["$base"]=1
         done < <(printf '%s\n' "${detected[@]}" | sort -u)
+    fi
+    # depends is complete only here: a package it holds is not suggested as optional too.
+    for cmd in "${!suggestions[@]}" "${!required[@]}"; do
+        pkg="$(_resolved_package "$cmd")"
+        [[ -n "$pkg" ]] || continue
+        base="$(pkg_dep_base "$pkg")"
+        [[ -n "${optional[$base]:-}" || -n "${configured[$base]:-}" ]] && continue
+        if [[ -n "${in_depends[$base]:-}" ]]; then
+            probed_hard["$pkg"]=1
+        elif [[ -n "${suggestions[$cmd]:-}" ]]; then
+            warn "[detect_runtime_deps] optdepends suggestion: $pkg $cmd" >&2
+        fi
+    done
+    # config_import scans with an empty PKG_DEPENDS, so there this would name packages
+    # the hand PKGBUILD already lists.
+    if [[ "${1:-}" == --units ]] && (( ${#probed_hard[@]} )); then
+        warn "[detect_runtime_deps] in depends although the scripts probe for them: $(printf '%s\n' "${!probed_hard[@]}" | sort | tr '\n' ' ')(list a package in package.optdepends to make it optional, or add '!name' to package.depends to leave it out)" >&2
     fi
     if (( ${#unmapped[@]} )); then
         warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${!unmapped[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2

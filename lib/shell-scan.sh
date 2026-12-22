@@ -925,7 +925,11 @@ _shell_walk_segments() {
 
 # Emit call/guarded for invocations and optional/required for presence checks.
 # A positive probe ID means this branch needs the probe to succeed. A negative
-# ID identifies a probe whose failure leads into the branch.
+# ID identifies a probe whose failure leads into the branch. Failed probes joined
+# by a comma come from one condition, where any one of them failing is enough;
+# separate entries must all have failed. An anyof line lists, for one failing exit,
+# the tools of each such entry joined by commas: the caller, which knows the packages,
+# can tell alternatives that all come from one package.
 _shell_command_usage() {
     local LC_ALL=C segment system_bin='^/(usr/)?s?bin/'
     while IFS= read -r segment; do
@@ -953,9 +957,40 @@ _shell_command_usage() {
             return names
         }
         function context() {
-            if (op[depth] == "&&") return branch[depth] " " yes[depth]
-            if (op[depth] == "||") return branch[depth] " " no[depth]
+            if (op[depth] == "&&") return branch[depth] condition(yes[depth])
+            if (op[depth] == "||") return branch[depth] condition(no[depth])
             return branch[depth]
+        }
+        # The facts one condition adds to a branch, its failed probes as one entry.
+        function condition(facts,    failed) {
+            failed = signed_ids(facts, -1)
+            gsub(/ +/, ",", failed)
+            sub(/^,/, " ", failed)
+            return signed_ids(facts, 1) failed
+        }
+        # Record the tools whose absence alone reaches a failing exit: those named in
+        # every failed condition. Alternatives tried in turn share no tool, but may
+        # share a package, so print the conditions as well.
+        function require_failed(facts,    n, i, j, k, m, id, tool, conditions, ids, words, used, latest, hits, total, row) {
+            n = split(facts, conditions)
+            for (i = 1; i <= n; i++) {
+                if (conditions[i] + 0 >= 0) continue
+                total++
+                row = row " "
+                m = split(conditions[i], ids, ",")
+                for (j = 1; j <= m; j++) {
+                    used[-ids[j]] = 1
+                    for (k = split(probes[-ids[j]], words); k > 0; k--) {
+                        tool = command_name(words[k])
+                        row = row (row ~ / $/ ? "" : ",") words[k]
+                        if (latest[tool] != total) { latest[tool] = total; hits[tool]++ }
+                    }
+                }
+            }
+            for (id in used)
+                for (k = split(probes[id], words); k > 0; k--)
+                    if (hits[command_name(words[k])] == total) required[id, words[k]] = 1
+            if (total > 1) print "anyof" row
         }
         function set_status(on_success, on_failure) {
             success[depth] = on_success
@@ -1112,8 +1147,8 @@ _shell_command_usage() {
         }
         $0 == "then" || $0 == "do" {
             finish()
-            otherwise[depth] = branch[depth] " " (block[depth] == "until" ? yes[depth] : no[depth])
-            branch[depth] = branch[depth] " " (block[depth] == "until" ? no[depth] : yes[depth])
+            otherwise[depth] = branch[depth] condition(block[depth] == "until" ? yes[depth] : no[depth])
+            branch[depth] = branch[depth] condition(block[depth] == "until" ? no[depth] : yes[depth])
             yes[depth] = no[depth] = ""
             dead[depth] = known[depth] = 0
             next
@@ -1162,13 +1197,11 @@ _shell_command_usage() {
         {
             name = command_name($1)
             guarded = 0
-            count = split(context(), ids)
-            for (i = 1; i <= count; i++) {
-                id = ids[i]
-                if (id > 0 && ((id, name) in tested)) guarded = 1
-                if (id < 0 && ($1 == "exit" || $1 == "return") && exit_fails())
-                    required[-id] = 1
-            }
+            facts = context()
+            count = split(facts, ids)
+            for (i = 1; i <= count; i++)
+                if ((ids[i], name) in tested) guarded = 1
+            if (($1 == "exit" || $1 == "return") && exit_fails()) require_failed(facts)
             if (name != "") print (guarded ? "guarded" : "call"), $1
             # An exit, or a return inside a function, ends this branch; in a
             # pipeline stage it ends only that subshell.
@@ -1193,7 +1226,7 @@ _shell_command_usage() {
             for (id = 1; id <= last; id++) {
                 count = split(probes[id], words)
                 for (i = 1; i <= count; i++)
-                    print (required[id] ? "required" : "optional"), words[i]
+                    print ((id, words[i]) in required ? "required" : "optional"), words[i]
             }
         }
     '
