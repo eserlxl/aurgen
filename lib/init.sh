@@ -176,6 +176,17 @@ _init_is_import_preview() {
     [[ "${first#"$_INIT_IMPORT_PREVIEW_TAG "}" == "${sum%% *}" ]]
 }
 
+# True when <file> is byte for byte the default config a dry run without a
+# recipe generates.
+_init_is_generated_default() (
+    local file="$1" staging
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    staging="$(mktemp -d -- "${file%/*}/.aurgen-import.XXXXXX")" || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    generate_default_config "$staging/default.yaml" >/dev/null 2>&1 || return 1
+    cmp -s -- "$staging/default.yaml" "$file"
+)
+
 # A valid unstamped template is hand-written. A generated one needs both its
 # original inputs and any install scriptlet it generated beside PKGBUILD.0.
 # An offline dry-run stamp only satisfies another offline dry run.
@@ -422,7 +433,7 @@ aurgen_init() {
         [[ -z "${AURGEN_CONFIG_FILE:-}" && ! -f "$config_file" && -f "$AUR_DIR/PKGBUILD" ]] &&
         _init_mode_imports_recipe &&
         _import_recipe_unimported "$config_file" "$AUR_DIR"; then
-        local import_status=0
+        local import_status=0 import_kept=0
         if (( template_isolated || import_preview )); then
             local preview_dir="$AUR_DIR/dry-run"
             (( template_isolated )) && preview_dir="$template_out"
@@ -431,7 +442,13 @@ aurgen_init() {
             config_file="$preview_dir/aurgen.install.yaml"
             AURGEN_IMPORT_PREVIEW_CONFIG="$config_file"
             import_previewed=1
-            _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
+            # Only a config aurgen wrote and nobody edited may be replaced.
+            if [[ -f "$config_file" ]] && ! _init_is_import_preview "$config_file" &&
+                ! _init_is_generated_default "$config_file"; then
+                import_kept=1
+            else
+                _init_import_preview "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
+            fi
         else
             config_import "$AUR_DIR/PKGBUILD" "$config_file" || import_status=$?
         fi
@@ -439,7 +456,11 @@ aurgen_init() {
             err "[aurgen] Could not import $AUR_DIR/PKGBUILD; fix the PKGBUILD so it imports, or move it out of $AUR_DIR, or stage it and, when present, $AUR_DIR/.SRCINFO with 'git add -f', commit them to Git and leave both unmodified, before writing aur/aurgen.install.yaml with 'aurgen config generate', which does not adopt the recipe."
             exit "$import_status"
         fi
-        log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
+        if (( import_kept )); then
+            log "[aurgen] Using the edited $config_file; $AUR_DIR/PKGBUILD is not imported again. Delete that file to import the recipe afresh."
+        else
+            log "[aurgen] Imported $AUR_DIR/PKGBUILD into $config_file"
+        fi
     fi
     # An unedited import preview this run did not stage is left over from an
     # earlier dry run whose recipe is gone or now marked as aurgen's own

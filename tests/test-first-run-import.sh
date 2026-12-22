@@ -172,13 +172,27 @@ EOF
     grep -Fxq "pkgdesc='Updated cleaner description'" "$preview" || fail "preview missed the edited description" "$preview"
     grep -Fxq '    make test VERBOSE=1' "$preview" || fail "preview missed the edited check command" "$preview"
 
+    # An edit to the staged import survives the next dry run, which uses it
+    # even though the recipe is still there and has changed since.
+    staged="$repo/aur/dry-run/aurgen.install.yaml"
+    cp "$staged" "$tmp/untouched-import.yaml" || exit 1
+    cp "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.unedited" || exit 1
+    sed -i 's/Updated cleaner description/Maintainer description/' "$staged" || exit 1
+    ! cmp -s "$tmp/untouched-import.yaml" "$staged" || fail "the staged import was not edited" "$staged"
+    cp "$staged" "$tmp/edited-import.yaml" || exit 1
+    sed -i "s/^pkgdesc=.*/pkgdesc='Recipe description'/" "$repo/aur/PKGBUILD" || exit 1
+    run_preview || fail "a dry run beside an edited import failed"
+    cmp -s "$tmp/edited-import.yaml" "$staged" || fail "a dry run overwrote the edited import" "$staged"
+    grep -Fxq "pkgdesc='Maintainer description'" "$preview" || fail "a dry run ignored the edited import" "$preview"
+    cp "$tmp/PKGBUILD.unedited" "$repo/aur/PKGBUILD" || exit 1
+    cp "$tmp/untouched-import.yaml" "$staged" || exit 1
+
     # The import preview the real writer just staged must be recognised and
     # dropped by a later dry run once the recipe has left aur/, as the real
     # run would then generate the default config and package name.
     mv -- "$repo/aur/PKGBUILD" "$tmp/PKGBUILD.moved" || exit 1
     run_preview || fail "a dry run after the recipe left aur/ failed"
     grep -qx 'pkgname=tmpcleaner' "$pkg" || fail "a dry run adopted the import preview a real dry run staged" "$pkg"
-    staged="$repo/aur/dry-run/aurgen.install.yaml"
     if [[ -e "$staged" ]]; then
         IFS= read -r first_line < "$staged" || first_line=
         [[ "$first_line" != '# aurgen import preview, removed once the recipe is gone; sha256 '* ]] ||
@@ -292,6 +306,44 @@ grep -qx 'pkgname=hand-edited' "$stale/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
     fail "a dry run dropped the hand-edited default config in aur/dry-run" "$stale/aur/dry-run/PKGBUILD.0"
 cmp -s "$tmp/hand-edited.yaml" "$stale/aur/dry-run/aurgen.install.yaml" ||
     fail "a dry run changed the hand-edited default config in aur/dry-run" "$stale/aur/dry-run/aurgen.install.yaml"
+
+# The same holds while the hand-written recipe is still in aur/, in the build
+# modes and in the AUR modes that stage the import themselves. Nothing is
+# imported, so the recipe never runs and these rows need no bubblewrap.
+cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$stale/aur/PKGBUILD" || exit 1
+expect_kept_config() {
+    local label="$1" mode
+    cp "$stale/aur/dry-run/aurgen.install.yaml" "$tmp/kept.yaml" || exit 1
+    for mode in git aur-init; do
+        (cd "$stale" && PATH="$tmp/unavailable:$PATH" "$ROOT/bin/aurgen" -n --dry-run "$mode") >|"$tmp/git.out" 2>|"$tmp/git.err" ||
+            fail "aurgen --dry-run $mode beside a recipe and $label failed"
+        cmp -s "$tmp/kept.yaml" "$stale/aur/dry-run/aurgen.install.yaml" ||
+            fail "aurgen --dry-run $mode changed $label" "$stale/aur/dry-run/aurgen.install.yaml"
+        [[ "$(cat "$tmp/git.out" "$tmp/git.err" | grep -Fc "Using the edited $stale/aur/dry-run/aurgen.install.yaml")" == 1 ]] ||
+            fail "aurgen --dry-run $mode did not say once that it uses $label"
+        [[ ! -e "$stale/aur/aurgen.install.yaml" ]] || fail "aurgen --dry-run $mode wrote aur/aurgen.install.yaml"
+    done
+    grep -Fq "/kept-edit.git into " "$tmp/git.out" || fail "the aur-init preview ignored $label"
+    grep -qx 'pkgname=kept-edit' "$stale/aur/dry-run/PKGBUILD.0" 2>/dev/null ||
+        fail "the git preview ignored $label" "$stale/aur/dry-run/PKGBUILD.0"
+}
+plant_import_preview $'package:\n  name: stale-import'
+sed -i 's/stale-import/kept-edit/' "$stale/aur/dry-run/aurgen.install.yaml" || exit 1
+expect_kept_config "an edited import preview"
+sed 's/hand-edited/kept-edit/' "$tmp/hand-edited.yaml" >| "$stale/aur/dry-run/aurgen.install.yaml" || exit 1
+expect_kept_config "an edited default config"
+
+# An untouched default config is nobody's edit: a recipe added after it was
+# generated is still imported, which the broken sandbox makes visible.
+rm -rf -- "$stale/aur/dry-run" || exit 1
+mv -- "$stale/aur/PKGBUILD" "$tmp/PKGBUILD.later" || exit 1
+run_stale_preview || fail "a dry run without a recipe failed"
+[[ -f "$stale/aur/dry-run/aurgen.install.yaml" ]] || fail "a dry run without a recipe wrote no default config"
+mv -- "$tmp/PKGBUILD.later" "$stale/aur/PKGBUILD" || exit 1
+if PATH="$tmp/unavailable:$PATH" run_stale_preview; then
+    fail "a dry run took an untouched default config for a maintainer's edit"
+fi
+grep -Fq "Could not import $stale/aur/PKGBUILD" "$tmp/git.err" || fail "a dry run did not import a recipe added after the default config"
 
 if (( sandbox )); then
     # A first-run import gives the recipe the public origin and only the tracked
