@@ -1458,8 +1458,10 @@ _aur_validate_recipe_source_tag() {
         allow_bare_tag=1
     fi
 
-    local varname entry url entry_tag entry_repo_base is_proj check_archive entry_err
-    local has_remote=0 has_expected_tag=0 project_err="" other_err=""
+    # A release asset or another ref's archive of the project is a companion source: it is
+    # an error only when no project entry fetches the expected tag.
+    local varname entry url entry_tag entry_repo_base is_proj check_archive entry_err is_companion fetches_expected
+    local has_remote=0 has_expected_tag=0 has_project_tag=0 project_err="" companion_err="" other_err=""
     local signed_tag_re_frag='^([^#?]+)#tag=([^#?&]+)\?signed$'
     local signed_tag_re_query='^([^#?]+)\?signed#tag=([^#?&]+)$'
 
@@ -1469,6 +1471,8 @@ _aur_validate_recipe_source_tag() {
         is_proj=0
         check_archive=0
         entry_err=""
+        is_companion=0
+        fetches_expected=0
         case "$url" in
             git+*|git://*)
                 has_remote=1
@@ -1484,7 +1488,7 @@ _aur_validate_recipe_source_tag() {
                     elif [[ "$entry_tag" != "$expected_tag" ]]; then
                         entry_err="[aur] $pkgbuild ${varname} fetches tag ${entry_tag}, which disagrees with release tag ${expected_tag}"
                     else
-                        has_expected_tag=1
+                        fetches_expected=1
                     fi
                 else
                     entry_err="[aur] $pkgbuild ${varname} entry '${entry}' must fetch signed git tag ${expected_tag} (#tag=${expected_tag}?signed)"
@@ -1502,6 +1506,7 @@ _aur_validate_recipe_source_tag() {
                 if _aur_repo_matches_any "${url%%/releases/download/*}" ${project_repos[@]+"${project_repos[@]}"}; then
                     is_proj=1
                 fi
+                is_companion=1
                 entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses a release download URL in ${kind} mode"
                 ;;
             *://*)
@@ -1526,6 +1531,9 @@ _aur_validate_recipe_source_tag() {
             if _aur_repo_matches_any "$entry_repo_base" ${project_repos[@]+"${project_repos[@]}"}; then
                 is_proj=1
             fi
+            if [[ "$entry_tag" != "$expected_tag" && "$entry_tag" != *'$'* && "$entry_tag" != *'`'* ]]; then
+                is_companion=1
+            fi
             if [[ "$kind" != "archive" ]]; then
                 entry_err="[aur] $pkgbuild ${varname} entry '${entry}' uses an archive URL in ${kind} mode"
             elif [[ "$entry_tag" == *'$'* || "$entry_tag" == *'`'* ]]; then
@@ -1533,11 +1541,17 @@ _aur_validate_recipe_source_tag() {
             elif [[ "$entry_tag" != "$expected_tag" ]] && [[ "$allow_bare_tag" != 1 || "$entry_tag" != "${PKGVER:-}" ]]; then
                 entry_err="[aur] $pkgbuild ${varname} fetches tag ${entry_tag}, which disagrees with release tag ${expected_tag}"
             else
-                has_expected_tag=1
+                fetches_expected=1
             fi
         fi
+        if (( fetches_expected )); then
+            has_expected_tag=1
+            (( ! is_proj )) || has_project_tag=1
+        fi
         if [[ -n "$entry_err" ]]; then
-            if (( is_proj )); then
+            if (( is_proj && is_companion )); then
+                [[ -n "$companion_err" ]] || companion_err="$entry_err"
+            elif (( is_proj )); then
                 [[ -n "$project_err" ]] || project_err="$entry_err"
             else
                 [[ -n "$other_err" ]] || other_err="$entry_err"
@@ -1545,6 +1559,9 @@ _aur_validate_recipe_source_tag() {
         fi
     done <<< "$raw_entries"
 
+    if [[ -z "$project_err" ]] && (( ! has_project_tag )); then
+        project_err="$companion_err"
+    fi
     if [[ -n "$project_err" ]]; then
         err "$project_err"
         return 1

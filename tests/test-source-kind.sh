@@ -859,6 +859,67 @@ awk '
 ' "$tmp/hand-compat-base" >| "$repo/aur/PKGBUILD.0"
 run_mode_aur_only "$repo" archive || fail "archive rejected companion third-party release/archive/submodule sources"
 
+# The project's own release asset or another ref's archive is a companion source too,
+# whatever the order, but only beside a project source for the expected tag.
+write_source_recipe() {
+    {
+        printf '%s\n' 'pkgname=testpkg' 'pkgver=1.0.0' 'pkgrel=1' "pkgdesc='demo package'" "arch=('any')" \
+            "url='https://github.com/testuser/testpkg'" "license=('GPL-3.0-or-later')" 'source=('
+        printf '    "%s"\n' "$@"
+        printf '%s\n' ')' "b2sums=('SKIP')" '' 'package() { :; }'
+    } >| "$repo/aur/PKGBUILD.0"
+}
+# shellcheck disable=SC2016 # makepkg variables must remain literal
+{
+    tag_archive='$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz'
+    tag_signed='$pkgname::git+$url.git#tag=v$pkgver?signed'
+    vendor_asset='$url/releases/download/v$pkgver/$pkgname-vendor-$pkgver.tar.xz'
+    other_archive='data.tar.gz::$url/archive/refs/tags/data-3.tar.gz'
+    unresolved_archive='data.tar.gz::$url/archive/refs/tags/$_unset_tag.tar.gz'
+    third_party='helper.tar.gz::https://github.com/other/helper/archive/refs/tags/v$pkgver.tar.gz'
+}
+for companion in "$vendor_asset" "$other_archive"; do
+    write_source_recipe "$tag_archive" "$companion"
+    run_mode_aur_only "$repo" archive \
+        || fail "archive rejected project companion after the tag archive: $companion" "$tmp/run.err"
+    write_source_recipe "$companion" "$tag_archive"
+    run_mode_aur_only "$repo" archive \
+        || fail "archive rejected project companion before the tag archive: $companion" "$tmp/run.err"
+    write_source_recipe "$tag_signed" "$companion"
+    run_mode_aur_only "$repo" signed-tag \
+        || fail "signed-tag rejected project companion: $companion" "$tmp/run.err"
+
+    # Neither the companion alone nor beside a third-party archive at the same tag is enough.
+    write_source_recipe "$companion"
+    if run_mode_aur_only "$repo" archive; then
+        fail "archive accepted a recipe without the expected tag: $companion" "$repo/aur/PKGBUILD"
+    fi
+    write_source_recipe "$third_party" "$companion"
+    if run_mode_aur_only "$repo" archive; then
+        fail "archive accepted a third-party tag in place of the project's: $companion" "$repo/aur/PKGBUILD"
+    fi
+done
+write_source_recipe "$vendor_asset"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted only the project's release asset" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'uses a release download URL in archive mode' "$tmp/run.err" \
+    || fail "missing release-asset-only refusal" "$tmp/run.err"
+
+# A wrong entry for the expected tag, or one whose tag is unknown, stays fatal.
+write_source_recipe "$tag_signed" "$tag_archive"
+if run_mode_aur_only "$repo" signed-tag; then
+    fail "signed-tag accepted the expected tag's archive beside the signed tag" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'uses an archive URL in signed-tag mode' "$tmp/run.err" \
+    || fail "missing archive refusal beside the signed tag" "$tmp/run.err"
+write_source_recipe "$tag_archive" "$unresolved_archive"
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted an unresolved project tag beside the tag archive" "$repo/aur/PKGBUILD"
+fi
+grep -F -q 'contains an unresolved variable; expected tag v1.0.0' "$tmp/run.err" \
+    || fail "missing unresolved-tag refusal beside the tag archive" "$tmp/run.err"
+
 # 3) Standard AUR scalar variables (_pkgname, _repo, pkgbase, _tag), parameter expansions
 # (${pkgname#python-}, ${url%/}), and unresolved variables in the repo-path prefix only.
 cat >| "$repo/aur/PKGBUILD.0" <<'EOF'
