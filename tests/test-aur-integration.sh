@@ -149,7 +149,8 @@ for guide in README.md doc/USAGE.md doc/AUR-INTEGRATION.md doc/AUR-QUICK-REFEREN
         printf 'SKIP: %s absent (trimmed source tree), push refspec doc row not run\n' "$guide"
         continue
     fi
-    if grep -F -q -e 'git push origin HEAD:master' -e 'push goes to `HEAD:master`' "$ROOT/$guide"; then
+    if grep -F -q -e 'git push origin HEAD:master' -e 'push goes to `HEAD:master`' \
+        -e 'the push sends `HEAD`' "$ROOT/$guide"; then
         echo "$guide still describes the AUR push as HEAD:master"
         exit 1
     fi
