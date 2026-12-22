@@ -413,6 +413,7 @@ _config_collect_detected() {
     _CFG_DETECT_MAKEDEPENDS_ITEMS=()
     _CFG_DETECT_CONFIGURED_MAKEDEPENDS_ITEMS=()
     _CFG_DETECT_COPY_RULE_ITEMS=()
+    _CFG_DETECT_BACKUP_ITEMS=()
 
     local project_root="${PROJECT_ROOT:-}"
     if [[ -z "$project_root" ]]; then
@@ -597,6 +598,12 @@ _config_collect_detected() {
         done
     fi
 
+    # Files under /etc that package.backup should name. A build system that installs the
+    # project decides what lands there, and a configured list is the maintainer's choice.
+    if [[ "$install_mode" != "build-system" ]] && (( ${#PKG_BACKUP[@]} == 0 )); then
+        mapfile -t _CFG_DETECT_BACKUP_ITEMS < <(_etc_backup_files "$pkgname" "${copy_rules[@]}")
+    fi
+
     local next_hint
     if [[ "$aur_pkgbuild_state" == "present (unimported)" ]]; then
         next_hint="Run 'aurgen config import' (or 'aurgen config init') to import aur/PKGBUILD."
@@ -711,6 +718,11 @@ _config_print_detect() {
     printf '  makedepends: %s\n' "$md_line"
     printf '  systemd_units: %s\n' "${_CFG_DETECT_SYSTEMD_UNITS:-none}"
     printf '  copy_dirs: %s\n' "${_CFG_DETECT_COPY_RULES_DISPLAY:-none}"
+    if (( ${#_CFG_DETECT_BACKUP_ITEMS[@]} )); then
+        local backup_line
+        printf -v backup_line '%s, ' "${_CFG_DETECT_BACKUP_ITEMS[@]}"
+        printf '  backup: %s\n' "${backup_line%, }"
+    fi
     printf '  next: %s\n' "$_CFG_DETECT_NEXT"
 }
 
@@ -801,6 +813,11 @@ _config_print_detect_json() {
         printf '}'
     done
     printf '], '
+    if (( ${#_CFG_DETECT_BACKUP_ITEMS[@]} )); then
+        printf '"backup": '
+        _config_json_array "${_CFG_DETECT_BACKUP_ITEMS[@]}"
+        printf ', '
+    fi
     printf '"next": "%s"' "$(_aurgen_json_escape "$_CFG_DETECT_NEXT")"
     printf '}\n'
 }
@@ -997,6 +1014,7 @@ mode_config() {
                 --depends "$_CFG_DETECT_DEPENDS" \
                 --makedepends "$_CFG_DETECT_MAKEDEPENDS" \
                 --copy-dirs "$_CFG_DETECT_COPY_DIRS" \
+                --backup "$(printf '%s\n' "${_CFG_DETECT_BACKUP_ITEMS[@]+"${_CFG_DETECT_BACKUP_ITEMS[@]}"}")" \
                 --optdepends "$(printf '%s\n' "${_CFG_DETECT_OPT_ITEMS[@]+"${_CFG_DETECT_OPT_ITEMS[@]}"}")" || return 1
             load_aurgen_config || return 1
             validate_config || return 1

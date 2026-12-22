@@ -209,6 +209,10 @@ In a Git work tree every tracked file counts, also one that the source filter dr
 
 Any other layout keeps `<parent>/$pkgname`, for example a `share/` with loose files, with only `themes/` and `icons/`, or with a private directory such as `examples/` next to `man/`. `config init`, `config generate` and the first run write the destination this rule picks, and `config detect` prints it while no configuration file exists. A destination already in `aurgen.install.yaml` is never changed; edit it if the layout changes later.
 
+**Configuration files under `/etc`:** on an upgrade pacman overwrites a file the user edited unless `backup=()` names it. When `config init` writes an `etc` copy rule, it therefore lists every tracked regular file that the rule installs in the release package under `package.backup`, for example `backup: [etc/mytool/mytool.conf]`. A `$pkgname` in the destination is written as the package name. While `package.backup` is unset, `config detect` prints the same list as `backup` (also in `--json`), without the files under the rule's `exclude` directories. Neither lists anything when the build system installs the project or the destination is outside `etc/`.
+
+The list is written once: add a later `etc/` file to `package.backup` yourself. `config generate` and the first run write no `backup`. The `-git` package uses the same list, so it does not cover a destination of `etc/$pkgname`, which is `etc/<name>-git` there; keep the files in `etc/<name>/` in the repository to cover both packages.
+
 ### AUR Integration Configuration
 
 The configuration file also includes AUR integration settings that control how your package is deployed to the Arch User Repository (AUR). `config generate` and first-run generation include them as active settings; `config init` writes them commented, so the defaults apply.

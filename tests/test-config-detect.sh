@@ -483,4 +483,51 @@ assert_unmapped "commands and pyproject" "inotifywait xdotool (commands); click 
     "inotifywait xdotool" "click tomli"
 [[ ! -e "$py_repo/aur" ]] || fail_with "config detect created aur/ on a pyproject repo"
 
+# 13. The files the etc copy rule installs below etc/ are listed for package.backup, without
+# those under its excludes. A configured backup, another destination and a build system that
+# installs the project print no list.
+etc_repo="$tmp/etc-repo"
+mkdir -p "$etc_repo/etc/svc7/test" "$etc_repo/custom"
+git -C "$etc_repo" init -q -b main
+git -C "$etc_repo" remote add origin "https://github.com/example/svc7.git"
+touch "$etc_repo/etc/svc7/svc7.conf" "$etc_repo/etc/svc7/test/t.conf"
+git -C "$etc_repo" add etc
+
+# assert_backup LABEL EXPECTED [aurgen options]: check the text line and the JSON list; an
+# empty EXPECTED means neither is printed.
+assert_backup() {
+    local label="$1" expected="$2"
+    shift 2
+    run_aurgen "$etc_repo" "$tmp/backup.out" "$tmp/backup.err" "$@" config detect || \
+        fail_with "config detect failed: $label" "$tmp/backup.out" "$tmp/backup.err"
+    [[ "$(grep '^  backup: ' "$tmp/backup.out")" == "${expected:+  backup: $expected}" ]] || \
+        fail_with "expected backup list '$expected': $label" "$tmp/backup.out"
+    run_aurgen "$etc_repo" "$tmp/backup.json" "$tmp/backup.err" --json "$@" config detect || \
+        fail_with "--json config detect failed: $label" "$tmp/backup.json" "$tmp/backup.err"
+    python3 - "$tmp/backup.json" "$expected" <<'PY' || fail_with "wrong backup in --json: $label" "$tmp/backup.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d.get("backup") == (sys.argv[2].split(", ") if sys.argv[2] else None), d
+PY
+}
+
+# etc_config DESTINATION EXCLUDE [BACKUP]: write custom/etc.yaml with a single etc rule.
+etc_config() {
+    printf 'package:\n  name: svc7\n  backup: %s\nconfig:\n  source: etc\n  destination: %s\n  permissions: read-only\n  exclude: %s\n' \
+        "${3:-[]}" "$1" "$2" >| "$etc_repo/custom/etc.yaml"
+}
+
+assert_backup "no configuration" "etc/svc7/svc7.conf, etc/svc7/test/t.conf"
+etc_config etc "[svc7/test]"
+assert_backup "excluded directory" "etc/svc7/svc7.conf" -c custom/etc.yaml
+etc_config "/etc/./x//" "[svc7/te*]"
+assert_backup "destination spelled with extra slashes" "etc/x/svc7/svc7.conf" -c custom/etc.yaml
+etc_config etc "[]" "[etc/svc7/other.conf]"
+assert_backup "configured backup" "" -c custom/etc.yaml
+etc_config usr/share/svc7 "[]"
+assert_backup "destination outside etc" "" -c custom/etc.yaml
+printf 'install:\n\t@true\n' >| "$etc_repo/Makefile"
+assert_backup "make install" ""
+
 echo "PASS test-config-detect.sh"

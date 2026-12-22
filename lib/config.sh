@@ -570,6 +570,54 @@ _default_copy_destination() {
     printf '%s\n' "$dest"
 }
 
+# Print the installed path, without a leading slash, of each tracked regular file that the
+# etc copy rules among <rule>... put under etc/, one per line. Only files the active source
+# mode ships count, since makepkg warns about a backup entry the package does not hold.
+# $pkgname in a destination is expanded, because backup=() entries are written as literals.
+# Usage: _etc_backup_files <pkgname> <rule as get_copy_directories prints it>...
+_etc_backup_files() {
+    local pkgname="$1" rule src dest excludes root real prefix="" shipped file path part exclude
+    local -a parts=() patterns=()
+    local -A seen=()
+    shift
+    # Files of a linked etc/ are listed under its target; copy_tree refuses one outside the project.
+    root="$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null)" || return 0
+    real="$(realpath -e -- "$PROJECT_ROOT/etc" 2>/dev/null)" || return 0
+    [[ -d "$real" ]] || return 0
+    if [[ "$real" != "$root" ]]; then
+        [[ "$real" == "$root"/* ]] || return 0
+        prefix="${real#"$root"/}/"
+    fi
+    _config_load_project_metadata pkg_shipped_source_files
+    shipped="$(pkg_shipped_source_files 2>/dev/null)" || return 0
+    for rule in "$@"; do
+        IFS=':' read -r src dest _ excludes <<< "$rule"
+        [[ "$src" == etc ]] || continue
+        # copy_tree drops empty and "." destination components.
+        IFS='/' read -ra parts <<< "${dest//\$pkgname/"$pkgname"}"
+        dest=""
+        for part in "${parts[@]}"; do
+            [[ -z "$part" || "$part" == . ]] || dest+="$part/"
+        done
+        [[ "$dest" == etc/* ]] || continue
+        IFS=',' read -ra patterns <<< "$excludes"
+        while IFS= read -r file; do
+            [[ -n "$file" && "$file" == "$prefix"* ]] || continue
+            [[ -f "$root/$file" && ! -L "$root/$file" ]] || continue
+            path="${file#"$prefix"}"
+            for exclude in "${patterns[@]}"; do
+                exclude="$(_yaml_trim "$exclude")"
+                # Copy-rule exclusions are glob patterns, so $exclude stays unquoted.
+                # shellcheck disable=SC2053
+                [[ -n "$exclude" && "$path" == $exclude/* ]] && continue 2
+            done
+            [[ -z "${seen["$dest$path"]+x}" ]] || continue
+            seen["$dest$path"]=1
+            printf '%s\n' "$dest$path"
+        done <<< "$shipped"
+    done
+}
+
 # Load configuration from aurgen.install.yaml if it exists
 # Usage: load_aurgen_config [config_file]
 load_aurgen_config() {
@@ -1229,13 +1277,25 @@ _write_init_copy_section() {
     printf '%s  exclude: []\n\n' "$prefix"
 }
 
+# Print the arguments as one YAML flow list; an item with special characters is quoted.
+_yaml_flow_list() {
+    local LC_ALL=C item out="" quote="'"
+    for item in "$@"; do
+        if [[ ! "$item" =~ ^[A-Za-z0-9._/+@-]+$ ]]; then
+            item="$quote${item//$quote/$quote$quote}$quote"
+        fi
+        out+="${out:+, }$item"
+    done
+    printf '[%s]' "$out"
+}
+
 # Write a project-tailored starter configuration without overwriting existing files.
 generate_init_config() {
     local config_file="$1"
     shift
     local pkgname="" version="1.0.0" description="" license="custom"
     local build_system="none" install_mode="copy-rules" arch="any"
-    local check_cmd="" depends="" makedepends="" copy_dirs="" optdepends=""
+    local check_cmd="" depends="" makedepends="" copy_dirs="" optdepends="" backup=""
 
     while (( $# > 0 )); do
         case "$1" in
@@ -1251,6 +1311,7 @@ generate_init_config() {
             --makedepends) makedepends="${2:-}"; shift 2 ;;
             --copy-dirs) copy_dirs="${2:-}"; shift 2 ;;
             --optdepends) optdepends="${2:-}"; shift 2 ;;
+            --backup) backup="${2:-}"; shift 2 ;;
             *)
                 err "[config] Unknown option for generate_init_config: $1"
                 return 1
@@ -1302,6 +1363,12 @@ generate_init_config() {
             printf '  # check: "%s"\n' "$safe_check"
         fi
         printf '  # depends: []\n'
+        # Files the etc rule below installs, one per line; pacman keeps a user's edits to them.
+        if [[ -n "$backup" ]]; then
+            local -a backup_items=()
+            mapfile -t backup_items <<< "$backup"
+            printf '  backup: %s\n' "$(_yaml_flow_list "${backup_items[@]}")"
+        fi
         # Detected optional tools, as "pkg (command)" lines, ready to uncomment.
         if [[ -n "$optdepends" ]]; then
             local opt_item opt_pkg opt_cmd

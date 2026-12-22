@@ -382,4 +382,78 @@ for share_dest in usr/share 'usr/share/$pkgname'; do
     done
 done
 
+# config init lists the tracked regular files its etc rule installs under package.backup.
+# new_etc_repo NAME: a repository named NAME; sets etc_repo and etc_cfg.
+new_etc_repo() {
+    etc_repo="$tmp/$1"
+    etc_cfg="$etc_repo/aur/aurgen.install.yaml"
+    mkdir -p "$etc_repo/bin" "$etc_repo/etc/$1"
+    git -C "$etc_repo" init -q -b main
+    git -C "$etc_repo" remote add origin "https://github.com/example/$1.git"
+    printf '#!/bin/bash\necho ok\n' >| "$etc_repo/bin/$1"
+    printf '1.0.0\n' >| "$etc_repo/VERSION"
+}
+init_etc_repo() {
+    run_aurgen "$etc_repo" "$tmp/etc.out" "$tmp/etc.err" -n config init || \
+        fail_with "config init failed on $etc_repo" "$tmp/etc.out" "$tmp/etc.err"
+}
+
+new_etc_repo svc7
+printf 'a=1\n' >| "$etc_repo/etc/svc7/svc7.conf"
+git -C "$etc_repo" add bin etc VERSION
+init_etc_repo
+grep -Fxq '  backup: [etc/svc7/svc7.conf]' "$etc_cfg" || \
+    fail_with "config init did not list the etc file under package.backup" "$etc_cfg"
+# The generated PKGBUILD carries the list, so pacman keeps a user's edits.
+(
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$etc_repo" AUR_DIR="$etc_repo/aur"
+    export PKGNAME=svc7 DESC="svc7 demo" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config
+    gen_pkgbuild0
+) >|"$tmp/etc-gen.out" 2>|"$tmp/etc-gen.err" || \
+    fail_with "generation failed after config init" "$tmp/etc-gen.out" "$tmp/etc-gen.err"
+grep -Fxq "backup=('etc/svc7/svc7.conf')" "$etc_repo/aur/PKGBUILD.0" || \
+    fail_with "the generated PKGBUILD lacks the backup array" "$etc_repo/aur/PKGBUILD.0"
+
+# Names with YAML syntax survive the round trip. Symlinks, untracked files and files the
+# release tarball drops are left out.
+new_etc_repo odd7
+odd_name="it's, a #1 [x].conf"
+touch "$etc_repo/etc/odd7/$odd_name" "$etc_repo/etc/odd7/z.conf" "$etc_repo/etc/odd7/README.md"
+ln -s z.conf "$etc_repo/etc/odd7/link.conf"
+git -C "$etc_repo" add bin etc VERSION
+touch "$etc_repo/etc/odd7/untracked.conf"
+init_etc_repo
+run_aurgen "$etc_repo" "$tmp/etc-eff.out" "$tmp/etc-eff.err" config show effective || \
+    fail_with "config show effective failed on a quoted backup list" "$tmp/etc-eff.err" "$etc_cfg"
+printf '%s\n' "backup:" "  - etc/odd7/$odd_name" "  - etc/odd7/z.conf" >| "$tmp/etc-want.out"
+sed -n '/^backup:$/,/^[^ b]/{/^backup:$/p;/^  - /p}' "$tmp/etc-eff.out" >| "$tmp/etc-got.out"
+cmp -s "$tmp/etc-want.out" "$tmp/etc-got.out" || \
+    fail_with "wrong package.backup for unusual etc files" "$tmp/etc-got.out" "$etc_cfg"
+
+# A loose etc/ installs below etc/$pkgname; the list names the package, since backup=() is literal.
+new_etc_repo loose7
+touch "$etc_repo/etc/loose7.conf"
+git -C "$etc_repo" add bin etc VERSION
+init_etc_repo
+# shellcheck disable=SC2016 # $pkgname is literal YAML text
+grep -Fxq '  destination: etc/$pkgname' "$etc_cfg" || \
+    fail_with "a loose etc/ did not keep its package directory" "$etc_cfg"
+grep -Fxq '  backup: [etc/loose7/loose7.conf]' "$etc_cfg" || \
+    fail_with "config init did not write the package name into package.backup" "$etc_cfg"
+
+# A build system that installs the project, or no etc/, gets no backup key.
+new_etc_repo make7
+touch "$etc_repo/etc/make7/make7.conf"
+printf 'install:\n\t@true\n' >| "$etc_repo/Makefile"
+git -C "$etc_repo" add bin etc VERSION Makefile
+init_etc_repo
+for no_backup_cfg in "$etc_cfg" "$cfg"; do
+    if grep -q 'backup:' "$no_backup_cfg"; then
+        fail_with "config init wrote an unexpected package.backup" "$no_backup_cfg"
+    fi
+done
+
 echo "PASS test-config-init.sh"
