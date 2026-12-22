@@ -248,7 +248,8 @@ _clean_build_dirs() (
     # shellcheck disable=SC1091
     . "$lib_dir/aur-integration.sh" || return 1
     _aur_validate_package_name "$PKGNAME" || return 1
-    load_aur_integration_config >/dev/null || return 1
+    # Only the clone directory matters here: a bad deploy-only value must not block clean.
+    load_aur_repo_dir_config || return 1
     clone_root=$(realpath -m -- "$AUR_REPO_DIR") || return 1
     published=$(realpath -e -- "$AUR_DIR") || return 1
 

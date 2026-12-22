@@ -280,6 +280,30 @@ run_aurgen clean clean
 [[ ! -e "$repo/aur/golden/PKGBUILD.local.golden" ]] || fail "clean kept the generated local golden"
 grep -Fxq 'project golden' "$repo/aur/golden/PKGBUILD.notes.golden" || fail "clean removed an unrelated golden"
 
+# clean needs only the clone directory: a bad deploy-only setting must not stop it, but an
+# invalid aur_repo_dir must, before anything is removed, because clean protects the clone there.
+cp -- "$repo/aur/aurgen.install.yaml" "$tmp/clean-config.orig" || exit 1
+for setting in 'auto_push: maybe' 'ssh_key: ~other/key' 'aur_repo_dir: ~other/aur'; do
+    cp -- "$tmp/clean-config.orig" "$repo/aur/aurgen.install.yaml" || exit 1
+    printf 'aur_integration:\n  %s\n' "$setting" >> "$repo/aur/aurgen.install.yaml"
+    printf 'generated golden\n' > "$repo/aur/golden/PKGBUILD.local.golden"
+    printf 'generated recipe\n' > "$repo/aur/PKGBUILD.git"
+    if [[ "$setting" == aur_repo_dir:* ]]; then
+        if (cd "$repo" && "$ROOT/bin/aurgen" -n clean) >"$tmp/clean-setting.out" 2>"$tmp/clean-setting.err"; then
+            fail "clean accepted '$setting'" "$tmp/clean-setting.err"
+        fi
+        grep -Fq 'Invalid configuration value for aur_repo_dir' "$tmp/clean-setting.err" ||
+            fail "clean did not report '$setting'" "$tmp/clean-setting.err"
+        [[ -e "$repo/aur/golden/PKGBUILD.local.golden" && -e "$repo/aur/PKGBUILD.git" ]] ||
+            fail "clean removed generated files despite '$setting'"
+    else
+        run_aurgen clean-setting clean
+        [[ ! -e "$repo/aur/golden/PKGBUILD.local.golden" && ! -e "$repo/aur/PKGBUILD.git" ]] ||
+            fail "clean kept generated files with '$setting'"
+    fi
+done
+cp -- "$tmp/clean-config.orig" "$repo/aur/aurgen.install.yaml" || exit 1
+
 # Real aur-push never reads or writes aur/dry-run, so an ordinary file there must not block it.
 push_repo="$tmp/push-repo"
 aur_upstream="$tmp/aur-upstream.git"
