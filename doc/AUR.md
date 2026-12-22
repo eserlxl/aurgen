@@ -222,7 +222,7 @@ aurgen config import
 aurgen config help
 ```
 
-`config generate` and `config init` fail when `aurgen.install.yaml` already exists. `config edit`, `config reset`, and `config validate` still run when that file is invalid. Every other mode stops.
+`config generate` and `config init` fail when `aurgen.install.yaml` already exists. When that file does not parse (an unknown `package:` key, for example), `config edit` and `config reset` still run, `config show` prints the file, `config help` prints its help, and `config validate` and `doctor` report the error and exit 1. Every other mode or `config` action, `config show effective` included, stops.
 
 #### Default Configuration
 

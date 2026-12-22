@@ -105,7 +105,7 @@ aurgen config validate    # Validate syntax and show active rules
 aurgen config reset       # Reset to defaults (existing file must be tracked and clean)
 ```
 
-`config edit`, `config reset`, and `config validate` still run when `aurgen.install.yaml` is invalid. Every other mode stops on that file so it can be repaired from config mode. `config generate` refuses to replace a file that already exists.
+When `aurgen.install.yaml` does not parse (an unknown `package:` key, for example), `config edit` and `config reset` still run, `config show` prints the file, `config help` prints its help, and `config validate` and `doctor` report the error and exit 1. Every other mode or `config` action, `config show effective` included, stops on that file so it can be repaired from config mode. `config generate` refuses to replace a file that already exists.
 
 **Import from a PKGBUILD:**
 ```bash
