@@ -457,9 +457,8 @@ grep -F -q -- '--package NAME' "$ROOT/lib/valid-modes.sh" || fail "usage text do
 
 # Every long option bin/aurgen parses needs a bullet in the doc/AUR.md Options list and a heading
 # in the doc/USAGE.md option reference. An exported source tree may lack the guides.
-getopt_line="$(grep -E -m1 'getopt --shell bash .* --long ' "$ROOT/bin/aurgen")" || fail "bin/aurgen getopt --long list not found"
-getopt_long="${getopt_line#* --long }"
-getopt_long="${getopt_long%% *}"
+getopt_line="$(grep -E -m1 '^long_options=' "$ROOT/bin/aurgen")" || fail "bin/aurgen getopt --long list not found"
+getopt_long="${getopt_line#*=}"
 IFS=',' read -r -a getopt_long_names <<<"${getopt_long//:/}"
 [[ " ${getopt_long_names[*]} " == *" dry-run "* && " ${getopt_long_names[*]} " == *" version "* ]] \
     || fail "bin/aurgen getopt --long list misread: ${getopt_long_names[*]}"
@@ -656,6 +655,63 @@ EOF
     run_in_repo "build-only-plain-nocheck" env AURGEN_MAKEPKG_FLAGS="--nocheck" "$ROOT/bin/aurgen" --build-only local
     grep -Fx -q "makepkg $repo/aur|-sf --nocheck" "$BUILD_TRACE" || fail "AURGEN_MAKEPKG_FLAGS=--nocheck did not build under --build-only" "$BUILD_TRACE"
 ) || exit 1
+
+# --version, --help and --usage need no run logs, so an unusable state directory must not stop them.
+# A regular file as the state home fails for root too, unlike a read-only directory.
+: >| "$tmp/state-blocker"
+for log_case in blocked no-home bad-log; do
+    case "$log_case" in
+        blocked) log_env=(-u AURGEN_LOG -u AURGEN_ERROR_LOG "XDG_STATE_HOME=$tmp/state-blocker"); log_error="$tmp/state-blocker" ;;
+        no-home) log_env=(-u AURGEN_LOG -u AURGEN_ERROR_LOG -u HOME -u XDG_STATE_HOME); log_error='set HOME or XDG_STATE_HOME' ;;
+        bad-log) log_env=("AURGEN_LOG=$tmp/state-blocker/aurgen.log"); log_error="$tmp/state-blocker/aurgen.log" ;;
+    esac
+    for info_opt in --version --help --usage; do
+        info_text='Usage: aurgen <mode>'
+        [[ "$info_opt" != --version ]] || info_text='aurgen version '
+        run_in_repo "info-$log_case$info_opt" env "${log_env[@]}" "$ROOT/bin/aurgen" "$info_opt"
+        grep -F -q -- "$info_text" "$tmp/info-$log_case$info_opt.out" || fail "$info_opt printed no text ($log_case)" "$tmp/info-$log_case$info_opt.err"
+    done
+    if (cd "$repo" && env "${log_env[@]}" PATH="$stub:$PATH" "$ROOT/bin/aurgen" lint) >|"$tmp/info-mode.out" 2>|"$tmp/info-mode.err"; then
+        fail "lint ran without its run logs ($log_case)" "$tmp/info-mode.out"
+    fi
+    grep -F -q -- "$log_error" "$tmp/info-mode.err" || fail "lint did not explain the missing run logs ($log_case)" "$tmp/info-mode.err"
+    if grep -E -q 'unbound variable|\[FATAL\]' "$tmp/info-mode.err"; then
+        fail "the missing run logs ended in a shell error ($log_case)" "$tmp/info-mode.err"
+    fi
+done
+
+# The published release accepted these prefixes; verify-build and message made them ambiguous.
+for version_args in --v --ve --ver 'lint --ver' '-cFILE --ver' '--config=FILE --ver' '--message x --ver'; do
+    read -r -a version_argv <<< "$version_args"
+    run_in_repo abbrev-version "$ROOT/bin/aurgen" "${version_argv[@]}"
+    grep -q '^aurgen version ' "$tmp/abbrev-version.out" || fail "$version_args did not print the version" "$tmp/abbrev-version.out"
+done
+for depth_args in '--m 3' '--ma 3' '--m=3' '--ma=3'; do
+    read -r -a depth_argv <<< "$depth_args"
+    run_in_repo abbrev-depth env PATH="$stub:$PATH" "$ROOT/bin/aurgen" "${depth_argv[@]}" lint
+    grep -E -q 'depth 3([^0-9]|$)' "$tmp/abbrev-depth.out" || fail "$depth_args did not set the depth" "$tmp/abbrev-depth.out"
+done
+expect_parse_error abbrev-version-value --ver=x
+grep -F -q -- "'--version'" "$tmp/abbrev-version-value.err" || fail "--ver=x was not read as --version" "$tmp/abbrev-version-value.err"
+# An option's value and the operands after -- keep their spelling.
+expect_refused_in_scratch abbrev-in-depth 'Invalid --maxdepth: --ver ' --maxdepth --ver lint
+expect_refused_in_scratch abbrev-in-abbrev 'Invalid --maxdepth: --ma ' --m --ma lint
+expect_refused_in_scratch abbrev-in-config "$tmp/refused-abbrev-in-config/--ver" -nc --ver local
+expect_refused_in_scratch abbrev-operand 'Unknown mode: --ver' -- --ver
+# makepkg inherits the parsed message, so a failing stub can record it.
+abbrev_stub="$tmp/abbrev-bin"
+mkdir -p "$abbrev_stub"
+cat > "$abbrev_stub/makepkg" <<'EOF'
+#!/bin/bash
+printf '%s\n' "${AURGEN_COMMIT_MESSAGE:-}" >| "$ABBREV_MESSAGE"
+exit 1
+EOF
+chmod +x "$abbrev_stub/makepkg"
+for message_opt in --message --mess; do
+    rm -f "$tmp/abbrev-message"
+    (cd "$repo" && ABBREV_MESSAGE="$tmp/abbrev-message" PATH="$abbrev_stub:$stub:$PATH" "$ROOT/bin/aurgen" "$message_opt" --ver --deploy --dry-run git) >|"$tmp/abbrev-message.out" 2>&1
+    [[ -f "$tmp/abbrev-message" && "$(cat "$tmp/abbrev-message")" == --ver ]] || fail "$message_opt --ver did not keep --ver as the message" "$tmp/abbrev-message.out"
+done
 
 expect_refused_in_scratch maxdepth 'Invalid --maxdepth: abc (expected a positive integer)' --maxdepth abc lint
 run_in_repo maxdepth-ok env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --maxdepth 3 lint
