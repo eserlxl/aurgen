@@ -490,6 +490,7 @@ When `validate_before_push` is enabled, AURGen validates:
 - .SRCINFO defines non-empty `pkgbase`/`pkgname` and pins checksums for non-VCS downloaded sources
 - Any referenced `install=` script exists in the clone root and passes `bash -n`
 - The clone's push URL is not the anonymous `https://aur.archlinux.org/...` URL, which cannot push (set it with `git remote set-url --push origin ssh://aur@aur.archlinux.org/<pkg>.git`)
+- Every push URL of the clone's `origin` is the package's AUR repository, so a second push URL, such as a mirror, stops the push. `ssh://`, `git+ssh://`, `ssh+git://` and `aur@aur.archlinux.org:<pkg>.git` URLs are accepted, also through an `ssh_config` host alias. This check runs even when `validate_before_push` is off
 - When `namcap` is installed, the clone's PKGBUILD has no namcap error (`E:` lines stop the push; `W:` lines are printed as warnings)
 
 A leftover `.git/index.lock` stops `aur-deploy`, rollback, and any pending `aur-push`, including a push preview. Each reports the lock's path. Remove the file once no Git process is using the clone.

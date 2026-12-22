@@ -109,6 +109,31 @@ if [[ "$push_url" != "ssh://aur@aur.archlinux.org/demopkg.git" ]]; then
     exit 1
 fi
 
+# clone.defaultRemoteName in the user's Git config does not rename the clone's origin.
+(
+    printf '[clone]\n\tdefaultRemoteName = upstream\n' >| "$tmp/gitconfig-remote" || exit 1
+    export GIT_CONFIG_GLOBAL="$tmp/gitconfig-remote" AUR_REPO_DIR="$tmp/aur-remote"
+    mkdir -p -- "$AUR_REPO_DIR" || exit 1
+    "$real_git" clone -q "$bare" "$tmp/remote-plain" 2>/dev/null || exit 1
+    if [[ "$("$real_git" -C "$tmp/remote-plain" remote)" != upstream ]]; then
+        echo "clone.defaultRemoteName did not rename the remote of an untouched clone"
+        exit 1
+    fi
+    if ! init_aur_repo demopkg >|"$tmp/remote-init.out" 2>&1; then
+        echo "init_aur_repo failed under clone.defaultRemoteName"
+        cat "$tmp/remote-init.out"
+        exit 1
+    fi
+    clone="$AUR_REPO_DIR/demopkg"
+    if [[ "$("$real_git" -C "$clone" remote)" != origin ||
+        "$("$real_git" -C "$clone" remote get-url origin)" != "https://aur.archlinux.org/demopkg.git" ||
+        "$("$real_git" -C "$clone" remote get-url --push origin)" != "ssh://aur@aur.archlinux.org/demopkg.git" ]]; then
+        echo "clone.defaultRemoteName left the clone without origin's fetch and push URL"
+        "$real_git" -C "$clone" config --list --local
+        exit 1
+    fi
+) || exit 1
+
 # Stub ssh before the first mode_aur_init call so its AUR probe stays offline.
 cat > "$stub/ssh" << 'EOF'
 #!/bin/bash

@@ -791,9 +791,10 @@ _aur_init_repo() (
     staging="$staging_parent/$pkgname"
     
     # Anonymous https clone; only the push needs the ssh key. The push URL is
-    # set by the clone itself, so no clone is left without it.
+    # set by the clone itself, so no clone is left without it. --origin overrides
+    # clone.defaultRemoteName from the user's Git config; every later step names origin.
     # Let Git create the checkout beneath the private parent so it inherits ordinary permissions.
-    if ! _aur_in_clone_env git clone -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
+    if ! _aur_in_clone_env git clone --origin origin -c "remote.origin.pushurl=ssh://aur@aur.archlinux.org/$pkgname.git" \
         "https://aur.archlinux.org/$pkgname.git" "$staging" 2>>"${AURGEN_ERROR_LOG:-/dev/null}"; then
         err "[aur-integration] Failed to clone AUR repository for $pkgname"
         return 1
@@ -1013,6 +1014,7 @@ _aur_web_url_path() {
 # fetch over cleartext http does not. With web-ok, which only places a URL on the AUR host for a
 # check that sends nothing over it, both http and https URLs count. A web URL may carry userinfo
 # and a port; only its host decides whether it is on the AUR host.
+# Git treats git+ssh:// and ssh+git:// as ssh://, so all three schemes count as SSH.
 # An empty <pkgname> matches any repository on the AUR host.
 # Usage: _aur_push_url_reaches_aur <url> <pkgname> [https-ok|web-ok]
 _aur_push_url_reaches_aur() {
@@ -1020,8 +1022,8 @@ _aur_push_url_reaches_aur() {
     if [[ ( "${3:-}" == https-ok && "${url,,}" == https://* ) || "${3:-}" == web-ok ]] &&
         path=$(_aur_web_url_path "$url"); then
         host=aur.archlinux.org
-    elif [[ "$url" =~ ^ssh://([^@/]+@)?([^@/:]+)(:[0-9]+)?/+(.*)$ ]]; then
-        user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[4]}"
+    elif [[ "$url" =~ ^(ssh|git\+ssh|ssh\+git)://([^@/]+@)?([^@/:]+)(:[0-9]+)?/+(.*)$ ]]; then
+        user="${BASH_REMATCH[2]}" host="${BASH_REMATCH[3]}" path="${BASH_REMATCH[5]}"
     elif [[ "$url" != *://* && "$url" =~ ^([^@/:]+@)?([^@/:]+):/*(.*)$ ]]; then
         user="${BASH_REMATCH[1]}" host="${BASH_REMATCH[2]}" path="${BASH_REMATCH[3]}"
     else
@@ -1045,8 +1047,8 @@ _aur_push_url_reaches_aur() {
 _aur_display_push_url() {
     local LC_ALL=C url="$1" shown="" scheme="" rest=""
     shown=$(aurgen_display_remote_url "$url")
-    if [[ -n "$shown" && "$url" =~ ^(ssh://)?[^@/:]+@(.*)$ ]]; then
-        scheme="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+    if [[ -n "$shown" && "$url" =~ ^((ssh|git\+ssh|ssh\+git)://)?[^@/:]+@(.*)$ ]]; then
+        scheme="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[3]}"
         if [[ ( -n "$scheme" || "$url" != *://* ) && "$shown" == "$scheme$rest" ]]; then
             shown="$url"
         fi

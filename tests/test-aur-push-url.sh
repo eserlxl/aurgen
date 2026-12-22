@@ -134,6 +134,12 @@ check_refused "a second push URL outside the AUR" "pushes to $upstream, which is
 git -C "$clone" config --unset-all remote.origin.pushurl
 git -C "$clone" remote set-url --push origin "other-host:demo.git"
 check_refused "an alias that resolves elsewhere" "pushes to other-host:demo.git, which is not"
+# Git's other SSH schemes get the same host and package checks, and a refusal keeps the login name.
+for url in "git+ssh://aur@example.com/demo.git" "ssh+git://aur@example.com/demo.git" \
+    "git+ssh://aur@aur.archlinux.org/other.git" "ssh+git://aur@aur.archlinux.org/other.git"; do
+    git -C "$clone" remote set-url --push origin "$url"
+    check_refused "$url" "pushes to $url, which is not the AUR repository of demo"
+done
 # Credentials in a refused push URL never reach the error output.
 git -C "$clone" remote set-url --push origin "https://user:token@example.com/x.git"
 check_refused "a push URL with embedded credentials" "pushes to https://example.com/x.git, which is not"
@@ -188,9 +194,10 @@ git -C "$clone" -c user.email=t@example.com -c user.name=t commit -q -m demo
 
 # The scp-style URL and an ssh_config alias of the AUR host both reach the AUR.
 # The AUR also accepts the repository path without .git or with a trailing slash.
+# Git reaches the same repository through git+ssh:// and ssh+git://.
 for url in "aur@aur.archlinux.org:demo.git" "aur-alias:demo.git" "ssh://aur-alias/demo.git" \
     "ssh://aur@aur.archlinux.org/demo" "aur@aur.archlinux.org:demo" "ssh://aur@aur.archlinux.org/demo.git/" \
-    "aur-alias:demo/"; do
+    "aur-alias:demo/" "git+ssh://aur@aur.archlinux.org/demo.git" "ssh+git://aur@aur.archlinux.org/demo.git"; do
     git -C "$clone" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m "$url"
     git -C "$clone" remote set-url --push origin "$url"
     push_to_aur demo >"$tmp/ok.out" 2>"$tmp/ok.err" || fail "push_to_aur refused $url" "$tmp/ok.err"
