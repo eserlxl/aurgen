@@ -440,11 +440,12 @@ _git_write_pkgbuild() {
             for (i = 1; i <= n; i++) if (names[i] ~ ("^" comp "$")) return 1
             return 0
         }
-        # Point every "$srcdir/<path>" of a flat release template into the clone. q is the quote the
-        # line starts in (L_quote). Single-quoted text and comments stay, and so do paths already in
-        # the clone, above $srcdir, of a local source, or of a file the template keeps in $srcdir.
+        # Point every "$srcdir/<path>" and bare "$srcdir" of a flat release template into the clone. q
+        # is the quote the line starts in (L_quote). Single-quoted text and comments stay, and so do
+        # paths already in the clone, above $srcdir, of a local source, or of a file the template keeps
+        # in $srcdir, and the generated check that the source root lies inside $srcdir.
         function map_srcdir(line, q,    i, j, n, c, d, out, pre, comp) {
-            if (q == "h") return line
+            if (q == "h" || line ~ /^ +IFS= read .* src_root < <\(realpath -ez -- "\$srcdir"\) \|\| return 1$/) return line
             n = length(line); out = ""
             for (i = 1; i <= n; i++) {
                 c = substr(line, i, 1)
@@ -459,6 +460,11 @@ _git_write_pkgbuild() {
                     q = sq
                 } else if (c == "#" && q == "" && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:];&|()]/)) {
                     return out substr(line, i)
+                } else if (c == "$" && substr(line, i) ~ /^\$(srcdir|\{srcdir\})("|\/|"\/|\/")?([[:space:];&|)<>]|$)/) {
+                    # The word ends here, at most after a slash: the source root itself.
+                    match(substr(line, i), /^\$(srcdir|\{srcdir\})/)
+                    c = substr(line, i, RLENGTH) "/" repo_name
+                    i += RLENGTH - 1
                 } else if (c == "$" && match(substr(line, i), /^\$(srcdir|\{srcdir\})"?\//)) {
                     pre = substr(line, i, RLENGTH)
                     if (pre ~ /"/) q = (q == "" ? "\"" : "")

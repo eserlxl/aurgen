@@ -1333,13 +1333,35 @@ check_flat "stamped release path forms" '    make -C "${srcdir}/src" PATH="$srcd
     awk '\''
         # "$srcdir/text"
     '\'' "$srcdir/upstream-demo/src/x"'
-flat_kept='    cd "$srcdir"
+# A bare $srcdir is the source root itself, so it names the clone.
+check_flat "stamped release source root" '    cd src
+    cd "$srcdir"
+    test -f src/Makefile
+    (cd $srcdir; test -f src/Makefile)
+    test -f "$(cd "${srcdir}" && pwd)/src/hello"
+    cd "$srcdir/" && test -f src/Makefile
+    test -f "$(find "$srcdir"/ -name hello)"
+    test -f ${srcdir}/src/hello -a -d ${srcdir}' '    cd "$srcdir/upstream-demo"
     cd src
-    cp "$srcdir/upstream-demo/x" "$srcdir/../y" "${srcdir%/}/vendor" "\$srcdir/z"
+    cd "$srcdir/upstream-demo"
+    test -f src/Makefile
+    (cd $srcdir/upstream-demo; test -f src/Makefile)
+    test -f "$(cd "${srcdir}/upstream-demo" && pwd)/src/hello"
+    cd "$srcdir/upstream-demo/" && test -f src/Makefile
+    test -f "$(find "$srcdir/upstream-demo"/ -name hello)"
+    test -f ${srcdir}/upstream-demo/src/hello -a -d ${srcdir}/upstream-demo'
+for fn in prepare build package; do
+    # shellcheck disable=SC2016 # The child shell expands these.
+    (cd "$tmp/flat-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
+        fail "${fn}() of a stamped release template that returns to \$srcdir failed in the checkout"
+done
+flat_kept='    cp "$srcdir/upstream-demo/x" "$srcdir/../y" "${srcdir%/}/vendor" "\$srcdir/z"
+    echo "${srcdir%/}" "${srcdir+x}" "${srcdir:-}" "\$srcdir" "$srcdir".bak "$srcdirs"
+    IFS= read -r -d '\'\'' src_root < <(realpath -ez -- "$srcdir") || return 1
     executable=$(<"$srcdir/.aurgen-cargo-executable") || return 1
-    echo '\''"$srcdir/text"'\'' # "$srcdir/text"
+    echo '\''"$srcdir/text" "$srcdir"'\'' # "$srcdir/text" "$srcdir"
     cat <<EOF
-"$srcdir/text"
+"$srcdir/text" "$srcdir"
 EOF'
 check_flat "stamped release lines that stay" "$flat_kept" '    cd "$srcdir/upstream-demo"
 '"$flat_kept"
@@ -1417,6 +1439,8 @@ run_git || fail "mode_git failed on a generated template with copy rules"
 cmp -s "$PKGBUILD0" "$tmp/copy-release" || fail "mode_git changed the release template"
 grep -Fqx '    copy_tree "lib" "usr/lib/${pkgname%-git}" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the -git copy destination or exclude is wrong"
 grep -Fqx '    copy_tree "bin" "usr/bin" "755"' "$PKGBUILD" || fail "a destination without \$pkgname changed"
+got="$(grep -F 'realpath -ez -- "$srcdir"' "$PKGBUILD0")" || fail "the release template has no source root check"
+grep -Fqx -- "$got" "$PKGBUILD" || fail "mode_git changed the generated source root check"
 mkdir -p "$tmp/copy-src/demo"
 cp -R "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices" "$PROJECT_ROOT/LICENSE" "$tmp/copy-src/demo/"
 release_paths="$(staged_paths "$PKGBUILD0" "$tmp/copy-src/demo")" || fail "package() of the release template failed"
