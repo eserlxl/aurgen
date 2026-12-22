@@ -1104,8 +1104,9 @@ _pkgbuild0_emit_package() {
 
     # Projects without a dedicated build-system installer must stage at least one file
     # or symlink outside the license dir: script projects (including Make without an
-    # install target), plus no-build and non-compiling unknown projects with non-script
-    # payloads (configs, data, themes, units, rules, completions).
+    # install target), compiled projects without a detected build system, plus no-build and
+    # non-compiling unknown projects with non-script payloads (configs, data, themes, units,
+    # rules, completions).
     local require_payload=0
     case "$BUILDSYS" in
         none)
@@ -1114,11 +1115,7 @@ _pkgbuild0_emit_package() {
             fi
             ;;
         unknown)
-            if ! project_compiles "$PROJECT_ROOT"; then
-                if _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
-                    require_payload=1
-                fi
-            elif _project_has_payload script "$PROJECT_ROOT" "$AUR_DIR"; then
+            if project_compiles "$PROJECT_ROOT" || _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
                 require_payload=1
             fi
             ;;
@@ -1421,6 +1418,7 @@ EOB
             ;;
         none) ;;
         *)
+            # pkgbuild0_refuse_placeholder finds this template by its first comment line.
             cat >> "$PKGBUILD0" <<'EOB'
     # Add your installation steps here
     # Example:
@@ -1474,6 +1472,20 @@ EOB
     cat >> "$PKGBUILD0" <<'EOF'
 }
 EOF
+}
+
+# Fail a real aur or git run whose generated template still has the placeholder install steps
+# of a compiled project: the published package would hold only its license. Dry runs, stamp-less
+# hand-written templates and projects without compiled sources (metapackages) pass.
+# Usage: pkgbuild0_refuse_placeholder <mode>
+pkgbuild0_refuse_placeholder() {
+    (( ! ${dry_run:-0} )) || return 0
+    [[ -f "${PKGBUILD0%/*}/.PKGBUILD.0.stamp" ]] || return 0
+    (( ! ${#PKG_POST_PACKAGE[@]} )) || return 0
+    grep -Fxq '    # Add your installation steps here' "$PKGBUILD0" || return 0
+    project_compiles "$PROJECT_ROOT" || return 0
+    err "[$1] No build system was detected for this compiled project, so package() in PKGBUILD.0 has only placeholder install steps. Set package.build (compile) and package.post_package (install) in aurgen.install.yaml, or write PKGBUILD.0 by hand and delete aur/.PKGBUILD.0.stamp."
+    return 1
 }
 
 # Replace .PKGBUILD.0.stamp via a fresh sibling so links never route writes outside.

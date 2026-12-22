@@ -1497,6 +1497,10 @@ mode_aur() {
         err "[aur] AURGEN_RELEASE_NOTES_FILE is not a readable file: $AURGEN_RELEASE_NOTES_FILE"
         return 1
     fi
+    # aurgen_init loads the generator for every aur run; direct callers may bring only a template.
+    if declare -F pkgbuild0_refuse_placeholder >/dev/null; then
+        pkgbuild0_refuse_placeholder aur || { _aur_release_lock; return 1; }
+    fi
     if [[ -f "${LIB_INSTALL_DIR:-}/aur-integration.sh" ]]; then
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/aur-integration.sh"

@@ -759,6 +759,10 @@ mode_git() {
         exec {json_fd}>&1 1>&2
     fi
     log "[git] Prepare PKGBUILD for VCS (git) package. No tarball is created."
+    # aurgen_init loads the generator for every git run; direct callers may bring only a template.
+    if declare -F pkgbuild0_refuse_placeholder >/dev/null; then
+        pkgbuild0_refuse_placeholder git || exit 1
+    fi
     # origin/HEAD is the clone default; a local checkout may be on another branch.
     local default_branch pkgname_short repo_name
     local depends_has_git=0

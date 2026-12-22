@@ -2807,7 +2807,7 @@ fi
     exit 1
 }
 
-# Compiling BUILDSYS=unknown without scripts remains exempt (placeholder build/install steps).
+# Compiling BUILDSYS=unknown with only the placeholder steps must not build a license-only package.
 compile_unknown_repo="$tmp/compile-unknown-repo"
 init_nonscript_repo "$compile_unknown_repo" compunknown
 printf 'int main(void) { return 0; }\n' >| "$compile_unknown_repo/main.c"
@@ -2819,9 +2819,24 @@ grep -Fq 'placeholder build steps' "$tmp/gen-compile-unknown.err" || {
     cat "$tmp/gen-compile-unknown.err"
     exit 1
 }
-if ! run_payload_case "$compile_unknown_repo" "$tmp/pkg-compile-unknown" compile-unknown; then
-    echo "compiling unknown placeholder package unexpectedly failed the empty-payload check"
+if run_payload_case "$compile_unknown_repo" "$tmp/pkg-compile-unknown" compile-unknown; then
+    echo "compiling unknown placeholder package succeeded with only its license"
+    exit 1
+fi
+grep -Fq 'No package payload was installed' "$tmp/pkg-compile-unknown.err" || {
+    echo "compiling unknown package failed without the payload message"
     cat "$tmp/pkg-compile-unknown.err"
+    exit 1
+}
+cat >| "$compile_unknown_repo/aur/aurgen.install.yaml" <<'YAML'
+package:
+  post_package:
+    - 'install -Dm644 main.c "$pkgdir/usr/src/compunknown/main.c"'
+YAML
+gen_payload_case "$compile_unknown_repo" compunknown compile-unknown-post
+if ! run_payload_case "$compile_unknown_repo" "$tmp/pkg-compile-unknown-post" compile-unknown-post; then
+    echo "compiling unknown package failed although post_package installed a file"
+    cat "$tmp/pkg-compile-unknown-post.err"
     exit 1
 fi
 

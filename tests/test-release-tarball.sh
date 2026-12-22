@@ -894,6 +894,75 @@ grep -Fq 'Failed to resolve commit for HEAD' "$tmp/unborn.err" \
 [[ ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz" && ! -e "$unborn_repo/aur/demo-1.0.0.tar.gz.sig" ]] \
     || fail "unborn HEAD failure left a release archive or signature behind"
 
+# A compiled project without a detected build system gets placeholder install steps. A real aur or
+# git run refuses that template before it archives, signs or uploads anything.
+# Usage: run_unknown_cli <aurgen arguments...>
+run_unknown_cli() {
+    : >| "$tmp/unknown.gh"
+    (
+        cd "$unknown_repo" || exit 1
+        unset PROJECT_ROOT LIB_INSTALL_DIR ARCHIVE_MTIME
+        export PATH="$release_stub:$PATH" REAL_GIT="$real_git" GH_LOG="$tmp/unknown.gh"
+        export GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567
+        "$ROOT/bin/aurgen" --no-color --no-wait "$@"
+    ) </dev/null >|"$tmp/unknown.out" 2>|"$tmp/unknown.err"
+}
+unknown_repo="$tmp/unknown-build"
+mkdir -p "$unknown_repo/aur" "$unknown_repo/src"
+git -C "$unknown_repo" init -q
+git -C "$unknown_repo" config user.email "t@example.com"
+git -C "$unknown_repo" config user.name "t"
+git -C "$unknown_repo" remote add origin "https://github.com/testuser/demo.git"
+printf 'package:\n  name: demo\n' > "$unknown_repo/aur/aurgen.install.yaml"
+printf 'int main(void) { return 0; }\n' > "$unknown_repo/src/main.c"
+git -C "$unknown_repo" add src/main.c
+git -C "$unknown_repo" commit -q -m init
+git -C "$unknown_repo" tag v1.0.0
+unknown_tarball="$unknown_repo/aur/demo-1.0.0.tar.gz"
+# The second aur run reuses the current template, so the refusal cannot depend on generating it.
+for mode in aur aur git; do
+    if run_unknown_cli "$mode"; then
+        fail "$mode accepted the placeholder recipe of a compiled project" "$tmp/unknown.out"
+    fi
+    refusal="$(grep -F -- "[$mode] No build system was detected" "$tmp/unknown.err")"
+    for key in package.build package.post_package .PKGBUILD.0.stamp; do
+        [[ "$refusal" == *"$key"* ]] || fail "the $mode placeholder refusal does not name $key" "$tmp/unknown.err"
+    done
+    for artifact in "$unknown_tarball" "$unknown_tarball.sig" "$unknown_repo/aur/PKGBUILD" "$unknown_repo/aur/PKGBUILD.git"; do
+        [[ ! -e "$artifact" ]] || fail "the refused $mode run left ${artifact##*/}"
+    done
+    if grep -Eq '^release (create|upload)' "$tmp/unknown.gh"; then
+        fail "the refused $mode run reached the GitHub release" "$tmp/unknown.gh"
+    fi
+done
+for mode in aur git; do
+    run_unknown_cli --dry-run "$mode" || fail "a dry $mode run refused the placeholder recipe" "$tmp/unknown.err"
+done
+# package.build alone still leaves the placeholder install steps; post_package replaces them.
+printf 'package:\n  name: demo\n  build:\n    - cc -o demo src/main.c\n' >| "$unknown_repo/aur/aurgen.install.yaml"
+if run_unknown_cli git; then
+    fail "git accepted placeholder install steps beside package.build" "$tmp/unknown.out"
+fi
+printf '%s\n' '  post_package:' "    - 'install -Dm755 demo \"\$pkgdir/usr/bin/demo\"'" >> "$unknown_repo/aur/aurgen.install.yaml"
+run_unknown_cli git || fail "git refused a compiled project with post_package" "$tmp/unknown.err"
+run_unknown_cli aur || fail "aur refused a compiled project with post_package" "$tmp/unknown.err"
+[[ -f "$unknown_tarball" && -f "$unknown_tarball.sig" ]] || fail "aur with post_package prepared no signed tarball" "$tmp/unknown.out"
+# A template without a stamp is hand-written, whatever comments it keeps.
+printf 'package:\n  name: demo\n' >| "$unknown_repo/aur/aurgen.install.yaml"
+run_unknown_cli git && fail "git accepted the regenerated placeholder recipe" "$tmp/unknown.out"
+rm -f -- "$unknown_repo/aur/.PKGBUILD.0.stamp"
+run_unknown_cli git || fail "git refused a hand-written template" "$tmp/unknown.err"
+# A metapackage without compiled sources has the same placeholder comments and stays publishable.
+git -C "$unknown_repo" rm -q src/main.c
+printf 'MIT License\n' > "$unknown_repo/LICENSE"
+git -C "$unknown_repo" add LICENSE
+git -C "$unknown_repo" commit -q -m metapackage
+printf 'package:\n  name: demo\n  depends: [bash]\n' >| "$unknown_repo/aur/aurgen.install.yaml"
+rm -f -- "$unknown_repo/aur/PKGBUILD.0"
+run_unknown_cli git || fail "git refused a dependency-only metapackage" "$tmp/unknown.err"
+grep -Fq '# Add your installation steps here' "$unknown_repo/aur/PKGBUILD.0" \
+    || fail "the metapackage did not take the unknown build system path" "$unknown_repo/aur/PKGBUILD.0"
+
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or
 # slash-terminated rules to regular files.
