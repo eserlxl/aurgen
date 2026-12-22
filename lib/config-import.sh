@@ -200,6 +200,8 @@ _import_git_view() {
     (( ${#lines[@]} == 6 )) && [[ "${lines[0]}" == "$top" && -d "${lines[2]}" ]] || return 1
     index="${lines[3]}" shallow="${lines[4]}" format="${lines[5]}"
 
+    # A view that fails leaves its slot, and its scratch files, to the next
+    # submodule. The CLI runs with noclobber, so write slot files with >|.
     slot="${#safe_dirs[@]}"
     view="$scratch/git-$slot"
     rm -rf -- "$view"
@@ -247,7 +249,7 @@ _import_git_view() {
         if [[ -f "$index" ]]; then
             "${git[@]}" ls-files --stage | awk '$1 != "160000" { print $2 }'
         fi
-    } | sort -u | "${git[@]}" cat-file --batch-check | awk '$2 != "missing" { print $1 }' > "$out" || return 1
+    } | sort -u | "${git[@]}" cat-file --batch-check | awk '$2 != "missing" { print $1 }' >| "$out" || return 1
     if [[ -s "$out" ]]; then
         piped=(0 0)
         "${git[@]}" pack-objects --revs --stdout -q --missing=allow-any < "$out" |
@@ -287,13 +289,13 @@ _import_git_view() {
         cp -- "$index" "$value" || return 1
         GIT_INDEX_FILE="$value" "${git[@]}" -c core.safecrlf=false -c core.splitIndex=false \
             update-index -q --refresh >/dev/null 2>&1 || :
-        GIT_INDEX_FILE="$value" "${git[@]}" --no-optional-locks diff-files --name-only -z > "$out" ||
+        GIT_INDEX_FILE="$value" "${git[@]}" --no-optional-locks diff-files --name-only -z >| "$out" ||
             { rm -f -- "$value"; return 1; }
         rm -f -- "$value"
         while IFS= read -r -d '' path; do
             dirty["$path"]=1
         done < "$out"
-        "${snapgit[@]}" diff-files --name-only -z > "$out" || return 1
+        "${snapgit[@]}" diff-files --name-only -z >| "$out" || return 1
         while IFS= read -r -d '' path; do
             [[ -n "${dirty[$path]:-}" ]] || printf '%s\0' "$path"
         done < "$out" | "${snapgit[@]}" update-index -z --assume-unchanged --stdin || return 1
@@ -305,7 +307,7 @@ _import_git_view() {
     else
         # A linked worktree or submodule names its gitdir in a .git file.
         dest="/run/aurgen-git/$slot"
-        printf 'gitdir: %s\n' "$dest" > "$scratch/gitfile-$slot" || return 1
+        printf 'gitdir: %s\n' "$dest" >| "$scratch/gitfile-$slot" || return 1
         : > "$snap/.git" || return 1
     fi
     mounts=(--ro-bind "$view" "$dest")

@@ -178,50 +178,59 @@ fi
 run_aurgen "$rust_repo" "$tmp/rust-val.out" "$tmp/rust-val.err" -c custom/init.yaml config validate || \
     fail_with "config validate failed on custom init file" "$tmp/rust-val.out" "$tmp/rust-val.err"
 
+# Importing a PKGBUILD reads it in the real bubblewrap sandbox.
+sandbox=1
+if ! fixture_bwrap_works; then
+    sandbox=0
+    echo "SKIP: config init and config import rows that read a PKGBUILD need bubblewrap (bwrap)"
+fi
+
 # 4. Existing aur/PKGBUILD is imported cleanly by default config init without modifying aur/PKGBUILD
-import_repo="$tmp/import-repo"
-mkdir -p "$import_repo"
-cp -a "$ROOT/tests/fixtures/cleaner/." "$import_repo/"
-rm -f "$import_repo/aur/aurgen.install.yaml"
-cp "$import_repo/hand/PKGBUILD" "$import_repo/aur/PKGBUILD"
-git -C "$import_repo" init -q -b main
-git -C "$import_repo" config user.name Tester
-git -C "$import_repo" config user.email test@example.com
-git -C "$import_repo" config commit.gpgsign false
-git -C "$import_repo" remote add origin "https://github.com/example/linux-cleaner.git"
-git -C "$import_repo" add -A
-git -C "$import_repo" commit -q -m "with hand pkgbuild"
+if (( sandbox )); then
+    import_repo="$tmp/import-repo"
+    mkdir -p "$import_repo"
+    cp -a "$ROOT/tests/fixtures/cleaner/." "$import_repo/"
+    rm -f "$import_repo/aur/aurgen.install.yaml"
+    cp "$import_repo/hand/PKGBUILD" "$import_repo/aur/PKGBUILD"
+    git -C "$import_repo" init -q -b main
+    git -C "$import_repo" config user.name Tester
+    git -C "$import_repo" config user.email test@example.com
+    git -C "$import_repo" config commit.gpgsign false
+    git -C "$import_repo" remote add origin "https://github.com/example/linux-cleaner.git"
+    git -C "$import_repo" add -A
+    git -C "$import_repo" commit -q -m "with hand pkgbuild"
 
-pkg_before="$(cksum "$import_repo/aur/PKGBUILD")"
-run_aurgen "$import_repo" "$tmp/imp-init.out" "$tmp/imp-init.err" config init || \
-    fail_with "config init failed when importing aur/PKGBUILD" "$tmp/imp-init.out" "$tmp/imp-init.err"
-pkg_after="$(cksum "$import_repo/aur/PKGBUILD")"
-[[ "$pkg_before" == "$pkg_after" ]] || fail_with "config init altered existing aur/PKGBUILD"
-[[ -f "$import_repo/aur/aurgen.install.yaml" ]] || fail_with "config init did not create imported config"
-expect_next "$tmp/imp-init.out" "Next: aurgen -d local"
-grep -Eq "^  name: '?linux-cleaner'?\$" "$import_repo/aur/aurgen.install.yaml" || \
-    fail_with "imported config missing pkgname from aur/PKGBUILD" "$import_repo/aur/aurgen.install.yaml"
-run_aurgen "$import_repo" "$tmp/imp-val.out" "$tmp/imp-val.err" config validate || \
-    fail_with "config validate failed after config init import" "$tmp/imp-val.out" "$tmp/imp-val.err"
+    pkg_before="$(cksum "$import_repo/aur/PKGBUILD")"
+    run_aurgen "$import_repo" "$tmp/imp-init.out" "$tmp/imp-init.err" config init || \
+        fail_with "config init failed when importing aur/PKGBUILD" "$tmp/imp-init.out" "$tmp/imp-init.err"
+    pkg_after="$(cksum "$import_repo/aur/PKGBUILD")"
+    [[ "$pkg_before" == "$pkg_after" ]] || fail_with "config init altered existing aur/PKGBUILD"
+    [[ -f "$import_repo/aur/aurgen.install.yaml" ]] || fail_with "config init did not create imported config"
+    expect_next "$tmp/imp-init.out" "Next: aurgen -d local"
+    grep -Eq "^  name: '?linux-cleaner'?\$" "$import_repo/aur/aurgen.install.yaml" || \
+        fail_with "imported config missing pkgname from aur/PKGBUILD" "$import_repo/aur/aurgen.install.yaml"
+    run_aurgen "$import_repo" "$tmp/imp-val.out" "$tmp/imp-val.err" config validate || \
+        fail_with "config validate failed after config init import" "$tmp/imp-val.out" "$tmp/imp-val.err"
 
-# 4b. Relative -c aur/aurgen.install.yaml config init still imports aur/PKGBUILD
-rel_import_repo="$tmp/rel-import-repo"
-mkdir -p "$rel_import_repo"
-cp -a "$ROOT/tests/fixtures/cleaner/." "$rel_import_repo/"
-rm -f "$rel_import_repo/aur/aurgen.install.yaml"
-cp "$rel_import_repo/hand/PKGBUILD" "$rel_import_repo/aur/PKGBUILD"
-git -C "$rel_import_repo" init -q -b main
-git -C "$rel_import_repo" config user.name Tester
-git -C "$rel_import_repo" config user.email test@example.com
-git -C "$rel_import_repo" config commit.gpgsign false
-git -C "$rel_import_repo" remote add origin "https://github.com/example/linux-cleaner.git"
-git -C "$rel_import_repo" add -A
-git -C "$rel_import_repo" commit -q -m "with hand pkgbuild"
+    # 4b. Relative -c aur/aurgen.install.yaml config init still imports aur/PKGBUILD
+    rel_import_repo="$tmp/rel-import-repo"
+    mkdir -p "$rel_import_repo"
+    cp -a "$ROOT/tests/fixtures/cleaner/." "$rel_import_repo/"
+    rm -f "$rel_import_repo/aur/aurgen.install.yaml"
+    cp "$rel_import_repo/hand/PKGBUILD" "$rel_import_repo/aur/PKGBUILD"
+    git -C "$rel_import_repo" init -q -b main
+    git -C "$rel_import_repo" config user.name Tester
+    git -C "$rel_import_repo" config user.email test@example.com
+    git -C "$rel_import_repo" config commit.gpgsign false
+    git -C "$rel_import_repo" remote add origin "https://github.com/example/linux-cleaner.git"
+    git -C "$rel_import_repo" add -A
+    git -C "$rel_import_repo" commit -q -m "with hand pkgbuild"
 
-run_aurgen "$rel_import_repo" "$tmp/rel-imp.out" "$tmp/rel-imp.err" -c aur/aurgen.install.yaml config init || \
-    fail_with "config init with relative default -c failed to import aur/PKGBUILD" "$tmp/rel-imp.out" "$tmp/rel-imp.err"
-grep -Eq "^  name: '?linux-cleaner'?\$" "$rel_import_repo/aur/aurgen.install.yaml" || \
-    fail_with "relative -c config init did not import package.name from aur/PKGBUILD" "$rel_import_repo/aur/aurgen.install.yaml"
+    run_aurgen "$rel_import_repo" "$tmp/rel-imp.out" "$tmp/rel-imp.err" -c aur/aurgen.install.yaml config init || \
+        fail_with "config init with relative default -c failed to import aur/PKGBUILD" "$tmp/rel-imp.out" "$tmp/rel-imp.err"
+    grep -Eq "^  name: '?linux-cleaner'?\$" "$rel_import_repo/aur/aurgen.install.yaml" || \
+        fail_with "relative -c config init did not import package.name from aur/PKGBUILD" "$rel_import_repo/aur/aurgen.install.yaml"
+fi
 
 # 4b2. A PKGBUILD aurgen generated (beside PKGBUILD.0 or its stamp) is not imported:
 # config init writes a tailored starter config and never reaches config_import/bwrap.
@@ -277,20 +286,22 @@ if run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-missing.out" "$tmp/cmd-imp-missin
 fi
 expect_no_next "$tmp/cmd-imp-missing.out" "$tmp/cmd-imp-missing.err"
 
-run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err" config import hand/PKGBUILD || \
-    fail_with "config import of a given PKGBUILD path failed" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err"
-expect_next "$tmp/cmd-imp-path.out" "Next: aurgen -d local"
+if (( sandbox )); then
+    run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err" config import hand/PKGBUILD || \
+        fail_with "config import of a given PKGBUILD path failed" "$tmp/cmd-imp-path.out" "$tmp/cmd-imp-path.err"
+    expect_next "$tmp/cmd-imp-path.out" "Next: aurgen -d local"
 
-if run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err" config import hand/PKGBUILD; then
-    fail_with "config import over an existing package: section succeeded" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
+    if run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err" config import hand/PKGBUILD; then
+        fail_with "config import over an existing package: section succeeded" "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
+    fi
+    expect_no_next "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
+
+    rm -f "$cmd_import_repo/aur/aurgen.install.yaml"
+    cp "$cmd_import_repo/hand/PKGBUILD" "$cmd_import_repo/aur/PKGBUILD"
+    run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err" config import || \
+        fail_with "config import of aur/PKGBUILD failed" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err"
+    expect_next "$tmp/cmd-imp-default.out" "Next: aurgen -d local"
 fi
-expect_no_next "$tmp/cmd-imp-again.out" "$tmp/cmd-imp-again.err"
-
-rm -f "$cmd_import_repo/aur/aurgen.install.yaml"
-cp "$cmd_import_repo/hand/PKGBUILD" "$cmd_import_repo/aur/PKGBUILD"
-run_aurgen "$cmd_import_repo" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err" config import || \
-    fail_with "config import of aur/PKGBUILD failed" "$tmp/cmd-imp-default.out" "$tmp/cmd-imp-default.err"
-expect_next "$tmp/cmd-imp-default.out" "Next: aurgen -d local"
 
 # 5. Extra positional arg and read-only parent directory fail cleanly
 if run_aurgen "$rust_repo" "$tmp/extra.out" "$tmp/extra.err" config init unexpected; then

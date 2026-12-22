@@ -285,8 +285,9 @@ for checkout in "$meta_main" "$meta_linked"; do
     if ! (
         export PROJECT_ROOT="$checkout" AUR_DIR="$checkout/aur"
         cd "$AUR_DIR" || exit 1
+        set -o noclobber
         mode_config import
-    ) >"$tmp/meta.out" 2>"$tmp/meta.err"; then
+    ) >|"$tmp/meta.out" 2>|"$tmp/meta.err"; then
         echo "could not import Git metadata from the ${checkout##*/} checkout"
         cat "$tmp/meta.err"
         exit 1
@@ -713,7 +714,7 @@ fi
 
 # A recipe that derives its homepage from Git gets the public URL and cannot
 # read an untracked credential file. A traced import keeps the token out of
-# the YAML and stderr.
+# the YAML and stderr. The import runs under noclobber, as the CLI does.
 priv="$tmp/private-checkout"
 {
     meta_git init -q -b main "$priv" &&
@@ -744,6 +745,7 @@ EOF
 if ! (
     export PROJECT_ROOT="$priv" AUR_DIR="$priv/aur"
     cd "$AUR_DIR" || exit 1
+    set -o noclobber
     set -x
     mode_config import
 ) >|"$tmp/priv.out" 2>|"$tmp/priv.err"; then
@@ -757,6 +759,23 @@ grep -Fq '_import_git_view' "$tmp/priv.err" || { echo "the import was not traced
 if grep -Fq import-token-123 "$priv/aur/aurgen.install.yaml" "$tmp/priv.out" "$tmp/priv.err"; then
     echo "the import wrote the origin credential"
     grep -Fn import-token-123 "$priv/aur/aurgen.install.yaml" "$tmp/priv.out" "$tmp/priv.err"
+    exit 1
+fi
+
+# A submodule whose view fails leaves its slot to the next one: a view builds
+# over the slot's leftover scratch files, also under noclobber.
+if ! (
+    set -o noclobber
+    slot_scratch="$tmp/slot-scratch"
+    mkdir -p "$slot_scratch" && _import_tracked_snapshot "$priv" "$slot_scratch/tree" || exit 1
+    for _ in first reused; do
+        # shellcheck disable=SC2034 # _import_git_view appends to both
+        safe_dirs=() git_mounts=()
+        _import_git_view "$priv" "$slot_scratch" "$slot_scratch/tree" || exit 1
+    done
+) 2>|"$tmp/slot.err"; then
+    echo "could not build a Git view in a reused slot"
+    cat "$tmp/slot.err"
     exit 1
 fi
 

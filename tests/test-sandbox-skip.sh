@@ -29,8 +29,8 @@ fail() {
     exit 1
 }
 
-suites=(test-config-import.sh test-first-run-import.sh test-config-mode.sh test-manifest-locks.sh
-    test-pyproject.sh test-runtime-deps.sh)
+suites=(test-aur-gitignore.sh test-config-import.sh test-config-init.sh test-config-mode.sh
+    test-first-run-import.sh test-manifest-locks.sh test-pyproject.sh test-runtime-deps.sh)
 skip_line='^SKIP: .*bubblewrap \(bwrap\)'
 
 # Sandbox rows run wherever an unprivileged bubblewrap sandbox works and skip

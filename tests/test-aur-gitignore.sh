@@ -229,11 +229,15 @@ package() {
 }
 EOF
 touch "$imported/aur/imported.install"
-run_cli "$imported" import config import || fail "config import failed" "$tmp/import.err"
-grep -Fq 'imported.install' "$imported/aur/aurgen.install.yaml" ||
-    fail "config import did not record package.install" "$imported/aur/aurgen.install.yaml"
-"$real_git" -C "$imported" add -- aur/imported.install 2>/dev/null ||
-    fail "config import: the imported hook is still ignored" "$imported/aur/.gitignore"
+if fixture_bwrap_works; then
+    run_cli "$imported" import config import || fail "config import failed" "$tmp/import.err"
+    grep -Fq 'imported.install' "$imported/aur/aurgen.install.yaml" ||
+        fail "config import did not record package.install" "$imported/aur/aurgen.install.yaml"
+    "$real_git" -C "$imported" add -- aur/imported.install 2>/dev/null ||
+        fail "config import: the imported hook is still ignored" "$imported/aur/.gitignore"
+else
+    echo "SKIP: config import row needs bubblewrap (bwrap)"
+fi
 
 # config reset: the obsolete exception goes away.
 reset="$tmp/reset"
