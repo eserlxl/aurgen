@@ -479,9 +479,10 @@ _buildsys_installs_project() {
 }
 
 # Print the paths below the project directory <tree>, relative to it, one per line; a
-# directory ends in a slash. In a Git work tree these are the tracked files the source
-# filter ships, so an untracked, ignored or filtered file never counts. Elsewhere they are
-# the first two levels of the directory.
+# directory ends in a slash. In a Git work tree these are all tracked files, so an untracked
+# or ignored file never counts. The source filter does not apply: it shapes only the release
+# tarball, while git, archive and signed-tag builds install every tracked file. Elsewhere
+# they are the first two levels of the directory.
 # Usage: _copy_source_paths <tree>
 _copy_source_paths() {
     local dir="$PROJECT_ROOT/$1" root real prefix="" file
@@ -498,8 +499,8 @@ _copy_source_paths() {
         [[ "$real" == "$root"/* ]] || return 0
         prefix="${real#"$root"/}/"
     fi
-    _config_load_project_metadata filter_pkgbuild_sources
-    aurgen_ls_files "$PROJECT_ROOT" -- ":(literal)${prefix:-.}" | filter_pkgbuild_sources |
+    _config_load_project_metadata aurgen_ls_files
+    aurgen_ls_files "$PROJECT_ROOT" -- ":(literal)${prefix:-.}" |
         while IFS= read -r file; do
             file="${file#"$prefix"}"
             # Git lists a submodule without a trailing slash.

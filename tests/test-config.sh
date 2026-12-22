@@ -1143,7 +1143,8 @@ if ! (
     done
     build_file=""
 
-    # In a Git work tree only tracked files that the source filter keeps count.
+    # In a Git work tree every tracked file counts, also one the source filter drops from the
+    # release tarball: git, archive and signed-tag builds install it.
     # expect_git_dest <destination> <label>: the share destination of the current tree.
     expect_git_dest() {
         load_aurgen_config || exit 1
@@ -1160,15 +1161,17 @@ if ! (
     expect_git_dest 'usr/share/$pkgname' "nothing tracked"
     git -C "$PROJECT_ROOT" add share
     expect_git_dest usr/share "tracked FHS layout"
-    touch "$share/notes.txt~" "$share/fhsdemo.conf" "$share/private/x" "$share/doc/loose"
+    touch "$share/notes.txt~" "$share/fhsdemo.conf" "$share/private/x" "$share/doc/loose" \
+        "$share/README.md" "$share/.hidden"
     expect_git_dest usr/share "untracked entries"
-    touch "$share/README.md" "$share/.hidden"
-    git -C "$PROJECT_ROOT" add share/README.md share/.hidden
-    expect_git_dest usr/share "tracked entries the filter drops"
-    for entry in fhsdemo.conf private/x doc/loose; do
+    printf 'share/README.md\n' > "$PROJECT_ROOT/.gitignore"
+    expect_git_dest usr/share "ignored entry"
+    rm "$PROJECT_ROOT/.gitignore"
+    for entry in README.md .hidden fhsdemo.conf private/x doc/loose; do
         git -C "$PROJECT_ROOT" add "share/$entry"
         expect_git_dest 'usr/share/$pkgname' "tracked $entry"
         git -C "$PROJECT_ROOT" rm -q --cached "share/$entry"
+        expect_git_dest usr/share "$entry no longer tracked"
     done
     ln -s ../target "$share/man"
     git -C "$PROJECT_ROOT" add share/man

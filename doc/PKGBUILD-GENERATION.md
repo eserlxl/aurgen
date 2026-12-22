@@ -199,7 +199,7 @@ aur_integration:
 - Every other one has an accompanying name from the table. `share/doc` and `share/licenses` count only when they hold nothing but a `<pkgname>/` directory.
 - The build system does not install the project itself. CMake, Meson, Python, Node and a Makefile with an `install` rule do, so their own installer writes the system paths.
 
-In a Git work tree only the files that ship count: tracked files that the source filter keeps. An untracked editor backup, an ignored file or a filtered `share/README.md` does not change the destination. Outside a Git work tree every entry on disk counts, hidden ones included.
+In a Git work tree every tracked file counts, also one that the source filter drops from the release tarball, because `git`, `archive` and `signed-tag` builds install them all. A tracked `share/README.md` or `share/.gitkeep` therefore keeps `usr/share/$pkgname`, for the release package too, because one configuration file serves every recipe. To get the system paths, move such a file out of `share/`, or set `destination: usr/share` yourself if you publish only the release package. An untracked editor backup or an ignored file does not change the destination. Outside a Git work tree every entry on disk counts, hidden ones included.
 
 | Source | System-wide names | Accompanying names | Destination |
 |--------|-------------------|--------------------|-------------|

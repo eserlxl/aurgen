@@ -356,25 +356,29 @@ run_aurgen "$opt_repo" "$tmp/opt-val.out" "$tmp/opt-val.err" config validate || 
     fail_with "config validate rejected config init output with optdepends lines" "$tmp/opt-val.out" "$tmp/opt-val.err"
 
 # config init and config generate write system paths for FHS-mirroring lib, etc and share trees,
-# also with files beside them that do not ship (untracked, or dropped by the source filter).
+# also with untracked files beside them. A tracked loose file keeps the package directory, also
+# one the source filter drops from the release tarball.
 fhs_repo="$tmp/fhs-repo"
 mkdir -p "$fhs_repo/share/applications" "$fhs_repo/share/fhs-init" "$fhs_repo/etc/fhs-init" "$fhs_repo/lib/systemd/system"
 git -C "$fhs_repo" init -q -b main
 git -C "$fhs_repo" remote add origin "https://github.com/example/fhs-init.git"
 touch "$fhs_repo/share/applications/x.desktop" "$fhs_repo/share/fhs-init/d.conf" \
     "$fhs_repo/etc/fhs-init/x.conf" "$fhs_repo/lib/systemd/system/x.service"
-touch "$fhs_repo/share/README.md"
 git -C "$fhs_repo" add share etc lib
-touch "$fhs_repo/share/notes.txt~"
+touch "$fhs_repo/share/README.md" "$fhs_repo/share/notes.txt~"
 fhs_cfg="$fhs_repo/aur/aurgen.install.yaml"
-for action in init generate; do
-    rm -f "$fhs_cfg"
-    run_aurgen "$fhs_repo" "$tmp/fhs.out" "$tmp/fhs.err" config "$action" || \
-        fail_with "config $action failed on an FHS layout" "$tmp/fhs.out" "$tmp/fhs.err"
-    for pair in lib:usr/lib etc:etc share:usr/share; do
-        grep -Fx -A1 "  source: ${pair%%:*}" "$fhs_cfg" >| "$tmp/fhs-section.out"
-        grep -Fxq "  destination: ${pair#*:}" "$tmp/fhs-section.out" || \
-            fail_with "config $action wrote the wrong ${pair%%:*} destination" "$fhs_cfg"
+# shellcheck disable=SC2016 # $pkgname is literal YAML text
+for share_dest in usr/share 'usr/share/$pkgname'; do
+    [[ "$share_dest" == usr/share ]] || git -C "$fhs_repo" add share/README.md
+    for action in init generate; do
+        rm -f "$fhs_cfg"
+        run_aurgen "$fhs_repo" "$tmp/fhs.out" "$tmp/fhs.err" config "$action" || \
+            fail_with "config $action failed on an FHS layout" "$tmp/fhs.out" "$tmp/fhs.err"
+        for pair in lib:usr/lib etc:etc "share:$share_dest"; do
+            grep -Fx -A1 "  source: ${pair%%:*}" "$fhs_cfg" >| "$tmp/fhs-section.out"
+            grep -Fxq "  destination: ${pair#*:}" "$tmp/fhs-section.out" || \
+                fail_with "config $action wrote the wrong ${pair%%:*} destination" "$fhs_cfg"
+        done
     done
 done
 
