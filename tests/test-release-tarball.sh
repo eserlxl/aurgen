@@ -444,7 +444,8 @@ run_mode_aur_repo() {
 }
 
 # The release tarball has the layout local mode tests: a hand-written template that enters
-# $srcdir/$pkgname-$pkgver gets that directory, a generated one stays flat.
+# $srcdir/$pkgname-$pkgver, or the relative $pkgname-$pkgver, gets that directory, a generated
+# one stays flat.
 layout_repo="$tmp/layout"
 mkdir -p "$layout_repo/aur" "$layout_repo/tools"
 git -C "$layout_repo" init -q
@@ -463,9 +464,9 @@ git -C "$layout_repo" commit -q -m init
 git -C "$layout_repo" tag v1.0.0
 layout_files=(café.txt src.txt tools/link tools/run)
 layout_tarball="$layout_repo/aur/demo-1.0.0.tar.gz"
-for layout in generated handwritten; do
+for layout in generated handwritten relative; do
     prefix="" handwritten=0
-    if [[ "$layout" == handwritten ]]; then
+    if [[ "$layout" != generated ]]; then
         prefix=demo-1.0.0/ handwritten=1
         rm -f -- "$layout_repo/aur/.PKGBUILD.0.stamp"
         cat >| "$layout_repo/aur/PKGBUILD.0" <<'EOF'
@@ -496,6 +497,13 @@ package() {
 }
 EOF
     fi
+    if [[ "$layout" == relative ]]; then
+        # shellcheck disable=SC2016 # the cd lines hold makepkg variables
+        sed -i 's|cd "$srcdir/|cd "|' "$layout_repo/aur/PKGBUILD.0"
+        # shellcheck disable=SC2016 # the cd lines hold makepkg variables
+        [[ "$(grep -cFx '    cd "$pkgname-$pkgver"' "$layout_repo/aur/PKGBUILD.0")" == 3 ]] \
+            || fail "the relative template does not enter its source directory" "$layout_repo/aur/PKGBUILD.0"
+    fi
     for mode in aur local; do
         rm -f -- "$layout_tarball" "$layout_tarball.sig"
         HANDWRITTEN="$handwritten" run_mode_aur_repo "$layout_repo" "$tmp/layout.out" "$tmp/layout.err" "$mode" \
@@ -510,6 +518,18 @@ EOF
         tar --quoting-style=literal -tvzf "$layout_tarball" > "$tmp/layout.verbose"
         grep -Fq -- "${prefix}tools/link -> run" "$tmp/layout.verbose" \
             || fail "the $layout $mode tarball rewrote a symlink target"
+        [[ "$layout" == relative ]] || continue
+        # makepkg is a stub here, so run each phase on the unpacked tarball, from $srcdir as it does.
+        rm -rf -- "$tmp/layout-src" "$tmp/layout-pkg"
+        mkdir -p "$tmp/layout-src"
+        tar -xzf "$layout_tarball" -C "$tmp/layout-src" || fail "cannot unpack the $layout $mode tarball"
+        for phase in prepare build package; do
+            # shellcheck disable=SC2016 # the child shell expands these
+            (cd "$tmp/layout-src" && srcdir="$PWD" pkgdir="$tmp/layout-pkg" \
+                bash --noprofile --norc -ec 'source "$1"; "$2"' _ "$layout_repo/aur/PKGBUILD" "$phase") > "$tmp/layout.build" 2>&1 \
+                || fail "$phase() of the $layout recipe fails on the $mode tarball" "$tmp/layout.build"
+        done
+        [[ -f "$tmp/layout-pkg/usr/share/demo/src.txt" ]] || fail "the $layout $mode recipe installed nothing"
     done
 done
 

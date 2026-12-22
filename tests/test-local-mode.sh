@@ -312,6 +312,68 @@ for source_row in 'release|$pkgname|' 'release|$pkgname-$pkgver|' 'archive|demo-
     done
 done
 
+# The first cd of a phase in a hand-written template may name the release directory relative to
+# $srcdir, where makepkg starts each phase. Any other relative cd adds no prefix.
+# Usage: check_relative_cd <function> <body> <prefix>
+relative_count=0
+check_relative_cd() {
+    local row="hand-written $1() with [$2]" relative_repo
+    relative_count=$((relative_count + 1))
+    relative_repo="$tmp/relative-$relative_count"
+    prepare_repo "$relative_repo" '    true'
+    if [[ "$1" == build ]]; then
+        write_pkgbuild0 "$PKGBUILD0" "$2"
+    else
+        printf '\n%s() {\n%s\n}\n' "$1" "$2" >> "$PKGBUILD0"
+    fi
+    run_local || fail "mode_local failed for a $row"
+    list_tar "$relative_repo" || fail "tar -tzf failed for a $row"
+    diff <(printf '%s\n' "$3café.txt" "$3payload.txt") <(LC_ALL=C sort "$tmp/list") > "$tmp/relative.diff" \
+        || fail "the tarball of a $row should have the prefix [$3]"
+}
+for function_name in prepare build check package; do
+    check_relative_cd "$function_name" '    cd "$pkgname-$pkgver"' demo-1.0.0/
+done
+for cd_dir in '"${pkgname}-${pkgver}"' '$pkgname-$pkgver' '"$pkgname"-"$pkgver"' '"demo-$pkgver"' 'demo-${pkgver}' \
+    '"$pkgname-$pkgver/src"' '${pkgname}-${pkgver}/ || return 1' '"$pkgname-$pkgver" && true' '"$pkgname-$pkgver"; true'; do
+    check_relative_cd build "    cd $cd_dir" demo-1.0.0/
+done
+check_relative_cd build '    cd "${pkgname}_v$pkgver"' demo_v1.0.0/
+check_relative_cd build '    # cd elsewhere
+    true
+    cd "$srcdir"
+    cd "$pkgname-$pkgver"' demo-1.0.0/
+# The versioned directory of another phase wins over a leading cd "$srcdir/<dir>" in build().
+check_relative_cd build '    cd "$srcdir/vendor"
+}
+
+package() {
+    cd "$pkgname-$pkgver"' demo-1.0.0/
+for cd_dir in src '"$srcdir"' .. '"stage-$pkgver"' '"$pkgname"' '"$pkgver"' '"$pkgname-$pkgver-extra"' '"$pkgname_$pkgver"' \
+    '"$pkgdir/$pkgname-$pkgver"'; do
+    check_relative_cd build "    cd $cd_dir" ""
+done
+check_relative_cd build '    cd vendor
+    cd "$pkgname-$pkgver"' ""
+check_relative_cd build '    # cd "$pkgname-$pkgver"
+    echo cd "$pkgname-$pkgver"' ""
+# A helper is no phase: it runs wherever its caller is.
+check_relative_cd _helper '    cd "$pkgname-$pkgver"' ""
+
+prepare_repo "$tmp/relative-one-line" '    true'
+sed -i '/^build()/,$d' "$PKGBUILD0"
+printf '%s\n' 'build() { cd "$pkgname-$pkgver"; make; }' >> "$PKGBUILD0"
+run_local || fail "mode_local failed for a one-line build() with a relative cd"
+list_tar "$tmp/relative-one-line" || fail "tar -tzf failed for a one-line build() with a relative cd"
+grep -Fqx 'demo-1.0.0/payload.txt' "$tmp/list" || fail "a one-line build() with a relative cd got no prefix"
+
+# In a generated template the same line is configured and enters a project subdirectory.
+prepare_repo "$tmp/relative-stamped" '    cd "$pkgname-$pkgver"'
+: > "$AUR_DIR/.PKGBUILD.0.stamp"
+run_local || fail "mode_local failed for a stamped template with a relative cd"
+list_tar "$tmp/relative-stamped" || fail "tar -tzf failed for a stamped template with a relative cd"
+grep -Fqx 'payload.txt' "$tmp/list" || fail "a stamped template with a relative cd should keep the tarball flat"
+
 # $srcdir itself and its parent name no directory, so the tarball stays flat.
 for dot_dir in . ..; do
     prepare_repo "$tmp/dot-dir$dot_dir" "    cd \"\$srcdir/$dot_dir\""

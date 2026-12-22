@@ -271,8 +271,9 @@ aurgen_check_release_collisions() {
 }
 
 # Print the directory <template> expects its tarball to unpack into, or nothing for a flat
-# tarball. Archive, signed-tag and some hand-written build() functions cd into $srcdir/<dir>,
-# which a flat tarball leaves missing. local and aur mode both take their layout from here.
+# tarball. Archive, signed-tag and some hand-written functions cd into $srcdir/<dir>, or into the
+# relative $pkgname-$pkgver, which a flat tarball leaves missing. local and aur mode both take
+# their layout from here.
 # Usage: aurgen_template_source_dir <template>
 aurgen_template_source_dir() {
     local template="$1" cd_line="" source_dir="" stamped=0
@@ -285,10 +286,44 @@ aurgen_template_source_dir() {
     fi
     # A cd into the source root counts (its first component names the version or the
     # package); in a generated archive or signed-tag template the first one comes from
-    # write_source_cd. Else build()'s own leading cd "$srcdir/<dir>" of a hand-written
-    # template counts; a prepare() line such as cd "$srcdir/vendor" does not.
+    # write_source_cd. Else the relative release cd of a hand-written template counts, then
+    # build()'s own leading cd "$srcdir/<dir>"; a prepare() line such as cd "$srcdir/vendor"
+    # does not.
     # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
     cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$template" || true)
+    if [[ -z "$cd_line" ]] && (( ! stamped )); then
+        # makepkg starts each phase in $srcdir, so only the first cd of a phase, or the one after
+        # a bare cd "$srcdir", is relative to it. git mode reads the same form (rel_cd_parts in
+        # modes/git.sh). A match is printed in the "$srcdir/<dir>" form resolved below.
+        cd_line=$(awk -v pkgname="$PKGNAME" '
+            # Print the first component of a cd when it is the package name followed by $pkgver.
+            function release_cd(line,    comp, base) {
+                sub(/^[[:space:]]*cd[[:space:]]+/, "", line)
+                gsub(/"/, "", line)
+                comp = line
+                sub(/[\/[:space:];&|()<>].*/, "", comp)
+                base = comp
+                if (!sub(/[-_]v?\$(pkgver|\{pkgver\})$/, "", base)) return 0
+                # An unbraced $pkgname_ is another variable.
+                if (base != pkgname && base != "${pkgname}" && (base != "$pkgname" || comp ~ /^\$pkgname_/)) return 0
+                print "cd \"$srcdir/" comp "\""
+                return 1
+            }
+            /^(prepare|build|check|package)\(\)/ {
+                in_phase = 1
+                one_line = ($0 ~ /\}[[:space:]]*$/)
+                sub(/^[a-z]+\(\)[[:space:]]*\{?/, "")
+            }
+            /^\}/ { in_phase = 0 }
+            !in_phase { next }
+            /^[[:space:]]*cd([[:space:];&|]|$)/ &&
+            !/^[[:space:]]*cd[[:space:]]+"?\$(srcdir|\{srcdir\})"?\/?"?[[:space:]]*([;&|#]|$)/ {
+                if (release_cd($0)) exit
+                in_phase = 0
+            }
+            one_line { in_phase = 0; one_line = 0 }
+        ' "$template") || return 1
+    fi
     if [[ -z "$cd_line" ]] && (( ! stamped )); then
         cd_line=$(awk '
             /^build\(\)/ { in_build = 1; next }
