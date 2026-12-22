@@ -507,6 +507,32 @@ done
 check_command 'if [ -d tests ]; then cd tests; fi; make root-only' || fail "a directory test condition should stay conservative"
 grep -Fq 'working directory' "$tmp/run.out" || fail "expected a warning after a test-guarded directory change"
 
+# A pipeline or list around a group applies to the group as a whole, not to its commands.
+for check_cmd in 'yes | (cd tests && make unit)' 'yes | { cd tests && make unit; }' \
+    'yes | (cd tests && make unit); make root-only' 'yes | { cd tests; make unit; }; make root-only' \
+    'yes | (cd tests && make unit) | cat; make root-only' 'yes | (:); cd tests && make unit' \
+    'yes | { :; }; cd tests; make unit' \
+    'yes | (cd tests && (make unit; cd ..; make root-only) && make unit); make root-only' \
+    'probe && { cd tests && make unit; }' 'cd tests && (:) & make root-only' \
+    '(probe && exit 0) && make root-only' 'yes | { probe && exit 0; } && make root-only' \
+    'if { cd tests; }; then make unit; else make root-only; fi'; do
+    check_command "$check_cmd" || fail "'$check_cmd' should check each make in its own directory"
+    [[ ! -s "$tmp/run.out" ]] || fail "'$check_cmd' should check every make without warnings"
+done
+for check_cmd in 'yes | (cd tests && make root-only)' 'yes | { cd tests; make root-only; }' \
+    'yes | (:); cd tests; make root-only' 'cd tests || { echo no; exit 1; }; make root-only'; do
+    if check_command "$check_cmd"; then
+        fail "'$check_cmd' should fail for a target found only at the root"
+    fi
+    grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" ||
+        fail "'$check_cmd' should name the tagged subdirectory Makefile"
+done
+for check_cmd in 'probe && { cd tests; }; make root-only' '(probe) && cd tests; make root-only' \
+    '{ cd tests; } || make root-only' 'if yes | (:) then cd tests; make root-only; fi'; do
+    check_command "$check_cmd" || fail "'$check_cmd' should warn after a directory change that can be skipped"
+    grep -Fq 'working directory' "$tmp/run.out" || fail "'$check_cmd' should warn about the working directory"
+done
+
 check_command 'cd "$build_dir" && make missing' || fail "an unknown working directory should warn"
 grep -Fq 'working directory' "$tmp/run.out" || fail "expected an unknown working directory warning"
 check_command 'probe && cd tests; make root-only' || fail "a directory change that can be skipped should warn"
@@ -521,6 +547,38 @@ for check_cmd in 'make -f other.mk missing' 'make --file=other.mk missing' 'make
     check_command "$check_cmd" || fail "'$check_cmd' should warn instead of refusing"
     grep -Fq 'supplied on the command line' "$tmp/run.out" || fail "'$check_cmd' should warn about command-line makefiles or rules"
 done
+
+# The build can generate a Makefile that the tag does not track. A generator in the
+# directory or at the root makes the target unknown; without one it is refused.
+gen_idx=0
+for generator in tests/Makefile.am tests/Makefile.in tests/CMakeLists.txt tests/tests.pro \
+    configure configure.ac configure.in CMakeLists.txt demo.pro; do
+    gen_idx=$((gen_idx + 1))
+    repo="$(new_repo "generated-makefile-$gen_idx")"
+    mkdir -p "$repo/tests"
+    printf 'x\n' > "$repo/tests/unit.sh"
+    printf 'x\n' > "$repo/$generator"
+    git -C "$repo" add tests "$generator"
+    commit_makefile "$repo" $'all:\n\t@true\n'
+    git -C "$repo" tag v1.0.0
+    check_command 'make -C tests check' || fail "a tests/Makefile that $generator can generate should warn"
+    grep -Fq "Cannot verify 'make check' in check(): v1.0.0:tests has no Makefile, but the build may generate it from $generator." "$tmp/run.out" ||
+        fail "expected a warning that names $generator"
+    # A tracked Makefile is still checked.
+    check_command 'make check' && fail "$generator should not excuse a target missing from the tracked root Makefile"
+    grep -Fq "$(refuse_msg check)" "$tmp/run.err" || fail "expected a refusal for the root Makefile beside $generator"
+done
+# A generator in an unrelated directory, or a directory with a generator's name, does not count.
+repo="$(new_repo no-makefile-generator)"
+mkdir -p "$repo/tests/configure" "$repo/other"
+printf 'x\n' > "$repo/tests/configure/unit.sh"
+printf 'x\n' > "$repo/other/Makefile.am"
+git -C "$repo" add tests other
+commit_makefile "$repo" $'all:\n\t@true\n'
+git -C "$repo" tag v1.0.0
+check_command 'make -C tests check' && fail "tests/ without a Makefile or a generator should be refused"
+grep -Fq "check() runs 'make check', but v1.0.0:tests has no Makefile." "$tmp/run.err" ||
+    fail "expected a refusal for tests/ without a Makefile"
 
 repo="$(new_repo dynamic-rule)"
 commit_makefile "$repo" $'CHECKS := integration\n$(CHECKS):\n\t@true\n'
@@ -658,6 +716,8 @@ if [[ -f "$guide" ]]; then
     fi
     command grep -Fq -- 'with `-C` or `--directory`' <<<"$check_section" ||
         fail "doc/PKGBUILD-GENERATION.md should say make -C and --directory lines are checked"
+    command grep -Fq -- '(`Makefile.am`, `Makefile.in`, `configure`, `configure.ac`, `configure.in`, `CMakeLists.txt` or `*.pro`)' <<<"$check_section" ||
+        fail "doc/PKGBUILD-GENERATION.md should list the files that can generate a Makefile"
     command grep -Fq -- 'on the command line with `-f`, `--file`, `--makefile`, `-E` or `--eval`' <<<"$check_section" ||
         fail "doc/PKGBUILD-GENERATION.md should list the command-line overrides that skip verification"
 fi

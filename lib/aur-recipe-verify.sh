@@ -157,6 +157,41 @@ _aur_merge_check_dirs() {
     fi
 }
 
+# Open a '(' or '{' group in the state of _aur_check_make_commands. The pipeline and the
+# list around the group apply to the group as a whole, not to the commands in it.
+_aur_open_check_group() {
+    if (( ! pipeline )) && [[ "$prev_sep" != '&&' && "$prev_sep" != '||' ]]; then list_dir="$cwd"; fi
+    group_frames+=("$1" "$cwd" "$list_dir" "$skipped" "$pipeline" "$prev_sep" "$negate")
+    pipeline=0 prev_sep="" negate=0 group_closed=0
+}
+
+# Close the group and resolve it like one command. The separator after it is still unknown.
+_aur_close_check_group() {
+    local entry_pipeline entry_negate merged="$cond_success"
+    pipeline=0 prev_sep="" negate=0
+    if (( ! ${#group_frames[@]} )) || [[ "${group_frames[-7]}" != "$1" ]]; then return 0; fi
+    closed_cwd="${group_frames[-6]}" list_dir="${group_frames[-5]}" skipped="${group_frames[-4]}"
+    entry_pipeline="${group_frames[-3]}" closed_sep="${group_frames[-2]}" entry_negate="${group_frames[-1]}"
+    group_frames=("${group_frames[@]:0:${#group_frames[@]}-7}")
+    group_closed=1
+    _aur_merge_check_dirs merged "$cond_failure"
+    if [[ "$1" == '(' ]] || (( entry_pipeline )); then
+        # A cd or exit in a subshell does not affect the shell around it.
+        cwd="$closed_cwd" cond_success="$closed_cwd" cond_failure="$closed_cwd"
+    elif [[ "$merged" != "$cwd" ]]; then
+        # The last command gives a brace group its success and failure paths, unless a
+        # compound command or a background job came after it.
+        cond_success="$cwd" cond_failure="$cwd"
+    fi
+    if (( entry_negate )); then merged="$cond_success" cond_success="$cond_failure" cond_failure="$merged"; fi
+    case "$closed_sep" in
+        '&&') _aur_merge_check_dirs cond_failure "$skipped" ;;
+        '||') _aur_merge_check_dirs cond_success "$skipped" ;;
+    esac
+    cwd="$cond_success"
+    _aur_merge_check_dirs cwd "$cond_failure"
+}
+
 # shellcheck disable=SC2016 # Match the source directory as written by write_source_cd.
 _aur_check_make_commands() {
     local body="$1"$'\n' cwd=/ source_root='$srcdir'
@@ -165,14 +200,15 @@ _aur_check_make_commands() {
         archive) source_root+="/${GH_REPO:-${REPO_NAME:-${PKGNAME:-}}}"'-$pkgver'; cwd="" ;;
         signed-tag) source_root+='/$pkgname'; cwd="" ;;
     esac
-    local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=() subshell_dirs=()
-    # Brace groups record their entry and list directories for a following & or |.
+    local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=()
+    # An open group records its kind, entry and list directories, skipped path, pipeline
+    # flag, preceding separator and negation.
     # if frames record whether branches split, an else, the condition's failure path,
     # and the merged ends of finished branches. case states are word, pattern or body.
-    local -a group_cwds=() group_lists=() if_split=() if_else=() if_fail=() if_ends=() case_states=()
+    local -a group_frames=() if_split=() if_else=() if_fail=() if_ends=() case_states=()
     local tok="" ch next sep prev_sep="" closer operand="" doc line
     local success failure skipped=- list_dir="$cwd" pipeline=0 swap ends
-    local cond_success="$cwd" cond_failure="$cwd" in_cond=0 negate=0 group_closed=0 closed_cwd="" closed_list=""
+    local cond_success="$cwd" cond_failure="$cwd" in_cond=0 negate=0 group_closed=0 closed_cwd="" closed_sep=""
     local in_tok=0 in_sq=0 in_dq=0 escaped=0 quoted=0 expands=0 braces=1 conditional=0 redir i n=${#body}
     for (( i = 0; i < n; i++ )); do
         ch="${body:i:1}"
@@ -295,20 +331,12 @@ _aur_check_make_commands() {
                 elif (( ! quoted && ! ${#cmd_args[@]} )); then
                     case "$tok" in
                         '{')
-                            braces=$((braces + 1)) negate=0 in_tok=0
-                            group_cwds+=("$cwd")
-                            if (( ! pipeline )) && [[ "$prev_sep" != '&&' && "$prev_sep" != '||' ]]; then
-                                group_lists+=("$cwd")
-                            else
-                                group_lists+=("$list_dir")
-                            fi
+                            braces=$((braces + 1)) in_tok=0
+                            _aur_open_check_group '{'
                             ;;
                         '}')
                             braces=$((braces - 1)); (( braces )) || return 0; in_tok=0
-                            if (( ${#group_cwds[@]} )); then
-                                closed_cwd="${group_cwds[-1]}" closed_list="${group_lists[-1]}" group_closed=1
-                                unset 'group_cwds[-1]' 'group_lists[-1]'
-                            fi
+                            _aur_close_check_group '{'
                             ;;
                         if)
                             conditional=$((conditional + 1)) in_tok=0 in_cond=1
@@ -420,11 +448,16 @@ _aur_check_make_commands() {
                 fi
                 cmd_args=() cmd_expands=()
             elif (( group_closed )); then
-                # A brace group run in the background or in a pipeline is a subshell.
+                prev_sep="$sep" swap="$cwd"
                 case "$sep" in
-                    '&') cwd="$closed_list" prev_sep='&' cond_success="$closed_list" cond_failure="$closed_list" ;;
-                    '|'|'|&') cwd="$closed_cwd" pipeline=1 ;;
+                    '&&') cwd="$cond_success" skipped="$cond_failure" ;;
+                    '||') cwd="$cond_failure" skipped="$cond_success" ;;
+                    # A brace group run in the background or in a pipeline is a subshell.
+                    '&') cwd="$list_dir" cond_success="$list_dir" cond_failure="$list_dir" ;;
+                    '|'|'|&') cwd="$closed_cwd" prev_sep="$closed_sep" pipeline=1 ;;
                 esac
+                # A path that only an assumed cd rules out is unknown, not unreachable.
+                if [[ "$cwd" == - && "$swap" != - ]]; then cwd=""; fi
             fi
             group_closed=0
             # In a case pattern, ( and ) delimit the pattern instead of a subshell.
@@ -432,20 +465,8 @@ _aur_check_make_commands() {
             case "$sep" in
                 'pattern)') case_states[-1]=body; sep=')' ;;
                 pattern*) sep="${sep#pattern}" ;;
-                '(')
-                    success="$cwd" negate=0
-                    if [[ "$prev_sep" == '&&' || "$prev_sep" == '||' ]]; then _aur_merge_check_dirs success "$skipped"; fi
-                    subshell_dirs+=("$success")
-                    prev_sep=""
-                    ;;
-                ')')
-                    if (( ${#subshell_dirs[@]} )); then
-                        cwd="${subshell_dirs[-1]}"
-                        unset 'subshell_dirs[-1]'
-                    fi
-                    cond_success="$cwd" cond_failure="$cwd"
-                    prev_sep=""
-                    ;;
+                '(') _aur_open_check_group '(' ;;
+                ')') _aur_close_check_group '(' ;;
                 ';')
                     # ;; ;& and ;;& end a case branch; the next word is a pattern.
                     if (( ${#case_states[@]} )) && [[ "${case_states[-1]}" == body && ( "$next" == ';' || "$next" == '&' ) ]]; then
@@ -646,9 +667,30 @@ _aur_path_is_shipped() {
     return 1
 }
 
+# Print the tracked file that can generate a Makefile in the directory: one in the directory
+# itself, or one at the root, whose configure step can write Makefiles in subdirectories.
+_aur_find_makefile_generator() {
+    local prefix="$1" dir rec name
+    local -a entries=()
+    for dir in "$prefix" ""; do
+        mapfile -d '' entries < <(git -C "$PROJECT_ROOT" ls-tree -z "${git_ref}:${dir%/}" 2>>"$AURGEN_ERROR_LOG")
+        for rec in "${entries[@]}"; do
+            [[ "$rec" == *" blob "* ]] || continue
+            name="${rec#*$'\t'}"
+            case "$name" in
+                Makefile.am|Makefile.in|configure|configure.ac|configure.in|CMakeLists.txt|*.pro)
+                    printf '%s\n' "$dir$name"
+                    return 0
+                    ;;
+            esac
+        done
+    done
+    return 1
+}
+
 _aur_check_makefile_targets() {
     local dir="$1" prefix="${1#/}" name found="" entry makefile target goal pattern match msg uncertain=""
-    local delivery="release tarball" left_out shipped
+    local delivery="release tarball" left_out shipped generator
     shift
     local -A defined=()
     local -a patterns=() suffix_rules=()
@@ -702,6 +744,10 @@ _aur_check_makefile_targets() {
             continue
         fi
         if [[ -z "$found" ]]; then
+            if generator=$(_aur_find_makefile_generator "$prefix"); then
+                warn "[aur] Cannot verify 'make ${target}' in check(): ${ref}${prefix:+:${prefix%/}} has no Makefile, but the build may generate it from ${generator}."
+                continue
+            fi
             err "[aur] check() runs 'make ${target}', but ${ref}${prefix:+:${prefix%/}} has no Makefile.${left_out} Tag a release that contains it, or change package.check."
             exit 1
         fi
