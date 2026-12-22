@@ -352,6 +352,24 @@ run shadow-push-gone aur-push || fail "aur-push refused a commit without a copy 
 git -C "$upstream" cat-file -e master:fix.patch 2>/dev/null && fail "aur-push did not publish the fix.patch removal" shadow-push-gone
 export FAKE_SRCINFO="$tmp/patch.srcinfo"
 
+# A clone whose .gitignore ignores all but its known files still takes a new extra file, and
+# nothing else those rules ignore.
+printf '*\n!.gitignore\n!PKGBUILD\n!.SRCINFO\n' > "$clone/.gitignore"
+if ! { git -C "$clone" add .gitignore && git -C "$clone" commit -q -m 'Ignore unknown files' \
+    && git -C "$clone" push -q origin master; } 2>"$tmp/ignore-push.err"; then
+    fail "could not publish .gitignore to the AUR remote" ignore-push
+fi
+printf 'local\n' > "$clone/local.log"
+printf 'ignored by the clone\n' > "$repo/aur/ignored.patch"
+write_config 'extra_files: [fix.patch, ignored.patch]'
+run ignored-deploy aur-deploy || fail "aur-deploy refused a new extra file the clone's .gitignore ignores" ignored-deploy
+[[ "$(git -C "$upstream" show master:ignored.patch)" == 'ignored by the clone' ]] \
+    || fail "aur-deploy did not publish the ignored extra file" ignored-deploy
+git -C "$upstream" cat-file -e master:local.log 2>/dev/null \
+    && fail "aur-deploy published an ignored file it did not select" ignored-deploy
+[[ -z "$(git -C "$clone" status --porcelain)" ]] || fail "aur-deploy of an ignored extra file left the clone dirty" ignored-deploy
+rm -f "$clone/local.log" "$repo/aur/ignored.patch"
+
 # Effective configuration reports the list in both forms.
 write_config 'extra_files: fix.patch, LICENSE fix.patch'
 run eff-json --json config show effective || fail "--json config show effective failed" eff-json

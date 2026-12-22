@@ -1121,8 +1121,10 @@ _aur_check_push_destination() {
 
 # Compare with origin's fetched master, or the cached ref when a fetch fails. read-only compares
 # with the tip origin serves now and sets AUR_UPSTREAM_TIP to it; an origin it cannot query fails.
+# Returns 4 when origin could not be reached and there is no cached ref to compare with.
 _aur_upstream_status() {
     local repo="$1" push_enabled="$2" fetch_mode="${3:-fetch}" upstream="$AUR_PUBLISH_REF" tracking branch remotes refs
+    local fetched=""
     local -a git_cmd=(_aur_clone_git "$repo")
     AUR_UPSTREAM_TIP=""
     aur_apply_ssh_key git_cmd
@@ -1156,7 +1158,7 @@ _aur_upstream_status() {
         # Refresh only origin/master: a plain fetch follows the clone's fetch mappings, tagOpt and
         # prune settings, which can move or delete unrelated refs and local tags. An origin without
         # master has nothing to fetch, and the cached state stays the reference.
-        local fetched=false
+        fetched=false
         if refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}"); then
             refs=$(awk -F '\t' '$2 == "refs/heads/master"' <<< "$refs") || return 2
             if [[ -z "$refs" ]] || _aur_fetch_publish_ref "${git_cmd[@]}"; then
@@ -1198,9 +1200,11 @@ _aur_upstream_status() {
         return 0
     fi
     # Pushing to master drops nothing when origin has no master branch yet.
-    refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 2
+    refs=$("${git_cmd[@]}" ls-remote --refs -- origin refs/heads/master 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 4
     refs=$(awk -F '\t' '$2 == "refs/heads/master"' <<< "$refs") || return 2
-    [[ -z "$refs" ]] || return 2
+    [[ -n "$refs" ]] || return 0
+    [[ "$fetched" != false ]] || return 4
+    return 2
 }
 
 # Return 0 to proceed, 1 for a non-ancestor, and 2 when ancestry cannot be verified.
@@ -1210,7 +1214,10 @@ _aur_upstream_status() {
 aur_upstream_contained() {
     local status=0
     _aur_upstream_status "$1" "${2:-true}" "${3:-fetch}" || status=$?
-    if (( status == 2 || status > 3 )); then
+    if (( status == 4 )); then
+        err "[aur-integration] Cannot verify ancestry in $1: origin could not be reached to fetch its master, and the clone has no earlier fetch of it to check against. Check the connection and the AUR SSH access, then retry."
+        return 2
+    elif (( status == 2 || status > 3 )); then
         err "[aur-integration] Cannot verify ancestry in $1. Check the upstream ref and Git objects before retrying."
         return 2
     fi
@@ -1934,7 +1941,9 @@ _aur_deploy_to_repo() {
         fi
     done
     
-    if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" add -- "${stage_files[@]}"; then
+    # -f: the list holds only files aurgen selected, and a clone's .gitignore can ignore all but
+    # the files it already tracks.
+    if ! GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$aur_repo_path" add -f -- "${stage_files[@]}"; then
         _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
         err "[aur-integration] Failed to stage files for commit"
         return 1

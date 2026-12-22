@@ -332,7 +332,7 @@ if ! cmp -s "$AUR_DIR/demo.install" "$tmp/aur/$PKGNAME/demo.install"; then
     echo "install file was not copied"
     exit 1
 fi
-if ! grep -F -q "add -- PKGBUILD .SRCINFO demo.install" "$GIT_ARGV_LOG"; then
+if ! grep -F -q "add -f -- PKGBUILD .SRCINFO demo.install" "$GIT_ARGV_LOG"; then
     echo "git add did not name the install file"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -348,7 +348,7 @@ printf "pkgver=%s\ninstall='-f'\n" "$PKGVER" > "$PKGBUILD"
 printf 'post_install() { :; }\n' > "$AUR_DIR/-f"
 : > "$GIT_ARGV_LOG"
 mode_aur_deploy >"$tmp/out" 2>"$tmp/mode.err" || true
-if ! grep -F -q "add -- PKGBUILD .SRCINFO -f" "$GIT_ARGV_LOG"; then
+if ! grep -F -q "add -f -- PKGBUILD .SRCINFO -f" "$GIT_ARGV_LOG"; then
     echo "git add did not stage the -f install file after --"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -367,7 +367,7 @@ if ! grep -F -q "install file not found" "$tmp/mode.err"; then
     cat "$tmp/mode.err"
     exit 1
 fi
-if grep -F -q "add -- PKGBUILD .SRCINFO missing.install" "$GIT_ARGV_LOG"; then
+if grep -F -q "add -f -- PKGBUILD .SRCINFO missing.install" "$GIT_ARGV_LOG"; then
     echo "missing install file was staged"
     cat "$GIT_ARGV_LOG"
     exit 1
@@ -564,7 +564,7 @@ if dry_run=0 deploy_to_aur "$PKGNAME" >"$tmp/skip.out" 2>"$tmp/skip.err"; then
     exit 1
 fi
 grep -F -q 'b2sums is SKIP for downloaded source' "$tmp/skip.err" || { echo "SKIP refusal did not explain itself"; cat "$tmp/skip.err"; exit 1; }
-if grep -F -q 'add -- PKGBUILD' "$GIT_ARGV_LOG"; then
+if grep -F -q 'add -f -- PKGBUILD' "$GIT_ARGV_LOG"; then
     echo "deploy_to_aur staged files despite a SKIP checksum"
     exit 1
 fi
@@ -588,7 +588,7 @@ if dry_run=0 deploy_to_aur "$PKGNAME" >"$tmp/localsrc.out" 2>"$tmp/localsrc.err"
     exit 1
 fi
 grep -F -q 'names demopkg-1.0.tar.gz, a local file the AUR build cannot fetch' "$tmp/localsrc.err" || { echo "local-source refusal did not explain itself"; cat "$tmp/localsrc.err"; exit 1; }
-if grep -F -q 'add -- PKGBUILD' "$GIT_ARGV_LOG"; then
+if grep -F -q 'add -f -- PKGBUILD' "$GIT_ARGV_LOG"; then
     echo "deploy_to_aur staged files for a local-mode source"
     exit 1
 fi
@@ -877,7 +877,7 @@ seed_clone_markers() {
 
 assert_clone_untouched() {
     local label="$1"
-    if grep -F -q "add -- PKGBUILD" "$GIT_ARGV_LOG"; then
+    if grep -F -q "add -f -- PKGBUILD" "$GIT_ARGV_LOG"; then
         echo "$label staged files"
         cat "$GIT_ARGV_LOG"
         exit 1
@@ -924,7 +924,7 @@ assert_deploy_copied() {
         cat "$tmp/ident.err"
         exit 1
     fi
-    if ! grep -F -q "add -- PKGBUILD .SRCINFO" "$GIT_ARGV_LOG"; then
+    if ! grep -F -q "add -f -- PKGBUILD .SRCINFO" "$GIT_ARGV_LOG"; then
         echo "$label did not stage files"
         cat "$GIT_ARGV_LOG"
         exit 1
@@ -1021,6 +1021,81 @@ assert_deploy_copied() {
     if [[ "$refs_after" != "$refs_before" ]]; then
         echo "real behind deploy fetched, wrote or pruned refs besides origin/master"
         printf 'before:\n%s\nafter:\n%s\n' "$refs_before" "$refs_after"
+        exit 1
+    fi
+) || exit 1
+
+# An unreachable origin with no earlier fetch refuses the deploy and names the connection.
+# A clone whose .gitignore ignores all but its known files still takes a new install file.
+(
+    export PATH="${PATH#"$stub:"}"
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C GIT_ALLOW_PROTOCOL=file:ssh
+    AUR_REPO_DIR="$tmp/ignore-aur"
+    AUR_VALIDATE_BEFORE_PUSH=false
+    AUR_SSH_KEY=""
+    AUR_GIT_USER_NAME="tester"
+    AUR_GIT_USER_EMAIL="tester@example.com"
+    aur_web_version() { :; }
+    clone="$AUR_REPO_DIR/$PKGNAME"
+    origin="$tmp/ignore-origin.git"
+    git init -q --bare --initial-branch=master "$origin" || exit 1
+    git init -q -b master "$clone" || exit 1
+    git -C "$clone" remote add origin "ssh://aur@aur.archlinux.org/$PKGNAME.git" || exit 1
+    git -C "$clone" config branch.master.remote origin || exit 1
+    git -C "$clone" config branch.master.merge refs/heads/master || exit 1
+    git -C "$clone" config commit.gpgsign false || exit 1
+    PKGBUILD="$tmp/ignore.PKGBUILD"
+    SRCINFO="$tmp/ignore.SRCINFO"
+    printf 'pkgname=%s\npkgver=1\npkgrel=1\ninstall=ignored.install\n' "$PKGNAME" > "$PKGBUILD"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tinstall = ignored.install\n\npkgname = %s\n' "$PKGNAME" "$PKGNAME" > "$SRCINFO"
+    printf 'post_install() { :; }\n' > "$tmp/ignored.install"
+
+    export AUR_FAKE_REMOTE="$tmp/ignore-unreachable.git"
+    for AUR_AUTO_PUSH in true false; do
+        if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ignore.out" 2>|"$tmp/ignore.err"; then
+            echo "first deploy accepted an unreachable origin (auto_push=$AUR_AUTO_PUSH)"
+            exit 1
+        fi
+        if ! grep -F -q "Cannot verify ancestry in $clone: origin could not be reached" "$tmp/ignore.err" \
+            || ! grep -F -q "Check the connection" "$tmp/ignore.err" || grep -F -q "Git objects" "$tmp/ignore.err"; then
+            echo "first deploy did not name the unreachable origin (auto_push=$AUR_AUTO_PUSH)"
+            cat "$tmp/ignore.err"
+            exit 1
+        fi
+        if git -C "$clone" rev-parse -q --verify HEAD >/dev/null || [[ -e "$clone/PKGBUILD" || -e "$clone/ignored.install" ]]; then
+            echo "refused offline deploy changed the clone (auto_push=$AUR_AUTO_PUSH)"
+            exit 1
+        fi
+    done
+
+    # A damaged origin/master is no connection problem, even while origin is unreachable.
+    mkdir -p "$clone/.git/refs/remotes/origin" || exit 1
+    printf 'unreadable ref\n' > "$clone/.git/refs/remotes/origin/master"
+    if dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ignore.out" 2>|"$tmp/ignore.err" \
+        || ! grep -F -q "Check the upstream ref and Git objects" "$tmp/ignore.err"; then
+        echo "deploy did not report the damaged origin/master"
+        cat "$tmp/ignore.err"
+        exit 1
+    fi
+    rm -- "$clone/.git/refs/remotes/origin/master" || exit 1
+
+    export AUR_FAKE_REMOTE="$origin"
+    AUR_AUTO_PUSH=true
+    printf '*\n!.gitignore\n!PKGBUILD\n!.SRCINFO\n' > "$clone/.gitignore"
+    git -C "$clone" add .gitignore || exit 1
+    git -C "$clone" -c user.name=tester -c user.email=tester@example.com commit -qm 'Ignore unknown files' || exit 1
+    git -C "$clone" push -q origin master || exit 1
+    if ! dry_run=0 deploy_to_aur "$PKGNAME" >|"$tmp/ignore.out" 2>|"$tmp/ignore.err"; then
+        echo "deploy refused a new install file the clone's .gitignore ignores"
+        cat "$tmp/ignore.err"
+        exit 1
+    fi
+    if [[ "$(git -C "$origin" show master:ignored.install)" != "$(cat "$tmp/ignored.install")" ]]; then
+        echo "deploy did not publish the ignored install file"
+        exit 1
+    fi
+    if [[ -n "$(git -C "$clone" status --porcelain)" ]]; then
+        echo "deploy of an ignored install file left the clone dirty"
         exit 1
     fi
 ) || exit 1
