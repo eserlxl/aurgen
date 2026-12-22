@@ -1645,6 +1645,14 @@ cp -a "$base_bin" "$cc_bin"
 ln -sf "$(command -v perl)" "$cc_bin/perl"
 (cd "$cc_repo" && PATH="$cc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/cc.out" 2>|"$tmp/cc.err" || true
 grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc.out" || fail "doctor called a compiled project without a build system no-build" "$tmp/cc.out"
+grep -Fq 'unknown (compiled sources found, but no build system detected)' "$tmp/cc.out" || fail "doctor did not say compiled sources were found" "$tmp/cc.out"
+# Without compiled sources or payload files the detail still says nothing was found.
+bare_repo="$tmp/bare-repo"
+mkdir -p "$bare_repo"
+git -C "$bare_repo" init -q -b main
+git -C "$bare_repo" remote add origin "https://github.com/example/bare-demo.git"
+(cd "$bare_repo" && PATH="$cc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/bare.out" 2>|"$tmp/bare.err" || true
+grep -Fq 'unknown (no manifest or payload files found)' "$tmp/bare.out" || fail "doctor changed the build system detail of an empty project" "$tmp/bare.out"
 
 
 # A check() make target the Makefile lacks fails doctor, as aurgen aur would refuse it.

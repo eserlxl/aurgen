@@ -370,4 +370,27 @@ run_aurgen "$c_repo" "$tmp/tsv.out" "$tmp/tsv.err" config detect || \
     fail_with "config detect failed on a target-specific variable" "$tmp/tsv.out" "$tmp/tsv.err"
 grep -Fxq "  install_mode: copy-rules" "$tmp/tsv.out" || fail_with "target-specific variable reported as an install rule" "$tmp/tsv.out"
 
+# 10. Compiled sources without a detected build system get placeholder steps from
+# gen_pkgbuild0, so detect must not present the project as no-build.
+src_repo="$tmp/src-repo"
+mkdir -p "$src_repo/src"
+git -C "$src_repo" init -q -b main
+git -C "$src_repo" remote add origin "https://github.com/example/src-demo.git"
+printf 'int main(void) { return 0; }\n' >| "$src_repo/src/main.c"
+printf '# src-demo\n' >| "$src_repo/README.md"
+git -C "$src_repo" add src/main.c README.md
+run_aurgen "$src_repo" "$tmp/src.out" "$tmp/src.err" config detect || \
+    fail_with "config detect failed on compiled sources without a build system" "$tmp/src.out" "$tmp/src.err"
+grep -Fxq "  build_system: unknown" "$tmp/src.out" || fail_with "expected unknown build_system" "$tmp/src.out"
+grep -Fxq "  install_mode: placeholder" "$tmp/src.out" || fail_with "expected placeholder install_mode" "$tmp/src.out"
+run_aurgen "$src_repo" "$tmp/json-src.out" "$tmp/json-src.err" --json config detect || \
+    fail_with "--json config detect failed on compiled sources without a build system" "$tmp/json-src.out" "$tmp/json-src.err"
+python3 - "$tmp/json-src.out" <<'PY' || fail_with "--json config detect output invalid for an unknown build system" "$tmp/json-src.out"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+assert d["build_system"] == "unknown", d
+assert d["install_mode"] == "placeholder", d
+PY
+
 echo "PASS test-config-detect.sh"

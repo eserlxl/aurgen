@@ -469,7 +469,11 @@ _config_collect_detected() {
     if [[ "$buildsys" == "make" ]] && makefile_has_install_rule "$project_root/Makefile"; then
         has_make_install=1
     fi
-    if [[ -n "$buildsys" && ( "$buildsys" != "make" || "$has_make_install" -eq 1 ) ]]; then
+    if [[ -z "$buildsys" ]]; then
+        # The same rule gen_pkgbuild0 applies: unknown gets placeholder steps, not a no-build package.
+        buildsys="$(nobuild_kind "$project_root" "$AUR_DIR")"
+        [[ "$buildsys" == none ]] || install_mode="placeholder"
+    elif [[ "$buildsys" != "make" || "$has_make_install" -eq 1 ]]; then
         install_mode="build-system"
     fi
 
@@ -622,7 +626,7 @@ _config_collect_detected() {
     _CFG_DETECT_LICENSE_FOUND="$lic_found"
     _CFG_DETECT_LICENSE_FILE="$lic_file"
     _CFG_DETECT_CONFIGURED_LICENSE="${PKG_LICENSE[*]:-}"
-    _CFG_DETECT_BUILD_SYSTEM="${buildsys:-none}"
+    _CFG_DETECT_BUILD_SYSTEM="$buildsys"
     _CFG_DETECT_INSTALL_MODE="$install_mode"
     _CFG_DETECT_DETECTED_ARCH="$det_arch"
     _CFG_DETECT_ARCH="$arch_str"

@@ -371,6 +371,9 @@ _doctor_check_config() {
         # the generator then fills with placeholder build steps.
         if [[ "$(nobuild_kind "$PROJECT_ROOT" "$AUR_DIR")" == none ]]; then
             _doctor_emit PASS "Build system" "none (no-build project)"
+        elif project_compiles "$PROJECT_ROOT"; then
+            _doctor_emit WARN "Build system" "unknown (compiled sources found, but no build system detected)"
+            _doctor_hint "Set package.build and package.post_package in aurgen.install.yaml; otherwise placeholder build() and package() steps apply"
         else
             _doctor_emit WARN "Build system" "unknown (no manifest or payload files found)"
             _doctor_hint "Add source/script files or build manifest; otherwise placeholder build() steps apply"
