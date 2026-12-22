@@ -513,61 +513,67 @@ EOF
     done
 done
 
-# A package.build line that enters a project subdirectory is no source-root cd: the generated
-# template keeps the flat tarball its build() needs. Without the stamp the same template is
-# hand-written, and its leading cd names the directory the tarball unpacks into.
-subdir_repo="$tmp/subdir-build"
-mkdir -p "$subdir_repo/aur" "$subdir_repo/src"
-git -C "$subdir_repo" init -q
-git -C "$subdir_repo" config user.email "t@example.com"
-git -C "$subdir_repo" config user.name "t"
-git -C "$subdir_repo" remote add origin "https://github.com/testuser/demo.git"
-cat > "$subdir_repo/aur/aurgen.install.yaml" <<'EOF'
+# A package.build line that enters a project subdirectory is no source-root cd, even when the
+# subdirectory is named after the package or the version: the generated template keeps the
+# flat tarball its build() needs. Without the stamp the same template is hand-written, and
+# its leading cd names the directory the tarball unpacks into.
+# shellcheck disable=SC2016 # the cd directories hold makepkg variables
+for subdir_row in 'src|src' '$pkgname|demo' '$pkgname-$pkgver|demo-1.0.0'; do
+    IFS='|' read -r subdir_cd subdir <<< "$subdir_row"
+    subdir_repo="$tmp/subdir-build-$subdir"
+    mkdir -p "$subdir_repo/aur" "$subdir_repo/$subdir"
+    git -C "$subdir_repo" init -q
+    git -C "$subdir_repo" config user.email "t@example.com"
+    git -C "$subdir_repo" config user.name "t"
+    git -C "$subdir_repo" remote add origin "https://github.com/testuser/demo.git"
+    cat > "$subdir_repo/aur/aurgen.install.yaml" <<EOF
 package:
   name: demo
   check: false
   build:
-    - cd "$srcdir/src"
+    - cd "\$srcdir/$subdir_cd"
     - test -f Makefile
   post_package:
-    - install -Dm755 src/hello "$pkgdir/usr/bin/hello"
+    - install -Dm755 $subdir/hello "\$pkgdir/usr/bin/hello"
 EOF
-printf 'MIT License\n' > "$subdir_repo/LICENSE"
-printf 'hello: hello.c\n' > "$subdir_repo/src/Makefile"
-printf 'int main(void) { return 0; }\n' > "$subdir_repo/src/hello.c"
-git -C "$subdir_repo" add LICENSE src
-git -C "$subdir_repo" commit -q -m init
-git -C "$subdir_repo" tag v1.0.0
-subdir_tarball="$subdir_repo/aur/demo-1.0.0.tar.gz"
-for layout in generated handwritten; do
-    prefix="" handwritten=0
-    if [[ "$layout" == handwritten ]]; then
-        prefix=src/ handwritten=1
-        rm -f -- "$subdir_repo/aur/.PKGBUILD.0.stamp"
-    fi
-    for mode in aur local; do
-        rm -f -- "$subdir_tarball" "$subdir_tarball.sig"
-        HANDWRITTEN="$handwritten" run_mode_aur_repo "$subdir_repo" "$tmp/subdir.out" "$tmp/subdir.err" "$mode" \
-            || fail "mode_$mode failed with a $layout subdirectory build" "$tmp/subdir.err"
-        tar -tzf "$subdir_tarball" > "$tmp/subdir.members" || fail "unreadable $layout subdirectory $mode tarball"
-        diff <(printf '%s\n' "${prefix}LICENSE" "${prefix}src/Makefile" "${prefix}src/hello.c") \
-            <(grep -v '/$' "$tmp/subdir.members" | LC_ALL=C sort) > "$tmp/subdir.diff" \
-            || fail "the $layout subdirectory $mode tarball lists other files than expected" "$tmp/subdir.diff"
-        [[ "$layout" == generated ]] || continue
-        # makepkg is a stub here, so run the generated build() on the unpacked tarball.
-        rm -rf -- "$tmp/subdir-src"
-        mkdir -p "$tmp/subdir-src"
-        tar -xzf "$subdir_tarball" -C "$tmp/subdir-src" || fail "cannot unpack the subdirectory $mode tarball"
-        (
-            set -e
-            srcdir="$tmp/subdir-src"
-            cd "$srcdir"
-            # shellcheck source=/dev/null
-            source "$subdir_repo/aur/PKGBUILD.0"
-            build
-        ) > "$tmp/subdir.build" 2>&1
-        # shellcheck disable=SC2181 # a condition would switch off errexit inside the subshell
-        (( $? == 0 )) || fail "the generated build() fails on the $mode tarball" "$tmp/subdir.build"
+    printf 'MIT License\n' > "$subdir_repo/LICENSE"
+    printf 'hello: hello.c\n' > "$subdir_repo/$subdir/Makefile"
+    printf 'int main(void) { return 0; }\n' > "$subdir_repo/$subdir/hello.c"
+    git -C "$subdir_repo" add LICENSE "$subdir"
+    git -C "$subdir_repo" commit -q -m init
+    git -C "$subdir_repo" tag v1.0.0
+    subdir_tarball="$subdir_repo/aur/demo-1.0.0.tar.gz"
+    for layout in generated handwritten; do
+        prefix="" handwritten=0
+        if [[ "$layout" == handwritten ]]; then
+            prefix="$subdir/" handwritten=1
+            rm -f -- "$subdir_repo/aur/.PKGBUILD.0.stamp"
+        fi
+        for mode in aur local; do
+            rm -f -- "$subdir_tarball" "$subdir_tarball.sig"
+            HANDWRITTEN="$handwritten" run_mode_aur_repo "$subdir_repo" "$tmp/subdir.out" "$tmp/subdir.err" "$mode" \
+                || fail "mode_$mode failed with a $layout $subdir_cd subdirectory build" "$tmp/subdir.err"
+            tar -tzf "$subdir_tarball" > "$tmp/subdir.members" || fail "unreadable $layout $subdir_cd subdirectory $mode tarball"
+            diff <(printf '%s\n' "${prefix}LICENSE" "${prefix}$subdir/Makefile" "${prefix}$subdir/hello.c") \
+                <(grep -v '/$' "$tmp/subdir.members" | LC_ALL=C sort) > "$tmp/subdir.diff" \
+                || fail "the $layout $subdir_cd subdirectory $mode tarball lists other files than expected" "$tmp/subdir.diff"
+            [[ "$layout" == generated ]] || continue
+            # makepkg is a stub here, so run the generated build() on the unpacked tarball.
+            rm -rf -- "$tmp/subdir-src"
+            mkdir -p "$tmp/subdir-src"
+            tar -xzf "$subdir_tarball" -C "$tmp/subdir-src" || fail "cannot unpack the $subdir_cd subdirectory $mode tarball"
+            (
+                set -e
+                srcdir="$tmp/subdir-src"
+                cd "$srcdir"
+                # shellcheck source=/dev/null
+                source "$subdir_repo/aur/PKGBUILD.0"
+                build
+                [[ "$PWD" == "$srcdir/$subdir" ]]
+            ) > "$tmp/subdir.build" 2>&1
+            # shellcheck disable=SC2181 # a condition would switch off errexit inside the subshell
+            (( $? == 0 )) || fail "the generated build() with a $subdir_cd cd fails on the $mode tarball" "$tmp/subdir.build"
+        done
     done
 done
 

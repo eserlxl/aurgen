@@ -275,16 +275,21 @@ aurgen_check_release_collisions() {
 # which a flat tarball leaves missing. local and aur mode both take their layout from here.
 # Usage: aurgen_template_source_dir <template>
 aurgen_template_source_dir() {
-    local template="$1" cd_line="" source_dir=""
+    local template="$1" cd_line="" source_dir="" stamped=0
     [[ -f "$template" ]] || return 0
-    # A cd into the source root counts (its first component names the version or
-    # the package), else build()'s own leading cd "$srcdir/<dir>" of a hand-written
-    # template; a prepare() line such as cd "$srcdir/vendor" does not. In a generated
-    # (stamped) template that leading cd is a package.build line, which enters a project
-    # subdirectory of the flat tarball.
+    [[ ! -f "${template%/*}/.PKGBUILD.0.stamp" ]] || stamped=1
+    # The package() of a generated (stamped) release template never changes directory, so its
+    # tarball is flat: any cd there is a configured line that enters a project subdirectory.
+    if (( stamped )) && [[ "${PKG_SOURCE:-release}" == release ]]; then
+        return 0
+    fi
+    # A cd into the source root counts (its first component names the version or the
+    # package); in a generated archive or signed-tag template the first one comes from
+    # write_source_cd. Else build()'s own leading cd "$srcdir/<dir>" of a hand-written
+    # template counts; a prepare() line such as cd "$srcdir/vendor" does not.
     # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
     cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$template" || true)
-    if [[ -z "$cd_line" && ! -f "${template%/*}/.PKGBUILD.0.stamp" ]]; then
+    if [[ -z "$cd_line" ]] && (( ! stamped )); then
         cd_line=$(awk '
             /^build\(\)/ { in_build = 1; next }
             in_build && /^}/ { exit }

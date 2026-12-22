@@ -291,6 +291,27 @@ run_local || fail "stamped literal build() cd mode_local failed"
 list_tar "$tmp/literal-dir" || fail "stamped literal build() cd tar -tzf failed"
 grep -qx 'payload.txt' "$tmp/list" || fail "a package.build cd \"\$srcdir/mytool\" should keep the generated tarball flat"
 
+# A stamped release template stays flat even when a configured line of any function names the
+# package or the version; a stamped archive or signed-tag template enters its source root.
+# shellcheck disable=SC2016 # the cd lines hold makepkg variables
+for source_row in 'release|$pkgname|' 'release|$pkgname-$pkgver|' 'archive|demo-$pkgver|demo-1.0.0/' 'signed-tag|$pkgname|demo/'; do
+    IFS='|' read -r source_kind cd_dir prefix <<< "$source_row"
+    for function_name in prepare build package; do
+        row_name="stamped $source_kind template with cd \"\$srcdir/$cd_dir\" in $function_name()"
+        stamped_repo="$tmp/stamped-$source_kind-$cd_dir-$function_name"
+        body='    true'
+        [[ "$function_name" != build ]] || body="    cd \"\$srcdir/$cd_dir\""
+        prepare_repo "$stamped_repo" "$body"
+        if [[ "$function_name" != build ]]; then
+            printf '\n%s() {\n    cd "$srcdir/%s"\n}\n' "$function_name" "$cd_dir" >> "$PKGBUILD0"
+        fi
+        : > "$AUR_DIR/.PKGBUILD.0.stamp"
+        PKG_SOURCE="$source_kind" run_local || fail "mode_local failed for a $row_name"
+        list_tar "$stamped_repo" || fail "tar -tzf failed for a $row_name"
+        grep -Fqx -- "${prefix}payload.txt" "$tmp/list" || fail "the tarball of a $row_name should have the prefix [$prefix]"
+    done
+done
+
 # $srcdir itself and its parent name no directory, so the tarball stays flat.
 for dot_dir in . ..; do
     prepare_repo "$tmp/dot-dir$dot_dir" "    cd \"\$srcdir/$dot_dir\""
