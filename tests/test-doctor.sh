@@ -395,6 +395,33 @@ if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$bad_inst" do
 fi
 grep -Fq "[FAIL] Install scriptlet:" "$tmp/badinst.out" || fail "missing install scriptlet FAIL" "$tmp/badinst.out"
 
+# aur-deploy resolves the scriptlet and refuses one outside the project, so doctor must too.
+# A regular scriptlet and a symlink to a file inside the project still pass.
+printf 'post_install() { :; }\n' > "$tmp/outside.install"
+printf 'post_install() { :; }\n' > "$ready_repo/aur/regular.install"
+printf 'post_install() { :; }\n' > "$ready_repo/in-project.install"
+ln -s -- "$tmp/outside.install" "$ready_repo/aur/outside.install"
+ln -s -- ../in-project.install "$ready_repo/aur/inside.install"
+for inst_name in regular inside outside; do
+    printf 'package:\n  install: %s.install\n  source: archive\n' "$inst_name" >| "$tmp/inst-$inst_name.yaml"
+    inst_rc=0
+    (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$tmp/inst-$inst_name.yaml" doctor) \
+        >|"$tmp/inst-$inst_name.out" 2>|"$tmp/inst-$inst_name.err" || inst_rc=$?
+    if [[ "$inst_name" == outside ]]; then
+        (( inst_rc != 0 )) || fail "doctor should exit 1 for an install scriptlet outside the project" "$tmp/inst-$inst_name.out"
+        grep -Fq "[FAIL] Install scriptlet:" "$tmp/inst-$inst_name.out" \
+            || fail "doctor did not refuse an install scriptlet linked outside the project" "$tmp/inst-$inst_name.out"
+        grep -Fq "install file must resolve to a regular file within the project: $ready_repo/aur/outside.install" \
+            "$tmp/inst-$inst_name.out" || fail "doctor did not report deploy's refusal of the outside scriptlet" "$tmp/inst-$inst_name.out"
+    else
+        grep -Fq "[PASS] Install scriptlet:" "$tmp/inst-$inst_name.out" \
+            || fail "doctor did not pass the in-project $inst_name install scriptlet" "$tmp/inst-$inst_name.out"
+    fi
+done
+[[ -L "$ready_repo/aur/outside.install" && -f "$tmp/outside.install" ]] || fail "doctor changed the outside install scriptlet link"
+rm -f -- "$ready_repo/aur/regular.install" "$ready_repo/aur/outside.install" "$ready_repo/aur/inside.install" \
+    "$ready_repo/in-project.install" "$tmp/outside.install"
+
 # aur-deploy refuses an extra file it cannot resolve, so doctor must not call the project ready.
 if grep -Fq "AUR extra files" "$tmp/ready.out"; then
     fail "doctor reported AUR extra files without aur_integration.extra_files" "$tmp/ready.out"

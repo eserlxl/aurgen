@@ -236,10 +236,23 @@ _doctor_check_config() {
     fi
 
     if [[ -n "${PKG_INSTALL:-}" ]]; then
+        local install_out=""
         if [[ "$PKG_INSTALL" == */* || "$PKG_INSTALL" == .* ]]; then
             _doctor_emit FAIL "Install scriptlet" "package.install must be a filename in aur/: $PKG_INSTALL"
         elif [[ ! -f "$AUR_DIR/$PKG_INSTALL" ]]; then
             _doctor_emit FAIL "Install scriptlet" "file not found: $AUR_DIR/$PKG_INSTALL"
+        # aur-deploy refuses a scriptlet that resolves outside the project (a symlink
+        # out of aur/), so check with its own resolver and report its refusal.
+        elif ! install_out="$(
+            # shellcheck disable=SC2034 # Filled through the resolver's nameref
+            project="" resolved=""
+            IFS= read -r -d '' project < <(realpath -ez -- "$PROJECT_ROOT") || exit 1
+            RED='' RESET='' _aur_resolve_install_source "$AUR_DIR/$PKG_INSTALL" "$project" resolved 2>&1 >/dev/null
+        )"; then
+            install_out="${install_out%%$'\n'*}"
+            install_out="${install_out#"[ERROR] "}"
+            install_out="${install_out#"[aur-integration] "}"
+            _doctor_emit FAIL "Install scriptlet" "${install_out:-cannot resolve $AUR_DIR/$PKG_INSTALL}"
         else
             _doctor_emit PASS "Install scriptlet" "$AUR_DIR/$PKG_INSTALL"
         fi
