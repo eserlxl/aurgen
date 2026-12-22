@@ -18,8 +18,9 @@ aurgen aur-status               # Check AUR repository status
 ### Release to the AUR
 
 Prepare the release, then deploy it. The `&&` runs the deploy only when generation
-succeeded: a failed `aur` or `git` run restores the previous `aur/` files, which can
-belong to an older release or to the sibling package, and must not be published.
+succeeded: a failed generation restores the previous `aur/` files, which can belong to an
+older release or to the sibling package, and must not be published. A failed
+[`--build-only`](#--build-only) build keeps the new files instead, which must not be published either.
 
 ```bash
 aurgen aur &&                   # Prepare for AUR release
@@ -124,7 +125,7 @@ aurgen git
 
 **Use case:** Create git-based AUR packages
 
-`aurgen local`, `aurgen aur`, and `aurgen git` keep the previous `aur/PKGBUILD` and `aur/.SRCINFO` as `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev`. Outside `--dry-run` (and when `AURGEN_KEEP_PREV` is not `1`), if generation fails before `.SRCINFO` is written, `aurgen` restores the pre-run `aur/PKGBUILD` and `aur/.SRCINFO` (or removes partial generated files when none existed beforehand) and deletes the tarball and signature that run created, never one that existed before; the older `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev` and the earlier release tarballs and signatures that startup cleanup set aside (in `aur/.aurgen-recovery.*`) are put back too; once `.SRCINFO` is written, subsequent build, install, or `--deploy` failures leave the newly generated files in place. `aurgen clean` removes those `.prev` files. A run killed before that restore could finish (`SIGKILL`, out of memory, power loss) or whose restore failed leaves `aur/.aurgen-recovery.*` behind; [`aurgen recover`](#recover) puts those backups back.
+`aurgen local`, `aurgen aur`, and `aurgen git` keep the previous `aur/PKGBUILD` and `aur/.SRCINFO` as `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev`. Outside `--dry-run` (and when `AURGEN_KEEP_PREV` is not `1`), if generation fails before `.SRCINFO` is written, `aurgen` restores the pre-run `aur/PKGBUILD` and `aur/.SRCINFO` (or removes partial generated files when none existed beforehand) and deletes the tarball and signature that run created, never one that existed before; the older `aur/PKGBUILD.prev` and `aur/.SRCINFO.prev` and the earlier release tarballs and signatures that startup cleanup set aside (in `aur/.aurgen-recovery.*`) are put back too; once `.SRCINFO` is written, subsequent build, check, namcap, install, or `--deploy` failures leave the newly generated files in place (see [`--build-only`](#--build-only)). `aurgen clean` removes those `.prev` files. A run killed before that restore could finish (`SIGKILL`, out of memory, power loss) or whose restore failed leaves `aur/.aurgen-recovery.*` behind; [`aurgen recover`](#recover) puts those backups back.
 If a restore fails, AURGen reports the recovery directory containing the remaining backups. A release blocked by a missing GitHub CLI can retain a separate archive and signature for manual upload.
 
 ### AUR Integration Modes
@@ -312,7 +313,7 @@ aurgen recover
 ```
 
 **What it does:**
-- Every non-dry `local`, `aur` or `git` run first moves the pre-run `aur/PKGBUILD`, `aur/.SRCINFO`, their `.prev` copies, the earlier release tarballs and signatures, and any replaced `.install` hook into a new `aur/.aurgen-recovery.*` directory. A failed run restores them on exit; a run killed before that (`SIGKILL`, out of memory, power loss), or whose restore failed, leaves the directory behind, and `aurgen doctor` reports it as `[WARN] Leftover backups`
+- Every non-dry `local`, `aur` or `git` run first moves the pre-run `aur/PKGBUILD`, `aur/.SRCINFO`, their `.prev` copies, the earlier release tarballs and signatures, and any replaced `.install` hook into a new `aur/.aurgen-recovery.*` directory. A run that fails while generating the packaging files or their metadata restores them on exit; a later build, check or namcap failure (`local`, or `aur` and `git` with [`--build-only`](#--build-only)) keeps the newly generated `PKGBUILD` and `.SRCINFO` and drops the backup. A run killed before that cleanup (`SIGKILL`, out of memory, power loss), or whose restore failed, leaves the directory behind, and `aurgen doctor` reports it as `[WARN] Leftover backups`
 - Restores `PKGBUILD`, `.SRCINFO`, `prev/PKGBUILD.prev` and `prev/.SRCINFO.prev` into `aur/` (each through a fresh file, so a link at the destination is replaced, not written through), and moves the tarballs, signatures and hooks under `assets/` back into `aur/`. Files the backup does not hold are left as they are
 - Before it replaces a file in `aur/` that differs from the backup (a newer `PKGBUILD` from a later run or a manual repair, or the partial output of the killed run), it copies that file, a link kept as a link, into a new `aur/.aurgen-recover-saved.*` directory and names it at the end. Files equal to the backup are not copied. Compare the saved files with `aur/`, keep the ones you need, then remove the directory
 - When it restores a `*.install` hook and `aur/.PKGBUILD.0.stamp` exists, empties the stamp so the next run regenerates `PKGBUILD.0`
@@ -465,6 +466,13 @@ listed packages with namcap when it is available. Namcap `E:` findings fail the
 run. Without namcap, only the build runs. Other modes and combinations with
 `--deploy` reject this option.
 `AURGEN_CHROOT_DIR` still takes priority, and `--dry-run` still skips the build.
+
+A failure while generating the `PKGBUILD` or `.SRCINFO` restores the pre-run files. A failed
+build, `check()` or namcap check does not: `aur/` then holds the newly generated `PKGBUILD` and
+`.SRCINFO` pair that failed, not the previous recipe. Do not deploy that pair; run `aur-deploy`
+only after the run exited `0`. In `git` mode `.SRCINFO` is generated again after a successful
+build; if that fails, the pre-run pair is restored when both files existed, otherwise the newly
+generated pair stays.
 
 ```bash
 aurgen --build-only local
@@ -685,7 +693,7 @@ aurgen --usage
    aurgen aur-init
    ```
 
-4. **Deploy to AUR**, only when step 2 exited `0` (a failed `aur` restores the previous `aur/` files, which `aur-deploy` would publish; `aurgen --deploy aur` runs steps 2 and 4 and stops after a failed generation):
+4. **Deploy to AUR**, only when step 2 exited `0` (a failed generation restores the previous `aur/` files, and a failed `--build-only` build keeps the new, failing ones; `aur-deploy` would publish either; `aurgen --deploy aur` runs steps 2 and 4 and stops after a failed generation):
    ```bash
    aurgen aur-deploy
    ```
@@ -697,7 +705,7 @@ aurgen --usage
    aurgen git
    ```
 
-2. **Deploy to AUR**, only when step 1 exited `0` (a failed `git` restores the previous `aur/` files, which can be the release package; `aurgen --deploy git` runs both steps and stops after a failed generation):
+2. **Deploy to AUR**, only when step 1 exited `0` (a failed generation restores the previous `aur/` files, which can be the release package, and a failed `--build-only` build keeps the new, failing ones; `aur-deploy` would publish either; `aurgen --deploy git` runs both steps and stops after a failed generation):
    ```bash
    aurgen aur-deploy
    ```
