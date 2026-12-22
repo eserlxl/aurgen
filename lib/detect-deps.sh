@@ -318,13 +318,22 @@ detect_makedepends() {
     # Qt6Core counts only when it is REQUIRED and outside any block: that lookup
     # fails configure without the package (QUIET only silences messages), so it is
     # never optional.
+    # When neither names a major, a version-selecting find_package(QT NAMES Qt6 Qt5 ...)
+    # under those same conditions gives the first major it lists. It accepts any of them,
+    # so a package already known to belong to a Qt major settles the choice instead.
     local -a qt_majors=()
+    local qt_known=0 qt_dep
+    for qt_dep in "${makedepends[@]}" "${PKG_DEPENDS[@]-}" "${PKG_MAKEDEPENDS[@]-}" "${PKG_OPTDEPENDS[@]-}"; do
+        # A !name entry drops a package, and an optdepends reason is not a package name.
+        [[ "$qt_dep" != \!* && "${qt_dep%%:*}" == *qt[56]* ]] && qt_known=1
+    done
     if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
-        mapfile -t qt_majors < <(perl -0777 -ne '
+        mapfile -t qt_majors < <(QT_KNOWN="$qt_known" perl -0777 -ne '
             print "$1\n" while /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
             my %seen = map { $_ => 1 } /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
             (my $src = $_) =~ s/#.*//g;
             my $depth = 0;
+            my $names_major;
             while ($src =~ /\b([A-Za-z_]\w*)\s*(\((?:[^()]++|(?2))*\))/g) {
                 my ($cmd, $args) = (lc $1, $2);
                 if ($cmd =~ /^(?:if|foreach|while|function|macro)$/) {
@@ -336,8 +345,13 @@ detect_makedepends() {
                     my $major = $1;
                     print "$major\n" if $args =~ /\bREQUIRED\b/
                         && !$seen{$major}++;
+                } elsif (!$depth && $cmd eq "find_package" && !defined $names_major
+                         && $args =~ /^\(\s*QT\s(?:.*?\s)??NAMES\s(?:.*?\s)??Qt([56])(?=[\s)])/s) {
+                    my $major = $1;
+                    $names_major = $major if $args =~ /\bREQUIRED\b/;
                 }
             }
+            print "$names_major\n" if defined $names_major && !%seen && !$ENV{QT_KNOWN};
         ' "$PROJECT_ROOT/CMakeLists.txt")
     fi
     if (( ${#qt_majors[@]} == 0 )) && aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pro$' | grep . >/dev/null; then

@@ -1351,16 +1351,18 @@ for qt_major in 5 6; do
     fi
 done
 
-# A top-level REQUIRED Qt component lookup adds its Qt base package. Optional,
-# conditional and version-selecting lookups keep the Qt makedepends they had.
+# A top-level REQUIRED Qt component lookup adds its Qt base package. A top-level
+# REQUIRED find_package(QT NAMES ...) adds the first major it lists, unless a known
+# package already belongs to a Qt major. Optional and conditional forms of both add nothing.
 # Arguments: case name, expected Qt makedepends (space separated), CMake body,
-# optional aurgen.install.yaml content.
+# optional aurgen.install.yaml content, optional README.md content.
 check_qt_case() {
-    local name=$1 expected=$2 body=$3 config=${4:-}
+    local name=$1 expected=$2 body=$3 config=${4:-} readme=${5:-}
     local repo="$tmp/cmake-qtcase-$name"
     mkdir -p "$repo/aur"
     printf 'cmake_minimum_required(VERSION 3.16)\nproject(qtpkg)\n%s\n' "$body" > "$repo/CMakeLists.txt"
     [[ -z "$config" ]] || printf '%s\n' "$config" > "$repo/aur/aurgen.install.yaml"
+    [[ -z "$readme" ]] || printf '%s\n' "$readme" > "$repo/README.md"
     git -C "$repo" init -q
     git -C "$repo" add CMakeLists.txt
     if ! (
@@ -1371,6 +1373,7 @@ check_qt_case() {
         source "$ROOT/lib/gen-pkgbuild0.sh"
         load_aurgen_config || exit 1
         gen_pkgbuild0 || exit 1
+        grep -q "^makedepends=.*'cmake'" "$AUR_DIR/PKGBUILD.0" || exit 1
         qt_deps=$(grep '^makedepends=' "$AUR_DIR/PKGBUILD.0" | grep -oE "qt[56]-base" | tr '\n' ' ' || true)
         echo "Qt makedepends: [${qt_deps% }]"
         [[ "${qt_deps% }" == "$expected" ]]
@@ -1400,6 +1403,23 @@ check_qt_case bare-in-function qt6-base $'function(use_qt)\n  find_package(Qt6 R
 check_qt_case bare-in-include qt5-base $'include(CMakeFindDependencyMacro)\nfind_package(Qt5 COMPONENTS Core)'
 check_qt_case bare-in-list qt6-base $'list(APPEND QT_LIBS Qt6::Core)\nfind_package(Qt6 COMPONENTS Core)'
 check_qt_case both-passes qt6-base $'find_package(Qt6 REQUIRED COMPONENTS Core)\nfind_package(Qt6Widgets REQUIRED)'
+# Qt Creator's default template names no literal major outside NAMES.
+qt_second=$'\nfind_package(Qt${QT_VERSION_MAJOR} REQUIRED COMPONENTS Widgets)'
+qt_template="find_package(QT NAMES Qt6 Qt5 REQUIRED COMPONENTS Widgets)$qt_second"
+check_qt_case names-qt6-first qt6-base "$qt_template"
+check_qt_case names-qt5-first qt5-base "find_package(QT NAMES Qt5 Qt6 REQUIRED COMPONENTS Widgets)$qt_second"
+check_qt_case names-multiline qt6-base $'find_package(\n  QT 5.15\n  NAMES\n    Qt6 # preferred\n    Qt5\n  COMPONENTS Widgets\n  REQUIRED\n)'"$qt_second"
+check_qt_case names-in-if '' $'option(BUILD_GUI "GUI" OFF)\nif(BUILD_GUI)\n  find_package(QT NAMES Qt6 Qt5 REQUIRED)\nendif()'
+check_qt_case names-literal-major qt5-base $'find_package(QT NAMES Qt6 Qt5 REQUIRED)\nfind_package(Qt5 REQUIRED COMPONENTS Core)'
+check_qt_case names-component-major qt5-base $'find_package(QT NAMES Qt6 Qt5 REQUIRED)\nfind_package(Qt5Core REQUIRED)'
+# A package of either major, wherever it is known from, settles the choice.
+check_qt_case names-readme-qt5 qt5-base "$qt_template" '' $'## Dependencies\n\n- qt5-base'
+check_qt_case names-depends-qt5 '' "$qt_template" $'package:\n  depends: [poppler-qt5]'
+check_qt_case names-makedepends-qt5 qt5-base "$qt_template" $'package:\n  makedepends: [qt5-base]'
+check_qt_case names-optdepends-qt5 '' "$qt_template" $'package:\n  optdepends: ["qt5-base: Qt 5 interface"]'
+# An optdepends reason and a !name entry name no package the build uses.
+check_qt_case names-optdepends-reason qt6-base "$qt_template" $'package:\n  optdepends: ["kvantum: qt5 themes"]'
+check_qt_case names-makedepends-drop qt6-base "$qt_template" $'package:\n  makedepends: ["!qt5-base"]'
 
 # CMake build() appends single-quoted package.cmake_args tokens and refuses unsafe tokens.
 cmake_repo="$tmp/cmake-repo"
