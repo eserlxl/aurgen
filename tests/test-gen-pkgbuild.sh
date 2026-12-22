@@ -2994,4 +2994,62 @@ grep -Fq 'The Makefile has no install rule' "$tmp/pkg-no-install-rule.err" || {
     exit 1
 }
 
+# First-run defaults install FHS-mirroring lib, etc and share trees at their system paths.
+# The second generation reads the configuration file the first one wrote.
+fhs_repo="$tmp/fhs-repo"
+init_nonscript_repo "$fhs_repo" fhspkg
+mkdir -p "$fhs_repo/share/applications" "$fhs_repo/share/fhspkg" "$fhs_repo/etc/fhspkg" "$fhs_repo/lib/systemd/system"
+for fhs_file in share/applications/x.desktop share/fhspkg/d.conf etc/fhspkg/x.conf lib/systemd/system/x.service; do
+    printf 'x\n' >| "$fhs_repo/$fhs_file"
+done
+git -C "$fhs_repo" add LICENSE share etc lib
+git -C "$fhs_repo" commit -q -m init
+printf '%s\n' etc/fhspkg/x.conf usr/lib/systemd/system/x.service usr/share/applications/x.desktop \
+    usr/share/fhspkg/d.conf usr/share/licenses/fhspkg/LICENSE >| "$tmp/fhs.want"
+for fhs_run in first second; do
+    gen_payload_case "$fhs_repo" fhspkg "fhs-$fhs_run"
+    if [[ ! -f "$fhs_repo/aur/aurgen.install.yaml" ]]; then
+        echo "generation wrote no default configuration for an FHS layout"
+        exit 1
+    fi
+    if ! run_payload_case "$fhs_repo" "$tmp/pkg-fhs-$fhs_run" "fhs-$fhs_run"; then
+        echo "package() failed for an FHS layout ($fhs_run run)"
+        cat "$tmp/pkg-fhs-$fhs_run.err"
+        exit 1
+    fi
+    find "$tmp/pkg-fhs-$fhs_run" -type f -printf '%P\n' | LC_ALL=C sort >| "$tmp/fhs.got"
+    if ! diff "$tmp/fhs.want" "$tmp/fhs.got"; then
+        echo "wrong package files for an FHS layout ($fhs_run run)"
+        exit 1
+    fi
+done
+
+# A wheel can ship the same share/ files as data files, and python -m installer refuses to
+# overwrite, so copy_tree must not have written them when it runs.
+wheel_repo="$tmp/fhs-wheel-repo"
+init_nonscript_repo "$wheel_repo" fhswheel
+mkdir -p "$wheel_repo/share/applications" "$tmp/fhs-wheel-bin"
+printf 'x\n' >| "$wheel_repo/share/applications/x.desktop"
+printf '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n' >| "$wheel_repo/pyproject.toml"
+git -C "$wheel_repo" add LICENSE share pyproject.toml
+git -C "$wheel_repo" commit -q -m init
+gen_payload_case "$wheel_repo" fhswheel fhs-wheel
+cat >| "$tmp/fhs-wheel-bin/python" <<'SH'
+#!/bin/bash
+# Stands in for python -m installer --destdir=<dir> <wheel>.
+[[ "$2" == installer ]] || exit 1
+dest="${3#--destdir=}/usr/share/applications/x.desktop"
+[[ ! -e "$dest" ]] || { echo "FileExistsError: $dest" >&2; exit 1; }
+install -Dm644 share/applications/x.desktop "$dest"
+SH
+chmod +x "$tmp/fhs-wheel-bin/python"
+if ! (
+    PATH="$tmp/fhs-wheel-bin:$PATH"
+    run_payload_case "$wheel_repo" "$tmp/pkg-fhs-wheel" fhs-wheel
+) || [[ ! -f "$tmp/pkg-fhs-wheel/usr/share/applications/x.desktop" ]]; then
+    echo "package() failed for a wheel that ships its share/ files"
+    cat "$tmp/pkg-fhs-wheel.err"
+    exit 1
+fi
+
 

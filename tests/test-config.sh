@@ -1061,3 +1061,98 @@ if split_err="$(
     exit 1
 fi
 grep -Fq 'must fit on one line' <<< "$split_err" || { echo "split flow list error lacks the hint: $split_err"; exit 1; }
+
+# lib, etc and share default to their FHS parent only when they mirror the system tree:
+# package-named or standard directories only, at least one of them the package's or
+# system-wide, and no build system that installs the project itself.
+# shellcheck disable=SC2016 # $pkgname is literal rule and YAML text
+if ! (
+    export PROJECT_ROOT="$tmp/fhs-rule" AUR_DIR="$tmp/fhs-rule/aur" AURGEN_ERROR_LOG="$tmp/err-fhs.log" color_enabled=0
+    unset PKGNAME
+    REPO_NAME=FhsDemo
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    # shellcheck source=../lib/config.sh
+    source "$ROOT/lib/config.sh"
+    # expect_dest <tree> <destination> [entry...]: "name/" is a directory, "name@" a
+    # symlink to a directory, any other entry a file. A non-empty build_file ("name=content",
+    # printf escapes) is added to the project root.
+    build_file=""
+    expect_dest() {
+        local tree="$1" want="$2" entry rule="COPY_RULES_${1^^}"
+        shift 2
+        rm -rf "$PROJECT_ROOT"
+        mkdir -p "$PROJECT_ROOT/target"
+        for entry in "$@"; do
+            mkdir -p "$PROJECT_ROOT/$tree"
+            case "$entry" in
+                */) mkdir "$PROJECT_ROOT/$tree/$entry" ;;
+                *@) ln -s ../target "$PROJECT_ROOT/$tree/${entry%@}" ;;
+                *) : > "$PROJECT_ROOT/$tree/$entry" ;;
+            esac
+        done
+        if [[ -n "$build_file" ]]; then
+            printf '%b' "${build_file#*=}" > "$PROJECT_ROOT/${build_file%%=*}"
+        fi
+        load_aurgen_config || exit 1
+        if [[ "${!rule}" != "$want:read-only:" ]]; then
+            echo "$tree [$*] ${build_file%%=*}: expected $want, got ${!rule}" >&2
+            exit 1
+        fi
+    }
+    expect_dest share 'usr/share/$pkgname'
+    expect_dest share 'usr/share/$pkgname' defaults.conf
+    expect_dest share 'usr/share/$pkgname' themes/ icons/
+    expect_dest share 'usr/share/$pkgname' applications/ zz-loose.conf
+    expect_dest share 'usr/share/$pkgname' applications/ .hidden
+    expect_dest share 'usr/share/$pkgname' applications/ linked@
+    expect_dest share 'usr/share/$pkgname' man@
+    expect_dest lib 'usr/lib/$pkgname' applications/
+    expect_dest etc 'etc/$pkgname' systemd/
+    for name in applications man metainfo bash-completion zsh fish dbus-1 polkit-1 mime fhsdemo; do
+        expect_dest share usr/share "$name/" themes/
+    done
+    for name in systemd udev sysusers.d tmpfiles.d fhsdemo; do
+        expect_dest lib usr/lib "$name/"
+    done
+    for name in xdg profile.d udev sudoers.d fhsdemo; do
+        expect_dest etc etc "$name/"
+    done
+
+    # A private directory beside a system one keeps the whole tree under $pkgname.
+    expect_dest share 'usr/share/$pkgname' man/ examples/
+    expect_dest share 'usr/share/$pkgname' applications/ data/
+    expect_dest share 'usr/share/$pkgname' fhsdemo/ examples/
+    expect_dest share 'usr/share/$pkgname' man/ doc/ doc/README
+    expect_dest share 'usr/share/$pkgname' man/ doc/ doc/other/
+    expect_dest lib 'usr/lib/$pkgname' fhsdemo/ third_party/
+    expect_dest etc 'etc/$pkgname' xdg/ private/
+    expect_dest share usr/share man/ doc/ doc/fhsdemo/ licenses/ licenses/fhsdemo/ icons/ locale/
+    expect_dest lib usr/lib systemd/ modules-load.d/
+    expect_dest etc etc fhsdemo/ default/
+
+    # A build system that installs the project writes the system paths itself.
+    for build_file in 'pyproject.toml=[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n' \
+        setup.py= CMakeLists.txt= meson.build= package.json= 'Makefile=install:\n\ttrue\n'; do
+        expect_dest share 'usr/share/$pkgname' applications/ fhsdemo/
+        expect_dest lib 'usr/lib/$pkgname' systemd/
+        expect_dest etc 'etc/$pkgname' fhsdemo/
+    done
+    for build_file in 'Makefile=all:\n\ttrue\n' Cargo.toml= go.mod=; do
+        expect_dest share usr/share applications/ fhsdemo/
+    done
+    build_file=""
+
+    # A configured destination is never changed.
+    mkdir -p "$AUR_DIR" "$PROJECT_ROOT/share/applications"
+    printf 'data:\n  source: share\n  destination: usr/share/$pkgname\n  permissions: read-only\n' > "$AUR_DIR/aurgen.install.yaml"
+    load_aurgen_config || exit 1
+    if [[ "$COPY_RULES_SHARE" != 'usr/share/$pkgname:read-only:' ]]; then
+        echo "configured share destination changed: $COPY_RULES_SHARE" >&2
+        exit 1
+    fi
+) >|"$tmp/fhs-rule.out" 2>|"$tmp/fhs-rule.err"; then
+    echo "wrong default destination for a lib, etc or share layout"
+    cat "$tmp/fhs-rule.err"
+    exit 1
+fi

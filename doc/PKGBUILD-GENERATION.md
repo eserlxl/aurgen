@@ -192,6 +192,21 @@ aur_integration:
   validate_before_push: true
 ```
 
+**FHS layouts in `lib/`, `etc/` and `share/`:** when one of these directories already mirrors the system tree, its default destination is the parent directory instead of `<parent>/$pkgname`. `share/applications/x.desktop` then installs as `usr/share/applications/x.desktop`, and `share/<pkgname>/d.conf` as `usr/share/<pkgname>/d.conf`. This applies when all of these hold:
+
+- Every top-level entry is a real directory (no loose files or symlinks, hidden ones included).
+- At least one has the package name or a system-wide name from the table.
+- Every other one has an accompanying name from the table. `share/doc` and `share/licenses` count only when they hold nothing but a `<pkgname>/` directory.
+- The build system does not install the project itself. CMake, Meson, Python, Node and a Makefile with an `install` rule do, so their own installer writes the system paths.
+
+| Source | System-wide names | Accompanying names | Destination |
+|--------|-------------------|--------------------|-------------|
+| `lib/` | `systemd`, `udev`, `sysusers.d`, `tmpfiles.d` | `binfmt.d`, `environment.d`, `modprobe.d`, `modules-load.d`, `sysctl.d` | `usr/lib` |
+| `etc/` | `xdg`, `profile.d`, `udev`, `sudoers.d` | `cron.d`, `dbus-1`, `default`, `logrotate.d`, `modprobe.d`, `modules-load.d`, `pam.d`, `polkit-1`, `sysctl.d`, `systemd` | `etc` |
+| `share/` | `applications`, `man`, `metainfo`, `bash-completion`, `zsh`, `fish`, `dbus-1`, `polkit-1`, `mime` | `appdata`, `doc/<pkgname>`, `fonts`, `glib-2.0`, `icons`, `licenses/<pkgname>`, `locale`, `pixmaps`, `themes`, `wayland-sessions`, `xsessions` | `usr/share` |
+
+Any other layout keeps `<parent>/$pkgname`, for example a `share/` with loose files, with only `themes/` and `icons/`, or with a private directory such as `examples/` next to `man/`. `config init`, `config generate` and the first run write the destination this rule picks, and `config detect` prints it while no configuration file exists. A destination already in `aurgen.install.yaml` is never changed; edit it if the layout changes later.
+
 ### AUR Integration Configuration
 
 The configuration file also includes AUR integration settings that control how your package is deployed to the Arch User Repository (AUR). `config generate` and first-run generation include them as active settings; `config init` writes them commented, so the defaults apply.

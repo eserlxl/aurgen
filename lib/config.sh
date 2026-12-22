@@ -450,6 +450,86 @@ aurgen_config_file() {
     fi
 }
 
+# Whether the detected build system installs the project itself. Its installer then writes
+# the system paths, and python -m installer refuses a file that copy_tree wrote first.
+# Usage: _buildsys_installs_project <project_root>
+_buildsys_installs_project() {
+    local root="$1" lib_dir
+    if ! declare -F detect_buildsys >/dev/null 2>&1; then
+        lib_dir="${LIB_INSTALL_DIR:-}"
+        if [[ -z "$lib_dir" || ! -f "$lib_dir/project-metadata.sh" ]]; then
+            lib_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+        fi
+        # shellcheck source=project-metadata.sh
+        # shellcheck disable=SC1091
+        . "$lib_dir/project-metadata.sh"
+    fi
+    case "$(detect_buildsys "$root")" in
+        cmake|meson|python|python-pep517|node) return 0 ;;
+        make) makefile_has_install_rule "$root/Makefile" ;;
+        # Rust and Go install only a binary; copy rules install the rest.
+        *) return 1 ;;
+    esac
+}
+
+# Print the default destination of the project's lib, etc or share directory. A directory
+# that mirrors the system tree goes to its FHS parent, so share/applications lands in
+# usr/share/applications: every top-level entry is a directory with the package name or a
+# standard name, and at least one has the package name or a system-wide name. Any other
+# layout, and a project its build system installs, keeps <tree>/$pkgname.
+# Usage: _default_copy_destination <lib|etc|share>
+_default_copy_destination() {
+    local tree="$1" rule="" known="" standard="" dest name path entry mirrors=0
+    # A known name marks a system tree; a standard name may only accompany one.
+    case "$tree" in
+        lib)
+            rule="$DEFAULT_COPY_RULES_LIB"
+            known="systemd udev sysusers.d tmpfiles.d"
+            standard="binfmt.d environment.d modprobe.d modules-load.d sysctl.d"
+            ;;
+        etc)
+            rule="$DEFAULT_COPY_RULES_ETC"
+            known="xdg profile.d udev sudoers.d"
+            standard="cron.d dbus-1 default logrotate.d modprobe.d modules-load.d pam.d polkit-1 sysctl.d systemd"
+            ;;
+        share)
+            rule="$DEFAULT_COPY_RULES_SHARE"
+            known="applications man metainfo bash-completion zsh fish dbus-1 polkit-1 mime"
+            standard="appdata fonts glib-2.0 icons locale pixmaps themes wayland-sessions xsessions"
+            ;;
+        *) return 1 ;;
+    esac
+    dest="${rule%%:*}"
+    if [[ -n "${PROJECT_ROOT:-}" ]]; then
+        # The first load runs before PKGNAME is set from the lowercased REPO_NAME.
+        name="${PKG_NAME:-${REPO_NAME:-${PKGNAME:-}}}"
+        name="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+        for path in "$PROJECT_ROOT/$tree"/* "$PROJECT_ROOT/$tree"/.[!.]* "$PROJECT_ROOT/$tree"/..?*; do
+            [[ -e "$path" || -L "$path" ]] || continue
+            entry="${path##*/}"
+            # copy_tree installs a symlink as a link, so a linked directory is a loose entry.
+            if [[ -d "$path" && ! -L "$path" ]]; then
+                if [[ "$entry" == "$name" || " $known " == *" $entry "* ]]; then
+                    mirrors=1
+                    continue
+                elif [[ " $standard " == *" $entry "* ]]; then
+                    continue
+                elif [[ "$tree/$entry" == share/doc || "$tree/$entry" == share/licenses ]] &&
+                    [[ -z "$(find "$path" -mindepth 1 -maxdepth 1 ! \( -type d -name "$name" \) -print -quit)" ]]; then
+                    # Both hold one directory per package.
+                    continue
+                fi
+            fi
+            mirrors=0
+            break
+        done
+    fi
+    if (( mirrors )) && ! _buildsys_installs_project "$PROJECT_ROOT"; then
+        dest="${dest%/\$pkgname}"
+    fi
+    printf '%s\n' "$dest"
+}
+
 # Load configuration from aurgen.install.yaml if it exists
 # Usage: load_aurgen_config [config_file]
 load_aurgen_config() {
@@ -466,9 +546,9 @@ load_aurgen_config() {
 
     # Initialize with defaults
     COPY_RULES_BIN="$DEFAULT_COPY_RULES_BIN"
-    COPY_RULES_LIB="$DEFAULT_COPY_RULES_LIB"
-    COPY_RULES_ETC="$DEFAULT_COPY_RULES_ETC"
-    COPY_RULES_SHARE="$DEFAULT_COPY_RULES_SHARE"
+    COPY_RULES_LIB="$(_default_copy_destination lib):${DEFAULT_COPY_RULES_LIB#*:}"
+    COPY_RULES_ETC="$(_default_copy_destination etc):${DEFAULT_COPY_RULES_ETC#*:}"
+    COPY_RULES_SHARE="$(_default_copy_destination share):${DEFAULT_COPY_RULES_SHARE#*:}"
     COPY_RULES_INCLUDE="$DEFAULT_COPY_RULES_INCLUDE"
     COPY_RULES_LOCAL="$DEFAULT_COPY_RULES_LOCAL"
     COPY_RULES_VAR="$DEFAULT_COPY_RULES_VAR"
@@ -990,21 +1070,21 @@ executables:
 # Library files
 libraries:
   source: lib
-  destination: usr/lib/\$pkgname
+  destination: $(_default_copy_destination lib)
   permissions: read-only
   exclude: []
 
 # Configuration files${config_note}
 config:
   source: etc
-  destination: etc/\$pkgname
+  destination: $(_default_copy_destination etc)
   permissions: read-only
   exclude: ${config_exclude}
 
 # Shared data files
 shared_data:
   source: share
-  destination: usr/share/\$pkgname
+  destination: $(_default_copy_destination share)
   permissions: read-only
   exclude: []
 
@@ -1093,9 +1173,9 @@ _write_init_copy_section() {
     (( commented )) && prefix="# "
     case "$source_dir" in
         bin) section="executables"; dest="usr/bin"; perms="executable" ;;
-        lib) section="libraries"; dest="usr/lib/\$pkgname" ;;
-        etc) section="config"; dest="etc/\$pkgname" ;;
-        share) section="shared_data"; dest="usr/share/\$pkgname" ;;
+        lib) section="libraries"; dest="$(_default_copy_destination lib)" ;;
+        etc) section="config"; dest="$(_default_copy_destination etc)" ;;
+        share) section="shared_data"; dest="$(_default_copy_destination share)" ;;
         include) section="headers"; dest="usr/include/\$pkgname" ;;
         local) section="local_data"; dest="usr/local/\$pkgname" ;;
         var) section="variable_data"; dest="var/\$pkgname" ;;

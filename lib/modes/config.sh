@@ -877,9 +877,9 @@ mode_config() {
                 echo -e "${YELLOW}[config] No configuration file found. Using default configuration:${RESET}" >&2
                 echo "---"
                 echo "bin: usr/bin (executable)"
-                echo "lib: usr/lib/\$pkgname (read-only)"
-                echo "etc: etc/\$pkgname (read-only)"
-                echo "share: usr/share/\$pkgname (read-only)"
+                echo "lib: $(_default_copy_destination lib) (read-only)"
+                echo "etc: $(_default_copy_destination etc) (read-only)"
+                echo "share: $(_default_copy_destination share) (read-only)"
                 echo "include: usr/include/\$pkgname (read-only)"
                 echo "local: usr/local/\$pkgname (read-only)"
                 echo "var: var/\$pkgname (read-only)"

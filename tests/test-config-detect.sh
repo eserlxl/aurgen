@@ -393,4 +393,33 @@ assert d["build_system"] == "unknown", d
 assert d["install_mode"] == "placeholder", d
 PY
 
+# 11. FHS-mirroring lib, etc and share trees are reported at their system paths, by detect
+# and by config show without a configuration file. A share/ of loose files is not.
+fhs_repo="$tmp/fhs-repo"
+mkdir -p "$fhs_repo/share/applications" "$fhs_repo/share/fhs-demo" "$fhs_repo/etc/fhs-demo" "$fhs_repo/lib/systemd/system"
+git -C "$fhs_repo" init -q -b main
+git -C "$fhs_repo" remote add origin "https://github.com/example/fhs-demo.git"
+touch "$fhs_repo/share/applications/x.desktop" "$fhs_repo/share/fhs-demo/d.conf" \
+    "$fhs_repo/etc/fhs-demo/x.conf" "$fhs_repo/lib/systemd/system/x.service"
+git -C "$fhs_repo" add share etc lib
+run_aurgen "$fhs_repo" "$tmp/fhs.out" "$tmp/fhs.err" config detect || \
+    fail_with "config detect failed on an FHS layout" "$tmp/fhs.out" "$tmp/fhs.err"
+grep -Fxq "  copy_dirs: lib -> usr/lib (644), etc -> etc (644), share -> usr/share (644)" "$tmp/fhs.out" || \
+    fail_with "FHS trees not reported at their system paths" "$tmp/fhs.out"
+run_aurgen "$fhs_repo" "$tmp/fhs-show.out" "$tmp/fhs-show.err" config show || \
+    fail_with "config show failed on an FHS layout" "$tmp/fhs-show.out" "$tmp/fhs-show.err"
+for line in "lib: usr/lib (read-only)" "etc: etc (read-only)" "share: usr/share (read-only)"; do
+    grep -Fxq "$line" "$tmp/fhs-show.out" || fail_with "config show lacks '$line'" "$tmp/fhs-show.out"
+done
+loose_repo="$tmp/loose-repo"
+mkdir -p "$loose_repo/share"
+git -C "$loose_repo" init -q -b main
+git -C "$loose_repo" remote add origin "https://github.com/example/loose-demo.git"
+touch "$loose_repo/share/defaults.conf"
+git -C "$loose_repo" add share
+run_aurgen "$loose_repo" "$tmp/loose.out" "$tmp/loose.err" config detect || \
+    fail_with "config detect failed on a share/ of loose files" "$tmp/loose.out" "$tmp/loose.err"
+grep -Fxq "  copy_dirs: share -> usr/share/\$pkgname (644)" "$tmp/loose.out" || \
+    fail_with "loose share/ files lost their package directory" "$tmp/loose.out"
+
 echo "PASS test-config-detect.sh"
