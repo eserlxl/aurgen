@@ -598,7 +598,7 @@ The generated `package()` function automatically installs files from common proj
 - `opt/` → `opt/$pkgname/` (mode 644 - optional data)
 
 #### Build System Integration
-For projects with build systems, additional installation steps are automatically added. The first of these files in the project root decides: `CMakeLists.txt`, `Makefile`, `pyproject.toml` (PEP 517), `setup.py`, `package.json`, `Cargo.toml`, `go.mod`, `meson.build`, `configure.ac`; a PEP 517 `pyproject.toml` that builds a compiled extension comes before `CMakeLists.txt`. A `Makefile` without an `install` rule usually holds developer shortcuts such as `make test`, so it does not count beside one of the later files that installs the project. A `package.json` without commands (`bin` or `directories.bin`) usually holds developer tools, so it gives way to such a `Makefile`, `Cargo.toml`, `go.mod` or `meson.build`.
+For projects with build systems, additional installation steps are automatically added. The first of these files in the project root decides: `CMakeLists.txt`, `Makefile`, `pyproject.toml` (PEP 517), `setup.py`, `package.json`, `Cargo.toml`, `go.mod`, `meson.build`, `configure.ac`; a PEP 517 `pyproject.toml` that builds a compiled extension comes before `CMakeLists.txt`. A `Makefile` without an `install` rule usually holds developer shortcuts such as `make test`, so it does not count beside one of the later files that installs the project. A `package.json` without commands (`bin` or `directories.bin`) and without a `main` that names a file of the project usually holds developer tools, so it gives way to such a `Makefile`, `Cargo.toml`, `go.mod` or `meson.build`.
 
 - **CMake**: `DESTDIR="$pkgdir" cmake --install build`
 - **Make**: `build()` runs `make` only when the Makefile's default goal builds something (not empty, `install`, `uninstall`, `test`, `check`, `clean`, `help`, or `lint`); see the [Package section](PKGBUILD-GENERATION.md#package-section) for `package()`
@@ -637,7 +637,7 @@ AURGen analyzes git-tracked project files, without build output, dot-paths and `
 - `Makefile` → `make`
 - `pyproject.toml` (`[build-system]`/`[project]`) → `python-build`, `python-installer`, `python-wheel`, and the detected backend (`python-setuptools`, `python-hatchling`, `python-flit-core`, `python-poetry-core`, `python-pdm-backend`, `maturin`, `python-scikit-build-core`, or `meson-python`)
 - `setup.py` → `python-setuptools`
-- `package.json` → `npm`
+- `package.json` → `npm`; in a Rust, Go or Meson project only when `build.rs`, `meson.build` or a configured `prepare`, `build` or `check` line runs `npm` or `npx`
 - `Cargo.toml` → `rust`
 - `go.mod` → `go`
 - `pom.xml` → `maven`, `jdk-openjdk`

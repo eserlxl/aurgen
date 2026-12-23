@@ -372,13 +372,13 @@ assert_array_contains "$node_pkg" depends nodejs 0
     helper='.DEFAULT_GOAL := help\nhelp:\n\t@true\ntest:\n\t@true\nlint:\n\t@true\n'
     build='all: app\napp:\n\ttrue\n'
     install='test:\n\t@true\ninstall:\n\ttrue\n'
-    # Usage: expect_choice <expected> <Makefile text or empty> <manifest> [text] [second manifest]
+    # Usage: expect_choice <expected> <Makefile text or empty> <manifest> [text] [other file...]
     expect_choice() {
-        local dir got
+        local dir got file
         dir="$(mktemp -d "$tmp/choice.XXXXXX")" || exit 1
         git -C "$dir" init -q
         [[ -z "$2" ]] || printf '%b' "$2" > "$dir/Makefile"
-        [[ -z "${5:-}" ]] || : > "$dir/$5"
+        for file in "${@:5}"; do : > "$dir/$file"; done
         printf '%b' "${4:-}" > "$dir/$3"
         git -C "$dir" add -A
         got="$(detect_buildsys "$dir")"
@@ -395,6 +395,9 @@ assert_array_contains "$node_pkg" depends nodejs 0
         expect_choice cmake "$text" CMakeLists.txt
         # These install nothing themselves.
         expect_choice make "$text" package.json '{"devDependencies": {"eslint": "9"}}'
+        # npm init writes a main whose file may not exist.
+        expect_choice make "$text" package.json '{"main": "index.js"}'
+        expect_choice node "$text" package.json '{"main": "index.js"}' index.js
         expect_choice make "$text" pyproject.toml '[tool.ruff]\n'
         expect_choice make "$text" configure.ac
         expect_choice make "$text" README.md
@@ -412,6 +415,7 @@ assert_array_contains "$node_pkg" depends nodejs 0
         for row in 'rust|Cargo.toml' 'go|go.mod' 'meson|meson.build'; do
             expect_choice "${row%%|*}" "$text" package.json "$tools" "${row#*|}"
             expect_choice node "$text" package.json '{"bin": "cli.js"}' "${row#*|}"
+            expect_choice node "$text" package.json '{"main": "index.js"}' "${row#*|}" index.js
         done
     done
     expect_choice make "$install" package.json "$tools" Cargo.toml

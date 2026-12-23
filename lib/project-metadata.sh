@@ -549,11 +549,20 @@ package_json_declares_commands() {
         "$1/package.json" >/dev/null 2>&1
 }
 
+# Whether package.json describes the project itself and not only the tools of its developers: it
+# declares commands, or its main is a file of the project. npm init writes a main in any case.
+# Usage: package_json_is_project <project_root>
+package_json_is_project() {
+    local main
+    package_json_declares_commands "$1" && return 0
+    main="$(jq -r '.main | strings' "$1/package.json" 2>/dev/null)" && [[ -f "$1/$main" ]]
+}
+
 # The build system a project's marker file names, first match wins. Prints
 # nothing when none exists; gen_pkgbuild0 then tells no-build from unknown.
 # A Makefile without an install rule holds developer shortcuts when another manifest
-# installs the project, so that manifest wins. A package.json without commands holds
-# developer tools beside the manifest of a compiled project.
+# installs the project, so that manifest wins. A package.json that does not describe the
+# project gives way to that Makefile and to the manifest of a compiled project.
 # A configured package.build or package.post_package owns the build and install steps of
 # an Autotools project (an out-of-tree build has no root Makefile), so none is named then.
 detect_buildsys() {
@@ -574,7 +583,7 @@ detect_buildsys() {
         manifest=python-pep517
     elif [[ -f "$root/setup.py" ]]; then
         manifest=python
-    elif [[ -f "$root/package.json" ]] && { package_json_declares_commands "$root" ||
+    elif [[ -f "$root/package.json" ]] && { package_json_is_project "$root" ||
         [[ ! -f "$root/Cargo.toml" && ! -f "$root/go.mod" && ! -f "$root/meson.build" ]]; }; then
         manifest=node
     elif [[ -f "$root/Cargo.toml" ]]; then
@@ -594,7 +603,7 @@ detect_buildsys() {
     # also when a configured key keeps the autotools flag off.
     elif [[ -f "$root/Makefile" ]] && { ! has_autotools_input "$root" || project_lock_file_tracked "$root" Makefile; } &&
         { [[ -z "$manifest" ]] || makefile_has_install_rule "$root/Makefile" ||
-            { [[ "$manifest" == node ]] && ! package_json_declares_commands "$root"; }; }; then
+            { [[ "$manifest" == node ]] && ! package_json_is_project "$root"; }; }; then
         echo make
     elif [[ -n "$manifest" ]]; then
         echo "$manifest"
