@@ -47,7 +47,7 @@ Helper libraries and mode scripts that provide the core functionality:
 - `aur-archive.sh` — Archive creation and source selection: the staged artifact writer (`aurgen_write_artifact`), the tracked-file selector shared by `aur` and `local` mode (`aurgen_select_archive_files`), and the release tarball builder with its private-gitdir `export-ignore` exclusions and pax-header handling; a leaf library that `modes/aur.sh` (before `aur-recipe-verify.sh`) and `modes/local.sh` source (from `LIB_INSTALL_DIR`, else next to `modes/`)
 - `colors.sh` — Color output and formatting
 - `detect-deps.sh` — Automatic dependency detection for build systems
-- `shell-scan.sh` — Shell script scanner used by runtime dependency detection (commands and presence guards)
+- `shell-scan.sh` — Shell script reader: a parser that lists what a script runs (`_shell_scan`, also used by `config import` to find calls of recipe functions) and the analysis on top of it for runtime dependency detection (`_shell_command_usage`: commands, functions and presence checks); a leaf library
 - `tool-mapping.sh` — Tool to package mapping for Arch Linux
 - `expand-mapping.sh` — Tool mapping expansion and update system
 - `gen-pkgbuild0.sh` — PKGBUILD generation with install function creation

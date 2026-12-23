@@ -892,8 +892,8 @@ _detect_runtime_deps_impl() {
     local -A suggestions=() required=() in_depends=() probed_hard=()
     local -A file_defined=() looked_up=()
     local -A unmapped=() own_names=() unmapped_py=() configured=()
-    local -a conditions=()
-    local path first prog kind pkg cmd usage mod base cfg condition tool segments
+    local -a conditions=() unknown=()
+    local path first prog kind pkg cmd usage usages mod base cfg condition tool
 
     trap _runtime_install_cleanup EXIT
     _RUNTIME_COPY=""
@@ -932,16 +932,18 @@ _detect_runtime_deps_impl() {
             fi
         fi
         if [[ "$kind" == shell ]]; then
-            # One scan of the file serves both readers.
-            segments="$(_shell_walk_segments "$path" control)"
+            usages="$(_shell_command_usage "$path")"
+            # A call to a function of the script is not a command from a package.
             file_defined=()
-            while IFS= read -r cmd; do
-                [[ -n "$cmd" ]] && file_defined["$cmd"]=1
-            done < <(_shell_defined_functions <<< "$segments")
+            while IFS=' ' read -r usage cmd; do
+                [[ "$usage" != function ]] || file_defined["$cmd"]=1
+            done <<< "$usages"
             while IFS=' ' read -r usage cmd; do
                 case "$usage" in
+                    # Another script of the project may source this one.
+                    function) own_names["$cmd"]=1; continue ;;
                     optional) suggestions["${cmd##*/}"]=1; continue ;;
-                    guarded) continue ;;
+                    guarded|'') continue ;;
                     anyof)
                         # A package with a tool in every failed condition is needed whichever
                         # of its names the script tries (python3, then python).
@@ -970,14 +972,14 @@ _detect_runtime_deps_impl() {
                 if [[ -z "$pkg" ]]; then
                     case "$(type -t -- "$cmd" 2>/dev/null)" in
                         builtin|keyword) ;;
-                        *) [[ -n "${own_names[$cmd]:-}" ]] || unmapped["$cmd"]=1 ;;
+                        *) unmapped["$cmd"]=1 ;;
                     esac
                     continue
                 fi
                 [[ -n "${seen[$pkg]:-}" ]] && continue
                 seen["$pkg"]=1
                 detected+=("$pkg")
-            done < <(_shell_command_usage <<< "$segments")
+            done <<< "$usages"
         elif [[ "$kind" == python ]]; then
             while IFS= read -r mod; do
                 [[ -z "$mod" || -n "${looked_up[import $mod]:-}" ]] && continue
@@ -1072,8 +1074,11 @@ _detect_runtime_deps_impl() {
     if [[ "${1:-}" == --units ]] && (( ${#probed_hard[@]} )); then
         warn "[detect_runtime_deps] in depends although the scripts probe for them: $(printf '%s\n' "${!probed_hard[@]}" | sort | tr '\n' ' ')(list a package in package.optdepends to make it optional, or add '!name' to package.depends to leave it out)" >&2
     fi
-    if (( ${#unmapped[@]} )); then
-        warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${!unmapped[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2
+    for cmd in "${!unmapped[@]}"; do
+        [[ -n "${own_names[$cmd]:-}" ]] || unknown+=("$cmd")
+    done
+    if (( ${#unknown[@]} )); then
+        warn "[detect_runtime_deps] no package mapping for: $(printf '%s\n' "${unknown[@]}" | sort | tr '\n' ' ')(add them to package.depends if needed)" >&2
     fi
     # A declared requirement the config already covers as python-<name> is not reported;
     # a name that already starts with python- (python-dateutil) is also covered as itself.

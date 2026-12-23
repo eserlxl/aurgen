@@ -1015,17 +1015,9 @@ _import_generated_build() {
 # Only the command word can resolve to a recipe function. Arguments to
 # command, env, and other external command wrappers bypass function lookup.
 _import_check_helpers() {
-    local fn="$1" text segment word
-    local assignment='[A-Za-z_][A-Za-z0-9_]*\+?=[^[:space:]]*'
-    local prefix="if|then|elif|else|while|until|do|time|time[[:space:]]+-p|coproc|!|\\{|$assignment"
-    local invocation="^[[:space:](]*(($prefix)[[:space:](]+)*([^[:space:]]+)"
-    # The shell scanner hides strings. Move literal word fragments outside
-    # their quotes so that e.g. "_install_docs" in command position counts.
-    text="${fn//' & '/'; '}"
-    text="$(sed -E "s~(['\"])([[:alnum:]_./:+@%=-]+)\1~\2\1\1~g" <<< "$text" | _shell_walk_segments /dev/stdin)" || return 1
-    while IFS= read -r segment; do
-        [[ "$segment" =~ $invocation ]] || continue
-        word="${BASH_REMATCH[3]#\\}"
+    local fn="$1" text word
+    text="$(_shell_scan /dev/stdin raw <<< "$fn")" || return 1
+    while IFS=' ' read -r word _; do
         if [[ -n "$word" && -n "${helpers[$word]:-}" ]]; then
             printf '[config] Cannot import %s: %s() calls recipe helper %s()\n' "$pkgbuild" "${fn%% *}" "$word" >&2
             return 1

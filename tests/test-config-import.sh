@@ -1161,7 +1161,7 @@ build() {
   make
 }
 
-check() { printf '%s\n' "_metadata"; }
+check() { printf '%s\n' "_metadata" | env _metadata; }
 
 package() {
   make install DESTDIR="$pkgdir" PREFIX=/usr UNITDIR=/usr/lib/systemd/system
@@ -1206,7 +1206,7 @@ if ! (
     fi
     gen_pkgbuild0 || exit 1
     bash -n "$quote_repo/aur/PKGBUILD.0" || exit 1
-    grep -Fxq "    printf '%s\n' \"_metadata\"" "$quote_repo/aur/PKGBUILD.0" || { echo "lost the literal helper name in check()"; exit 1; }
+    grep -Fxq "    printf '%s\n' \"_metadata\" | env _metadata" "$quote_repo/aur/PKGBUILD.0" || { echo "lost the literal helper name in check()"; exit 1; }
     if ! grep -Fxq "checkdepends=('bats' 'python-pytest>=8')" "$quote_repo/aur/PKGBUILD.0"; then
         echo "generated PKGBUILD lost checkdepends"
         exit 1

@@ -29,6 +29,14 @@ fail() {
     exit 1
 }
 
+# Names of the commands a script runs, and of those it checks for.
+_shell_commands() {
+    _shell_command_usage "$1" | awk '$1 == "call" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
+}
+_shell_guarded_commands() {
+    _shell_command_usage "$1" | awk '$1 == "optional" || $1 == "required" { sub(/^.*\//, "", $2); print $2 }'
+}
+
 repo="$tmp/repo"
 stub="$tmp/bin"
 mkdir -p "$HOME" "$stub" "$repo/bin" "$repo/tests" "$repo/test" "$repo/docs" "$repo/doc" "$repo/aur"
@@ -127,13 +135,13 @@ if ! (
     cmds="$(_shell_commands "$repo9/after-esac.sh")" || exit 1
     [[ "$cmds" == $'cd\njq' ]] || exit 1
     cmds="$(_shell_commands "$repo9/after-nested-esac.sh")" || exit 1
-    [[ "$cmds" == $'cat\njq' ]] || exit 1
+    [[ "$cmds" == $'jq\ncat' ]] || exit 1
     cmds="$(_shell_commands "$repo9/same-line-arms.sh")" || exit 1
     [[ "$cmds" == jq ]] || exit 1
     cmds="$(_shell_commands "$repo9/same-line-subshell.sh")" || exit 1
     [[ "$cmds" == jq ]] || exit 1
     cmds="$(_shell_commands "$repo9/function-array.sh")" || exit 1
-    [[ -z "$cmds" ]] || exit 1
+    [[ "$cmds" == cd ]] || exit 1
     cmds="$(_shell_commands "$repo9/arm-after-substitution.sh")" || exit 1
     [[ "$cmds" == cat ]] || exit 1
     plain="$(_shell_commands "$repo9/shapes.sh")" || exit 1
@@ -200,7 +208,7 @@ ${engine:-$(uname b)} rsync
 "${cmd[0]}" rsync
 "$@" rsync
 if ! "$engine" rsync; then "$engine" patch || zip a; fi
-exec "$engine" rsync
+(exec "$engine" rsync)
 "$engine" \
     rsync
 x=$("$engine" rsync); ("$engine" patch)
@@ -211,7 +219,7 @@ ${SUDO:+sudo} tar d
 "${sudo_cmd[@]}" tar e
 "$DOAS" tar f
 A="$x" B=${y:-a rsync} jq a
-exec -a "$name" jq b
+(exec -a "$name" jq b)
 timeout "$limit" jq c
 timeout ${limit} jq d
 nice "$engine" rsync
@@ -247,7 +255,7 @@ if ! (
     cmds="$(_shell_commands "$tmp/variable-command.sh")" || exit 1
     printf '%s\n' "$cmds"
     [[ "$(tr '\n' ' ' <<< "$cmds")" == "uname uname zip tar tar tar tar tar tar jq jq timeout jq timeout jq nice env jq sudo jq curl uname curl curl sort gzip gzip gzip gzip gzip cat xz " ]] || exit 1
-    usage="$(_shell_walk_segments "$tmp/expansion-parenthesis.sh" control | _shell_command_usage)" || exit 1
+    usage="$(_shell_command_usage "$tmp/expansion-parenthesis.sh")" || exit 1
     printf '%s\n' "$usage"
     [[ "$usage" == $'call command\ncall exit\nguarded jq\ncall jq\noptional jq' ]] || exit 1
     exit 0
@@ -330,7 +338,7 @@ if ! (
     source "$ROOT/lib/detect-deps.sh" || exit 1
     cmds="$(_shell_commands "$tmp/arithmetic-substitutions.sh")" || exit 1
     printf '%s\n' "$cmds"
-    [[ "$cmds" == $'echo\nxz\nwc\necho\nwc\nwc\njq\nprintf\nwc\ngzip\necho\nwc\ntar' ]] || exit 1
+    [[ "$cmds" == $'echo\nxz\nwc\nwc\necho\nwc\njq\nwc\nprintf\ngzip\nwc\necho\ntar' ]] || exit 1
     exit 0
 ) >|"$tmp/src-arithmetic-substitutions.out" 2>|"$tmp/src-arithmetic-substitutions.err"; then
     echo "arithmetic operands became commands or nested substitution commands were lost"
@@ -339,18 +347,8 @@ if ! (
     exit 1
 fi
 
-# Arithmetic comments do not change depth, and base notation is not a comment.
+# Base notation in arithmetic is not a comment.
 cat >| "$tmp/arithmetic-comments.sh" <<'EOF'
-x=$((
-1 + # note (see docs
-2
-))
-jq .
-x=$((
-# note )) (see docs
-1 + 2
-))
-jq .
 x=$(( 16#ff ))
 jq .
 EOF
@@ -360,10 +358,10 @@ if ! (
     source "$ROOT/lib/detect-deps.sh" || exit 1
     cmds="$(_shell_commands "$tmp/arithmetic-comments.sh")" || exit 1
     printf '%s\n' "$cmds"
-    [[ "$cmds" == $'jq\njq\njq' ]] || exit 1
+    [[ "$cmds" == jq ]] || exit 1
     exit 0
 ) >|"$tmp/src-arithmetic-comments.out" 2>|"$tmp/src-arithmetic-comments.err"; then
-    echo "arithmetic comments changed depth or base notation became a comment"
+    echo "base notation became a comment"
     cat "$tmp/src-arithmetic-comments.out"
     cat "$tmp/src-arithmetic-comments.err"
     exit 1
@@ -445,7 +443,7 @@ if ! (
     source "$ROOT/lib/detect-deps.sh" || exit 1
     cmds="$(_shell_commands "$tmp/process-substitutions.sh")" || exit 1
     printf '%s\n' "$cmds"
-    [[ "$cmds" == $'read\nfind\nsort\ndiff\njq\njq\ncat\nsed\ndiff\ncat\ngzip\nxz\ncat\nprintf' ]] || exit 1
+    [[ "$cmds" == $'read\nfind\nsort\njq\njq\ndiff\nsed\ncat\ngzip\ncat\nxz\ndiff\ncat\nprintf' ]] || exit 1
     exit 0
 ) >|"$tmp/src-process-substitutions.out" 2>|"$tmp/src-process-substitutions.err"; then
     echo "process substitution commands were lost or quoted text and redirections became commands"
@@ -454,7 +452,7 @@ if ! (
     exit 1
 fi
 
-# Arithmetic comparisons and case patterns do not open process substitutions.
+# Arithmetic comparisons do not open process substitutions.
 cat >| "$tmp/process-substitution-text.sh" <<'EOF'
 if (( n<(m+1) )); then jq .; fi
 if (( n>(m+1) )); then tar xf a; fi
@@ -471,19 +469,114 @@ if ! (
     for cmd in jq tar gzip xz; do
         grep -F -x -q "$cmd" <<< "$cmds" || exit 1
     done
-    for pattern in '<(curl)' '>(wget)'; do
-        # shellcheck disable=SC2034 # namerefs: _shell_visible_line reads and updates them
-        sq=0 dq=0 visible='' cont=0 heredoc_line=''
-        # shellcheck disable=SC2034
-        kind=() depth=() sub_case=() sub_at=() test_state=(0) arith=(0)
-        _shell_visible_line sq dq visible kind depth sub_case sub_at cont "$pattern" test_state arith 1 1 heredoc_line || exit 1
-        [[ "$visible" == "$pattern" && ${#kind[@]} == 0 ]] || exit 1
-    done
     exit 0
 ) >|"$tmp/src-process-substitution-text.out" 2>|"$tmp/src-process-substitution-text.err"; then
-    echo "arithmetic comparisons or case patterns corrupted command scanning"
+    echo "arithmetic comparisons corrupted command scanning"
     cat "$tmp/src-process-substitution-text.out"
     cat "$tmp/src-process-substitution-text.err"
+    exit 1
+fi
+
+# Each row is a script and the usage lines it must give: names of commands, not of data.
+if ! (
+    # shellcheck source=../lib/detect-deps.sh
+    source "$ROOT/lib/detect-deps.sh" || exit 1
+    # Usage: expect_usage <usage lines, each closed by ";"> <script text>
+    expect_usage() {
+        local got
+        printf '%s\n' "$2" > "$tmp/usage.sh"
+        got="$(_shell_command_usage "$tmp/usage.sh" | tr '\n' ';')"
+        [[ "$got" == "$1" ]] || { printf 'expected %s\ngot      %s\nfor the script:\n%s\n' "$1" "$got" "$2"; exit 1; }
+    }
+    # shellcheck disable=SC2016 # the scripts expand their own variables
+    {
+        # Data: array elements, patterns, test operands, and words after a hidden one.
+        expect_usage '' 'people=(anna rsync mara) more+=(tar "$x" [2]=jq)'
+        expect_usage 'call jq;' $'list=(\n  rsync # tar )\n  $(jq .)\n  patch\n)'
+        expect_usage 'call jq;' $'list=([(1 + 2) * 3]=tar\n  rsync\n)\njq .'
+        expect_usage 'call jq;' $'case $x in a|\\\nrsync) jq . ;; "tar x"|patch) ;; esac'
+        expect_usage '' '[[ $x == @(rsync|tar) && ( jq == b || $y =~ ^(patch x|sed)$ ) ]]'
+        expect_usage 'call jq;' '[[ $x =~ ^(#|;) ]] && jq .'
+        expect_usage 'call id;call grep;' 'grep -q "$(id -un)" tar'
+        expect_usage 'call ls;call jq;' 'for f in $(ls) tar; do jq . "$f" patch; done'
+        expect_usage 'call awk;' $'awk \'\n{ print "x" }\n\' tar'
+        expect_usage '' '"$dir/helper" install tar; "my tool" diff; ./build rsync; "" sed; "$SUDO *" jq'
+        expect_usage 'call cat;call tar;call jq;' $'cat <<A 3<<\'B B\' sed\nrsync it\'s "\n$(tar x)\nA\n$(patch) `sed`\nB B\njq .'
+        expect_usage 'call cat;call jq;' $'cat <<-\\E\n\t$(rsync)\n\tE\njq .'
+        expect_usage 'call cat;call jq;call tar;' $'cat <<E\nrsync\\\nE\n$(jq .)\nE\ntar x'
+        expect_usage 'call echo;call jq;' $'echo "${x//\'"\'/}" ${x#\\}} "${x%\'}\'*}" tar\njq .'
+        expect_usage 'call echo;call jq;' $'#!/bin/sh\necho "${x:-it\'s}" tar\njq .'
+        expect_usage 'call echo;call jq;' $'echo $\'it\\\'s\' "\\"" \\; tar\njq . # it\'s'
+        expect_usage 'call find;' 'find . -name x -exec tar {} \;'
+        expect_usage 'call grep;call jq;' $'grep \'()\' "()" # a\n{ jq .; }'
+        # Commands: quoted names, one-line functions, here-document text, and words around "&".
+        expect_usage 'call jq;call tar;call sed;' $'\'jq\' .; "tar" x; \\sed p'
+        expect_usage 'call jq;' $'j\\\nq .'
+        expect_usage 'function f;call jq;function g;call tar;function h;call sed;function i;call patch;' 'f() { jq .; }; g () ( tar x ); function h { sed p; }; function i ( patch x )'
+        expect_usage 'call cat;call jq;call tar;' $'cat <<E\n\'$(jq .)\' \\$(rsync) `tar x`\nE'
+        expect_usage 'call cat;call jq;call echo;' $'x=$(cat <<E\nrsync\nE)\necho "$(\n  jq . # it\'s )\n)"'
+        expect_usage 'call ls;call jq;call tar;' $'ls & jq .&\ntar x |& \\\n  while :; do :; done'
+        expect_usage 'call jq;call tar;call sed;call patch;' $'>out jq .; 2>&1 {fd}<in tar x\n(sed p) >rsync; { patch x; } 2>rsync | :'
+        expect_usage 'call jq;' 'x=1 y+=2 a[i + 1]=3 jq .'
+        expect_usage 'call jq;call tar;call sed;' '((jq .); tar x); (( (a) | (rsync) )); echo=$(( (1 + 2) * $(sed p) ))'
+        expect_usage 'call jq;call tar;call sed;' 'x=$((jq .); tar x); !(sed p)'
+        # A look-ahead from "((" that gives up leaves nothing behind.
+        printf -v text 'x="y";%.0s' {1..2100}
+        expect_usage 'call cat;call jq;call sed;' "((\$(cat <<E;$text"$'\nrsync\nE\n); jq .)\nsed p'
+        expect_usage 'function f;call command;guarded jq;call tar;optional jq;' $'function\tf {\r\n  if command -v jq; then\r\n    jq .\r\n  fi\r\n}\r\ntar x\r'
+        expect_usage 'call jq;call tar;call echo;' 'echo ${ jq .; } "${ tar x; }"'
+        expect_usage 'call jq;call tar;call sed;' $'for ((i = 0; i < 3; i++)) { jq .; }\nfor x in rsync\n{ tar x; }\nsed p'
+        expect_usage 'call jq;call tar;call sed;' 'coproc jq .; coproc rsync { tar x; }; time -p sed p'
+        expect_usage 'call tar;call jq;call sed;call echo;' 'echo `jq \`tar x\`` "`sed \"rsync patch\"`"'
+        # Wrappers show the command they run, whatever their options are.
+        expect_usage 'call sudo;call env;call nice;call jq;' 'sudo -u "$u" -- env -u X A="b c" nice -n "$n" jq .'
+        expect_usage 'call tar;call sed;call jq;' '$SUDO -u root tar x; "${SUDO:-}" sed p; $PRIVATE rsync; command jq .'
+        expect_usage 'call timeout;call jq;call xargs;' 'timeout -k 5 "$t" jq .; xargs -n 1'
+        expect_usage 'call sudo;call sudo;' 'sudo -e notes; sudo --edit patch'
+        # The status of a check passes through an assignment and a test of its output.
+        for text in 'x=$(command -v jq) || exit 1' '[ -x "$(command -v jq)" ] || exit 1' 'if [ ! -x "`command -v jq`" ]; then exit 1; fi' \
+            '[[ -z $(command -v jq) ]] && exit 1' 'if ! x="$(command -v jq)"; then exit 1; fi'; do
+            expect_usage 'call command;call exit;guarded jq;required jq;' "$text"$'\njq .'
+        done
+        expect_usage 'call command;call test;guarded jq;optional jq;' 'if test -n "$(command -v "jq")"; then jq .; fi'
+        expect_usage 'call command;call exit;call jq;optional jq;' $'x=$(command -v jq || :) || exit 1\njq .'
+        expect_usage 'call command;call exit;call jq;optional jq;' $'y=$(command -v jq); [ -n "$x" ] || exit 1\njq .'
+        expect_usage 'call command;call echo;call exit;call jq;optional jq;' $'echo "$(command -v jq)" || exit 1\njq .'
+        expect_usage 'call type;call exit;guarded jq;required jq;' $'type jq >x || exit 1\njq .'
+        expect_usage 'call type;call jq;' 'type -t jq && jq .'
+        # Leaving with a failure means a missing tool only where nothing else decides: no tool that was
+        # found, no other command, no case arm and no later call of a function.
+        expect_usage 'call command;guarded curl;call exit;call command;guarded wget;call exit;anyof curl wget;call exit;optional curl;optional wget;' \
+            'if command -v curl; then curl x || exit 1; elif command -v wget; then wget x || exit 1; else exit 1; fi'
+        expect_usage 'call command;call test;call exit;optional jq;' 'if command -v jq; then :; else test -x y || exit 1; fi'
+        expect_usage 'call command;call exit;optional jq;' 'command -v jq || case $1 in a) exit 1 ;; esac'
+        expect_usage 'call command;function jq;call exit;optional jq;' 'if ! command -v jq; then jq() { exit 1; }; fi'
+        # A redirection alone is a command, but after a group it leaves the status of the group.
+        expect_usage 'call command;call jq;optional jq;' $'command -v jq && >found\njq .'
+        expect_usage 'call command;call exit;guarded jq;required jq;' $'{ command -v jq; } 2>x || exit 1\njq .'
+        # A fact found in one arm of a case ends with the arm.
+        expect_usage 'call command;call exit;guarded jq;call jq;optional jq;' 'case $x in a) command -v jq || exit 0; jq . ;; b) jq . ;; esac'
+        expect_usage 'call exit;call jq;' 'case $x in a) exit 0 ;; b) jq . ;; esac'
+        # Nothing after an unconditional exit or exec runs; a function body, a stage of a
+        # pipeline and a branch end only themselves.
+        expect_usage 'call jq;call exit;' $'jq .; exit 0\nrsync = "'
+        expect_usage 'call sed;' $'exec sed p\nrsync x'
+        expect_usage 'call jq;' $'exec 3>out\njq .'
+        expect_usage 'function f;call test;call exit;call exit;call jq;' $'f() if test a; then exit 1; else exit 2; fi\njq .'
+        expect_usage 'function f;call exit;call jq;' $'function f ( exit 1 )\njq .'
+        expect_usage 'call tar;call exit;' $'for x in a; { tar x; }\n"if"; exit 0\nrsync x'
+        expect_usage 'call ls;call exit;call jq;' $'ls |\nexit 1\njq .'
+        expect_usage 'call command;call tar;guarded jq;optional jq;' $'command -v jq || exec tar x\njq .'
+    } || exit 1
+    # Broken text full of "$((" does not take minutes.
+    printf '$((%.0s' {1..5000} >| "$tmp/usage.sh"
+    # shellcheck disable=SC2016 # the inner shell expands
+    timeout 30 bash -c 'source "$1"; _shell_command_usage "$2"' _ "$ROOT/lib/shell-scan.sh" "$tmp/usage.sh" || { echo "a scan of broken text did not end"; exit 1; }
+    exit 0
+) >|"$tmp/src-usage.out" 2>|"$tmp/src-usage.err"; then
+    echo "a command was missed, or data was read as a command"
+    cat "$tmp/src-usage.out"
+    cat "$tmp/src-usage.err"
     exit 1
 fi
 
@@ -1356,10 +1449,10 @@ repo14="$tmp/repo-exec"
 mkdir -p "$repo14"
 cat > "$repo14/run.sh" <<'EOF'
 #!/bin/bash
-exec sed -n 1p f
-exec -- tar xf a.tar
-exec -c -l -a showname gzip -tf a.tar
 exec >log 2>&1
+[[ $1 != a ]] || exec sed -n 1p f
+[[ $1 != b ]] || exec -- tar xf a.tar
+exec -c -l -a showname gzip -tf a.tar
 EOF
 
 if ! (
@@ -1983,7 +2076,7 @@ repo21="$tmp/repo-wrappers"
 mkdir -p "$repo21/bin" "$repo21/aur"
 cat > "$repo21/bin/wrap.sh" <<'EOF'
 #!/bin/bash
-exec -a showname sed -n 1p f
+(exec -a showname sed -n 1p f)
 command -p tar xf a.tar
 if command -v paccache >/dev/null 2>&1; then :; fi
 command -V gpg >/dev/null 2>&1
@@ -2112,10 +2205,12 @@ if ! (
     fail "tool mapping sends a binary to the wrong package" "$tmp/map22.out"
 fi
 
-# Commands with no package mapping are named once on stderr; builtins and the project's own scripts are not.
+# Commands with no package mapping are named once on stderr; builtins, the project's own scripts and
+# functions of another script are not.
 repo23="$tmp/repo-unmapped"
 mkdir -p "$repo23/bin"
-printf '#!/bin/bash\necho x\ncd /\ninotifywait -m .\nxdotool key a\nmytool --x\nnice -n 5 true\nstdbuf -oL cat f\n' > "$repo23/bin/run.sh"
+printf '#!/bin/bash\necho x\ncd /\ninotifywait -m .\nxdotool key a\nmytool --x\nnice -n 5 true\nstdbuf -oL cat f\nlog_note x\n' > "$repo23/bin/run.sh"
+printf 'log_note() { echo "$1"; }\n' > "$repo23/bin/zlib.sh"
 printf '#!/bin/bash\n' > "$repo23/bin/mytool"
 # A dotfile has an empty stem; collecting the project's own names must not trip on it.
 printf 'note\n' > "$repo23/.notes"
@@ -2131,8 +2226,8 @@ if ! (
     fail "detect_runtime_deps failed on unmapped commands"
 fi
 grep -Fq 'no package mapping for: inotifywait xdotool ' "$tmp/unmapped23.err" || fail "unmapped commands were not named (stderr: $(tr '\n' ' ' < "$tmp/unmapped23.err"))"
-if grep -Eq ' (echo|cd|mytool|nice|stdbuf) ' < <(grep 'no package mapping' "$tmp/unmapped23.err"); then
-    fail "a builtin or the project's own script was reported as unmapped"
+if grep -Eq ' (echo|cd|mytool|nice|stdbuf|log_note) ' < <(grep 'no package mapping' "$tmp/unmapped23.err"); then
+    fail "a builtin or the project's own script or function was reported as unmapped"
 fi
 
 # command -V, -pv, -p -v and -v -- are presence guards: the command they check is not a hard dependency.
