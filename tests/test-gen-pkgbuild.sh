@@ -736,6 +736,27 @@ if [[ "$got" != $'.env.example\nconf/.env.sample\nsecrets.go\nci/id_ed25519.pub\
     exit 1
 fi
 
+# Every name that marks a key or credentials is held back, in the root and below it, and so
+# is a backup copy. A settings template and the source code that handles secrets ship.
+got=$(
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tmp"
+    export AURGEN_ERROR_LOG="$tmp/err-secret.log"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    secret=(.env .env.prod .netrc .pypirc .git-credentials .htpasswd .pgpass .docker/config.json .dockercfg .envrc
+        .my.cnf .mylogin.cnf .vault-token .s3cfg .boto id_rsa id_dsa id_ecdsa id_ed25519
+        .ssh/config .gnupg/trustdb .aws/config .kube/config
+        x.{token,secret,password,passwd,credentials,key,pem,crt,csr,pfx,p12,jks,keystore,asc,gpg,age,enc,dec})
+    printf '%s\n' "${secret[@]}" "${secret[@]/#/conf/}" secrets.yml x.key~ x.key.{bak,orig,swp,swo} \
+        {,conf/}.env.{example,sample,template} secrets.{go,rs,c,h,cpp,hpp} conf/secrets.yml x.key.txt | filter_shipped_sources
+) || { echo "filter_shipped_sources failed on credential names"; exit 1; }
+if [[ "$got" != "$(printf '%s\n' {,conf/}.env.{example,sample,template} secrets.{go,rs,c,h,cpp,hpp} conf/secrets.yml x.key.txt)" ]]; then
+    echo "filter_shipped_sources shipped the wrong names:"
+    printf '%s\n' "$got"
+    exit 1
+fi
+
 # filter_pkgbuild_sources decides what detection looks at.
 got=$(
     export LIB_INSTALL_DIR="$ROOT/lib"
@@ -938,6 +959,13 @@ if [[ "$(readlink "$pkgdir/usr/bin/alias")" != "tool" ]]; then
     echo "alias symlink does not point to tool"
     exit 1
 fi
+# A read-only rule keeps a helper program executable; an octal mode applies to every file.
+got="$(cd "$pkgdir" && stat -c '%a %n' etc/testpkg/private/* usr/share/testpkg/man/man1/*)"
+if [[ "$got" != $'644 etc/testpkg/private/conf\n755 etc/testpkg/private/hook\n640 usr/share/testpkg/man/man1/tool.1' ]]; then
+    echo "copy_tree installed wrong file modes:"
+    printf '%s\n' "$got"
+    exit 1
+fi
 
 # generate_gitattributes_from_filter must match kept paths literally (not as regexes).
 litrepo="$tmp/literal-gitattr"
@@ -959,13 +987,6 @@ git -C "$litrepo" add 'bin/[draft]+1.sh' 'docs/[draft]+1.txt' docs/temp.key aur/
 git -C "$litrepo" commit -q -m "literal path test"
 if ! (
     export LIB_INSTALL_DIR="$ROOT/lib"
-# A read-only rule keeps a helper program executable; an octal mode applies to every file.
-got="$(cd "$pkgdir" && stat -c '%a %n' etc/testpkg/private/* usr/share/testpkg/man/man1/*)"
-if [[ "$got" != $'644 etc/testpkg/private/conf\n755 etc/testpkg/private/hook\n640 usr/share/testpkg/man/man1/tool.1' ]]; then
-    echo "copy_tree installed wrong file modes:"
-    printf '%s\n' "$got"
-    exit 1
-fi
     export PROJECT_ROOT="$litrepo"
     export AUR_DIR="$litrepo/aur"
     export AURGEN_ERROR_LOG="$tmp/err-literal.log"
