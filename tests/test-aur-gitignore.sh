@@ -116,7 +116,7 @@ if (( rc != 1 )); then
     fail "fresh repo: aurgen.install.yaml should be tracked (check-ignore exit $rc)" "$ignore"
 fi
 
-# Migrate the config-only default and stage the literal hook alongside the config.
+# Add the hook block to the plain default template and stage the literal hook alongside the config.
 printf '%s\n' '*' '!.gitignore' '!aurgen.install.yaml' > "$ignore"
 hook='!hook [ab]*?\post.install'
 printf "package:\n  install: '%s'\n" "$hook" > "$fresh/aur/aurgen.install.yaml"
@@ -144,18 +144,15 @@ if (( have_own_ignore )); then
         fail "the repository's own aur/.gitignore differs from the managed template" "$ROOT/aur/.gitignore"
 fi
 
-# A file written by an older aurgen (which kept PKGBUILD, .SRCINFO and *.install) is upgraded.
-legacy="$tmp/legacy"
-prepare_repo "$legacy"
-mkdir -p "$legacy/aur"
-printf '%s\n' '*' '!.gitignore' '!PKGBUILD' '!.SRCINFO' '!*.install' '!aurgen.install.yaml' > "$legacy/aur/.gitignore"
-run_init "$legacy" legacy || fail "aurgen_init failed on the old aur/.gitignore" "$tmp/legacy.err"
-printf 'pkg\n' > "$legacy/aur/PKGBUILD"
-touch "$legacy/aur/tmpcleaner.install"
-if ! "$real_git" -C "$legacy" check-ignore -q -- aur/PKGBUILD ||
-    ! "$real_git" -C "$legacy" check-ignore -q -- aur/tmpcleaner.install; then
-    fail "old aur/.gitignore was not upgraded" "$legacy/aur/.gitignore"
-fi
+# A file that also re-includes PKGBUILD, .SRCINFO and *.install is custom and stays as written.
+wider="$tmp/wider"
+prepare_repo "$wider"
+mkdir -p "$wider/aur"
+printf '%s\n' '*' '!.gitignore' '!PKGBUILD' '!.SRCINFO' '!*.install' '!aurgen.install.yaml' > "$wider/aur/.gitignore"
+cp "$wider/aur/.gitignore" "$tmp/wider-rules"
+run_init "$wider" wider || fail "aurgen_init failed on a wider aur/.gitignore" "$tmp/wider.err"
+cmp -s "$tmp/wider-rules" "$wider/aur/.gitignore" ||
+    fail "a wider aur/.gitignore was rewritten" "$wider/aur/.gitignore"
 
 custom="$tmp/custom"
 prepare_repo "$custom"
@@ -290,20 +287,6 @@ for preview_mode in local golden; do
     "$real_git" -C "$handed" add -- aur/hand.install 2>/dev/null ||
         fail "$preview_mode preview: the hand-edited hook is still ignored" "$handed/aur/.gitignore"
 done
-
-# A dry run still migrates a legacy template, using the saved hook.
-legacy_dry="$tmp/legacy-dry"
-prepare_repo "$legacy_dry"
-mkdir -p "$legacy_dry/aur"
-printf '%s\n' '*' '!.gitignore' '!PKGBUILD' '!.SRCINFO' '!*.install' '!aurgen.install.yaml' > "$legacy_dry/aur/.gitignore"
-printf 'package:\n  install: kept.install\n' > "$legacy_dry/aur/aurgen.install.yaml"
-touch "$legacy_dry/aur/kept.install" "$legacy_dry/aur/other.install"
-run_init "$legacy_dry" legacy-dry AURGEN_MODE=local dry_run=1 ||
-    fail "dry run failed on a legacy aur/.gitignore" "$tmp/legacy-dry.err"
-"$real_git" -C "$legacy_dry" check-ignore --no-index -q -- aur/other.install ||
-    fail "dry run did not migrate the legacy aur/.gitignore" "$legacy_dry/aur/.gitignore"
-"$real_git" -C "$legacy_dry" add -- aur/kept.install 2>/dev/null ||
-    fail "dry run migration dropped the saved hook" "$legacy_dry/aur/.gitignore"
 
 # aur/.gitignore ignores PKGBUILD.HEADER. A header committed with `git add -f` reaches
 # the PKGBUILD a fresh clone generates, and the managed ignore file stays as written.

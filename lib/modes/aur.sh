@@ -1157,10 +1157,9 @@ _aur_resolve_published_version() {
         aur_clone="$AUR_REPO_DIR/$aur_name"
         if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
             # The offline children of test and golden never take the published version as the
-            # previous one, so a maintainer's AUR clone cannot change their pkgrel. Earlier aurgen
-            # versions read the clone here, so say why an older golden's pkgrel may now differ.
+            # previous one, so a maintainer's AUR clone cannot change their pkgrel.
             if [[ -f "$aur_clone/.SRCINFO" ]]; then
-                log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel; a golden recorded beside it by an earlier aurgen may hold its pkgrel, run aurgen golden once to refresh it."
+                log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel."
             fi
         elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL || clone_rc=$?; (( clone_rc != 1 )); then
             (( clone_rc == 0 )) || { exec {lock_fd}>&-; return 1; }

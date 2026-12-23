@@ -2356,14 +2356,15 @@ if [[ "$(head -1 "$strict_repo/.gitattributes")" != '* text=auto' ]] || ! grep -
 fi
 
 # Patterns are anchored: the excluded top-level VERSION must not also strip the kept
-# src/VERSION, and the old unanchored line an earlier aurgen wrote is removed.
+# src/VERSION, and the run that creates the block keeps the user's unanchored rule.
 anchor_repo="$tmp/anchor-attr-repo"
 mkdir -p "$anchor_repo/src" "$anchor_repo/aur"
 printf '#!/bin/sh\necho hi\n' > "$anchor_repo/tool"
 chmod +x "$anchor_repo/tool"
 printf '1.0.0\n' > "$anchor_repo/VERSION"
 printf 'src\n' > "$anchor_repo/src/VERSION"
-printf '%s\n' '* text=auto' 'VERSION export-ignore' > "$anchor_repo/.gitattributes"
+printf 'notes\n' > "$anchor_repo/notes.md"
+printf '%s\n' '* text=auto' 'notes.md export-ignore' > "$anchor_repo/.gitattributes"
 git -C "$anchor_repo" init -q
 git -C "$anchor_repo" add -A
 git -C "$anchor_repo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q -m init
@@ -2373,7 +2374,7 @@ if ! (
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
     # shellcheck disable=SC2034 # Read by pkg_path_is_excluded
-    PKG_EXCLUDE=(VERSION)
+    PKG_EXCLUDE=(VERSION notes.md)
     generate_gitattributes_from_filter || exit 1
 ) >"$tmp/anchor.out" 2>"$tmp/anchor.err"; then
     echo "generate_gitattributes_from_filter failed on the anchoring repo"
@@ -2383,8 +2384,9 @@ fi
 attr_of() { git -C "$1" check-attr -z export-ignore -- "$2" | tr '\0' '|'; }
 [[ "$(attr_of "$anchor_repo" VERSION)" == *"|set|" ]] || { echo "top-level VERSION was not export-ignored"; cat "$anchor_repo/.gitattributes"; exit 1; }
 [[ "$(attr_of "$anchor_repo" src/VERSION)" != *"|set|" ]] || { echo "the kept src/VERSION was export-ignored"; cat "$anchor_repo/.gitattributes"; exit 1; }
-if grep -Fxq 'VERSION export-ignore' "$anchor_repo/.gitattributes"; then
-    echo "the old unanchored aurgen line survived"
+if ! grep -Fxq '/notes.md export-ignore' "$anchor_repo/.gitattributes" ||
+    ! grep -Fxq 'notes.md export-ignore' "$anchor_repo/.gitattributes"; then
+    echo "creating the block dropped the user's unanchored rule"
     cat "$anchor_repo/.gitattributes"
     exit 1
 fi

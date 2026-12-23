@@ -119,7 +119,6 @@ aurgen_refresh_aur_gitignore() {
 _init_update_aur_gitignore() {
     local file="$1" hook="$2" current=""
     local defaults=$'*\n!.gitignore\n!aurgen.install.yaml'
-    local legacy=$'*\n!.gitignore\n!PKGBUILD\n!.SRCINFO\n!*.install\n!aurgen.install.yaml'
     local begin="$defaults"$'\n# BEGIN aurgen package.install'
     local end=$'\n# END aurgen package.install'
     if [[ -e "$file" || -L "$file" ]]; then
@@ -128,8 +127,7 @@ _init_update_aur_gitignore() {
         IFS= read -r -d '' current < "$file" && return 0
         current="${current%$'\n'}"
         local rule=$'\n!/[^/\n]+'
-        if [[ "$current" != "$defaults" && "$current" != "$legacy" &&
-              ! "$current" =~ ^"$begin"($rule)?"$end"$ ]]; then
+        if [[ "$current" != "$defaults" && ! "$current" =~ ^"$begin"($rule)?"$end"$ ]]; then
             return 0
         fi
     fi

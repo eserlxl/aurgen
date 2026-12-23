@@ -411,11 +411,8 @@ check_published_pkgrel 5 "AUR clone $clone_root/release-demo/.SRCINFO"
 # The offline dry runs of test and golden skip the clone, so its pkgrel 4 and differing
 # PKGBUILD give no bump; a plain dry run still reads the clone.
 dry_run=1 _AURGEN_OFFLINE_DRY_RUN=1 PKG_SOURCE=release check_published_pkgrel 1 "local fallback"
-# Goldens recorded beside the clone by an earlier aurgen held its pkgrel: the skip says so.
-grep -F -q "AUR clone $clone_root/release-demo skipped for pkgrel" "$tmp/aur.out" ||
+grep -F -q "AUR clone $clone_root/release-demo skipped for pkgrel." "$tmp/aur.out" ||
     fail "the offline dry run did not say it skipped the AUR clone"
-grep -F -q "run aurgen golden once to refresh it" "$tmp/aur.out" ||
-    fail "the offline dry run did not point at aurgen golden after skipping the AUR clone"
 dry_run=1 PKG_SOURCE=release check_published_pkgrel 5 "AUR clone $clone_root/release-demo/.SRCINFO"
 if grep -F -q "skipped for pkgrel" "$tmp/aur.out"; then
     fail "a plain dry run reported an AUR clone skip"

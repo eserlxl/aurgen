@@ -431,7 +431,7 @@ _gitattr_write_contents() {
             in_block=1
             _gitattr_write_block || return 1
             wrote_block=1
-        elif (( has_block )) || [[ -z "$line" || ( -z "${block_set[$line]+x}" && -z "${legacy_set[$line]+x}" ) ]]; then
+        elif (( has_block )) || [[ -z "$line" || -z "${block_set[$line]+x}" ]]; then
             printf '%s\n' "$line" || return 1
         fi
     done
@@ -488,14 +488,10 @@ generate_gitattributes_from_filter() {
         kept_files["$f"]=1
     done <<< "$filtered_files"
     local block_lines=()
-    declare -A block_set=() legacy_set=()
+    declare -A block_set=()
     local line
     while IFS= read -r f; do
         if [[ -n "$f" && -z "${kept_files[$f]+x}" ]]; then
-            # Only unmarked files migrate the unanchored form older aurgen versions wrote.
-            if (( ! has_block )); then
-                legacy_set["$f export-ignore"]=1
-            fi
             line="$(_gitattr_pattern "$f") export-ignore"
             if [[ -z "${block_set[$line]+x}" ]]; then
                 block_set["$line"]=1

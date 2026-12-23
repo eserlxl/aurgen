@@ -680,38 +680,11 @@ for log_case in blocked no-home bad-log; do
     fi
 done
 
-# The published release accepted these prefixes; verify-build and message made them ambiguous.
-for version_args in --v --ve --ver 'lint --ver' '-cFILE --ver' '--config=FILE --ver' '--message x --ver'; do
-    read -r -a version_argv <<< "$version_args"
-    run_in_repo abbrev-version "$ROOT/bin/aurgen" "${version_argv[@]}"
-    grep -q '^aurgen version ' "$tmp/abbrev-version.out" || fail "$version_args did not print the version" "$tmp/abbrev-version.out"
-done
-for depth_args in '--m 3' '--ma 3' '--m=3' '--ma=3'; do
-    read -r -a depth_argv <<< "$depth_args"
-    run_in_repo abbrev-depth env PATH="$stub:$PATH" "$ROOT/bin/aurgen" "${depth_argv[@]}" lint
-    grep -E -q 'depth 3([^0-9]|$)' "$tmp/abbrev-depth.out" || fail "$depth_args did not set the depth" "$tmp/abbrev-depth.out"
-done
-expect_parse_error abbrev-version-value --ver=x
-grep -F -q -- "'--version'" "$tmp/abbrev-version-value.err" || fail "--ver=x was not read as --version" "$tmp/abbrev-version-value.err"
-# An option's value and the operands after -- keep their spelling.
-expect_refused_in_scratch abbrev-in-depth 'Invalid --maxdepth: --ver ' --maxdepth --ver lint
-expect_refused_in_scratch abbrev-in-abbrev 'Invalid --maxdepth: --ma ' --m --ma lint
-expect_refused_in_scratch abbrev-in-config "$tmp/refused-abbrev-in-config/--ver" -nc --ver local
-expect_refused_in_scratch abbrev-operand 'Unknown mode: --ver' -- --ver
-# makepkg inherits the parsed message, so a failing stub can record it.
-abbrev_stub="$tmp/abbrev-bin"
-mkdir -p "$abbrev_stub"
-cat > "$abbrev_stub/makepkg" <<'EOF'
-#!/bin/bash
-printf '%s\n' "${AURGEN_COMMIT_MESSAGE:-}" >| "$ABBREV_MESSAGE"
-exit 1
-EOF
-chmod +x "$abbrev_stub/makepkg"
-for message_opt in --message --mess; do
-    rm -f "$tmp/abbrev-message"
-    (cd "$repo" && ABBREV_MESSAGE="$tmp/abbrev-message" PATH="$abbrev_stub:$stub:$PATH" "$ROOT/bin/aurgen" "$message_opt" --ver --deploy --dry-run git) >|"$tmp/abbrev-message.out" 2>&1
-    [[ -f "$tmp/abbrev-message" && "$(cat "$tmp/abbrev-message")" == --ver ]] || fail "$message_opt --ver did not keep --ver as the message" "$tmp/abbrev-message.out"
-done
+# getopt refuses an ambiguous abbreviation and names the options it could mean.
+expect_parse_error ambiguous-version --ver
+grep -F -q -- '--verify-build' "$tmp/ambiguous-version.err" || fail "--ver was not refused as ambiguous" "$tmp/ambiguous-version.err"
+expect_parse_error ambiguous-maxdepth --m 3 lint
+grep -F -q -- '--message' "$tmp/ambiguous-maxdepth.err" || fail "--m was not refused as ambiguous" "$tmp/ambiguous-maxdepth.err"
 
 expect_refused_in_scratch maxdepth 'Invalid --maxdepth: abc (expected a positive integer)' --maxdepth abc lint
 run_in_repo maxdepth-ok env PATH="$stub:$PATH" "$ROOT/bin/aurgen" --maxdepth 3 lint

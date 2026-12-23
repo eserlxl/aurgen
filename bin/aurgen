@@ -291,39 +291,10 @@ if (( getopt_probe != 4 )); then
 fi
 # A trailing colon marks an option that takes a value.
 long_options=no-color,ascii-armor,config:,dry-run,build-only,nocheck,verify-build,help,usage,no-wait,overwrite-assets,push-tag,deploy,rollback,strict,pull,diff,online,notes-file:,message:,package:,json,non-interactive,maxdepth:,version
-# verify-build and message made these prefixes of --version and --maxdepth ambiguous for getopt.
-# Expand them here, but never in an option's value or after --.
-expand_former_abbreviations() {
-    local name takes_value=0
-    cli_args=()
-    while (( $# > 0 )); do
-        if (( takes_value )); then
-            takes_value=0
-        else
-            [[ "$1" != "--" ]] || break
-            name="${1%%=*}"
-            case "$name" in
-                --v|--ve|--ver) set -- "--version${1#"$name"}" "${@:2}" ;;
-                --m|--ma) set -- "--maxdepth${1#"$name"}" "${@:2}" ;;
-            esac
-            case "$1" in
-                --*=*) ;;
-                # getopt also accepts a value option by prefix, such as --mess TEXT.
-                --*) [[ ! ",$long_options" =~ ,"${1#--}"[^,]*: ]] || takes_value=1 ;;
-                # -c, also at the end of a cluster such as -nc; in -cFILE the value is attached.
-                -*c) [[ "${1%c}" == *c* ]] || takes_value=1 ;;
-            esac
-        fi
-        cli_args+=("$1")
-        shift
-    done
-    cli_args+=("$@")
-}
-expand_former_abbreviations "$@"
 trap - ERR
 set +e
 # Leading '-' keeps options and operands in order so config --help/-h stays in the action position.
-getopt_output=$(getopt --shell bash -o -nac:dhv --long "$long_options" -- ${cli_args[@]+"${cli_args[@]}"})
+getopt_output=$(getopt --shell bash -o -nac:dhv --long "$long_options" -- "$@")
 getopt_status=$?
 set -e
 trap 'printf "%b[FATAL] %b%s%b:%b%s%b: %b%s%b\n" "${RED:-}" "${CYAN:-}" "${BASH_SOURCE[0]}" "${RED:-}" "${LINENO}" "${RED:-}" "${BASH_COMMAND}" "${RESET:-}" >&2' ERR

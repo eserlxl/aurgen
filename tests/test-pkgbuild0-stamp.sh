@@ -745,7 +745,7 @@ if compgen -G "$ROOT/doc/*.md" >/dev/null; then
     [[ "$attr_bullet" == *'every non-dry `local`, `aur` or `git` run'* && "$attr_bullet" == *hand-written* ]] ||
         fail "doc/AUR.md must say every non-dry run maintains the block, hand-written template included:"$'\n'"$attr_bullet"
     # Both guides give the code's rule for lines outside the block (_gitattr_write_contents).
-    outside_rule='Lines outside the block are never touched once a block exists; only the run that creates the block drops outside lines, and only those that equal a new block line or the unanchored `<path> export-ignore` form older AURGen versions wrote for a file that is still excluded.'
+    outside_rule='Lines outside the block are never touched once a block exists; only the run that creates the block drops outside lines, and only those that equal a new block line.'
     for guide in AUR.md PKGBUILD-GENERATION.md; do
         command grep -Fq -- "$outside_rule" "$ROOT/doc/$guide" ||
             fail "doc/$guide does not state the rule for .gitattributes lines outside the block"
