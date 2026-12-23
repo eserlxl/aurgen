@@ -489,23 +489,10 @@ _interpreter_package() {
 _resolved_package() {
     local -x LC_ALL=C
     local tool="$1"
-    local map_file pkg
     [[ "$tool" =~ ^[A-Za-z0-9][A-Za-z0-9_+.-]*$ ]] || return 0
-    if ! declare -p _TOOL_RESOLVED >/dev/null 2>&1; then
-        declare -gA _TOOL_RESOLVED=()
-    fi
-    if [[ -n "${_TOOL_RESOLVED[$tool]+x}" ]]; then
-        pkg="${_TOOL_RESOLVED[$tool]}"
-        [[ -n "$pkg" ]] && printf '%s\n' "$pkg"
-        return 0
-    fi
-    map_file="$_detect_deps_lib_dir/tool-mapping.sh"
-    pkg=""
-    if awk -v tool="$tool" 'BEGIN { found = 0 } $1 == tool ")" { found = 1; exit } END { exit (found ? 0 : 1) }' "$map_file"; then
-        pkg="$(map_tool_to_package "$tool")"
-    fi
-    _TOOL_RESOLVED["$tool"]="$pkg"
-    [[ -n "$pkg" ]] && printf '%s\n' "$pkg"
+    awk -v tool="$tool" 'BEGIN { found = 0 } $1 == tool ")" { found = 1; exit } END { exit (found ? 0 : 1) }' \
+        "$_detect_deps_lib_dir/tool-mapping.sh" || return 0
+    map_tool_to_package "$tool"
 }
 
 _is_python_stdlib() {
@@ -910,10 +897,10 @@ _detect_runtime_deps_impl() {
     local -A seen=()
     local -A dropped=()
     local -A suggestions=() required=() in_depends=() probed_hard=()
-    local -A file_defined=()
+    local -A file_defined=() looked_up=()
     local -A unmapped=() own_names=() unmapped_py=() configured=()
     local -a conditions=()
-    local path first prog kind pkg cmd usage mod base cfg condition tool
+    local path first prog kind pkg cmd usage mod base cfg condition tool segments
 
     trap _runtime_install_cleanup EXIT
     _RUNTIME_COPY=""
@@ -952,10 +939,12 @@ _detect_runtime_deps_impl() {
             fi
         fi
         if [[ "$kind" == shell ]]; then
+            # One scan of the file serves both readers.
+            segments="$(_shell_walk_segments "$path" control)"
             file_defined=()
             while IFS= read -r cmd; do
                 [[ -n "$cmd" ]] && file_defined["$cmd"]=1
-            done < <(_shell_defined_functions "$path")
+            done < <(_shell_defined_functions <<< "$segments")
             while IFS=' ' read -r usage cmd; do
                 case "$usage" in
                     optional) suggestions["${cmd##*/}"]=1; continue ;;
@@ -981,6 +970,9 @@ _detect_runtime_deps_impl() {
                 [[ -n "${file_defined[$cmd]:-}" ]] && continue
                 cmd="${cmd##*/}"
                 [[ "$usage" == required ]] && required["$cmd"]=1
+                # One lookup per command, however often the scripts call it.
+                [[ -n "${looked_up[$cmd]:-}" ]] && continue
+                looked_up["$cmd"]=1
                 pkg="$(_resolved_package "$cmd")"
                 if [[ -z "$pkg" ]]; then
                     case "$(type -t -- "$cmd" 2>/dev/null)" in
@@ -992,10 +984,11 @@ _detect_runtime_deps_impl() {
                 [[ -n "${seen[$pkg]:-}" ]] && continue
                 seen["$pkg"]=1
                 detected+=("$pkg")
-            done < <(_shell_command_usage "$path")
+            done < <(_shell_command_usage <<< "$segments")
         elif [[ "$kind" == python ]]; then
             while IFS= read -r mod; do
-                [[ -z "$mod" ]] && continue
+                [[ -z "$mod" || -n "${looked_up[import $mod]:-}" ]] && continue
+                looked_up["import $mod"]=1
                 _is_python_stdlib "$mod" && continue
                 pkg="$(_resolved_package "python-$mod")"
                 [[ -z "$pkg" || -n "${seen[$pkg]:-}" ]] && continue

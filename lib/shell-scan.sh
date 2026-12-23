@@ -114,7 +114,7 @@ _shell_visible_line() {
     local group_end="${15:-;}"
     _heredoc_line="$line"
     local pattern_src pattern_dst pattern_depth pattern_arm
-    local i c out="" esc=0
+    local i c out="" esc=0 run
     local len=${#line}
     local case_subshell
     local subshell_open='(^|;|\|\||\||&&|\(|!|\{)[[:space:]]*((if|elif|while|until|then|else|do)[[:space:]]+)?(![[:space:]]+)?$'
@@ -123,6 +123,7 @@ _shell_visible_line() {
     local case_subshell_open='(^|;|[[:space:]]in)[[:space:]]*$'
     local quoted_path="^(['\"])(/[A-Za-z0-9._+/-]+)\\1([[:space:];|&()<>\`]|$)"
     local word_start='[[:space:];|&()`]' word_end='([[:space:];|&)<>`]|$)'
+    local special='[][\\"$`();&|<>#'"'"']'
     local lone_var="^(\"?)\\\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*])\\1$word_end"
     local at
     # A newline separates commands inside $(...). A continued line does not.
@@ -147,6 +148,10 @@ _shell_visible_line() {
                 i=$((i + 1))
             elif [[ "$c" == "'" ]]; then
                 _sq=0
+            else
+                run="${line:i+1}"
+                run="${run%%[\\\']*}"
+                i=$((i + ${#run}))
             fi
             continue
         fi
@@ -191,7 +196,22 @@ _shell_visible_line() {
                 i=$((i + 1))
                 _shell_push_frame "${_frame_refs[@]}" e 1 "$at"
                 _dq=0
+            else
+                run="${line:i+1}"
+                run="${run%%[\\\"\$\`]*}"
+                i=$((i + ${#run}))
             fi
+            continue
+        fi
+        # Copy text without a special character whole. A word in command position or in a case
+        # pattern can be a case or esac, and the text of an e or x frame is data.
+        # shellcheck disable=SC2053,SC2295 # special is a bracket pattern
+        if [[ "$c" != $special ]] && (( ! _arith[-1] && ! in_pattern )) \
+            && { (( ! ${#_kind[@]} )) || [[ "${_kind[-1]}" != [ex] && "${_sub_at[-1]}" != 1 ]]; }; then
+            run="${line:i}"
+            run="${run%%$special*}"
+            out+="$run"
+            i=$((i + ${#run} - 1))
             continue
         fi
         # Inside an e or x frame the text is data: a " opens a nested string and ${ nests.
@@ -234,6 +254,10 @@ _shell_visible_line() {
                     esac
                     _shell_pop_frame "${_frame_refs[@]}"
                 fi
+            else
+                run="${line:i+1}"
+                run="${run%%[\\\"\'\$\`\}]*}"
+                i=$((i + ${#run}))
             fi
             continue
         fi
@@ -542,6 +566,11 @@ _shell_apply_case() {
     local -n _pending=$4
     local -n _arm=$5
     local out="" rest word next
+    # Most lines hold nothing to count or rewrite.
+    if (( ! _pending && ! (_case_depth && _arm) )) && [[ ! "$_src" =~ case|esac|\;[\;\&] ]]; then
+        _dst="$_src"
+        return
+    fi
     rest="$_src"
     while [[ -n "$rest" ]]; do
         if [[ "$rest" == [[:space:]]* ]]; then
@@ -601,6 +630,7 @@ _shell_apply_case() {
 # Heredoc delimiters opened on this raw line, outside quotes and comments.
 # Quote state is the state at the start of the line. <<< is a here-string.
 _shell_queue_heredocs() {
+    [[ "$1" == *'<<'* ]] || return 0
     local LC_ALL=C
     local line="$1"
     local sq="$2"
@@ -1027,7 +1057,8 @@ _shell_walk_segments() {
     '
 }
 
-# Emit call/guarded for invocations and optional/required for presence checks.
+# Emit call/guarded for invocations and optional/required for presence checks in the
+# segments on stdin, as _shell_walk_segments <file> control prints them.
 # A positive probe ID means this branch needs the probe to succeed. A negative
 # ID identifies a probe whose failure leads into the branch. Failed probes joined
 # by a comma come from one condition, where any one of them failing is enough;
@@ -1038,7 +1069,7 @@ _shell_command_usage() {
     local LC_ALL=C segment system_bin='^/(usr/)?s?bin/'
     while IFS= read -r segment; do
         _shell_command_text "$segment" "$system_bin"
-    done < <(_shell_walk_segments "$1" control) | LC_ALL=C awk -v system_bin="$system_bin" '
+    done | LC_ALL=C awk -v system_bin="$system_bin" '
         function command_name(word) {
             sub(system_bin, "", word)
             return word ~ /^[A-Za-z0-9._+][A-Za-z0-9._+-]*$/ ? word : ""
@@ -1338,17 +1369,16 @@ _shell_command_usage() {
 
 # Command names in command position, one per line.
 _shell_commands() {
-    _shell_command_usage "$1" | awk '$1 == "call" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
+    _shell_walk_segments "$1" control | _shell_command_usage | awk '$1 == "call" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
 }
 
 # Arguments of all presence checks, including checks that fail the script.
 _shell_guarded_commands() {
-    _shell_command_usage "$1" | awk '$1 == "optional" || $1 == "required" { sub(/^.*\//, "", $2); print $2 }'
+    _shell_walk_segments "$1" control | _shell_command_usage | awk '$1 == "optional" || $1 == "required" { sub(/^.*\//, "", $2); print $2 }'
 }
 
-# Print the names a script defines as functions (name(), name (), function name), one per line.
-# A call to such a name runs the script's own function, not a command from a package.
-# Usage: _shell_defined_functions <file>
+# Print the names the segments on stdin define as functions (name(), name (), function name),
+# one per line. A call to such a name runs the script's own function, not a command from a package.
 _shell_defined_functions() {
     local LC_ALL=C segment
     # The walked segments already leave out comments, string contents, arithmetic and
@@ -1361,6 +1391,6 @@ _shell_defined_functions() {
         elif [[ "$segment" =~ $func_re ]]; then
             printf '%s\n' "${BASH_REMATCH[1]}"
         fi
-    done < <(_shell_walk_segments "$1") | sort -u
+    done | sort -u
 }
 

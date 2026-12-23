@@ -247,7 +247,7 @@ if ! (
     cmds="$(_shell_commands "$tmp/variable-command.sh")" || exit 1
     printf '%s\n' "$cmds"
     [[ "$(tr '\n' ' ' <<< "$cmds")" == "uname uname zip tar tar tar tar tar tar jq jq timeout jq timeout jq nice env jq sudo jq curl uname curl curl sort gzip gzip gzip gzip gzip cat xz " ]] || exit 1
-    usage="$(_shell_command_usage "$tmp/expansion-parenthesis.sh")" || exit 1
+    usage="$(_shell_walk_segments "$tmp/expansion-parenthesis.sh" control | _shell_command_usage)" || exit 1
     printf '%s\n' "$usage"
     [[ "$usage" == $'call command\ncall exit\nguarded jq\ncall jq\noptional jq' ]] || exit 1
     exit 0
@@ -2070,10 +2070,13 @@ patch () {
     :
 }
 function zip { :; }
+xz() { :; }
 convert a
 patch
 zip
+xz
 EOF
+printf '#!/bin/bash\nxz -d words.xz\n' > "$repo21/bin/use.sh"
 cat > "$repo21/bin/other.sh" <<'EOF'
 #!/bin/bash
 curl -fsS https://example.com
@@ -2093,7 +2096,9 @@ fi
 for unwanted in imagemagick patch zip; do
     [[ " $got21 " != *" $unwanted "* ]] || fail "a script-defined function became a dependency: $unwanted (got: $got21)"
 done
-[[ " $got21 " == *" curl "* ]] || fail "a real command call was lost next to script functions (got: $got21)"
+for wanted in curl xz; do
+    [[ " $got21 " == *" $wanted "* ]] || fail "a real command call was lost next to script functions: $wanted (got: $got21)"
+done
 
 
 # Tools map to the package that ships the binary: gtk3 for gtk-*, gtk4 for gtk4-*, qt5-base for qmake/moc/uic, qt6-base for qmake6.
