@@ -175,10 +175,10 @@ _git_write_pkgbuild() {
             CD_REST = (W_INQ ? "" : "\"") substr(line, W_END)
             return 1
         }
-        # Length of a function header through its opening brace and the space after it, written
-        # name() { or function name {. 0 when the brace is not on the header line.
+        # Length of a function header through its opening brace or parenthesis and the space after
+        # it, written name() { or function name {. 0 when the body does not open on the header line.
         function header_open(line) {
-            if (match(unquoted(line), /^([^(){]*\([[:space:]]*\)[[:space:]]*|[[:space:]]*function[[:space:]]+[^[:space:](){]+[[:space:]]+)\{[[:space:]]*/)) return RLENGTH
+            if (match(unquoted(line), /^([^(){]*\([[:space:]]*\)[[:space:]]*|[[:space:]]*function[[:space:]]+[^[:space:](){]+[[:space:]]+)[{(][[:space:]]*/)) return RLENGTH
             return 0
         }
         # Point every other phase word that names the relative release directory, such as
@@ -197,8 +197,9 @@ _git_write_pkgbuild() {
             return line
         }
         # A top-level line with $pkgname replaced by the name of the release package. In single quotes
-        # and comments it is plain text, and before a word character it is another variable. <top> is
-        # the quote that is open where the line starts.
+        # and comments it is plain text, and before a word character it is another variable. An
+        # expansion with an operator reads the name from a variable. <top> is the quote that is open
+        # where the line starts.
         function base_name(s, top,    out, i, n, c, word) {
             if (top != sq && top != "\"") top = ""
             n = length(s)
@@ -215,6 +216,9 @@ _git_write_pkgbuild() {
                     word = substr(s, i, RLENGTH)
                     i += RLENGTH - 1
                     c = ((word ~ /\}$/ || substr(s, i + 1, 1) !~ /[A-Za-z0-9_]/) ? "${pkgname%-git}" : word)
+                } else if (top != sq && substr(s, i) ~ operator_form) {
+                    i += 8
+                    c = "${_release_name"
                 }
                 out = out c
             }
@@ -229,12 +233,6 @@ _git_write_pkgbuild() {
             gsub(/\$(srcdir|\{srcdir\})\/\$(pkgname|\{pkgname\})/, "", s)
             gsub(/(^|[[:space:]])"?\$(pkgname|\{pkgname\})[-_]v?\$(pkgver|\{pkgver\})/, "", s)
             return (s ~ /\$\{?[!#]?pkgname([^A-Za-z0-9_]|$)/)
-        }
-        # Keep the license directory of a function line named after the -git package.
-        function own_license_dir(line) {
-            if (match(line, license_dir) && substr(line, RSTART + RLENGTH) !~ /^[A-Za-z0-9_]/)
-                return substr(line, 1, RSTART + RLENGTH - 1) "-git" own_license_dir(substr(line, RSTART + RLENGTH))
-            return line
         }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
         # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
@@ -277,9 +275,17 @@ _git_write_pkgbuild() {
             for (i = 1; i <= nbuf; i++) {
                 line = buf[i]
                 if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
-                print (named ? own_license_dir(line) : line)
+                # However the lines of package() spell the license directory, it is renamed at the end.
+                if (named && licensed && fpackage && i == nbuf) {
+                    match(strip_comment(line), /[})][^})]*$/)
+                    if (substr(line, 1, RSTART - 1) ~ /[^[:space:]]/) print substr(line, 1, RSTART - 1)
+                    print "    # The license directory has the name of this package."
+                    print "    [[ ! -d \"$pkgdir/usr/share/licenses/$pkgname\" ]] || mv -T \"$pkgdir/usr/share/licenses/$pkgname\"{,-git}"
+                    line = substr(line, RSTART)
+                }
+                print line
                 if (i == insert_at) {
-                    if (named && nbuf > 1) print "    local pkgname=\"${pkgname%-git}\""
+                    if (named) print "    local pkgname=\"${pkgname%-git}\""
                     if (!has_cd) print "    cd \"$srcdir/" repo_name "\""
                 }
             }
@@ -363,15 +369,18 @@ _git_write_pkgbuild() {
         BEGIN {
             sums = "b2sums=(\"SKIP\"" local_skips ")"
             license_dir = "usr/share/licenses(/\"?|[$][{]pkgname:[+]/)[$](pkgname|[{]pkgname[}])"
+            operator_form = "^[$][{]pkgname[^A-Za-z0-9_}]"
         }
         # Recognize function scope on both passes.
         FNR == 1 { scope_reset() }
         # Index top-level arrays first. A checksum can precede its matching source.
         NR == FNR {
+            if (/licenses/) licensed = 1
             if (scope_line($0)) {
                 if (base && names_project($0)) named = 1
                 next
             }
+            if (base && $0 ~ substr(operator_form, 2)) derived = 1
             if (!L_top) next
             u = unquoted($0)
             if (u ~ /^[[:space:]]*(provides|conflicts|makedepends|source_[a-zA-Z0-9_]+\+?)[[:space:]]*=[[:space:]]*\(/) {
@@ -381,7 +390,7 @@ _git_write_pkgbuild() {
             next
         }
         { open_quote = sc_top(); scope_line($0) }
-        L_hdr { fphase = phase_name(L_name) }
+        L_hdr { fphase = phase_name(L_name); fpackage = (L_name == "package") }
         L_fn && fphase { $0 = clone_words($0) }
         # Buffer each function until its real closer. Phases enter the clone; helpers keep
         # their layout and only have their root cds translated.
@@ -392,7 +401,9 @@ _git_write_pkgbuild() {
             hlen = (fphase ? header_open($0) : 0)
             # Buffer phase commands after the opening brace just like other body lines.
             if (hlen && hlen < length(unquoted($0))) {
-                buffer_line(substr($0, 1, index($0, "{")), 0, 0, 1)
+                line = substr($0, 1, hlen)
+                sub(/[[:space:]]+$/, "", line)
+                buffer_line(line, 0, 0, 1)
                 buffer_line("    " substr($0, hlen + 1), 1, 1, 0)
                 fopen = 1
             } else {
@@ -429,6 +440,7 @@ _git_write_pkgbuild() {
         }
         /^pkgname=/ {
             print "pkgname=" pkgname_short "-git"
+            if (derived) print "_release_name=" pkgname_short
             if (!("provides" in top_arrays)) {
                 print "provides=(" pkgname_short ")"
             }

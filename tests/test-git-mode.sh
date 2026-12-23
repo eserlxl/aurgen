@@ -1005,7 +1005,7 @@ PKG
 REPO_NAME=upstream-demo run_git || fail "mode_git failed for a versioned install path"
 grep -Fqx '    cd "$srcdir/upstream-demo/tools"' "$PKGBUILD" || fail "package() lost the clone subdirectory"
 grep -qx '    cd "$srcdir/vendor"' "$PKGBUILD" || fail "later cd \"\$srcdir/vendor\" in package() was rewritten or dropped"
-grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-git-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
+grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
     || fail "package() changed the versioned install destination"
 grep -Fqx 'pkgdesc="Vendor files for ${pkgname%-git}-$pkgver"' "$PKGBUILD" || fail "mode_git put the clone directory into the package description"
 
@@ -1606,6 +1606,8 @@ check_own_line post_package 'ln -s "/usr/lib/$pkgname/common.sh" "$pkgdir/usr/bi
 check_own_line post_package 'install -Dm755 bin/demo "$pkgdir/usr/lib/${pkgname}/demo"'
 check_own_line post_package 'install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/$pkgname.txt"'
 check_own_line post_package 'install -Dm644 notices/NOTICE "$pkgdir"/usr/share/licenses/"${pkgname}"/EXTRA'
+check_own_line post_package 'install -d "$pkgdir"/usr/share/{doc,licenses}/$pkgname; cp notices/NOTICE "$pkgdir"/usr/share/licenses/$pkgname/'
+check_own_line post_package 'dir="$pkgdir/usr/share/licenses"; install -Dm644 notices/NOTICE "$dir/$pkgname/EXTRA"'
 for fn in prepare build; do
     check_own_line "$fn" 'test "$pkgname" = demo'
     # shellcheck disable=SC2016 # The child shell expands these.
@@ -1626,7 +1628,7 @@ YAML
 generate_copy_template demo
 grep -Fqx '    cd "$srcdir/$pkgname"' "$PKGBUILD0" || fail "the signed-tag template has no source cd"
 PKG_SOURCE=signed-tag run_git || fail "mode_git failed on a signed-tag template"
-! grep -Fq 'local pkgname=' "$PKGBUILD" || fail "mode_git set the release name in a recipe that does not use it"
+! grep -Eq 'local pkgname=|_release_name=' "$PKGBUILD" || fail "mode_git set the release name in a recipe that does not use it"
 [[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote a license directory without need"
 cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
 # A release package that is itself named demo-git has the same name, and so the same paths.
@@ -1654,10 +1656,12 @@ it is $pkgname'
 _text="one
 it's $pkgname"
 _more="\$pkgname "a#$pkgname
+_derived=${pkgname#de}-"${pkgname/mo/x}"-'${pkgname#de}'
 source=("$pkgname-$pkgver.tar.gz")
 b2sums=('SKIP')
 
-_install_license() { install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"; }
+_ldir=usr/share/licenses
+_install_license() { install -Dm644 LICENSE "$pkgdir/$_ldir/$pkgname/LICENSE"; }
 
 package() {
     cd "$srcdir/$pkgname-$pkgver"
@@ -1674,11 +1678,20 @@ run_git || fail "mode_git failed on a hand-written template that names \$pkgname
 got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the hand-written -git recipe failed"
 [[ "$got" == $'./etc/demo/demo.conf\n./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the hand-written -git recipe installs: $got"
 grep -Fqx 'exec cat /etc/demo/demo.conf' "$tmp/copy-pkg/usr/bin/demo" || fail "a here-document of package() does not name the release package"
-got="$(env -i PATH="$PATH" bash --noprofile --norc -c 'source "$1"; printf "%s\n" "$pkgname" "$pkgdesc" "$url" "${backup[@]}" "$_plain" "$_text" "$_more"' bash "$PKGBUILD")"
-[[ "$got" == $'demo-git\nReads $pkgname.conf\nhttps://github.com/example/it\'s-demo\netc/demo/demo.conf\netc/$pkgname.conf\none\nit is $pkgname\none\nit\'s demo\n$pkgname a#demo' ]] || fail "wrong fields of the hand-written -git recipe: $got"
+got="$(env -i PATH="$PATH" bash --noprofile --norc -c 'source "$1"; printf "%s\n" "$pkgname" "$pkgdesc" "$url" "${backup[@]}" "$_plain" "$_text" "$_more" "$_derived"' bash "$PKGBUILD")"
+[[ "$got" == $'demo-git\nReads $pkgname.conf\nhttps://github.com/example/it\'s-demo\netc/demo/demo.conf\netc/$pkgname.conf\none\nit is $pkgname\none\nit\'s demo\n$pkgname a#demo\nmo-dex-${pkgname#de}' ]] || fail "wrong fields of the hand-written -git recipe: $got"
 grep -Fqx '# $pkgname is the name of the program.' "$PKGBUILD" || fail "mode_git rewrote a comment"
 grep -Fqx '    : "$pkgdir/usr/share/licenses/$pkgname_x"' "$PKGBUILD" || fail "mode_git rewrote another variable"
 grep -Fqx "pkgdesc='Reads \$pkgname.conf' # and \$pkgname" "$PKGBUILD" || fail "mode_git rewrote quoted text or a comment"
+# A package() on one line installs the same way.
+sed '/^package() {$/,$d' "$PKGBUILD0" > "$tmp/one-line"
+text='cd "$srcdir/$pkgname-$pkgver"; install -Dm755 bin/demo "$pkgdir/usr/bin/$pkgname"; _install_license'
+for fn in "package() { $text; } # {}" "package() ( $text )" "function package { $text; }"; do
+    { cat "$tmp/one-line"; printf '%s\n' "$fn"; } > "$PKGBUILD0"
+    run_git || fail "mode_git failed on: $fn"
+    got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe failed for: $fn"
+    [[ "$got" == $'./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs '$got' for: $fn"
+done
 
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a
