@@ -865,7 +865,8 @@ fi
 
 # copy_tree recreates symlinks alongside regular files in copied directories.
 symrepo="$tmp/sym-repo"
-mkdir -p "$symrepo/bin" "$symrepo/aur"
+mkdir -p "$symrepo/bin" "$symrepo/aur" "$symrepo/share/man/man1" "$symrepo/etc/private"
+touch "$symrepo/share/man/man1/tool.1" "$symrepo/etc/private/conf"
 printf '#!/bin/bash\nexit 0\n' > "$symrepo/bin/tool"
 chmod +x "$symrepo/bin/tool"
 ln -s tool "$symrepo/bin/alias"
@@ -875,12 +876,20 @@ executables:
   destination: usr/bin
   permissions: executable
   exclude: []
+config:
+  source: etc
+  destination: etc/$pkgname
+  permissions: read-only
+shared_data:
+  source: share
+  destination: usr/share/$pkgname
+  permissions: read-only
 YAML
 git -C "$symrepo" init -q
 git -C "$symrepo" config user.email "t@example.com"
 git -C "$symrepo" config user.name "t"
 git -C "$symrepo" remote add origin "https://example.com/testuser/testpkg.git"
-git -C "$symrepo" add bin/tool bin/alias aur/aurgen.install.yaml
+git -C "$symrepo" add bin share etc aur/aurgen.install.yaml
 git -C "$symrepo" commit -q -m "symlinks in copy rule"
 if ! (
     export PATH="$stub:$PATH"
@@ -898,6 +907,13 @@ if ! (
     gen_pkgbuild0 || exit 1
 ) >"$tmp/gen-symlink.out" 2>"$tmp/gen-symlink.err"; then
     echo "gen_pkgbuild0 failed for symlink repo"
+    cat "$tmp/gen-symlink.err"
+    exit 1
+fi
+# A share/ that mirrors the system tree by now is named; the private etc/ is not.
+if [[ "$(command grep -F 'mirrors the system tree now' "$tmp/gen-symlink.err")" != \
+      '[gen-pkgbuild0] share/ mirrors the system tree now, but the configuration still installs it below usr/share/$pkgname. Set its destination to usr/share.' ]]; then
+    echo "wrong warning about destinations that no longer fit"
     cat "$tmp/gen-symlink.err"
     exit 1
 fi

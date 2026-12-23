@@ -1595,6 +1595,15 @@ _pkgbuild0_write_template() {
         IFS=' ' read -ra PKG_INSTALL_VARS
         mapfile -t copy_rules
     } <<< "$install_config"
+    # The configuration file keeps the destination that fitted when it was written.
+    local rule tree dest fitting
+    for rule in "${copy_rules[@]}"; do
+        IFS=: read -r tree dest _ <<< "$rule"
+        [[ "$tree:$dest" == @(lib:usr/lib|etc:etc|share:usr/share)/\$pkgname ]] || continue
+        fitting=$(_default_copy_destination "$tree")
+        [[ "$fitting" == "$dest" ]] ||
+            warn "[gen-pkgbuild0] $tree/ mirrors the system tree now, but the configuration still installs it below $dest. Set its destination to $fitting." >&2
+    done
 
     # Warn and remove existing PKGBUILD.0 if present
     if [[ -f "$PKGBUILD0" ]]; then
