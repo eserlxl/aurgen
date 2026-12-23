@@ -552,7 +552,8 @@ aurgen_source_dir() {
 }
 
 # Refuse a hand-written (stamp-less) template that enters another directory than the source
-# directory, and warn when no phase names it: a name built from a variable such as $_name may be right.
+# directory, and warn when no phase names it: a name built from a variable such as $_name, or
+# "$srcdir/$name", may be right.
 # Usage: aurgen_check_source_dir <mode> <template>
 aurgen_check_source_dir() {
     local mode="$1" template="$2" phases dir name hint
@@ -565,13 +566,14 @@ aurgen_check_source_dir() {
         L_fn && in_phase && !/^[[:space:]]*#/
     ' "$template") || return 1
     phases="${phases//[\{\}]/}"
+    phases="${phases//%-git/}"
     for name in pkgname pkgbase; do
         phases="${phases//"\$$name"/"$PKGNAME"}"
     done
     phases="${phases//"\$pkgver"/"$PKGVER"}"
     [[ "$phases" != *"$dir"* ]] || return 0
     hint="Begin each function that uses the source with: cd \"\$srcdir/${dir/%"-$PKGVER"/-\$pkgver}\""
-    if [[ "$phases" != *"\$_"* && "$phases" =~ cd[[:space:]]+\"?\$srcdir/([A-Za-z0-9._+-]+)([/\"\;[:space:]]|$) ]]; then
+    if [[ "$phases" != *"\$_"* && ! "$phases" =~ \$srcdir/[^[:space:]\"]*\$ && "$phases" =~ cd[[:space:]]+\"?\$srcdir/([A-Za-z0-9._+-]+)([/\"\;[:space:]]|$) ]]; then
         err "[$mode] $template enters \$srcdir/${BASH_REMATCH[1]}, but the source unpacks into $dir. $hint"
         return 1
     fi

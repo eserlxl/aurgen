@@ -508,6 +508,18 @@ EOF
         [[ -f "$tmp/layout-pkg/usr/share/demo/src.txt" ]] || fail "the $layout $mode recipe installed nothing"
     done
 done
+# Neither mode writes a tarball for a template that enters a directory the tarball does not hold.
+# shellcheck disable=SC2016 # the cd lines hold makepkg variables
+sed -i 's|cd "$pkgname-$pkgver"|cd "$srcdir/Demo-$pkgver"|' "$layout_repo/aur/PKGBUILD.0"
+for mode in aur local; do
+    rm -f -- "$layout_tarball" "$layout_tarball.sig"
+    ! HANDWRITTEN=1 run_mode_aur_repo "$layout_repo" "$tmp/layout.out" "$tmp/layout.err" "$mode" \
+        || fail "mode_$mode accepted a template that enters another directory" "$tmp/layout.err"
+    # shellcheck disable=SC2016 # the message names a makepkg variable
+    grep -Fq 'enters $srcdir/Demo-1.0.0, but the source unpacks into demo-1.0.0' "$tmp/layout.err" \
+        || fail "mode_$mode does not name the directory a template enters" "$tmp/layout.err"
+    [[ ! -e "$layout_tarball" ]] || fail "mode_$mode wrote a tarball for a refused template"
+done
 
 # A package.build line runs in the source root, so it enters a project subdirectory by its relative
 # path, even one named like the package or like the source directory itself.

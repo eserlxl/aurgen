@@ -288,14 +288,14 @@ check_warning() {
     [[ "$count" == "$1" ]] || fail "a hand-written $2() with [$3] got $count source directory warnings, expected $1"
 }
 for body in '    cd "$srcdir/$pkgname-$pkgver"' '    cd "${srcdir}/${pkgname}-${pkgver}/src"' '    cd "$pkgbase-$pkgver"' \
-    '    cd ${pkgbase}-$pkgver' '    cd demo-1.0.0' '    cmake -B build -S "$pkgname-$pkgver"'; do
+    '    cd ${pkgbase}-$pkgver' '    cd demo-1.0.0' '    cd "$srcdir/${pkgname%-git}-$pkgver"' '    cmake -B build -S "$pkgname-$pkgver"'; do
     check_warning 0 package "$body"
 done
 for function_name in prepare check 'package ' package_demo 'function package'; do
     check_warning 0 "$function_name" '    cd "$srcdir/$pkgname-$pkgver"'
 done
 for body in '    make install' '    # cd "$srcdir/$pkgname-$pkgver"' '    cd "$srcdir/$_name-$pkgver"' '    cd "$srcdir"' \
-    '    cd "$srcdir/build"'$'\n''    cmake "../${_name}-$pkgver"'; do
+    '    cd "$srcdir/build"'$'\n''    cmake "../${_name}-$pkgver"' '    cd "$srcdir/data"'$'\n''    cd "$srcdir/${name}-$pkgver"'; do
     check_warning 1 package "$body"
 done
 check_warning 1 _helper '    cd "$srcdir/$pkgname-$pkgver"'
