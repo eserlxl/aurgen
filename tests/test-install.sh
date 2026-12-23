@@ -81,9 +81,10 @@ run_package() (
 
 repo="$(new_repo make-install)"
 printf 'all:\n\t@true\ninstall:\n\t@true\n' > "$repo/Makefile"
+# A configured variable that aurgen passes anyway is written once.
 cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
 package:
-  install_vars: [UNITDIR=/usr/lib/systemd/system]
+  install_vars: [PREFIX=/usr, UNITDIR=/usr/lib/systemd/system]
 executables:
   source: bin
   destination: usr/bin
