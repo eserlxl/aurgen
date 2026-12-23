@@ -209,7 +209,7 @@ tar -tvzf "$tmp/archive/aur/demo-1.0.0.tar.gz" > "$tmp/verbose" || fail "archive
 grep -q 'demo-1.0.0/link.sh -> real.sh' "$tmp/verbose" || fail "archive symlink should keep relative target real.sh"
 
 prepare_repo "$tmp/signed" '    cd "$srcdir/$pkgname"'
-run_local || fail "signed-tag mode_local failed"
+PKG_SOURCE=signed-tag run_local || fail "signed-tag mode_local failed"
 list_tar "$tmp/signed" || fail "signed-tag tar -tzf failed"
 grep -qx 'demo/payload.txt' "$tmp/list" || fail "signed-tag tarball should extract into demo"
 grep -qx 'demo/café.txt' "$tmp/list" || fail "signed-tag tarball should include café.txt"
@@ -221,201 +221,75 @@ if grep -q '^validpgpkeys=' "$tmp/release/aur/PKGBUILD"; then
     fail "mode_local should strip validpgpkeys from unsigned local PKGBUILD"
 fi
 list_tar "$tmp/release" || fail "release tar -tzf failed"
-grep -qx 'payload.txt' "$tmp/list" || fail "release tarball should list payload.txt"
-grep -qx 'café.txt' "$tmp/list" || fail "release tarball should include café.txt"
-if grep -q '/' "$tmp/list"; then
-    fail "release tarball should stay flat"
-fi
+[[ "$(LC_ALL=C sort "$tmp/list")" == $'demo-1.0.0/café.txt\ndemo-1.0.0/payload.txt' ]] ||
+    fail "every member of the release tarball should be under demo-1.0.0/"
 
-prepare_repo "$tmp/release-prepare-vendor" '    true'
-cat >| "$tmp/release-prepare-vendor/aur/PKGBUILD.0" <<'EOF'
-pkgname=demo
-pkgver=1.0.0
-pkgrel=1
-pkgdesc='demo'
-arch=('x86_64')
-url='https://github.com/example/demo'
-license=('GPL-3.0-or-later')
-depends=()
-makedepends=('cmake')
-source=(
-  "https://example.com/demo-1.0.0.tar.gz"
-)
-b2sums=('SKIP')
-
-prepare() {
-    cd "$srcdir/vendor"
-    true
-}
-
-build() {
-    true
-}
-EOF
-run_local || fail "release with vendor cd in prepare() mode_local failed"
-list_tar "$tmp/release-prepare-vendor" || fail "release with vendor cd in prepare() tar -tzf failed"
-grep -qx 'payload.txt' "$tmp/list" || fail "release-prepare-vendor tarball should list payload.txt at root"
-if grep -q '/' "$tmp/list"; then
-    fail "release tarball with cd \"\$srcdir/vendor\" in prepare() should stay flat"
-fi
-
-# A hand-written template whose build() enters a literal directory keeps that prefix.
-prepare_repo "$tmp/literal-dir" '    true'
-cat >| "$tmp/literal-dir/aur/PKGBUILD.0" <<'EOF'
-pkgname=demo
-pkgver=1.0.0
-pkgrel=1
-pkgdesc='demo'
-arch=('x86_64')
-url='https://github.com/example/demo'
-license=('GPL-3.0-or-later')
-depends=()
-source=(
-  "https://example.com/demo-1.0.0.tar.gz"
-)
-b2sums=('SKIP')
-
-build() {
-    # hand-written: the tarball unpacks into mytool/
-    cd "$srcdir/mytool"
-    true
-}
-EOF
-run_local || fail "literal build() cd mode_local failed"
-list_tar "$tmp/literal-dir" || fail "literal build() cd tar -tzf failed"
-grep -qx 'mytool/payload.txt' "$tmp/list" || fail "a literal cd \"\$srcdir/mytool\" in build() should prefix the tarball with mytool/"
-
-# In a generated (stamped) template the same line comes from package.build, so the tarball stays flat.
-: > "$tmp/literal-dir/aur/.PKGBUILD.0.stamp"
-run_local || fail "stamped literal build() cd mode_local failed"
-list_tar "$tmp/literal-dir" || fail "stamped literal build() cd tar -tzf failed"
-grep -qx 'payload.txt' "$tmp/list" || fail "a package.build cd \"\$srcdir/mytool\" should keep the generated tarball flat"
-
-# A stamped release template stays flat even when a configured line of any function names the
-# package or the version; a stamped archive or signed-tag template enters its source root.
-# shellcheck disable=SC2016 # the cd lines hold makepkg variables
-for source_row in 'release|$pkgname|' 'release|$pkgname-$pkgver|' 'archive|demo-$pkgver|demo-1.0.0/' 'signed-tag|$pkgname|demo/'; do
-    IFS='|' read -r source_kind cd_dir prefix <<< "$source_row"
-    for function_name in prepare build package; do
-        row_name="stamped $source_kind template with cd \"\$srcdir/$cd_dir\" in $function_name()"
-        stamped_repo="$tmp/stamped-$source_kind-$cd_dir-$function_name"
-        body='    true'
-        [[ "$function_name" != build ]] || body="    cd \"\$srcdir/$cd_dir\""
-        prepare_repo "$stamped_repo" "$body"
-        if [[ "$function_name" != build ]]; then
-            printf '\n%s() {\n    cd "$srcdir/%s"\n}\n' "$function_name" "$cd_dir" >> "$PKGBUILD0"
-        fi
-        : > "$AUR_DIR/.PKGBUILD.0.stamp"
-        PKG_SOURCE="$source_kind" run_local || fail "mode_local failed for a $row_name"
-        list_tar "$stamped_repo" || fail "tar -tzf failed for a $row_name"
-        grep -Fqx -- "${prefix}payload.txt" "$tmp/list" || fail "the tarball of a $row_name should have the prefix [$prefix]"
+# The source kind alone names the directory, whatever the template enters and whether it is
+# generated (stamped) or hand-written.
+prepare_repo "$tmp/source-kinds" '    cd "$srcdir/$_vendor"'
+for source_row in 'release|demo-1.0.0' 'archive|upstream-demo-1.0.0' 'signed-tag|demo'; do
+    IFS='|' read -r source_kind source_dir <<< "$source_row"
+    for stamp in "" stamped; do
+        rm -f -- "$AUR_DIR/.PKGBUILD.0.stamp"
+        [[ -z "$stamp" ]] || : > "$AUR_DIR/.PKGBUILD.0.stamp"
+        # GH_REPO is the variable of the gh tool, in the form owner/repo; it names nothing here.
+        PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo GH_REPO=other/name run_local || fail "mode_local failed for a $stamp $source_kind template"
+        list_tar "$PROJECT_ROOT" || fail "tar -tzf failed for a $stamp $source_kind template"
+        [[ "$(LC_ALL=C sort "$tmp/list")" == "$source_dir/café.txt"$'\n'"$source_dir/payload.txt" ]] ||
+            fail "the tarball of a $stamp $source_kind template should unpack into $source_dir"
+        # Only a hand-written template can miss the directory.
+        warned=0 expected=0
+        ! grep -Fq "names $source_dir, the directory that holds the source" "$tmp/local.out" || warned=1
+        [[ -n "$stamp" ]] || expected=1
+        (( warned == expected )) || fail "a $stamp $source_kind template: source directory warning $warned, expected $expected"
     done
 done
 
-# The first cd of a phase in a hand-written template may name the release directory relative to
-# $srcdir, where makepkg starts each phase. Any other relative cd adds no prefix.
-# Usage: check_relative_cd <function> <body> <prefix>
-relative_count=0
-check_relative_cd() {
-    local row="hand-written $1() with [$2]" relative_repo
-    relative_count=$((relative_count + 1))
-    relative_repo="$tmp/relative-$relative_count"
-    prepare_repo "$relative_repo" '    true'
-    if [[ "$1" == build ]]; then
-        write_pkgbuild0 "$PKGBUILD0" "$2"
-    else
-        printf '\n%s() {\n%s\n}\n' "$1" "$2" >> "$PKGBUILD0"
-    fi
-    run_local || fail "mode_local failed for a $row"
-    list_tar "$relative_repo" || fail "tar -tzf failed for a $row"
-    diff <(printf '%s\n' "$3café.txt" "$3payload.txt") <(LC_ALL=C sort "$tmp/list") > "$tmp/relative.diff" \
-        || fail "the tarball of a $row should have the prefix [$3]"
+# A project without a file to ship still unpacks into the directory its recipe enters.
+prepare_repo "$tmp/empty" '    cd "$srcdir/$pkgname-$pkgver"'
+(
+    filter_shipped_sources() { cat > /dev/null; }
+    rm -f -- "$tmp/local.out" "$tmp/local.err"
+    set -o noclobber # as bin/aurgen does
+    run_local
+) || fail "mode_local failed without a file to ship"
+mkdir "$tmp/empty-src"
+tar -xzf "$tmp/empty/aur/demo-1.0.0.tar.gz" -C "$tmp/empty-src" || fail "the empty tarball does not unpack"
+[[ "$(cd "$tmp/empty-src" && find . -mindepth 1)" == ./demo-1.0.0 ]] ||
+    fail "a tarball without a file should hold only its directory"
+
+# One warning names the directory when no phase of a hand-written template does, in any spelling.
+# Usage: check_warning <count> <function> <body>
+prepare_repo "$tmp/warning" '    true'
+check_warning() {
+    local count
+    write_pkgbuild0 "$PKGBUILD0" '    true'
+    printf '\n%s() {\n%s\n}\n' "$2" "$3" >> "$PKGBUILD0"
+    run_local || fail "mode_local failed for a hand-written $2() with [$3]"
+    count=$(grep -Fc 'Begin each function that uses the source with: cd "$srcdir/demo-$pkgver"' "$tmp/local.out" || true)
+    [[ "$count" == "$1" ]] || fail "a hand-written $2() with [$3] got $count source directory warnings, expected $1"
 }
-for function_name in prepare build check package; do
-    check_relative_cd "$function_name" '    cd "$pkgname-$pkgver"' demo-1.0.0/
+for body in '    cd "$srcdir/$pkgname-$pkgver"' '    cd "${srcdir}/${pkgname}-${pkgver}/src"' '    cd "$pkgbase-$pkgver"' \
+    '    cd ${pkgbase}-$pkgver' '    cd demo-1.0.0' '    cmake -B build -S "$pkgname-$pkgver"'; do
+    check_warning 0 package "$body"
 done
-for cd_dir in '"${pkgname}-${pkgver}"' '$pkgname-$pkgver' '"$pkgname"-"$pkgver"' '"demo-$pkgver"' 'demo-${pkgver}' \
-    '"$pkgname-$pkgver/src"' '${pkgname}-${pkgver}/ || return 1' '"$pkgname-$pkgver" && true' '"$pkgname-$pkgver"; true'; do
-    check_relative_cd build "    cd $cd_dir" demo-1.0.0/
+for function_name in prepare check 'package ' package_demo 'function package'; do
+    check_warning 0 "$function_name" '    cd "$srcdir/$pkgname-$pkgver"'
 done
-check_relative_cd build '    cd "${pkgname}_v$pkgver"' demo_v1.0.0/
-check_relative_cd build '    # cd elsewhere
-    true
-    cd "$srcdir"
-    cd "$pkgname-$pkgver"' demo-1.0.0/
-# The versioned directory of another phase wins over a leading cd "$srcdir/<dir>" in build().
-check_relative_cd build '    cd "$srcdir/vendor"
-}
-
-package() {
-    cd "$pkgname-$pkgver"' demo-1.0.0/
-for cd_dir in src '"$srcdir"' .. '"stage-$pkgver"' '"$pkgname"' '"$pkgver"' '"$pkgname-$pkgver-extra"' '"$pkgname_$pkgver"' \
-    '"$pkgdir/$pkgname-$pkgver"'; do
-    check_relative_cd build "    cd $cd_dir" ""
+for body in '    make install' '    # cd "$srcdir/$pkgname-$pkgver"' '    cd "$srcdir/$_name-$pkgver"' '    cd "$srcdir"'; do
+    check_warning 1 package "$body"
 done
-check_relative_cd build '    cd vendor
-    cd "$pkgname-$pkgver"' ""
-check_relative_cd build '    # cd "$pkgname-$pkgver"
-    echo cd "$pkgname-$pkgver"' ""
-# A helper is no phase: it runs wherever its caller is.
-check_relative_cd _helper '    cd "$pkgname-$pkgver"' ""
-
-# Without such a cd, any other phase word that names the relative release directory gives the prefix
-# too, as in the CMake and Meson forms of the Arch package guidelines.
-for function_name in prepare build check package; do
-    check_relative_cd "$function_name" '    cmake -B build -S "$pkgname-$pkgver" -DCMAKE_BUILD_TYPE=None' demo-1.0.0/
+check_warning 1 _helper '    cd "$srcdir/$pkgname-$pkgver"'
+# A literal name of another directory cannot build, and no tarball is written for it.
+for body in '    cd "$srcdir/$pkgname"' '    cd "${srcdir}/Demo-${pkgver}/src"' '    cd $srcdir/Demo-1.0.0; make'; do
+    write_pkgbuild0 "$PKGBUILD0" '    true'
+    printf '\npackage() {\n%s\n}\n' "$body" >> "$PKGBUILD0"
+    rm -f -- "$AUR_DIR/demo-1.0.0.tar.gz"
+    ! run_local || fail "mode_local accepted a template that enters another directory: $body"
+    grep -Fq 'but the source unpacks into demo-1.0.0. Begin each function that uses the source with: cd "$srcdir/demo-$pkgver"' "$tmp/local.err" ||
+        fail "no message for a template that enters another directory: $body" "$tmp/local.err"
+    [[ ! -e "$AUR_DIR/demo-1.0.0.tar.gz" ]] || fail "a tarball was written for a refused template: $body"
 done
-for body in '    arch-meson "$pkgname-$pkgver" build' '    CFLAGS=-O2 make -C ${pkgname}-${pkgver}/src' \
-    '    install -Dm644 "${pkgname}-${pkgver}/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"' \
-    '    "demo-$pkgver/configure" --prefix=/usr' '    (cd "$pkgname-$pkgver" && make)' \
-    '    [[ -d "$pkgname-$pkgver" ]] || return 1' '    version="$(cat "$pkgname-$pkgver/VERSION")"' \
-    '    echo building; make -C "$pkgname-$pkgver"' \
-    '    cmake -B build \
-        -S "$pkgname-$pkgver" \
-        -DCMAKE_BUILD_TYPE=None' \
-    '    local options=(
-        -B build
-        -S "$pkgname-$pkgver"
-    )
-    cmake "${options[@]}"' \
-    '    (cd vendor && make)
-    make -C "$pkgname-$pkgver"' \
-    '    cd build
-    cd "$srcdir"
-    make -C "$pkgname-$pkgver"'; do
-    check_relative_cd build "$body" demo-1.0.0/
-done
-# Text, another name and a path below another directory name no source directory.
-for body in '    install -d "$pkgdir/usr/share/doc/$pkgname-$pkgver"' '    install -d "$pkgdir"/opt/"$pkgname-$pkgver"' \
-    '    make -C "$pkgname-$pkgver-extra"' '    make -C "$pkgname_$pkgver"' '    make -C "stage-$pkgver"' \
-    '    bsdtar -xf "$pkgname-$pkgver.tar.gz"' '    # make -C "$pkgname-$pkgver"' '    make VERSION="$pkgname-$pkgver"' \
-    '    printf "%s\n" "$pkgname-$pkgver"' '    [ "$name" = "$pkgname-$pkgver" ]' '    [[ -n "$pkgname-$pkgver" ]]' \
-    '    case "$pkgname-$pkgver" in *) ;; esac' '    cat <<< "$pkgname-$pkgver"' \
-    '    ln -s "$pkgname-$pkgver" "$pkgdir/opt/demo"' \
-    '    echo building \
-        "$pkgname-$pkgver"' \
-    '    cat > notes <<NOTES
-make -C "$pkgname-$pkgver"
-NOTES' \
-    '    cd vendor
-    make -C "$pkgname-$pkgver"'; do
-    check_relative_cd build "$body" ""
-done
-check_relative_cd _helper '    make -C "$pkgname-$pkgver"' ""
-
-# The same holds for a header with a space before the parentheses and for a split package's phase.
-for function_name in 'prepare ' 'build ' 'check ' 'package ' package_demo 'package_demo-doc '; do
-    check_relative_cd "$function_name" '    cd "$pkgname-$pkgver"' demo-1.0.0/
-    check_relative_cd "$function_name" '    cmake -B build -S "$pkgname-$pkgver"' demo-1.0.0/
-done
-check_relative_cd '_helper ' '    cd "$pkgname-$pkgver"' ""
-spaced_repo="$tmp/spaced-literal-dir"
-prepare_repo "$spaced_repo" '    cd "$srcdir/mytool"'
-sed -i 's/^build() {$/build () {/' "$PKGBUILD0"
-grep -Fqx 'build () {' "$PKGBUILD0" || fail "the spaced build () header was not written"
-run_local || fail "mode_local failed for a build () header"
-list_tar "$spaced_repo" || fail "tar -tzf failed for a build () header"
-grep -qx 'mytool/payload.txt' "$tmp/list" || fail "a literal cd \"\$srcdir/mytool\" in build () should prefix the tarball with mytool/"
 
 # The checksum rewrite skips the body of such a phase and finds the array after a one-line one.
 (
@@ -437,62 +311,30 @@ PKG
     || fail "update_checksums rewrote the wrong b2sums= line for spaced headers"
 
 # The recipe really builds and installs from its own unpacked tarball.
-check_relative_cd build '    cmake -B build -S "$pkgname-$pkgver"
-}
-
-package() {
-    install -Dm644 "$pkgname-$pkgver/payload.txt" "$pkgdir/usr/share/doc/$pkgname-$pkgver/payload.txt"' demo-1.0.0/
+check_warning 0 package '    install -Dm644 "$pkgname-$pkgver/payload.txt" "$pkgdir/usr/share/doc/$pkgname-$pkgver/payload.txt"'
 mkdir -p "$tmp/relative-src"
 tar -xzf "$AUR_DIR/demo-1.0.0.tar.gz" -C "$tmp/relative-src" || fail "unpacking the relative source tarball failed"
 # shellcheck disable=SC2016 # The child shell expands these.
-(cd "$tmp/relative-src" && bash --noprofile --norc -c '
-    cmake() { [[ "$1 $2 $3" == "-B build -S" && -f "$4/payload.txt" ]] && mkdir "$2"; }
-    srcdir=$PWD
-    pkgdir=$2
-    source "$1" && build && cd "$srcdir" && package
-' bash "$PKGBUILD0" "$tmp/relative-pkg") || fail "build() and package() with a relative source directory failed in the unpacked tarball"
-[[ -f "$tmp/relative-pkg/usr/share/doc/demo-1.0.0/payload.txt" ]] || fail "package() with a relative source directory installed nothing"
-
-prepare_repo "$tmp/relative-one-line" '    true'
-sed -i '/^build()/,$d' "$PKGBUILD0"
-printf '%s\n' 'build() { cd "$pkgname-$pkgver"; make; }' >> "$PKGBUILD0"
-run_local || fail "mode_local failed for a one-line build() with a relative cd"
-list_tar "$tmp/relative-one-line" || fail "tar -tzf failed for a one-line build() with a relative cd"
-grep -Fqx 'demo-1.0.0/payload.txt' "$tmp/list" || fail "a one-line build() with a relative cd got no prefix"
-
-# In a generated template the same line is configured and enters a project subdirectory.
-for body in '    cd "$pkgname-$pkgver"' '    make -C "$pkgname-$pkgver"'; do
-    prepare_repo "$tmp/relative-stamped-${body:4:2}" "$body"
-    : > "$AUR_DIR/.PKGBUILD.0.stamp"
-    run_local || fail "mode_local failed for a stamped template with [$body]"
-    list_tar "$tmp/relative-stamped-${body:4:2}" || fail "tar -tzf failed for a stamped template with [$body]"
-    grep -Fqx 'payload.txt' "$tmp/list" || fail "a stamped template with [$body] should keep the tarball flat"
-done
-
-# $srcdir itself and its parent name no directory, so the tarball stays flat.
-for dot_dir in . ..; do
-    prepare_repo "$tmp/dot-dir$dot_dir" "    cd \"\$srcdir/$dot_dir\""
-    run_local || fail "build() cd into \$srcdir/$dot_dir mode_local failed"
-    list_tar "$tmp/dot-dir$dot_dir" || fail "build() cd into \$srcdir/$dot_dir tar -tzf failed"
-    grep -qx 'payload.txt' "$tmp/list" || fail "a cd into \$srcdir/$dot_dir should keep the tarball flat"
-done
+(cd "$tmp/relative-src" && srcdir=$PWD pkgdir="$tmp/relative-pkg" \
+    bash --noprofile --norc -c 'source "$1" && package' bash "$PKGBUILD0") || fail "package() failed in the unpacked tarball"
+[[ -f "$tmp/relative-pkg/usr/share/doc/demo-1.0.0/payload.txt" ]] || fail "package() installed nothing from the unpacked tarball"
 
 prepare_repo "$tmp/leading-dash" '    true'
 printf '#!/bin/bash\n' >| "$tmp/leading-dash/-n.sh"
 git -C "$tmp/leading-dash" add -- -n.sh
 run_local || fail "leading-dash mode_local failed"
-tar tzf "$tmp/leading-dash/aur/demo-1.0.0.tar.gz" | grep -Fx -- '-n.sh' || fail "local tarball should include -n.sh"
+tar tzf "$tmp/leading-dash/aur/demo-1.0.0.tar.gz" | grep -Fx -- 'demo-1.0.0/-n.sh' || fail "local tarball should include -n.sh"
 
 prepare_repo "$tmp/deleted" '    true'
 rm -f -- "$tmp/deleted/payload.txt"
 printf 'working-tree edit\n' >| "$tmp/deleted/café.txt"
 run_local || fail "unstaged deletion mode_local failed"
 list_tar "$tmp/deleted" || fail "unstaged deletion tar -tzf failed"
-if grep -qx 'payload.txt' "$tmp/list"; then
+if grep -qx 'demo-1.0.0/payload.txt' "$tmp/list"; then
     fail "unstaged deletion payload.txt should not be in local tarball"
 fi
-grep -qx 'café.txt' "$tmp/list" || fail "unstaged deletion tarball should still include café.txt"
-tar -xzOf "$tmp/deleted/aur/demo-1.0.0.tar.gz" café.txt >| "$tmp/extracted-cafe" || fail "failed to extract café.txt"
+grep -qx 'demo-1.0.0/café.txt' "$tmp/list" || fail "unstaged deletion tarball should still include café.txt"
+tar -xzOf "$tmp/deleted/aur/demo-1.0.0.tar.gz" demo-1.0.0/café.txt >| "$tmp/extracted-cafe" || fail "failed to extract café.txt"
 grep -qx 'working-tree edit' "$tmp/extracted-cafe" || fail "local tarball should include working-tree edits"
 
 prepare_repo "$tmp/replaced" '    true'
@@ -507,7 +349,7 @@ fi
 if grep -q 'secret.txt' "$tmp/list"; then
     fail "untracked file inside replaced directory should not be in local tarball"
 fi
-grep -qx 'café.txt' "$tmp/list" || fail "directory replacing tracked file tarball should still include café.txt"
+grep -qx 'demo-1.0.0/café.txt' "$tmp/list" || fail "directory replacing tracked file tarball should still include café.txt"
 
 # A symlinked parent directory is refused before replacing the tarball; tracked leaf symlinks stay links.
 prepare_repo "$tmp/symlink-parent" '    cd "$srcdir/demo-$pkgver"'
@@ -605,7 +447,7 @@ git -C "$PROJECT_ROOT" update-index --add --cacheinfo "160000,$(git -C "$PROJECT
     run_local || fail "an excluded submodule blocked the local archive"
 ) || exit 1
 list_tar "$PROJECT_ROOT" || fail "excluded submodule tar -tzf failed"
-[[ "$(<"$tmp/list")" == $'café.txt\npayload.txt' ]] || fail "unexpected local archive contents after excluding the submodule"
+[[ "$(<"$tmp/list")" == $'demo-1.0.0/café.txt\ndemo-1.0.0/payload.txt' ]] || fail "unexpected local archive contents after excluding the submodule"
 
 prepare_repo "$tmp/tarfail" '    true'
 mkdir -p "$tmp/tarfail-tmp"

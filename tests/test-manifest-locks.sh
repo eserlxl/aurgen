@@ -314,11 +314,8 @@ if fixture_bwrap_works; then
             npm_cmd='npm ci' other_cmd='npm install'
         fi
         run_gen "$import_repo"
-        # The generated recipe builds the local tree; the hand one an archive.
-        sed -n '/^build() {$/,/^}$/p' "$import_repo/aur/PKGBUILD.0" | while IFS= read -r line; do
-            printf '%s\n' "$line"
-            [[ "$line" != 'build() {' ]] || printf '    cd "$srcdir/node-import-$pkgver"\n'
-        done > "$tmp/node-build"
+        # The release and the archive recipe enter a directory of the same name.
+        sed -n '/^build() {$/,/^}$/p' "$import_repo/aur/PKGBUILD.0" > "$tmp/node-build"
         grep -Fq 'workspace_root=(--include-workspace-root)' "$tmp/node-build" || { echo "generated node build() lost the workspace root"; cat "$tmp/node-build"; exit 1; }
         grep -Eq "^    $npm_cmd \"" "$tmp/node-build" || { echo "generated node build() missing $npm_cmd"; cat "$tmp/node-build"; exit 1; }
         write_node_hand < "$tmp/node-build"

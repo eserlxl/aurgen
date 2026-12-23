@@ -73,7 +73,8 @@ assert_check() {
         echo "bash -n failed for $repo"
         exit 1
     fi
-    line="$(awk '/^check\(\) \{/{getline; print; exit}' "$pkgbuild")"
+    # The line after the source directory cd.
+    line="$(grep -A2 '^check() {' "$pkgbuild" | sed -n 3p)"
     if [[ "$line" != "    $expected" ]]; then
         echo "check() for ${repo##*/}: expected '$expected', got '${line:-<none>}'"
         exit 1

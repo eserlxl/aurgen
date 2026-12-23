@@ -762,15 +762,14 @@ _import_package_tail() {
 }
 
 # Commands in prepare(), for package.prepare. Generation writes the source-root
-# cd itself (archive and signed-tag sources), so that cd is dropped, also as a
-# relative first cd (cd "$pkgname-$pkgver"), and a command before it would
-# change directory, so it stops the import. One cd deeper into the tree (a
-# $srcdir/<root>/<sub> cd, or a plain relative cd after the root cd) is kept;
-# any cd after that one, any other cd, and a heredoc stop the import, so every
-# line runs where makepkg ran it.
+# cd itself, so that cd is dropped, also as a relative first cd
+# (cd "$pkgname-$pkgver"), and a command before it would change directory, so it
+# stops the import. One cd deeper into the tree (a $srcdir/<root>/<sub> cd, or a
+# plain relative cd after the root cd) is kept; any cd after that one, any other
+# cd, and a heredoc stop the import, so every line runs where makepkg ran it.
 _import_prepare_lines() {
     local LC_ALL=C
-    local line cd_line place comp at_root=0 moved=0 kind="${3:-release}"
+    local line cd_line place comp at_root=0 moved=0
     while IFS= read -r line; do
         if [[ "$line" == cd || "$line" == cd[[:space:]]* ]]; then
             # Every accepted cd sets at_root, so until then this is the first cd.
@@ -809,7 +808,7 @@ _import_prepare_lines() {
         elif [[ "${line//<<</}" == *'<<'* ]]; then
             printf '[config] Cannot import %s: prepare() uses a heredoc\n' "$2" >&2
             return 1
-        elif (( ! at_root )) && [[ "$kind" == archive || "$kind" == signed-tag ]]; then
+        elif (( ! at_root )); then
             printf '[config] Cannot import %s: prepare() runs %s before it enters the source tree\n' "$2" "$line" >&2
             return 1
         fi
@@ -817,17 +816,24 @@ _import_prepare_lines() {
     done < <(_import_fn_lines "$1")
 }
 
-# Commands in check(). A cd into the source root is dropped. A deeper cd is
-# kept as cd <rest>, relative to that root.
+# Commands in check(). A cd into the source root is dropped, also as a relative
+# first cd (cd "$pkgname-$pkgver"). A deeper cd is kept as cd <rest>, relative
+# to that root.
 _import_check_command() {
     local LC_ALL=C
-    local line cmd="" extra place chained_place
+    local line cmd="" extra place chained_place seen_cd=0
     local -a cmds=()
     while IFS= read -r line; do
         if [[ "$line" == cd[[:space:]]* ]]; then
-            place="$(_import_named_cd_place "$line")"
+            place="$line" chained_place="${line%%&&*}"
+            if (( ! seen_cd )); then
+                place="$(_import_first_cd_line "$place")"
+                chained_place="$(_import_first_cd_line "$chained_place")"
+            fi
+            seen_cd=1
+            place="$(_import_named_cd_place "$place")"
             if [[ "$place" == other && "$line" == *'&&'* ]]; then
-                chained_place="$(_import_named_cd_place "${line%%&&*}")"
+                chained_place="$(_import_named_cd_place "$chained_place")"
                 case "$chained_place" in
                     root) line="$(_yaml_trim "${line#*&&}")" ;;
                     sub[[:space:]]*) line="cd ${chained_place#sub } && $(_yaml_trim "${line#*&&}")" ;;
@@ -1272,7 +1278,7 @@ config_import() {
         check_cmd="$(_import_check_command "$check_fn")"
     fi
     if [[ -n "$prepare_fn" ]]; then
-        output="$(_import_prepare_lines "$prepare_fn" "$pkgbuild" "$source_kind")" || return 1
+        output="$(_import_prepare_lines "$prepare_fn" "$pkgbuild")" || return 1
         [[ -n "$output" ]] && mapfile -t prepare <<< "$output"
     fi
     default_check="$(_import_default_check)"

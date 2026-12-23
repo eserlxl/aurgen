@@ -990,10 +990,9 @@ _aur_prepare_release_archive() {
         log "[aur] Using commit date (epoch \"$COMMIT_EPOCH\") of \"$git_ref_label\" for tarball mtime."
     fi
     # Called from a condition, errexit is off; never sign or upload a tarball that was not made.
-    local tarball_path="$out/$TARBALL" source_dir=""
-    # The published recipe keeps the template's cd lines, so the asset needs the layout local mode builds.
-    source_dir=$(aurgen_template_source_dir "${PKGBUILD0:-}") || { err "[aur] Failed to read the source directory from $PKGBUILD0"; return 1; }
-    aur_create_tarball "$RELEASE_COMMIT" "$tarball_path" "$source_dir" || { err "[aur] Failed to create $tarball_path from $git_ref_label"; return 1; }
+    local tarball_path="$out/$TARBALL"
+    aurgen_check_source_dir aur "${PKGBUILD0:-}" || return 1
+    aur_create_tarball "$RELEASE_COMMIT" "$tarball_path" "$(aurgen_source_dir)" || { err "[aur] Failed to create $tarball_path from $git_ref_label"; return 1; }
     log "Created $tarball_path using $git_ref_label with reproducible mtime."
     cd "$PROJECT_ROOT" || return 1
 

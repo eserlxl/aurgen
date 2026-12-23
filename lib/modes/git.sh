@@ -16,7 +16,7 @@ fi
 
 init_error_trap
 
-if ! declare -F aurgen_template_source_dir >/dev/null; then
+if ! declare -F aurgen_source_dir >/dev/null; then
     _git_archive_dir="${LIB_INSTALL_DIR:-}"
     if [[ -z "$_git_archive_dir" || ! -f "$_git_archive_dir/aur-archive.sh" ]]; then
         _git_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
@@ -143,18 +143,12 @@ _git_own_line_names_package() {
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6" local_entries="" local_skips="" local_names="" local_name flat=0 base_dest=0 bare_lines
+    local depends_has_git="$6" local_entries="" local_skips="" local_name base_dest=0
     # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
     for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         local_entries+=" '$local_name'"
         local_skips+=' "SKIP"'
-        local_names+=" $local_name"
     done
-    # The tarball of a generated (stamped) release template is flat, see aurgen_template_source_dir:
-    # a configured "$srcdir/<path>" names a project file, which the clone holds in $srcdir/<repo>.
-    if [[ -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" && "${PKG_SOURCE:-release}" == release ]]; then
-        flat=1
-    fi
     # The copy rules of any generated template install where the release package does. A release
     # package that is itself named <name>-git already uses the name this recipe gets.
     if [[ -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" && "$(_git_pkgbuild_value "$src_pkgbuild" pkgname)" != *-git ]]; then
@@ -165,11 +159,10 @@ _git_write_pkgbuild() {
             warn "[git] A prepare, build, check or post_package line names \$pkgname, so the copy rules keep installing below $pkgname_short-git in the -git package. Write \${pkgname%-git} in those lines to install to the paths of the release package."
         fi
     fi
-    # map_srcdir reports each line whose bare $srcdir it moved away from the local sources on fd 3.
-    bare_lines=$(LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
+    LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
-        -v local_names="$local_names" -v flat="$flat" -v base_dest="$base_dest" \
+        -v base_dest="$base_dest" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
         # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
         # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
@@ -228,9 +221,9 @@ _git_write_pkgbuild() {
             return 0
         }
         # Point every other phase word that names the relative release directory, such as
-        # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word), as for
-        # aurgen_template_source_dir. A cd that starts the line or the body after a header is left
-        # to flush_func, and an unbraced $pkgname_ is another variable.
+        # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word). A cd that
+        # starts the line or the body after a header is left to flush_func, and an unbraced
+        # $pkgname_ is another variable.
         function clone_words(line,    i, pre, body) {
             body = (L_hdr ? header_open(line) : 0) + 1
             for (i = L_words; i >= 1; i--) {
@@ -241,69 +234,6 @@ _git_write_pkgbuild() {
                 line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
             }
             return line
-        }
-        # True when a path component, its expansions and globs matching anything, can name one of
-        # package.local_sources. makepkg puts those in $srcdir itself, beside the clone.
-        function is_local_source(comp,    i, n, names) {
-            gsub(/\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*/, "*", comp)
-            gsub(/[^A-Za-z0-9_*-]/, ".", comp)
-            gsub(/\*/, ".*", comp)
-            n = split(local_names, names, " ")
-            for (i = 1; i <= n; i++) if (names[i] ~ ("^" comp "$")) return 1
-            return 0
-        }
-        # Point every "$srcdir/<path>" and bare "$srcdir" of a flat release template into the clone. q
-        # is the quote the line starts in (L_quote). Single-quoted text and comments stay, and so do
-        # paths already in the clone, above $srcdir, of a local source, or of a file the template keeps
-        # in $srcdir, and the generated check that the source root lies inside $srcdir.
-        function map_srcdir(line, q,    i, j, n, c, d, out, pre, comp) {
-            if (q == "h" || line ~ /^ +IFS= read .* src_root < <\(realpath -ez -- "\$srcdir"\) \|\| return 1$/) return line
-            n = length(line); out = ""
-            for (i = 1; i <= n; i++) {
-                c = substr(line, i, 1)
-                if (q == sq) {
-                    if (c == sq) q = ""
-                } else if (c == "\\") {
-                    c = substr(line, i, 2)
-                    i++
-                } else if (c == "\"") {
-                    q = (q == "" ? c : "")
-                } else if (c == sq && q == "") {
-                    q = sq
-                } else if (c == "#" && q == "" && (i == 1 || substr(line, i - 1, 1) ~ /[[:space:];&|()]/)) {
-                    return out substr(line, i)
-                } else if (c == "$" && substr(line, i) ~ /^\$(srcdir|\{srcdir\})("|\/|"\/|\/")?([[:space:];&|)<>:`]|$)/) {
-                    # The path ends here, at most after a slash: the source root itself.
-                    if (local_names != "" && !(line in BARE)) {
-                        BARE[line] = 1
-                        comp = line
-                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", comp)
-                        print comp > "/dev/fd/3"
-                    }
-                    match(substr(line, i), /^\$(srcdir|\{srcdir\})/)
-                    c = substr(line, i, RLENGTH) "/" repo_name
-                    i += RLENGTH - 1
-                } else if (c == "$" && match(substr(line, i), /^\$(srcdir|\{srcdir\})"?\//)) {
-                    pre = substr(line, i, RLENGTH)
-                    if (pre ~ /"/) q = (q == "" ? "\"" : "")
-                    i += RLENGTH - 1
-                    d = 0
-                    for (j = i + 1; j <= n; j++) {
-                        c = substr(line, j, 1)
-                        if (d == 0 && (c == "/" || c == "\"" || c == ":" || (q == "" && c ~ /[[:space:];&|()<>]/))) break
-                        if (c == "{" && substr(line, j - 1, 1) == "$") d++
-                        else if (c == "}" && d > 0) d--
-                    }
-                    comp = substr(line, i + 1, j - i - 1)
-                    c = pre
-                    # A component that a cd enters or that has a path below it is a directory.
-                    if (comp != "" && comp != ".." && comp != repo_name && comp !~ /^\.aurgen-/ &&
-                        (substr(line, j) ~ /^"?\// || out ~ /(^|[[:space:];&|({])cd[[:space:]]+"?$/ || !is_local_source(comp)))
-                        c = pre repo_name "/"
-                }
-                out = out c
-            }
-            return out
         }
         # Name the base package in the destination of a copy_tree call, so that it expands to the path
         # of the release package. The license directory stays per package, and $pkgname before a word
@@ -330,17 +260,16 @@ _git_write_pkgbuild() {
         # same holds for a relative release cd, which is a root cd only as the first cd of a
         # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names. A cd
         # in a subshell or another nested block does so only until that block ends.
-        # Helpers only get their root cds rewritten. A flat release template has no source cd: each
-        # phase gets the entry cd, and the configured lines keep their path below the source root.
+        # Helpers only get their root cds rewritten.
         function flush_func(    i, has_cd, insert_at, line, rw, moved) {
             has_cd = 0; moved = 0
-            for (i = 1; !flat && i <= nbuf; i++) {
+            for (i = 1; i <= nbuf; i++) {
                 if (bcode[i] && is_root_cd(buf[i], fphase)) {
                     rw[i] = 1
                     if (!CD_BRACED || (bdepth[i] == 1 && !bcond[i])) has_cd = 1
                 }
             }
-            for (i = 1; !flat && fphase && i <= nbuf; i++) {
+            for (i = 1; fphase && i <= nbuf; i++) {
                 # moved is the depth of an earlier cd that still applies at that depth and below it.
                 if (bdepth[i] < moved) moved = 0
                 if (moved || !bcode[i] || buf[i] !~ /^[[:space:]]*cd([[:space:];&|]|$)/) continue
@@ -351,7 +280,7 @@ _git_write_pkgbuild() {
                 }
                 moved = bdepth[i]
             }
-            if (!flat && fphase && !has_cd) {
+            if (fphase && !has_cd) {
                 for (i = (fopen ? fopen + 1 : 2); i <= nbuf; i++) {
                     if (buf[i] ~ /^[[:space:]]*(#.*)?$/) continue
                     if (bcode[i] && buf[i] ~ /^[[:space:]]*cd "\$srcdir\// && cd_parts(buf[i])) {
@@ -364,7 +293,7 @@ _git_write_pkgbuild() {
             insert_at = 0
             if (fphase && !has_cd) insert_at = (fopen ? fopen : 1)
             for (i = 1; i <= nbuf; i++) {
-                line = (flat ? map_srcdir(buf[i], bquote[i]) : buf[i])
+                line = buf[i]
                 if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
                 # The status line after it marks a call the generator wrote for a copy rule.
                 if (base_dest && fphase && bcode[i] && buf[i + 1] == "    copy_status=$?") line = base_copy_dest(line)
@@ -380,15 +309,13 @@ _git_write_pkgbuild() {
             delete bcode
             delete bdepth
             delete bcond
-            delete bquote
         }
         # Buffer one function line with its scanner state.
-        function buffer_line(line, code, depth, cond, quote) {
+        function buffer_line(line, code, depth, cond) {
             buf[++nbuf] = line
             bcode[nbuf] = code
             bdepth[nbuf] = depth
             bcond[nbuf] = cond
-            bquote[nbuf] = quote
         }
         function arr_has_pkg(name,    i, body, n, k, tok, val) {
             for (i = 1; i <= nabuf; i++) {
@@ -467,7 +394,7 @@ _git_write_pkgbuild() {
         }
         { scope_line($0) }
         L_hdr { fphase = phase_name(L_name) }
-        L_fn && fphase && !flat { $0 = clone_words($0) }
+        L_fn && fphase { $0 = clone_words($0) }
         # Buffer each function until its real closer. Phases enter the clone; helpers keep
         # their layout and only have their root cds translated.
         L_hdr {
@@ -488,7 +415,7 @@ _git_write_pkgbuild() {
             next
         }
         in_func {
-            buffer_line($0, L_code, L_depth, L_cond, L_quote)
+            buffer_line($0, L_code, L_depth, L_cond)
             if (L_open) fopen = nbuf
             if (L_close) flush_func()
             next
@@ -559,10 +486,7 @@ _git_write_pkgbuild() {
             if (in_arr) flush_arr()
             if (in_func) flush_func()
         }
-    ' "$src_pkgbuild" "$src_pkgbuild" 3>&1 >| "$dest") || return
-    if [[ -n "$bare_lines" ]]; then
-        warn "[git] A bare \$srcdir becomes \$srcdir/$repo_name in the -git package, but package.local_sources are in \$srcdir itself. Write \"\${srcdir%/}\" for the directory that holds the local sources and the clone. Changed: ${bare_lines//$'\n'/; }"
-    fi
+    ' "$src_pkgbuild" "$src_pkgbuild" >| "$dest"
 }
 
 # Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them.

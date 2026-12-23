@@ -174,7 +174,7 @@ grep -F -x -q "license=('MIT')" "$md_repo/aur/PKGBUILD.0" || fail "LICENSE.md sh
 
 # Listing LICENSE.md in the candidate loop is not installation. package() must
 # copy the only file in srcdir into the license directory.
-license_src="$tmp/license-src"
+license_src="$tmp/license-src/testpkg-1.0.0"
 license_pkg="$tmp/license-pkg"
 mkdir -p "$license_src" "$license_pkg"
 cp -- "$md_repo/LICENSE.md" "$license_src/LICENSE.md"
@@ -185,7 +185,7 @@ if ! (
     pkgname=testpkg
     # shellcheck disable=SC2034 # package() reads pkgdir
     pkgdir="$license_pkg"
-    srcdir="$license_src"
+    srcdir="${license_src%/*}"
     cd "$srcdir" || exit 1
     package || exit 1
 ) >"$tmp/license-package.out" 2>"$tmp/license-package.err"; then
@@ -212,7 +212,7 @@ cat "$gpl3" > "$pointer_repo/COPYING"
 git -C "$pointer_repo" add LICENSE COPYING && git -C "$pointer_repo" commit -q -m pointer
 run_gen "$pointer_repo" pointer || fail "gen_pkgbuild0 failed for a pointer LICENSE" "$tmp/pointer.err"
 grep -F -x -q "license=('GPL-3.0-or-later')" "$pointer_repo/aur/PKGBUILD.0" || fail "pointer LICENSE beside GPL COPYING should be GPL" "$pointer_repo/aur/PKGBUILD.0"
-pointer_src="$tmp/pointer-src"
+pointer_src="$tmp/pointer-src/testpkg-1.0.0"
 pointer_pkg="$tmp/pointer-pkg"
 mkdir -p "$pointer_src" "$pointer_pkg"
 cp -- "$pointer_repo/LICENSE" "$pointer_repo/COPYING" "$pointer_src/"
@@ -223,7 +223,7 @@ if ! (
     pkgname=testpkg
     # shellcheck disable=SC2034 # package() reads pkgdir
     pkgdir="$pointer_pkg"
-    srcdir="$pointer_src"
+    srcdir="${pointer_src%/*}"
     cd "$srcdir" || exit 1
     package || exit 1
 ) >"$tmp/pointer-package.out" 2>"$tmp/pointer-package.err"; then
@@ -244,7 +244,7 @@ git -C "$dual_repo" add LICENSE-MIT LICENSE-APACHE && git -C "$dual_repo" commit
 run_gen "$dual_repo" dual || fail "gen_pkgbuild0 failed for LICENSE-MIT + LICENSE-APACHE" "$tmp/dual.err"
 ! grep -F -q 'No license file found' "$tmp/dual.err" || fail "dual-licensed repo should not warn about missing license" "$tmp/dual.err"
 grep -F -x -q "license=('Apache-2.0')" "$dual_repo/aur/PKGBUILD.0" || fail "dual-licensed repo should detect Apache-2.0 from first sorted recognized file" "$dual_repo/aur/PKGBUILD.0"
-dual_src="$tmp/dual-src"
+dual_src="$tmp/dual-src/testpkg-1.0.0"
 dual_pkg="$tmp/dual-pkg"
 mkdir -p "$dual_src" "$dual_pkg"
 cp -- "$dual_repo/LICENSE-MIT" "$dual_repo/LICENSE-APACHE" "$dual_src/"
@@ -255,7 +255,7 @@ if ! (
     pkgname=testpkg
     # shellcheck disable=SC2034 # package() reads pkgdir
     pkgdir="$dual_pkg"
-    srcdir="$dual_src"
+    srcdir="${dual_src%/*}"
     cd "$srcdir" || exit 1
     package || exit 1
 ) >"$tmp/dual-package.out" 2>"$tmp/dual-package.err"; then
@@ -276,7 +276,7 @@ git -C "$dual_skip_repo" add COPYING-CUSTOM LICENSE-MIT && git -C "$dual_skip_re
 [[ "$(detect_project_license "$dual_skip_repo")" == $'1\tMIT\tLICENSE-MIT' ]] || fail "dual-skip detection should report first recognized file"
 run_gen "$dual_skip_repo" dual-skip || fail "gen_pkgbuild0 failed for COPYING-CUSTOM + LICENSE-MIT" "$tmp/dual-skip.err"
 grep -F -x -q "license=('MIT')" "$dual_skip_repo/aur/PKGBUILD.0" || fail "dual-skip repo should detect MIT from LICENSE-MIT" "$dual_skip_repo/aur/PKGBUILD.0"
-dual_skip_src="$tmp/dual-skip-src"
+dual_skip_src="$tmp/dual-skip-src/testpkg-1.0.0"
 dual_skip_pkg="$tmp/dual-skip-pkg"
 mkdir -p "$dual_skip_src" "$dual_skip_pkg"
 cp -- "$dual_skip_repo/COPYING-CUSTOM" "$dual_skip_repo/LICENSE-MIT" "$dual_skip_src/"
@@ -287,7 +287,7 @@ if ! (
     pkgname=testpkg
     # shellcheck disable=SC2034 # package() reads pkgdir
     pkgdir="$dual_skip_pkg"
-    srcdir="$dual_skip_src"
+    srcdir="${dual_skip_src%/*}"
     cd "$srcdir" || exit 1
     package || exit 1
 ) >"$tmp/dual-skip-package.out" 2>"$tmp/dual-skip-package.err"; then

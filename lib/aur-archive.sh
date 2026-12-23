@@ -8,11 +8,11 @@
 
 # Archive creation and source selection: the staged artifact writer, the maintainer
 # file names a release must not overwrite, the tracked-file selector shared by aur and
-# local mode, the directory a template expects its tarball to unpack into, the shell scanner
-# that finds it, and the release tarball builder. A leaf library sourced by lib/modes/aur.sh,
+# local mode, the source directory every tarball unpacks into, the shell scanner of git mode,
+# and the release tarball builder. A leaf library sourced by lib/modes/aur.sh,
 # lib/modes/local.sh and lib/modes/git.sh (for the scanner); it reads the caller's dynamic
-# scope (PROJECT_ROOT, ARCHIVE_MTIME, AURGEN_ERROR_LOG, PKGNAME, PKGVER) and never publishes
-# anything.
+# scope (PROJECT_ROOT, ARCHIVE_MTIME, AURGEN_ERROR_LOG, PKGNAME, PKGVER, PKG_SOURCE) and never
+# publishes anything.
 
 # Prevent direct execution
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -29,7 +29,6 @@ _AURGEN_AWK_SHELL_SCANNER='
     #   L_open  1 when the function body opens on this line, L_close 1 when it closes
     #   L_top   1 when the line starts a top-level command
     #   L_code  1 when the line starts in shell code, not in a heredoc body or a quoted string
-    #   L_quote the single or double quote the line starts in, "" in shell code, "h" elsewhere
     #   L_depth nesting depth at line start inside a function (1 is the body level)
     #   L_cond  1 when the line starts inside a compound command or continues a list
     #   L_words number of words on the line that can name a path relative to $srcdir, with the
@@ -257,7 +256,7 @@ _AURGEN_AWK_SHELL_SCANNER='
         L_top = 0
         L_cond = 1
         if (sc_hd_i > 0) {
-            L_fn = (sc_fn > 0); L_code = 0; L_quote = "h"
+            L_fn = (sc_fn > 0); L_code = 0
             t = s
             if (sc_hd_t[sc_hd_i]) sub(/^\t+/, "", t)
             if (t == sc_hd_d[sc_hd_i] && ++sc_hd_i > sc_hd_n) { sc_hd_i = 0; sc_hd_n = 0 }
@@ -265,7 +264,6 @@ _AURGEN_AWK_SHELL_SCANNER='
         }
         top = sc_top()
         L_code = (top == "" || top ~ /[{(rac]/)
-        L_quote = (L_code ? "" : ((top == sq || top == "\"") ? top : "h"))
         L_cond = (sc_kw > 0 || sc_cont || index(sc_stk, "c") > 0)
         L_fn = (sc_fn > 0)
         start = 1
@@ -542,108 +540,49 @@ aurgen_check_release_collisions() {
     done
 }
 
-# Print the directory <template> expects its tarball to unpack into, or nothing for a flat
-# tarball. Archive, signed-tag and some hand-written functions cd into $srcdir/<dir>, or name the
-# relative $pkgname-$pkgver in a cd or another word, which a flat tarball leaves missing. local
-# and aur mode both take their layout from here.
-# Usage: aurgen_template_source_dir <template>
-aurgen_template_source_dir() {
-    local template="$1" cd_line="" source_dir="" stamped=0 release_awk
-    [[ -f "$template" ]] || return 0
-    [[ ! -f "${template%/*}/.PKGBUILD.0.stamp" ]] || stamped=1
-    # The package() of a generated (stamped) release template never changes directory, so its
-    # tarball is flat: any cd there is a configured line that enters a project subdirectory.
-    if (( stamped )) && [[ "${PKG_SOURCE:-release}" == release ]]; then
-        return 0
+# Print the directory below $srcdir that holds the source. The source kind alone names it;
+# write_source_cd in lib/gen-pkgbuild0.sh writes the matching cd, so keep the two in step.
+# Usage: aurgen_source_dir
+aurgen_source_dir() {
+    case "${PKG_SOURCE:-release}" in
+        archive) printf '%s\n' "${REPO_NAME:-$PKGNAME}-$PKGVER" ;;
+        signed-tag) printf '%s\n' "$PKGNAME" ;;
+        *) printf '%s\n' "$PKGNAME-$PKGVER" ;;
+    esac
+}
+
+# Refuse a hand-written (stamp-less) template that enters another directory than the source
+# directory, and warn when no phase names it: a name built from a variable may be right.
+# Usage: aurgen_check_source_dir <mode> <template>
+aurgen_check_source_dir() {
+    local mode="$1" template="$2" phases dir name hint
+    [[ -f "$template" && ! -f "${template%/*}/.PKGBUILD.0.stamp" ]] || return 0
+    dir=$(aurgen_source_dir)
+    phases=$(LC_ALL=C awk -v sq="'" "$_AURGEN_AWK_SHELL_SCANNER"'
+        BEGIN { scope_reset() }
+        { scope_line($0) }
+        L_hdr { in_phase = phase_name(L_name) }
+        L_fn && in_phase && !/^[[:space:]]*#/
+    ' "$template") || return 1
+    phases="${phases//[\{\}]/}"
+    for name in pkgname pkgbase; do
+        phases="${phases//"\$$name"/"$PKGNAME"}"
+    done
+    phases="${phases//"\$pkgver"/"$PKGVER"}"
+    [[ "$phases" != *"$dir"* ]] || return 0
+    hint="Begin each function that uses the source with: cd \"\$srcdir/${dir/%"-$PKGVER"/-\$pkgver}\""
+    if [[ "$phases" =~ cd[[:space:]]+\"?\$srcdir/([A-Za-z0-9._+-]+)([/\"\;[:space:]]|$) ]]; then
+        err "[$mode] $template enters \$srcdir/${BASH_REMATCH[1]}, but the source unpacks into $dir. $hint"
+        return 1
     fi
-    # A cd into the source root counts (its first component names the version or the
-    # package); in a generated archive or signed-tag template the first one comes from
-    # write_source_cd. Else the relative release cd of a hand-written template counts, then any
-    # other phase word that names that directory (cmake -S "$pkgname-$pkgver"), then build()'s
-    # own leading cd "$srcdir/<dir>"; a prepare() line such as cd "$srcdir/vendor" does not.
-    # shellcheck disable=SC2016 # $srcdir is the makepkg variable written by write_source_cd
-    cd_line=$(grep -m1 -E '^[[:space:]]*cd[[:space:]]+"\$srcdir/([^"/]*pkgver[^"/]*|\$pkgname|\$\{pkgname\})(/[^"]*)?"' "$template" || true)
-    if [[ -z "$cd_line" ]] && (( ! stamped )); then
-        # makepkg starts each phase in $srcdir, so only the first cd of a phase, or the one after
-        # a bare cd "$srcdir", is relative to it. git mode reads the same form (rel_cd_parts in
-        # modes/git.sh). A match is printed in the "$srcdir/<dir>" form resolved below.
-        # shellcheck disable=SC2016 # awk code that matches makepkg variables
-        release_awk='
-            # Print a path component when it is the package name followed by $pkgver.
-            function release_dir(comp,    base) {
-                base = comp
-                if (!sub(/[-_]v?\$(pkgver|\{pkgver\})$/, "", base)) return 0
-                # An unbraced $pkgname_ is another variable.
-                if (base != pkgname && base != "${pkgname}" && (base != "$pkgname" || comp ~ /^\$pkgname_/)) return 0
-                print "cd \"$srcdir/" comp "\""
-                return 1
-            }
-        '
-        cd_line=$(awk -v pkgname="$PKGNAME" "$release_awk$_AWK_PKGBUILD_HEADERS"'
-            function release_cd(line) {
-                sub(/^[[:space:]]*cd[[:space:]]+/, "", line)
-                gsub(/"/, "", line)
-                sub(/[\/[:space:];&|()<>].*/, "", line)
-                return release_dir(line)
-            }
-            phase_header($0) {
-                in_phase = 1
-                one_line = ($0 ~ /\}[[:space:]]*$/)
-                $0 = substr($0, RLENGTH + 1)
-                sub(/^[[:space:]]*\{?/, "")
-            }
-            /^\}/ { in_phase = 0 }
-            !in_phase { next }
-            /^[[:space:]]*cd([[:space:];&|]|$)/ &&
-            !/^[[:space:]]*cd[[:space:]]+"?\$(srcdir|\{srcdir\})"?\/?"?[[:space:]]*([;&|#]|$)/ {
-                if (release_cd($0)) exit
-                in_phase = 0
-            }
-            one_line { in_phase = 0; one_line = 0 }
-        ' "$template") || return 1
-        # git mode rewrites the same words (clone_words in modes/git.sh).
-        [[ -n "$cd_line" ]] || cd_line=$(LC_ALL=C awk -v pkgname="$PKGNAME" -v sq="'" \
-            "$release_awk$_AURGEN_AWK_SHELL_SCANNER"'
-            BEGIN { scope_reset() }
-            { scope_line($0) }
-            L_hdr { in_phase = phase_name(L_name) }
-            L_fn && in_phase {
-                for (i = 1; i <= L_words; i++) {
-                    sc_comp($0, L_word[i])
-                    if (release_dir(W_COMP)) exit
-                }
-            }
-        ' "$template") || return 1
-    fi
-    if [[ -z "$cd_line" ]] && (( ! stamped )); then
-        cd_line=$(awk "$_AWK_PKGBUILD_HEADERS"'
-            /^build/ && phase_header($0) { in_build = 1; next }
-            in_build && /^}/ { exit }
-            in_build && /^[[:space:]]*(#.*)?$/ { next }
-            in_build && /^[[:space:]]*\{[[:space:]]*$/ { next }
-            in_build {
-                if ($0 ~ /^[[:space:]]*cd[[:space:]]+"\$srcdir\/[^"]+"/) print
-                exit
-            }
-        ' "$template") || return 1
-    fi
-    [[ -n "$cd_line" ]] || return 0
-    source_dir=${cd_line#*\"\$srcdir/}
-    source_dir=${source_dir%%[\"/]*}
-    source_dir=${source_dir//\$\{pkgver\}/$PKGVER}
-    source_dir=${source_dir//\$pkgver/$PKGVER}
-    source_dir=${source_dir//\$\{pkgname\}/$PKGNAME}
-    source_dir=${source_dir//\$pkgname/$PKGNAME}
-    # $srcdir itself and its parent are not directories a tarball may create.
-    [[ "$source_dir" != . && "$source_dir" != .. ]] || return 0
-    printf '%s\n' "$source_dir"
+    warn "[$mode] No function of $template names $dir, the directory that holds the source. $hint"
 }
 
 # Archive of one git ref: the published asset must be that ref, not the working tree.
-# It is flat unless a source directory (aurgen_template_source_dir) is given to hold every member.
-# Usage: aur_create_tarball <ref> <output> [source dir]
+# Every member goes under <source dir> (see aurgen_source_dir).
+# Usage: aur_create_tarball <ref> <output> <source dir>
 aur_create_tarball() {
-    aurgen_write_artifact "$2" _aur_write_tarball "$1" "${3:-}"
+    aurgen_write_artifact "$2" _aur_write_tarball "$1" "$3"
 }
 
 # Define filter_shipped_sources when this file is sourced without the metadata helpers.
@@ -926,7 +865,7 @@ _aur_build_archive_exclusions() {
 }
 
 _aur_write_tarball() {
-    local out="$1" ref="$2" prefix="${3:+$3/}"
+    local out="$1" ref="$2" prefix="$3/"
     (
         set -euo pipefail
         unset CI TAR_OPTIONS PERL_UNICODE GIT_GLOB_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_ICASE_PATHSPECS GIT_LITERAL_PATHSPECS
@@ -945,10 +884,11 @@ _aur_write_tarball() {
         aurgen_select_archive_files aur "$scratch/selected" ls-tree -r -z "$object_id" || exit 1
         # shellcheck disable=SC2154 # mode_aur sets this from SOURCE_DATE_EPOCH or the ref commit time
         local mtime="$ARCHIVE_MTIME"
-        local -a archive_args=(--format=tar "$mtime")
-        [[ -z "$prefix" ]] || archive_args+=("--prefix=$prefix")
+        local -a archive_args=(--format=tar "$mtime" "--prefix=$prefix")
         if [[ ! -s "$scratch/selected" ]]; then
-            tar "$mtime" -cf - --files-from=/dev/null | gzip -n >| "$out"
+            # Git writes the prefix as a member, so the directory the recipe enters exists.
+            object_id=$(git -C "$PROJECT_ROOT" hash-object -t tree /dev/null) || exit 1
+            git -C "$PROJECT_ROOT" archive "${archive_args[@]}" "$object_id" | gzip -n >| "$out"
             exit $?
         fi
         if _aur_paths_fit_argv "$scratch/selected" "$mtime" "$object_id"; then

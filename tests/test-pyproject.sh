@@ -190,12 +190,13 @@ chmod +x "$stub/python"
 export PY_LOG="$tmp/py.log"
 : > "$PY_LOG"
 (
-    cd "$repo_pep621" || exit 1
     export PATH="$stub:$PATH"
-    pkgdir="$tmp/pkgroot"
-    mkdir -p "$pkgdir"
+    srcdir="$tmp/srcroot" pkgdir="$tmp/pkgroot"
+    mkdir -p "$srcdir" "$pkgdir"
     # shellcheck disable=SC1090
     source "$pkg" || exit 1
+    # shellcheck disable=SC2154 # set by the recipe
+    cp -a "$repo_pep621" "$srcdir/$pkgname-$pkgver" && cd "$srcdir" || exit 1
     build || exit 1
     package || exit 1
 ) || fail "running generated build/package failed"

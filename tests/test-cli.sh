@@ -781,9 +781,13 @@ else
             ) || { echo "gen_pkgbuild0 failed"; exit 1; }
             # gen_pkgbuild0 rewrites the export-ignore block; the tracked file must match.
             cmp -- "$ROOT/.gitattributes" "$own/.gitattributes" || { diff -u -- "$ROOT/.gitattributes" "$own/.gitattributes"; exit 1; }
-            cd "$own" || exit 1
             # shellcheck disable=SC1091 # Generated at run time.
             source "$own/aur/PKGBUILD.0" || exit 1
+            # makepkg starts package() in $srcdir, above the unpacked source.
+            srcdir="$tmp/own-docs-src"
+            # shellcheck disable=SC2154 # pkgver comes from PKGBUILD.0.
+            mkdir -p "$srcdir" && cp -a "$own" "$srcdir/aurgen-$pkgver" &&
+                ln -s "aurgen-$pkgver" "$srcdir/aurgen-git-$pkgver" && cd "$srcdir" || exit 1
             pkgdir="$tmp/own-docs-pkg" package || { echo "package() failed"; exit 1; }
             for guide in "${own_guides[@]}"; do
                 installed="$tmp/own-docs-pkg/usr/share/doc/aurgen/${guide#doc/}"

@@ -231,7 +231,8 @@ pkgbuild_write_array() {
 }
 
 # Archive extracts to <repo>-<pkgver> (GitHub drops the leading v). A named git
-# source clones into $srcdir/$pkgname. Release tarballs are flat, so this prints nothing.
+# source clones into $srcdir/$pkgname. A release tarball unpacks into $pkgname-$pkgver.
+# aurgen_source_dir in lib/aur-archive.sh names the same directories: keep the two in step.
 # shellcheck disable=SC2016 # $srcdir, $pkgver and $pkgname are for makepkg
 write_source_cd() {
     local kind="$1"
@@ -242,6 +243,9 @@ write_source_cd() {
             ;;
         signed-tag)
             printf '    cd "$srcdir/$pkgname"\n'
+            ;;
+        release)
+            printf '    cd "$srcdir/$pkgname-$pkgver"\n'
             ;;
     esac
 }
@@ -778,7 +782,6 @@ _pkgbuild0_emit_build_and_check() {
         } >> "$PKGBUILD0"
     else
         # For projects that need building, create the standard build function
-        # Note: Tarball is created without subdirectory prefix, so no cd needed
         cat >> "$PKGBUILD0" <<'EOF'
 build() {
 EOF
@@ -1292,24 +1295,16 @@ copy_tree() {
 }
 EOF
     fi
-    printf '\npackage() {\n' >> "$PKGBUILD0"
-    if [[ "$source_kind" == "release" ]]; then
-        printf '    # Note: Tarball is created without subdirectory prefix, so no cd needed\n' >> "$PKGBUILD0"
-    else
-        # shellcheck disable=SC2016 # $srcdir is for makepkg
-        printf '    [[ -n "${srcdir:-}" ]] || return 1\n' >> "$PKGBUILD0"
-        printf '%s || return 1\n' "$(write_source_cd "$source_kind" "$archive_repo")" >> "$PKGBUILD0"
-    fi
+    # shellcheck disable=SC2016 # $srcdir is for makepkg
+    printf '\npackage() {\n    [[ -n "${srcdir:-}" ]] || return 1\n%s || return 1\n' \
+        "$(write_source_cd "$source_kind" "$archive_repo")" >> "$PKGBUILD0"
     cat >> "$PKGBUILD0" <<'EOF'
-    local project_root
+    local project_root src_root
     IFS= read -r -d '' project_root < <(realpath -ez .) || return 1
-    if [[ -n "${srcdir+x}" ]]; then
-        local src_root
-        IFS= read -r -d '' src_root < <(realpath -ez -- "$srcdir") || return 1
-        if [[ "$project_root" != "$src_root" && "$project_root" != "${src_root%/}/"* ]]; then
-            printf 'Source root %s resolves outside srcdir %s\n' "$project_root" "$src_root" >&2
-            return 1
-        fi
+    IFS= read -r -d '' src_root < <(realpath -ez -- "$srcdir") || return 1
+    if [[ "$project_root" != "$src_root" && "$project_root" != "${src_root%/}/"* ]]; then
+        printf 'Source root %s resolves outside srcdir %s\n' "$project_root" "$src_root" >&2
+        return 1
     fi
 EOF
     # The loop installs the first existing name. When the license id came from a
@@ -1408,14 +1403,10 @@ EOB
             write_node_workspace_count >> "$PKGBUILD0"
             # The tarball is packed outside $pkgdir: a staged file or symlink of
             # the same name must not be overwritten, written through or removed.
-            # A pack directory left by an interrupted run is removed first, and
-            # every failure removes this run's, so no stale tarball sits in
-            # $srcdir where the next npm pack would put it into the package.
             cat >> "$PKGBUILD0" <<'EOB'
     if (( workspace_count > 1 )); then
         pack_target=("$PWD")
     fi
-    rm -rf -- "$srcdir"/.aurgen-npm-pack.*
     # npm leaves out what a .gitignore lists, such as the build output, unless an .npmignore is beside it.
     find . -name node_modules -prune -o -name .gitignore -exec rm -f -- {} + || return 1
     pack_dir=$(mktemp -d -- "$srcdir/.aurgen-npm-pack.XXXXXX") || return 1

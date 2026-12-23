@@ -1432,119 +1432,34 @@ for sub in build-sub check-sub package-sub; do
 done
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"
 
-# The tarball of a generated (stamped) release template is flat, so a configured "$srcdir/<path>"
-# names a project file, which the clone holds in $srcdir/<repo>. Without the stamp the leading cd
-# names the tarball directory; a stamped archive or signed-tag template has its own source cd.
-prepare_repo "$tmp/flat-release" main origin
-# Usage: check_flat <label> <phase body> <expected body>; PKG_SOURCE and PKG_LOCAL_SOURCES apply.
-check_flat() {
-    local fn body
+# A generated (stamped) template of every source kind enters the clone by the same rewrite of its
+# source-root cd. The other lines stay as configured: $srcdir holds the local sources and the clone.
+prepare_repo "$tmp/stamped-source" main origin
+: > "$AUR_DIR/.PKGBUILD.0.stamp"
+mkdir -p "$tmp/stamped-src/upstream-demo/src"
+: > "$tmp/stamped-src/upstream-demo/src/Makefile"
+: > "$tmp/stamped-src/fix.patch"
+stamped_lines='    test -f src/Makefile
+    test -f "$srcdir/fix.patch"
+    (cd "$srcdir" && test -f fix.patch)
+    cd src
+    test -f Makefile'
+for source_row in 'release|$pkgname-$pkgver' 'archive|upstream-demo-$pkgver' 'signed-tag|$pkgname'; do
+    IFS='|' read -r source_kind source_dir <<< "$source_row"
     write_pkgbuild0 "$PKGBUILD0"
     for fn in prepare build package; do
-        printf '\n%s() {\n%s\n}\n' "$fn" "$2" >> "$PKGBUILD0"
+        printf '\n%s() {\n    cd "$srcdir/%s" || return 1\n%s\n}\n' "$fn" "$source_dir" "$stamped_lines" >> "$PKGBUILD0"
     done
-    REPO_NAME=upstream-demo run_git || fail "mode_git failed: $1"
-    bash -n "$PKGBUILD" || fail "$1: the PKGBUILD failed bash -n"
+    PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_git || fail "mode_git failed on a stamped $source_kind template"
     for fn in prepare build package; do
         body="$(fn_body "$fn")"
-        [[ "$body" == "$3" ]] || fail "$1: expected ${fn}() '$3', got '$body'"
+        [[ "$body" == '    cd "$srcdir/upstream-demo" || return 1'$'\n'"$stamped_lines" ]] ||
+            fail "${fn}() of a stamped $source_kind template should only have its source-root cd rewritten, got '$body'"
+        # shellcheck disable=SC2016 # The child shell expands these.
+        (cd "$tmp/stamped-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
+            fail "${fn}() of a stamped $source_kind template failed in the checkout"
     done
-}
-flat_body='    cd "$srcdir/src"
-    test -f Makefile
-    test -f "$srcdir/src/hello"'
-check_flat "unstamped template" "$flat_body" '    cd "$srcdir/upstream-demo"
-    test -f Makefile
-    test -f "$srcdir/src/hello"'
-: > "$AUR_DIR/.PKGBUILD.0.stamp"
-check_flat "stamped release template" "$flat_body" '    cd "$srcdir/upstream-demo"
-    cd "$srcdir/upstream-demo/src"
-    test -f Makefile
-    test -f "$srcdir/upstream-demo/src/hello"'
-# The generated phases really find the project files in the checkout.
-mkdir -p "$tmp/flat-src/upstream-demo/src"
-: > "$tmp/flat-src/upstream-demo/src/Makefile"
-: > "$tmp/flat-src/upstream-demo/src/hello"
-for fn in prepare build package; do
-    # shellcheck disable=SC2016 # The child shell expands these.
-    (cd "$tmp/flat-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
-        fail "${fn}() of a stamped release template failed in the checkout"
 done
-check_flat "stamped release path forms" '    make -C "${srcdir}/src" PATH="$srcdir/bin:$srcdir/sbin"
-    cp "$srcdir"/doc/* $srcdir/a "$srcdir/${pkgname%-git}/b" "$srcdir/$pkgver"
-    awk '\''
-        # "$srcdir/text"
-    '\'' "$srcdir/src/x"' '    cd "$srcdir/upstream-demo"
-    make -C "${srcdir}/upstream-demo/src" PATH="$srcdir/upstream-demo/bin:$srcdir/upstream-demo/sbin"
-    cp "$srcdir"/upstream-demo/doc/* $srcdir/upstream-demo/a "$srcdir/upstream-demo/${pkgname%-git}/b" "$srcdir/upstream-demo/$pkgver"
-    awk '\''
-        # "$srcdir/text"
-    '\'' "$srcdir/upstream-demo/src/x"'
-# A bare $srcdir is the source root itself, so it names the clone.
-check_flat "stamped release source root" '    cd src
-    cd "$srcdir"
-    test -f src/Makefile
-    (cd $srcdir; test -f src/Makefile)
-    test -f "$(cd "${srcdir}" && pwd)/src/hello"
-    cd "$srcdir/" && test -f src/Makefile
-    test -f "$(find "$srcdir"/ -name hello)"
-    test -f ${srcdir}/src/hello -a -d ${srcdir}
-    (PATH="$srcdir:$PATH"; [[ "${PATH%%:*}" -ef . ]])
-    (PATH="$PATH:${srcdir}/:$srcdir/bin":$srcdir; [[ "${PATH##*:}" -ef . ]])
-    test -f "`cd $srcdir; pwd`/src/hello" -a -n "`ls $srcdir`"' '    cd "$srcdir/upstream-demo"
-    cd src
-    cd "$srcdir/upstream-demo"
-    test -f src/Makefile
-    (cd $srcdir/upstream-demo; test -f src/Makefile)
-    test -f "$(cd "${srcdir}/upstream-demo" && pwd)/src/hello"
-    cd "$srcdir/upstream-demo/" && test -f src/Makefile
-    test -f "$(find "$srcdir/upstream-demo"/ -name hello)"
-    test -f ${srcdir}/upstream-demo/src/hello -a -d ${srcdir}/upstream-demo
-    (PATH="$srcdir/upstream-demo:$PATH"; [[ "${PATH%%:*}" -ef . ]])
-    (PATH="$PATH:${srcdir}/upstream-demo/:$srcdir/upstream-demo/bin":$srcdir/upstream-demo; [[ "${PATH##*:}" -ef . ]])
-    test -f "`cd $srcdir/upstream-demo; pwd`/src/hello" -a -n "`ls $srcdir/upstream-demo`"'
-! grep -Fq 'package.local_sources' "$tmp/git.out" || fail "a template without local sources got the bare \$srcdir warning"
-for fn in prepare build package; do
-    # shellcheck disable=SC2016 # The child shell expands these.
-    (cd "$tmp/flat-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
-        fail "${fn}() of a stamped release template that returns to \$srcdir failed in the checkout"
-done
-flat_kept='    cp "$srcdir/upstream-demo/x" "$srcdir/../y" "${srcdir%/}/vendor" "\$srcdir/z"
-    echo "${srcdir%/}" "${srcdir+x}" "${srcdir:-}" "\$srcdir" "$srcdir".bak "$srcdirs"
-    IFS= read -r -d '\'\'' src_root < <(realpath -ez -- "$srcdir") || return 1
-    executable=$(<"$srcdir/.aurgen-cargo-executable") || return 1
-    echo '\''"$srcdir/text" "$srcdir"'\'' # "$srcdir/text" "$srcdir"
-    cat <<EOF
-"$srcdir/text" "$srcdir"
-EOF'
-check_flat "stamped release lines that stay" "$flat_kept" '    cd "$srcdir/upstream-demo"
-'"$flat_kept"
-# makepkg puts package.local_sources into $srcdir itself; a directory is never one of them.
-# shellcheck disable=SC2034 # Read by lib/modes/git.sh
-PKG_LOCAL_SOURCES=(fix.patch demo.service)
-check_flat "stamped release local sources" '    patch -Np1 -i "$srcdir/fix.patch"
-    cat "$srcdir"/*.patch "$srcdir/${pkgname%-git}.service" "$srcdir/other.patch"
-    cd "$srcdir/$dir"' '    cd "$srcdir/upstream-demo"
-    patch -Np1 -i "$srcdir/fix.patch"
-    cat "$srcdir"/*.patch "$srcdir/${pkgname%-git}.service" "$srcdir/upstream-demo/other.patch"
-    cd "$srcdir/upstream-demo/$dir"'
-check_flat "stamped release lines that stay with local sources" "$flat_kept" '    cd "$srcdir/upstream-demo"
-'"$flat_kept"
-! grep -Fq 'package.local_sources' "$tmp/git.out" || fail "lines that stay got the bare \$srcdir warning"
-# A bare $srcdir names the clone, but the local sources are beside it: one warning names the line.
-check_flat "stamped release bare srcdir with local sources" '    cd "$srcdir"
-    install -Dm644 demo.service "$pkgdir/demo.service"' '    cd "$srcdir/upstream-demo"
-    cd "$srcdir/upstream-demo"
-    install -Dm644 demo.service "$pkgdir/demo.service"'
-got="$(grep -F 'package.local_sources' "$tmp/git.out")" || fail "missing bare \$srcdir warning"
-[[ "$got" == '[git] '*'Write "${srcdir%/}"'*': cd "$srcdir"' ]] || fail "wrong bare \$srcdir warning: $got"
-unset PKG_LOCAL_SOURCES
-PKG_SOURCE=archive check_flat "stamped archive template" '    cd "$srcdir/demo-$pkgver"
-    cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"
-    cd "$srcdir/src"'
-PKG_SOURCE=signed-tag check_flat "stamped signed-tag template" '    cd "$srcdir/$pkgname"
-    cd "$srcdir/src"' '    cd "$srcdir/upstream-demo"
-    cd "$srcdir/src"'
 
 # The copy rules of a generated template install to the paths of the release package in the -git
 # package too. The license directory stays per package.
@@ -1607,14 +1522,16 @@ got="$(grep -F 'realpath -ez -- "$srcdir"' "$PKGBUILD0")" || fail "the release t
 grep -Fqx -- "$got" "$PKGBUILD" || fail "mode_git changed the generated source root check"
 mkdir -p "$tmp/copy-src/demo"
 cp -R "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices" "$PROJECT_ROOT/LICENSE" "$tmp/copy-src/demo/"
-release_paths="$(staged_paths "$PKGBUILD0" "$tmp/copy-src/demo")" || fail "package() of the release template failed"
+# The release recipe enters its versioned directory: the same tree under the other name.
+ln -s demo "$tmp/copy-src/demo-$(sed -n 's/^pkgver=//p' "$PKGBUILD0")"
+release_paths="$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" || fail "package() of the release template failed"
 git_paths="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the -git recipe failed"
 grep -Fqx ./usr/lib/demo/common.sh <<<"$git_paths" || fail "the -git package does not install usr/lib/demo/common.sh: $git_paths"
 grep -Fqx ./usr/share/licenses/demo-git/LICENSE <<<"$git_paths" || fail "the -git package lost its own license directory: $git_paths"
 [[ "${git_paths//licenses\/demo-git\//licenses/demo/}" == "$release_paths" ]] ||
     fail "the -git package installs '$git_paths', the release package '$release_paths'"
 touch "$tmp/copy-src/demo/bin/.gitkeep" "$tmp/copy-src/demo/bin/README.md"
-[[ "$(staged_paths "$PKGBUILD0" "$tmp/copy-src/demo")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
+[[ "$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
 [[ "$(staged_paths "$PKGBUILD" "$tmp/copy-src")" == "$git_paths" ]] || fail "the -git package installs a placeholder or a page in usr/bin"
 ! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a template without own lines got the copy destination warning"
 # A configured line that names $pkgname may use the copied files, so both stay below demo-git.

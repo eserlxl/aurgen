@@ -1738,7 +1738,7 @@ cp -a "$ready_repo" "$ct_repo"
 printf 'all:\n\t@true\n' > "$ct_repo/Makefile"
 git -C "$ct_repo" add Makefile
 git -C "$ct_repo" -c commit.gpgsign=false commit -q -m makefile
-printf 'pkgname=ready-demo\npkgver=1.2.3\npkgrel=1\ncheck() {\n  make check\n}\n' > "$ct_repo/aur/PKGBUILD.0"
+printf 'pkgname=ready-demo\npkgver=1.2.3\npkgrel=1\ncheck() {\n  cd "$srcdir/$pkgname-$pkgver"\n  make check\n}\n' > "$ct_repo/aur/PKGBUILD.0"
 ct_rc=0
 (cd "$ct_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ct.out" 2>|"$tmp/ct.err" || ct_rc=$?
 (( ct_rc != 0 )) || fail "doctor passed a check() target the Makefile lacks" "$tmp/ct.out"

@@ -23,6 +23,19 @@ unset GIT_CONFIG GIT_CONFIG_PARAMETERS RELEASE AURGEN_LIB_DIR AURGEN_LOG AURGEN_
     AUR_DIR OUT_DIR PKGBUILD PKGBUILD0 SRCINFO AUR_PREVIEW_SRCINFO
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
 
+# Usage: package_from <recipe> <source tree> <pkgdir>
+# Run the recipe's package() from a $srcdir that holds a copy of the tree in
+# $pkgname-$pkgver, as makepkg does.
+package_from() (
+    export srcdir pkgdir="$3"
+    srcdir="$(mktemp -d "$tmp/srcdir.XXXXXX")" || exit 1
+    # shellcheck disable=SC1090
+    source "$1" || exit 1
+    # shellcheck disable=SC2154 # set by the recipe
+    cp -a -- "$2" "$srcdir/$pkgname-$pkgver" && cd "$srcdir" || exit 1
+    package
+)
+
 repo="$tmp/repo"
 pwned="$tmp/pwned"
 payload='"; touch '"$pwned"'; echo "'
@@ -240,13 +253,9 @@ if ! bash -n "$pkgbuild"; then
 fi
 
 (
-    cd "$repo" || exit
-    pkgdir="$tmp/pkgroot"
-    mkdir -p "$pkgdir"
-    # shellcheck disable=SC1090
-    source "$pkgbuild" || exit 1
-    package
-    [[ -f "$pkgdir/usr/bin/hello" ]] || exit 1
+    mkdir -p "$tmp/pkgroot"
+    package_from "$pkgbuild" "$repo" "$tmp/pkgroot"
+    [[ -f "$tmp/pkgroot/usr/bin/hello" ]] || exit 1
 ) >"$tmp/src.out" 2>"$tmp/src.err"
 status=$?
 if [[ -e "$pwned" ]]; then
@@ -895,14 +904,7 @@ fi
 
 pkgdir="$tmp/sym-pkgdir"
 mkdir -p "$pkgdir"
-if ! (
-    cd "$symrepo" || exit 1
-    export pkgdir
-    export pkgname=testpkg
-    # shellcheck disable=SC1090,SC2154
-    source "$symrepo/aur/PKGBUILD.0" || exit 1
-    package || exit 1
-) >"$tmp/package-symlink.out" 2>"$tmp/package-symlink.err"; then
+if ! package_from "$symrepo/aur/PKGBUILD.0" "$symrepo" "$pkgdir" >"$tmp/package-symlink.out" 2>"$tmp/package-symlink.err"; then
     echo "generated package() copy_tree failed"
     cat "$tmp/package-symlink.err"
     exit 1
@@ -1974,7 +1976,7 @@ done
 if command -v autoreconf >/dev/null 2>&1 && command -v automake >/dev/null 2>&1 &&
     command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
     mkdir -p "$tmp/autotools-build" "$tmp/autotools-pkg"
-    git -C "$autotools_repo" archive HEAD | tar -x -C "$tmp/autotools-build"
+    git -C "$autotools_repo" archive --prefix=autopkg-1.0.0/ HEAD | tar -x -C "$tmp/autotools-build"
     # makepkg runs each function with errexit, which a condition would switch off.
     (
         set -e
@@ -2004,12 +2006,13 @@ if ! (
     # shellcheck source=../lib/config-import.sh
     source "$ROOT/lib/config-import.sh"
     template="$AUR_DIR/PKGBUILD.0"
-    # Usage: expect_body <function> <line>...; compares the whole generated function.
+    # Usage: expect_body <function> <line>...; compares the whole generated function, which
+    # enters the source directory before these lines.
     expect_body() {
         local fn="$1" got want
         shift
         got="$(sed -n "/^$fn() {\$/,/^}\$/p" "$template")"
-        want="$(printf '%s\n' "$fn() {" "$@" '}')"
+        want="$(printf '%s\n' "$fn() {" '    cd "$srcdir/$pkgname-$pkgver"' "$@" '}')"
         [[ "$got" == "$want" ]] || { printf '%s() is:\n%s\nexpected:\n%s\n' "$fn" "$got" "$want"; exit 1; }
     }
     expect_buildsys() {
@@ -2036,7 +2039,7 @@ if ! (
     # shellcheck disable=SC2034 # the import functions read these
     source_kind=release archive_repo=autopkg pkg_name=autopkg pkg_ver=1.0.0
     imported="$(_import_build_steps "$(_import_generated_build "$AUR_DIR/PKGBUILD")")"
-    [[ "$imported" == $'autoreconf -fi\n./configure --prefix=/usr\nmake' ]] || { echo "import compares with: $imported"; exit 1; }
+    [[ "$imported" == $'cd autopkg-1.0.0\nautoreconf -fi\n./configure --prefix=/usr\nmake' ]] || { echo "import compares with: $imported"; exit 1; }
 
     # package.install_vars reach the make install line.
     printf 'package:\n  install_vars: [sysconfdir=/etc]\n' > "$AUR_DIR/aurgen.install.yaml"
@@ -2599,26 +2602,6 @@ fi
 [[ -f "$tmp/confine-src-pkg-ok/usr/bin/tool" && ! -L "$tmp/confine-src-pkg-ok/usr/bin/tool" ]] || { echo "missing tool binary for valid in-srcdir source root"; exit 1; }
 [[ -L "$tmp/confine-src-pkg-ok/usr/bin/alias" && "$(readlink "$tmp/confine-src-pkg-ok/usr/bin/alias")" == "tool" ]] || { echo "ordinary leaf symlink was not preserved for valid in-srcdir source root"; exit 1; }
 
-# A flat release recipe entered through an external link also fails against canonical srcdir.
-rm -rf "$confine_srcdir/flat-link" "$tmp/confine-flat-pkg"
-mkdir -p "$tmp/confine-flat-pkg"
-ln -s "$confine_outside" "$confine_srcdir/flat-link"
-if (
-    cd "$confine_srcdir/flat-link" || exit 1
-    export srcdir="$confine_srcdir"
-    export pkgdir="$tmp/confine-flat-pkg"
-    # shellcheck disable=SC1090
-    source "$symrepo/aur/PKGBUILD.0" || exit 1
-    package
-) >"$tmp/confine-flat.out" 2>"$tmp/confine-flat.err"; then
-    echo "flat release package() accepted an external source-root link"
-    exit 1
-fi
-if [[ -e "$tmp/confine-flat-pkg/usr/share/licenses/testpkg/LICENSE" || -e "$tmp/confine-flat-pkg/usr/bin/secret" ]]; then
-    echo "flat release package() read external files through source-root link"
-    exit 1
-fi
-
 # Two copy rules must not follow a staged symlink in pkgdir to write outside the package,
 # whether installing a file, creating nested directories, staging a link, or colliding at the leaf.
 confine_pkg_repo="$tmp/confine-pkg-repo"
@@ -2675,14 +2658,8 @@ for escape_kind in file link; do
     else
         ln -s target "$tmp/pkg-escape-src/second/nested/pwned-link"
     fi
-    if (
-        cd "$tmp/pkg-escape-src" || exit 1
-        export srcdir="$tmp/pkg-escape-src"
-        export pkgdir="$tmp/pkg-escape-pkg"
-        # shellcheck disable=SC1090
-        source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
-        package
-    ) >"$tmp/pkg-escape-$escape_kind.out" 2>"$tmp/pkg-escape-$escape_kind.err"; then
+    if package_from "$confine_pkg_repo/aur/PKGBUILD.0" "$tmp/pkg-escape-src" "$tmp/pkg-escape-pkg" \
+        >"$tmp/pkg-escape-$escape_kind.out" 2>"$tmp/pkg-escape-$escape_kind.err"; then
         echo "package() followed a staged directory symlink when installing a $escape_kind"
         exit 1
     fi
@@ -2734,14 +2711,8 @@ for leaf_kind in file link; do
     else
         ln -s target "$tmp/pkg-leaf-src/second/sub"
     fi
-    if (
-        cd "$tmp/pkg-leaf-src" || exit 1
-        export srcdir="$tmp/pkg-leaf-src"
-        export pkgdir="$tmp/pkg-leaf-pkg"
-        # shellcheck disable=SC1090
-        source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
-        package
-    ) >"$tmp/pkg-leaf-$leaf_kind.out" 2>"$tmp/pkg-leaf-$leaf_kind.err"; then
+    if package_from "$confine_pkg_repo/aur/PKGBUILD.0" "$tmp/pkg-leaf-src" "$tmp/pkg-leaf-pkg" \
+        >"$tmp/pkg-leaf-$leaf_kind.out" 2>"$tmp/pkg-leaf-$leaf_kind.err"; then
         echo "package() overwrote or followed a staged directory symlink at the leaf ($leaf_kind)"
         exit 1
     fi
@@ -2758,14 +2729,8 @@ mkdir -p "$tmp/pkg-leaf-ok-src/first" "$tmp/pkg-leaf-ok-src/second/nested" "$tmp
 printf 'hello\n' >| "$tmp/pkg-leaf-ok-src/first/real.txt"
 ln -s real.txt "$tmp/pkg-leaf-ok-src/first/link.txt"
 printf 'world\n' >| "$tmp/pkg-leaf-ok-src/second/nested/other.txt"
-if ! (
-    cd "$tmp/pkg-leaf-ok-src" || exit 1
-    export srcdir="$tmp/pkg-leaf-ok-src"
-    export pkgdir="$tmp/pkg-leaf-ok-pkg"
-    # shellcheck disable=SC1090
-    source "$confine_pkg_repo/aur/PKGBUILD.0" || exit 1
-    package
-) >"$tmp/pkg-leaf-ok.out" 2>"$tmp/pkg-leaf-ok.err"; then
+if ! package_from "$confine_pkg_repo/aur/PKGBUILD.0" "$tmp/pkg-leaf-ok-src" "$tmp/pkg-leaf-ok-pkg" \
+    >"$tmp/pkg-leaf-ok.out" 2>"$tmp/pkg-leaf-ok.err"; then
     echo "package() failed for ordinary leaf symlink with two copy rules"
     cat "$tmp/pkg-leaf-ok.err"
     exit 1
@@ -2833,14 +2798,8 @@ run_payload_case() {
     local target_repo="$1" stage_dir="$2" label="$3"
     rm -rf "$stage_dir"
     mkdir -p "$stage_dir"
-    (
-        cd "$target_repo" || exit 1
-        export srcdir="$target_repo"
-        export pkgdir="$stage_dir"
-        # shellcheck disable=SC1090
-        source "$target_repo/aur/PKGBUILD.0" || exit 1
-        package
-    ) >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
+    package_from "$target_repo/aur/PKGBUILD.0" "$target_repo" "$stage_dir" \
+        >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
 }
 
 cat >| "$payload_repo/aur/aurgen.install.yaml" <<'YAML'
@@ -3059,7 +3018,7 @@ package:
 YAML
 gen_payload_case "$cfg_repo" cfgpkg nonscript-config-build
 nobuild_body="$(sed -n '/^build() {$/,/^}$/p' "$cfg_repo/aur/PKGBUILD.0")"
-[[ "$nobuild_body" == $'build() {\n    sed -i s/true/false/ app.conf\n}' ]] || {
+[[ "$nobuild_body" == $'build() {\n    cd "$srcdir/$pkgname-$pkgver"\n    sed -i s/true/false/ app.conf\n}' ]] || {
     echo "package.build did not replace the no-build build() body"
     printf '%s\n' "$nobuild_body"
     exit 1

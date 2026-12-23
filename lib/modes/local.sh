@@ -16,8 +16,7 @@ fi
 
 init_error_trap
 
-if ! declare -F aurgen_write_artifact >/dev/null || ! declare -F aurgen_select_archive_files >/dev/null ||
-    ! declare -F aurgen_template_source_dir >/dev/null; then
+if ! declare -F aurgen_write_artifact >/dev/null || ! declare -F aurgen_select_archive_files >/dev/null; then
     _local_archive_dir="${LIB_INSTALL_DIR:-}"
     if [[ -z "$_local_archive_dir" || ! -f "$_local_archive_dir/aur-archive.sh" ]]; then
         _local_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
@@ -107,12 +106,10 @@ mode_local() {
         log "[local] Using commit date (epoch \"$COMMIT_EPOCH\") of \"$GIT_REF\" for tarball mtime."
     fi
     
-    # aur mode gives the release tarball the same directory, so this build tests its layout.
-    local source_dir=""
-    local -a prefix_args=()
-    source_dir=$(aurgen_template_source_dir "$PKGBUILD0") || exit 1
-    # S applies the rewrite to member names only, so symlink targets stay relative.
-    [[ -z "$source_dir" ]] || prefix_args=(--transform "s,^,$source_dir/,S")
+    # The published source unpacks into the same directory, so this build tests its layout.
+    local source_dir
+    source_dir=$(aurgen_source_dir)
+    aurgen_check_source_dir local "$PKGBUILD0" || exit 1
 
     local list_file=""
     local tar_status=0
@@ -139,7 +136,10 @@ mode_local() {
             exit 1
         fi
     fi
-    aurgen_write_artifact "$out/$TARBALL" _local_write_tarball "$ARCHIVE_MTIME" "${prefix_args[@]}" \
+    # Without a file to ship the project directory stands in, so the directory the recipe enters exists.
+    [[ -s "$list_file" ]] || echo . >| "$list_file"
+    # S applies the rewrite to member names only, so symlink targets stay relative.
+    aurgen_write_artifact "$out/$TARBALL" _local_write_tarball "$ARCHIVE_MTIME" --no-recursion --transform "s,^,$source_dir/,S" \
         -C "$PROJECT_ROOT" --verbatim-files-from -T "$list_file" || tar_status=$?
     rm -f -- "$list_file"
     if ((tar_status != 0)); then

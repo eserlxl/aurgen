@@ -68,10 +68,10 @@ export ARCHIVE_MTIME="--mtime=@${epoch}"
 
 out1="$tmp/a.tar.gz"
 out2="$tmp/b.tar.gz"
-if ! aur_create_tarball v1.0.0 "$out1"; then
+if ! aur_create_tarball v1.0.0 "$out1" demo-1.0.0; then
     fail "first archive failed" "$AURGEN_ERROR_LOG"
 fi
-if ! aur_create_tarball v1.0.0 "$out2"; then
+if ! aur_create_tarball v1.0.0 "$out2" demo-1.0.0; then
     fail "second archive failed" "$AURGEN_ERROR_LOG"
 fi
 if ! cmp -s "$out1" "$out2"; then
@@ -79,22 +79,23 @@ if ! cmp -s "$out1" "$out2"; then
 fi
 
 listing=$(tar -tzf "$out1")
-if [[ "$listing" != "-e
--n
-README.md
-café.txt
-src.txt" ]]; then
-    fail "tarball should be the flat filtered tag, got: ${listing}"
+if [[ "$listing" != "demo-1.0.0/
+demo-1.0.0/-e
+demo-1.0.0/-n
+demo-1.0.0/README.md
+demo-1.0.0/café.txt
+demo-1.0.0/src.txt" ]]; then
+    fail "tarball should be the filtered tag under demo-1.0.0/, got: ${listing}"
 fi
 
 extract="$tmp/extract"
 mkdir -p "$extract"
 tar -xzf "$out1" -C "$extract"
-if [[ "$(cat "$extract/src.txt")" != "tagged" ]]; then
-    fail "extracted file is not the tagged content" "$extract/src.txt"
+if [[ "$(cat "$extract/demo-1.0.0/src.txt")" != "tagged" ]]; then
+    fail "extracted file is not the tagged content" "$extract/demo-1.0.0/src.txt"
 fi
-if [[ "$(cat "$extract/café.txt")" != "cafe" ]]; then
-    fail "extracted non-ASCII path is not the tagged content" "$extract/café.txt"
+if [[ "$(cat "$extract/demo-1.0.0/café.txt")" != "cafe" ]]; then
+    fail "extracted non-ASCII path is not the tagged content" "$extract/demo-1.0.0/café.txt"
 fi
 
 # lib/aur-archive.sh is a leaf: it refuses direct execution, loads without mode_aur or
@@ -120,7 +121,7 @@ for lib_state in unset "$ROOT/lib" "$tmp/nolib"; do
             for fn in mode_aur aur_save_install_baseline _aur_make_check_dir filter_shipped_sources; do
                 if declare -F "$fn" >/dev/null; then echo "unexpected $fn"; exit 1; fi
             done
-            aur_create_tarball v1.0.0 "$2"
+            aur_create_tarball v1.0.0 "$2" demo-1.0.0
         ' _ "$ROOT" "$leaf_out" > "$leaf_err" 2>&1; then
         fail "standalone lib/aur-archive.sh failed with LIB_INSTALL_DIR=${lib_state}" "$leaf_err"
     fi
@@ -134,14 +135,14 @@ done
     _AURGEN_RUN_ARTIFACTS=()
     gzip() { cat >/dev/null; printf 'partial archive\n'; return 1; }
     for archive in "$dest/new.tar.gz" "$dest/previous.tar.gz"; do
-        if aur_create_tarball v1.0.0 "$archive"; then
+        if aur_create_tarball v1.0.0 "$archive" demo-1.0.0; then
             fail "a failed compressor should fail the archive"
         fi
     done
     [[ ! -e "$dest/new.tar.gz" ]] || fail "a failed compressor left a partial release archive"
     unset -f gzip
     mv() { return 1; }
-    if aur_create_tarball HEAD "$dest/previous.tar.gz"; then
+    if aur_create_tarball HEAD "$dest/previous.tar.gz" demo-1.0.0; then
         fail "a failed rename should fail the archive"
     fi
     cmp -s "$out1" "$dest/previous.tar.gz" || fail "archive failure changed the previous release archive"
@@ -151,23 +152,23 @@ done
 
 filter_shipped_sources() { cat >/dev/null; }
 empty="$tmp/empty.tar.gz"
-if ! TAR_OPTIONS=--gzip aur_create_tarball v1.0.0 "$empty"; then
+if ! TAR_OPTIONS=--gzip aur_create_tarball v1.0.0 "$empty" demo-1.0.0; then
     fail "empty filtered archive failed" "$AURGEN_ERROR_LOG"
 fi
 empty_listing=$(gzip -dc "$empty" | tar -tf -) || fail "empty filtered archive is not a single-compressed valid tar"
-if [[ -n "$empty_listing" ]]; then
-    fail "filtered-out tree should not be archived, got: ${empty_listing}"
+if [[ "$empty_listing" != demo-1.0.0/ ]]; then
+    fail "an empty selection should leave only the source directory, got: ${empty_listing}"
 fi
 
 # A failed listing must not become an empty archive that aur signs and uploads.
 missing="$tmp/missing.tar.gz"
-if aur_create_tarball no-such-ref "$missing" 2>/dev/null; then
+if aur_create_tarball no-such-ref "$missing" demo-1.0.0 2>/dev/null; then
     fail "a missing ref should fail the archive"
 fi
 [[ ! -e "$missing" ]] || fail "a missing ref left an archive behind"
 filter_shipped_sources() { cat >/dev/null; return 1; }
 failed="$tmp/failed-filter.tar.gz"
-if aur_create_tarball v1.0.0 "$failed"; then
+if aur_create_tarball v1.0.0 "$failed" demo-1.0.0; then
     fail "a failing source filter should fail the archive"
 fi
 [[ ! -e "$failed" ]] || fail "a failing source filter left an archive behind"
@@ -200,11 +201,11 @@ mkdir "$archive_bin"
 for cmd in awk cat dirname git grep gzip head mktemp mv perl rm tail tar tr wc; do
     ln -s "$(command -v "$cmd")" "$archive_bin/$cmd" || exit 1
 done
-if ! PATH="$archive_bin" TAR_OPTIONS=--exclude=starX.txt aur_create_tarball v2.0.0 "$names"; then
+if ! PATH="$archive_bin" TAR_OPTIONS=--exclude=starX.txt aur_create_tarball v2.0.0 "$names" demo-1.0.0; then
     fail "archive with literal names failed" "$AURGEN_ERROR_LOG"
 fi
 # Published assets are compared byte for byte, including Git's headers, modes and timestamps.
-git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 -- \
+git --literal-pathspecs -C "$repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v2.0.0 -- \
     -e -n :colon.txt 'quote"q.txt' 'star*.txt' tools/ignored tools/link tools/version outer/ignored/file |
     gzip -n | cmp - "$names" || fail "archive differs from Git's literal selection"
 
@@ -218,9 +219,10 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
         sed "s/^/100644 blob $blob\t/" | git -C "$repo" mktree) || exit 1
     filter_shipped_sources() { grep -vxF skip.txt; }
     for archive in "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz"; do
-        aur_create_tarball "$tree" "$archive" || fail "archive of oversized selection failed"
+        aur_create_tarball "$tree" "$archive" demo-1.0.0 || fail "archive of oversized selection failed"
     done
-    tar -tzf "$tmp/large-a.tar.gz" | cmp - "$tmp/large.paths" || fail "oversized selection differs in content or order"
+    tar -tzf "$tmp/large-a.tar.gz" | cmp - <(sed '1i demo-1.0.0/
+s|^|demo-1.0.0/|' "$tmp/large.paths") || fail "oversized selection differs in content or order"
     cmp -s "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz" || fail "repeated oversized archives differ"
 ) || exit 1
 
@@ -275,12 +277,12 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
         # 512 KiB file limit: far smaller than the 4 MiB excluded blob, sized for the selection.
         ulimit -S -f 1024 || exit 1
         PATH="$archive_bin" PERL_UNICODE=S GIT_GLOB_PATHSPECS=1 \
-            aur_create_tarball v5.0.0 "$direct_out" || exit 1
+            aur_create_tarball v5.0.0 "$direct_out" demo-1.0.0 || exit 1
     ) || fail "direct literal-path release archive failed" "$AURGEN_ERROR_LOG"
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" v5.0.0 -- \
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v5.0.0 -- \
         café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt |
         gzip -n | cmp - "$direct_out" || fail "direct release archive differs from Git's literal selection"
-    [[ "$(tar -xOzf "$direct_out" z-describe.txt)" == "v5.0.0" ]] \
+    [[ "$(tar -xOzf "$direct_out" demo-1.0.0/z-describe.txt)" == "v5.0.0" ]] \
         || fail "excluded file consumed %(describe) in direct release archive"
 
     # Oversized selection (> ARG_MAX): private exclusion rules must match literal pathspecs byte for byte.
@@ -300,18 +302,18 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
         (( $(wc -c < "$tmp/oversized-sel.paths") > $(getconf ARG_MAX) )) || exit 1
         ulimit -S -f 1024 || exit 1
         PATH="$archive_bin" PERL_UNICODE=S \
-            aur_create_tarball v6.0.0 "$oversized_out" || exit 1
+            aur_create_tarball v6.0.0 "$oversized_out" demo-1.0.0 || exit 1
     ) || fail "oversized release archive with private exclusion rules failed" "$AURGEN_ERROR_LOG"
     mapfile -t oversized_ref_paths < <(
         cat "$tmp/oversized-sel.paths"
         printf '%s\n' café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt
     )
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" v6.0.0 -- \
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v6.0.0 -- \
         "${oversized_ref_paths[@]}" | gzip -n | cmp - "$oversized_out" \
         || fail "oversized release archive differs from Git's literal selection"
-    [[ "$(tar -xOzf "$oversized_out" z-describe.txt)" == "v6.0.0" ]] \
+    [[ "$(tar -xOzf "$oversized_out" demo-1.0.0/z-describe.txt)" == "v6.0.0" ]] \
         || fail "excluded file consumed %(describe) in oversized release archive"
-    [[ "$(tar -xOzf "$oversized_out" tools/info-subst)" == "$big_commit" ]] \
+    [[ "$(tar -xOzf "$oversized_out" demo-1.0.0/tools/info-subst)" == "$big_commit" ]] \
         || fail "existing info/attributes was not preserved in oversized release archive"
 
     # Fallback tar processing when an excluded leaf exceeds Git's 2048-byte attributes line limit.
@@ -339,41 +341,15 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     (
         ulimit -S -s 512 || exit 1
         PATH="$archive_bin" PERL_UNICODE=S \
-            aur_create_tarball "$ov_commit" "$ov_out" || exit 1
+            aur_create_tarball "$ov_commit" "$ov_out" demo-1.0.0 || exit 1
     ) || fail "overflow fallback release archive failed" "$AURGEN_ERROR_LOG"
     mapfile -t ov_ref_paths < <(
         cat "$tmp/oversized-sel.paths"
         printf '%s\n' café.txt "deep/${ov_keep_path}"
     )
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar "$ARCHIVE_MTIME" "$ov_commit" -- \
+    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" "$ov_commit" -- \
         "${ov_ref_paths[@]}" | gzip -n | cmp - "$ov_out" \
         || fail "overflow fallback archive differs from Git's literal selection under PERL_UNICODE=S"
-
-    # A source directory prefixes every member the same way on all three selection paths.
-    prefix_out="$tmp/prefixed.tar.gz"
-    (
-        ulimit -S -s 512 || exit 1
-        PATH="$archive_bin" aur_create_tarball "$ov_commit" "$prefix_out" demo-1.0.0 || exit 1
-    ) || fail "prefixed overflow release archive failed" "$AURGEN_ERROR_LOG"
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" "$ov_commit" -- \
-        "${ov_ref_paths[@]}" | gzip -n | cmp - "$prefix_out" \
-        || fail "prefixed overflow archive differs from Git's literal selection"
-    filter_shipped_sources() {
-        grep -vxF -e '.gitattributes' -e 'a-excluded.txt' -e 'big-excluded.bin' \
-            -e 'tools/dropped/file' -e 'outer/dropped' -e 'vendor/sub'
-    }
-    (
-        ulimit -S -s 512 || exit 1
-        PATH="$archive_bin" aur_create_tarball v6.0.0 "$prefix_out" demo-1.0.0 || exit 1
-    ) || fail "prefixed oversized release archive failed" "$AURGEN_ERROR_LOG"
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v6.0.0 -- \
-        "${oversized_ref_paths[@]}" | gzip -n | cmp - "$prefix_out" \
-        || fail "prefixed oversized archive differs from Git's literal selection"
-    PATH="$archive_bin" aur_create_tarball v5.0.0 "$prefix_out" demo-1.0.0 \
-        || fail "prefixed direct release archive failed" "$AURGEN_ERROR_LOG"
-    git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" v5.0.0 -- \
-        café.txt outer/ignored/file tools/ignored tools/info-subst tools/link tools/version z-describe.txt |
-        gzip -n | cmp - "$prefix_out" || fail "prefixed direct archive differs from Git's literal selection"
 ) || exit 1
 
 # A tracked name with a newline would split into two archive paths; the archive is refused.
@@ -384,7 +360,7 @@ git -C "$repo" add -A
 git -C "$repo" commit -q -m newline
 git -C "$repo" tag v3.0.0
 newline_tar="$tmp/newline.tar.gz"
-if aur_create_tarball v3.0.0 "$newline_tar" 2>"$tmp/newline.err"; then
+if aur_create_tarball v3.0.0 "$newline_tar" demo-1.0.0 2>"$tmp/newline.err"; then
     fail "a tree with a newline in a file name was archived"
 fi
 grep -Fq 'contains a newline' "$tmp/newline.err" || fail "missing newline refusal" "$tmp/newline.err"
@@ -444,9 +420,8 @@ run_mode_aur_repo() {
     ) >"$out_file" 2>"$err_file"
 }
 
-# The release tarball has the layout local mode tests: a hand-written template that enters
-# $srcdir/$pkgname-$pkgver, or the relative $pkgname-$pkgver, gets that directory, a generated
-# one stays flat.
+# The release tarball has the layout local mode tests: every member is under $pkgname-$pkgver/,
+# which a generated template and a hand-written one enter.
 layout_repo="$tmp/layout"
 mkdir -p "$layout_repo/aur" "$layout_repo/tools"
 git -C "$layout_repo" init -q
@@ -466,9 +441,9 @@ git -C "$layout_repo" tag v1.0.0
 layout_files=(café.txt src.txt tools/link tools/run)
 layout_tarball="$layout_repo/aur/demo-1.0.0.tar.gz"
 for layout in generated handwritten relative; do
-    prefix="" handwritten=0
+    prefix=demo-1.0.0/ handwritten=0
     if [[ "$layout" != generated ]]; then
-        prefix=demo-1.0.0/ handwritten=1
+        handwritten=1
         rm -f -- "$layout_repo/aur/.PKGBUILD.0.stamp"
         cat >| "$layout_repo/aur/PKGBUILD.0" <<'EOF'
 # Maintainer: T <t@example.com>
@@ -511,7 +486,7 @@ EOF
             || fail "mode_$mode failed with a $layout template" "$tmp/layout.err"
         # git archive also lists directories; the file paths must be the same in both modes.
         tar --quoting-style=literal -tzf "$layout_tarball" > "$tmp/layout.members" || fail "unreadable $layout $mode tarball"
-        if [[ -n "$prefix" ]] && grep -v "^$prefix" "$tmp/layout.members" >/dev/null; then
+        if grep -v "^$prefix" "$tmp/layout.members" >/dev/null; then
             fail "the $layout $mode tarball has a member outside $prefix" "$tmp/layout.members"
         fi
         diff <(printf '%s\n' "${layout_files[@]/#/$prefix}") <(grep -v '/$' "$tmp/layout.members" | LC_ALL=C sort) > "$tmp/layout.diff" \
@@ -519,7 +494,7 @@ EOF
         tar --quoting-style=literal -tvzf "$layout_tarball" > "$tmp/layout.verbose"
         grep -Fq -- "${prefix}tools/link -> run" "$tmp/layout.verbose" \
             || fail "the $layout $mode tarball rewrote a symlink target"
-        [[ "$layout" == relative ]] || continue
+        [[ "$layout" != generated ]] || continue
         # makepkg is a stub here, so run each phase on the unpacked tarball, from $srcdir as it does.
         rm -rf -- "$tmp/layout-src" "$tmp/layout-pkg"
         mkdir -p "$tmp/layout-src"
@@ -534,14 +509,12 @@ EOF
     done
 done
 
-# A package.build line that enters a project subdirectory is no source-root cd, even when the
-# subdirectory is named after the package or the version: the generated template keeps the
-# flat tarball its build() needs. Without the stamp the same template is hand-written, and
-# its leading cd names the directory the tarball unpacks into.
+# A package.build line runs in the source root, so it enters a project subdirectory by its relative
+# path, even one named like the package or like the source directory itself.
 # shellcheck disable=SC2016 # the cd directories hold makepkg variables
-for subdir_row in 'src|src' '$pkgname|demo' '$pkgname-$pkgver|demo-1.0.0'; do
+for subdir_row in 'src|src' '$pkgname|demo' '$pkgname-$pkgver|demo-1.0.0' '$srcdir/$pkgname-$pkgver/src|src'; do
     IFS='|' read -r subdir_cd subdir <<< "$subdir_row"
-    subdir_repo="$tmp/subdir-build-$subdir"
+    subdir_repo="$tmp/subdir-build-${subdir_cd//[^a-z]/_}"
     mkdir -p "$subdir_repo/aur" "$subdir_repo/$subdir"
     git -C "$subdir_repo" init -q
     git -C "$subdir_repo" config user.email "t@example.com"
@@ -552,7 +525,7 @@ package:
   name: demo
   check: false
   build:
-    - cd "\$srcdir/$subdir_cd"
+    - cd "$subdir_cd"
     - test -f Makefile
   post_package:
     - install -Dm755 $subdir/hello "\$pkgdir/usr/bin/hello"
@@ -564,37 +537,29 @@ EOF
     git -C "$subdir_repo" commit -q -m init
     git -C "$subdir_repo" tag v1.0.0
     subdir_tarball="$subdir_repo/aur/demo-1.0.0.tar.gz"
-    for layout in generated handwritten; do
-        prefix="" handwritten=0
-        if [[ "$layout" == handwritten ]]; then
-            prefix="$subdir/" handwritten=1
-            rm -f -- "$subdir_repo/aur/.PKGBUILD.0.stamp"
-        fi
-        for mode in aur local; do
-            rm -f -- "$subdir_tarball" "$subdir_tarball.sig"
-            HANDWRITTEN="$handwritten" run_mode_aur_repo "$subdir_repo" "$tmp/subdir.out" "$tmp/subdir.err" "$mode" \
-                || fail "mode_$mode failed with a $layout $subdir_cd subdirectory build" "$tmp/subdir.err"
-            tar -tzf "$subdir_tarball" > "$tmp/subdir.members" || fail "unreadable $layout $subdir_cd subdirectory $mode tarball"
-            diff <(printf '%s\n' "${prefix}LICENSE" "${prefix}$subdir/Makefile" "${prefix}$subdir/hello.c") \
-                <(grep -v '/$' "$tmp/subdir.members" | LC_ALL=C sort) > "$tmp/subdir.diff" \
-                || fail "the $layout $subdir_cd subdirectory $mode tarball lists other files than expected" "$tmp/subdir.diff"
-            [[ "$layout" == generated ]] || continue
-            # makepkg is a stub here, so run the generated build() on the unpacked tarball.
-            rm -rf -- "$tmp/subdir-src"
-            mkdir -p "$tmp/subdir-src"
-            tar -xzf "$subdir_tarball" -C "$tmp/subdir-src" || fail "cannot unpack the $subdir_cd subdirectory $mode tarball"
-            (
-                set -e
-                srcdir="$tmp/subdir-src"
-                cd "$srcdir"
-                # shellcheck source=/dev/null
-                source "$subdir_repo/aur/PKGBUILD.0"
-                build
-                [[ "$PWD" == "$srcdir/$subdir" ]]
-            ) > "$tmp/subdir.build" 2>&1
-            # shellcheck disable=SC2181 # a condition would switch off errexit inside the subshell
-            (( $? == 0 )) || fail "the generated build() with a $subdir_cd cd fails on the $mode tarball" "$tmp/subdir.build"
-        done
+    for mode in aur local; do
+        rm -f -- "$subdir_tarball" "$subdir_tarball.sig"
+        run_mode_aur_repo "$subdir_repo" "$tmp/subdir.out" "$tmp/subdir.err" "$mode" \
+            || fail "mode_$mode failed with a $subdir_cd subdirectory build" "$tmp/subdir.err"
+        tar -tzf "$subdir_tarball" > "$tmp/subdir.members" || fail "unreadable $subdir_cd subdirectory $mode tarball"
+        diff <(printf 'demo-1.0.0/%s\n' LICENSE "$subdir/Makefile" "$subdir/hello.c") \
+            <(grep -v '/$' "$tmp/subdir.members" | LC_ALL=C sort) > "$tmp/subdir.diff" \
+            || fail "the $subdir_cd subdirectory $mode tarball lists other files than expected" "$tmp/subdir.diff"
+        # makepkg is a stub here, so run the generated build() on the unpacked tarball.
+        rm -rf -- "$tmp/subdir-src"
+        mkdir -p "$tmp/subdir-src"
+        tar -xzf "$subdir_tarball" -C "$tmp/subdir-src" || fail "cannot unpack the $subdir_cd subdirectory $mode tarball"
+        (
+            set -e
+            srcdir="$tmp/subdir-src"
+            cd "$srcdir"
+            # shellcheck source=/dev/null
+            source "$subdir_repo/aur/PKGBUILD.0"
+            build
+            [[ "$PWD" == "$srcdir/demo-1.0.0/$subdir" ]]
+        ) > "$tmp/subdir.build" 2>&1
+        # shellcheck disable=SC2181 # a condition would switch off errexit inside the subshell
+        (( $? == 0 )) || fail "the generated build() with a $subdir_cd cd fails on the $mode tarball" "$tmp/subdir.build"
     done
 done
 
@@ -640,9 +605,9 @@ if ! grep -Fq '[aur] Using commit date (epoch "1700000100") of "v1.0.0" for tarb
 fi
 mkdir -p "$tmp/tvb-extract"
 tar -xzf "$tag_vs_branch/aur/demo-1.0.0.tar.gz" -C "$tmp/tvb-extract"
-[[ ! -e "$tmp/tvb-extract/$submodule" ]] || fail "release archive contains the excluded submodule"
-[[ "$(cat "$tmp/tvb-extract/src.txt")" == "from-tag" ]] || fail "mode_aur archived branch v1.0.0 instead of tag v1.0.0" "$tmp/tvb-extract/src.txt"
-[[ "$(stat -c %Y "$tmp/tvb-extract/src.txt")" == "1700000100" ]] || fail "tarball mtime did not match tag commit epoch"
+[[ ! -e "$tmp/tvb-extract/demo-1.0.0/$submodule" ]] || fail "release archive contains the excluded submodule"
+[[ "$(cat "$tmp/tvb-extract/demo-1.0.0/src.txt")" == "from-tag" ]] || fail "mode_aur archived branch v1.0.0 instead of tag v1.0.0" "$tmp/tvb-extract/demo-1.0.0/src.txt"
+[[ "$(stat -c %Y "$tmp/tvb-extract/demo-1.0.0/src.txt")" == "1700000100" ]] || fail "tarball mtime did not match tag commit epoch"
 
 untagged_collision="$tmp/untagged-collision"
 mkdir -p "$untagged_collision/aur" "$untagged_collision/1.0.0"
@@ -674,8 +639,8 @@ if ! grep -Fq "[aur] Warning: No tag found for version 1.0.0, using HEAD" "$tmp/
 fi
 mkdir -p "$tmp/uc-extract"
 tar -xzf "$untagged_collision/aur/demo-1.0.0.tar.gz" -C "$tmp/uc-extract"
-[[ "$(cat "$tmp/uc-extract/src.txt")" == "from-head" ]] || fail "mode_aur did not archive HEAD on untagged repo" "$tmp/uc-extract/src.txt"
-[[ "$(stat -c %Y "$tmp/uc-extract/src.txt")" == "1700000800" ]] || fail "untagged fallback mtime did not match HEAD commit epoch"
+[[ "$(cat "$tmp/uc-extract/demo-1.0.0/src.txt")" == "from-head" ]] || fail "mode_aur did not archive HEAD on untagged repo" "$tmp/uc-extract/demo-1.0.0/src.txt"
+[[ "$(stat -c %Y "$tmp/uc-extract/demo-1.0.0/src.txt")" == "1700000800" ]] || fail "untagged fallback mtime did not match HEAD commit epoch"
 
 # Moving a ref between path selection and archiving in aur_create_tarball keeps the original commit.
 (
@@ -707,16 +672,16 @@ tar -xzf "$untagged_collision/aur/demo-1.0.0.tar.gz" -C "$tmp/uc-extract"
         cat
     }
     race_tar="$tmp/tarball-race.tar.gz"
-    aur_create_tarball v4.0.0 "$race_tar" || fail "aur_create_tarball failed when ref moved during selection" "$AURGEN_ERROR_LOG"
+    aur_create_tarball v4.0.0 "$race_tar" demo-1.0.0 || fail "aur_create_tarball failed when ref moved during selection" "$AURGEN_ERROR_LOG"
     race_listing=$(tar -tzf "$race_tar")
-    if [[ "$race_listing" != $'only-c1.txt\nsrc.txt' ]]; then
+    if [[ "$race_listing" != $'demo-1.0.0/\ndemo-1.0.0/only-c1.txt\ndemo-1.0.0/src.txt' ]]; then
         fail "aur_create_tarball mixed revisions when ref moved: ${race_listing}"
     fi
     race_extract="$tmp/tarball-race-extract"
     mkdir -p "$race_extract"
     tar -xzf "$race_tar" -C "$race_extract"
-    [[ "$(cat "$race_extract/src.txt")" == "from-c1" ]] || fail "aur_create_tarball archived moved ref content" "$race_extract/src.txt"
-    [[ "$(cat "$race_extract/only-c1.txt")" == "only-c1" ]] || fail "aur_create_tarball dropped original commit file"
+    [[ "$(cat "$race_extract/demo-1.0.0/src.txt")" == "from-c1" ]] || fail "aur_create_tarball archived moved ref content" "$race_extract/demo-1.0.0/src.txt"
+    [[ "$(cat "$race_extract/demo-1.0.0/only-c1.txt")" == "only-c1" ]] || fail "aur_create_tarball dropped original commit file"
 ) || exit 1
 
 # mode_aur pins selection, commit timestamp, archive contents and new release target to one commit.
@@ -847,13 +812,13 @@ fi
 [[ -e "$tmp/pt.raced" ]] || fail "tag race trigger did not fire"
 [[ "$(git -C "$pinned_tag" rev-parse "refs/tags/v1.0.0^{commit}")" == "$tag_c2" ]] || fail "tag race did not move v1.0.0"
 pt_listing=$(tar -tzf "$pinned_tag/aur/demo-1.0.0.tar.gz")
-if [[ "$pt_listing" != $'README.md\nonly-first.txt\nsrc.txt' ]]; then
+if [[ "$pt_listing" != $'demo-1.0.0/\ndemo-1.0.0/README.md\ndemo-1.0.0/only-first.txt\ndemo-1.0.0/src.txt' ]]; then
     fail "retagged release archived wrong file list: ${pt_listing}"
 fi
 mkdir -p "$tmp/pt-extract"
 tar -xzf "$pinned_tag/aur/demo-1.0.0.tar.gz" -C "$tmp/pt-extract"
-[[ "$(cat "$tmp/pt-extract/src.txt")" == "from-tag-c1" ]] || fail "retagged release archived moved commit content" "$tmp/pt-extract/src.txt"
-[[ "$(stat -c %Y "$tmp/pt-extract/src.txt")" == "1700001100" ]] || fail "retagged release used moved commit timestamp"
+[[ "$(cat "$tmp/pt-extract/demo-1.0.0/src.txt")" == "from-tag-c1" ]] || fail "retagged release archived moved commit content" "$tmp/pt-extract/demo-1.0.0/src.txt"
+[[ "$(stat -c %Y "$tmp/pt-extract/demo-1.0.0/src.txt")" == "1700001100" ]] || fail "retagged release used moved commit timestamp"
 grep -Fq -- "--target $tag_c1" < <(grep -F 'release create v1.0.0 ' "$tmp/pt.gh") \
     || fail "retagged release did not target original commit $tag_c1" "$tmp/pt.gh"
 if grep -Fq -- "--target $tag_c2" < <(grep -F 'release create' "$tmp/pt.gh"); then
@@ -893,13 +858,13 @@ fi
 [[ -e "$tmp/ph.raced" ]] || fail "HEAD race trigger did not fire"
 [[ "$(git -C "$pinned_head" rev-parse HEAD)" == "$head_c2" ]] || fail "HEAD race did not advance HEAD"
 ph_listing=$(tar -tzf "$pinned_head/aur/demo-1.0.0.tar.gz")
-if [[ "$ph_listing" != $'README.md\nVERSION\nonly-first.txt\nsrc.txt' ]]; then
+if [[ "$ph_listing" != $'demo-1.0.0/\ndemo-1.0.0/README.md\ndemo-1.0.0/VERSION\ndemo-1.0.0/only-first.txt\ndemo-1.0.0/src.txt' ]]; then
     fail "concurrent HEAD commit archived wrong file list: ${ph_listing}"
 fi
 mkdir -p "$tmp/ph-extract"
 tar -xzf "$pinned_head/aur/demo-1.0.0.tar.gz" -C "$tmp/ph-extract"
-[[ "$(cat "$tmp/ph-extract/src.txt")" == "from-head-c1" ]] || fail "concurrent HEAD commit archived newer content" "$tmp/ph-extract/src.txt"
-[[ "$(stat -c %Y "$tmp/ph-extract/src.txt")" == "1700001200" ]] || fail "concurrent HEAD commit used newer timestamp"
+[[ "$(cat "$tmp/ph-extract/demo-1.0.0/src.txt")" == "from-head-c1" ]] || fail "concurrent HEAD commit archived newer content" "$tmp/ph-extract/demo-1.0.0/src.txt"
+[[ "$(stat -c %Y "$tmp/ph-extract/demo-1.0.0/src.txt")" == "1700001200" ]] || fail "concurrent HEAD commit used newer timestamp"
 grep -Fq -- "--target $head_c1" < <(grep -F 'release create 1.0.0 ' "$tmp/ph.gh") \
     || fail "concurrent HEAD commit did not target original commit $head_c1" "$tmp/ph.gh"
 if grep -Fq -- "--target $head_c2" < <(grep -F 'release create' "$tmp/ph.gh"); then
@@ -1078,13 +1043,13 @@ named_config() {
         'executables:' '  source: bin' '  destination: usr/bin' '  permissions: executable' \
         'package:' '  name: demo' '  check: false' "$@" >| "$named_repo/aur/aurgen.install.yaml"
 }
-# Fail unless the tarball holds exactly these files. git archive lists directories too.
+# Fail unless the tarball holds exactly these files under demo-1.0.0/. git archive lists directories too.
 # Usage: expect_named_members <row> <file...>
 expect_named_members() {
     local row="$1" listing
     shift
     listing="$(tar -tzf "$named_tarball" | grep -v '/$' | LC_ALL=C sort)" || fail "$row: no tarball" "$tmp/unknown.out"
-    [[ "$listing" == "$(printf '%s\n' "$@")" ]] || fail "$row: the tarball holds: $listing" "$tmp/unknown.out"
+    [[ "$listing" == "$(printf 'demo-1.0.0/%s\n' "$@")" ]] || fail "$row: the tarball holds: $listing" "$tmp/unknown.out"
 }
 # Run package() of the written recipe on the unpacked tarball, as makepkg does.
 expect_named_package() {
@@ -1182,7 +1147,7 @@ done
 git -C "$named_repo" add -f share bin
 run_named_cli local --build-only || fail "local failed with leftovers in a copy directory" "$tmp/unknown.out"
 for name in "${extras[@]}"; do
-    tar -tzf "$named_tarball" | grep -Fx -- "$name" >/dev/null || fail "the tarball lacks $name"
+    tar -tzf "$named_tarball" | grep -Fx -- "demo-1.0.0/$name" >/dev/null || fail "the tarball lacks $name"
 done
 expect_copied "copy rules" usr/bin/demo usr/bin/helpers/{.rc,README.md,page.html~,run} \
     usr/share/demo/.cache/x usr/share/demo/README.md \
@@ -1220,7 +1185,7 @@ expect_copied "copy rules" usr/bin/demo usr/bin/helpers/{.rc,README.md,page.html
     PKG_KEEP=()
     # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_EXCLUDE=()
-    if aur_create_tarball v1.0.0 "$tmp/gitlink-md.tar.gz" 2>"$tmp/gitlink-md.err"; then
+    if aur_create_tarball v1.0.0 "$tmp/gitlink-md.tar.gz" demo-1.0.0 2>"$tmp/gitlink-md.err"; then
         fail "gitlink named vendor/lib.md was silently excluded by *.md"
     fi
     grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib.md".' "$tmp/gitlink-md.err" \
@@ -1231,17 +1196,17 @@ expect_copied "copy rules" usr/bin/demo usr/bin/helpers/{.rc,README.md,page.html
     # excludes gitlink vendor/lib.md, and slash-terminated src.txt/ must not exclude regular file src.txt.
     # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_EXCLUDE=("vendor/lib.md/" "src.txt/")
-    aur_create_tarball v1.0.0 "$tmp/gitlink-ok.tar.gz" 2>"$tmp/gitlink-ok.err" \
+    aur_create_tarball v1.0.0 "$tmp/gitlink-ok.tar.gz" demo-1.0.0 2>"$tmp/gitlink-ok.err" \
         || fail "excluded gitlinks blocked release tarball" "$tmp/gitlink-ok.err"
     gl_listing=$(tar -tzf "$tmp/gitlink-ok.tar.gz")
-    if [[ "$gl_listing" != "src.txt" ]]; then
+    if [[ "$gl_listing" != $'demo-1.0.0/\ndemo-1.0.0/src.txt' ]]; then
         fail "unexpected tarball listing for gitlink rules: ${gl_listing}"
     fi
 
     # Slash-terminated keep overrides built-in directory exclusion for gitlink doc.
     # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_KEEP=("doc/")
-    if aur_create_tarball v1.0.0 "$tmp/gitlink-keep-doc.tar.gz" 2>"$tmp/gitlink-keep-doc.err"; then
+    if aur_create_tarball v1.0.0 "$tmp/gitlink-keep-doc.tar.gz" demo-1.0.0 2>"$tmp/gitlink-keep-doc.err"; then
         fail "gitlink doc kept via doc/ was archived"
     fi
     grep -Fxq -- '[aur] Cannot archive selected submodule "doc".' "$tmp/gitlink-keep-doc.err" \
@@ -1306,13 +1271,13 @@ if [[ -f "$ROOT/doc/AUR.md" ]]; then
         # shellcheck disable=SC2034 # Read by filter_shipped_sources
         PKG_EXCLUDE=()
 
-        aur_create_tarball v1.0.0 "$tmp/gitlink-doc-dirs.tar.gz" 2>"$tmp/gitlink-doc-dirs.err" \
+        aur_create_tarball v1.0.0 "$tmp/gitlink-doc-dirs.tar.gz" demo-1.0.0 2>"$tmp/gitlink-doc-dirs.err" \
             || fail "submodules under documented built-in excluded directories (${example_dirs[*]}) were refused" \
                 "$tmp/gitlink-doc-dirs.err"
-        [[ "$(tar -tzf "$tmp/gitlink-doc-dirs.tar.gz")" == "src.txt" ]] \
+        [[ "$(tar -tzf "$tmp/gitlink-doc-dirs.tar.gz")" == $'demo-1.0.0/\ndemo-1.0.0/src.txt' ]] \
             || fail "unexpected tarball listing for documented built-in excluded directories"
 
-        if aur_create_tarball v2.0.0 "$tmp/gitlink-tests.tar.gz" 2>"$tmp/gitlink-tests.err"; then
+        if aur_create_tarball v2.0.0 "$tmp/gitlink-tests.tar.gz" demo-1.0.0 2>"$tmp/gitlink-tests.err"; then
             fail "submodule under tests/ was silently left out"
         fi
         grep -Fxq -- '[aur] Cannot archive selected submodule "tests/bats".' "$tmp/gitlink-tests.err" \

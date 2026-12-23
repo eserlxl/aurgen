@@ -269,10 +269,10 @@ fi
 if ! grep -F -x -q "validpgpkeys=('$KEY')" "$pkg"; then
     fail "default source should keep the signing fingerprint" "$pkg"
 fi
-body="$(func_body "$pkg" package)"
-if grep -q 'cd "' <<<"$body"; then
-    fail "release package() should not cd into a subdirectory" "$pkg"
-fi
+for fn in build package; do
+    grep -F -q 'cd "$srcdir/$pkgname-$pkgver"' <<<"$(func_body "$pkg" "$fn")" ||
+        fail "release $fn() should cd into the versioned source directory" "$pkg"
+done
 if ! grep -q 'release create' "$GH_LOG"; then
     fail "default source should upload the release asset" "$GH_LOG"
 fi

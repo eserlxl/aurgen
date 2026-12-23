@@ -113,6 +113,13 @@ check_pkgbuild() {
     fi
 }
 
+# Put $repo where makepkg extracts the sourced recipe's tarball.
+# shellcheck disable=SC2154 # pkgver comes from the recipe
+unpack_source() {
+    [[ ! -d "$srcdir/$pkgname-$pkgver" ]] || return 0
+    mkdir -p "$srcdir" && cp -a -- "$repo" "$srcdir/$pkgname-$pkgver" || exit 1
+}
+
 generate CMakeLists.txt
 check_pkgbuild cmake 'DESTDIR="$pkgdir" cmake --install build'
 generate Makefile
@@ -132,7 +139,7 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
     cd "$repo" || exit 1
     # shellcheck disable=SC1091
     source ./aur/PKGBUILD.0 || exit 1
-    srcdir="$tmp/node source"
+    srcdir="$tmp/node source" root="$tmp/node source/testpkg-1.0.0"
     export npm_config_cache="$XDG_CACHE_HOME/npm" npm_config_prefix="$tmp/npm-global"
     export npm_config_offline=true npm_config_audit=false npm_config_update_notifier=false
 
@@ -140,7 +147,7 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
     # file of that name (or, with a fourth argument "symlink", a staged symlink
     # to a target outside $pkgdir) must come out of package() byte-identical.
     check_node_install() {
-        local name="$1" entry="$srcdir/$2" planted="${3:-}" kind="${4:-file}"
+        local name="$1" entry="$root/$2" planted="${3:-}" kind="${4:-file}"
         local module="usr/lib/node_modules/$name" pkgdir="$tmp/node stage ${name##*/}"
         local cli="$pkgdir/usr/bin/${name##*/}" outside="$tmp/outside ${name##*/}.tgz"
         mkdir -p "$pkgdir" || exit 1
@@ -152,10 +159,6 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
         elif [[ -n "$planted" ]]; then
             printf 'staged payload\n' > "$pkgdir/$planted" || exit 1
         fi
-        # An interrupted earlier run left its pack directory in the source
-        # tree; the next npm pack must not put it into the package.
-        mkdir -p "$srcdir/.aurgen-npm-pack.stale" || exit 1
-        printf 'stale tarball\n' > "$srcdir/.aurgen-npm-pack.stale/${name##*/}-0.0.0.tgz" || exit 1
         (cd "$srcdir" && build) || exit 1
         (cd "$srcdir" && package) || exit 1
         if compgen -G "$srcdir/.aurgen-npm-pack.*" >/dev/null; then
@@ -191,25 +194,25 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
         fi
     }
 
-    mkdir -p "$srcdir" || exit 1
-    cp package.json "$srcdir/" || exit 1
+    mkdir -p "$root" || exit 1
+    cp package.json "$root/" || exit 1
     for workspace in one two; do
-        mkdir -p "$srcdir/packages/$workspace" || exit 1
-        printf '{"name":"%s","version":"1.0.0"}\n' "$workspace" > "$srcdir/packages/$workspace/package.json" || exit 1
-        printf 'workspace[]=%s\n' "$workspace" >> "$srcdir/.npmrc" || exit 1
+        mkdir -p "$root/packages/$workspace" || exit 1
+        printf '{"name":"%s","version":"1.0.0"}\n' "$workspace" > "$root/packages/$workspace/package.json" || exit 1
+        printf 'workspace[]=%s\n' "$workspace" >> "$root/.npmrc" || exit 1
     done
     # Two selected workspaces make npm skip the root unless build() includes it:
     # its build script needs the root devDependency and creates the packed cli.js.
-    mkdir -p "$srcdir/tools/builder" || exit 1
-    printf '{"name":"builder","version":"1.0.0"}\n' > "$srcdir/tools/builder/package.json" || exit 1
-    printf 'module.exports = 1;\n' > "$srcdir/tools/builder/index.js" || exit 1
+    mkdir -p "$root/tools/builder" || exit 1
+    printf '{"name":"builder","version":"1.0.0"}\n' > "$root/tools/builder/package.json" || exit 1
+    printf 'module.exports = 1;\n' > "$root/tools/builder/index.js" || exit 1
     check_node_install @example/hello main.js example-hello-1.2.3.tgz
 
-    mkdir -p "$srcdir/packages/cli" "$srcdir/packages/other" || exit 1
-    printf '{"private":true,"workspaces":["packages/*"]}\n' > "$srcdir/package.json"
-    printf 'workspace[]=cli\n' > "$srcdir/.npmrc"
-    printf '{"name":"other","version":"1.0.0"}\n' > "$srcdir/packages/other/package.json"
-    cat > "$srcdir/packages/cli/package.json" <<'EOF'
+    mkdir -p "$root/packages/cli" "$root/packages/other" || exit 1
+    printf '{"private":true,"workspaces":["packages/*"]}\n' > "$root/package.json"
+    printf 'workspace[]=cli\n' > "$root/.npmrc"
+    printf '{"name":"other","version":"1.0.0"}\n' > "$root/packages/other/package.json"
+    cat > "$root/packages/cli/package.json" <<'EOF'
 {
   "name": "cli",
   "version": "1.0.0",
@@ -219,13 +222,12 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
 EOF
     check_node_install cli packages/cli/main.js
 
-    mkdir -p "$srcdir" || exit 1
+    mkdir -p "$root/lib" || exit 1
     printf '{"name":"standalone","version":"1.0.0","bin":"cli.js","scripts":{"build":"mkdir out && cp cli.js out/ && cp cli.js lib/"}}\n' \
-        > "$srcdir/package.json"
+        > "$root/package.json"
     # npm reads each .gitignore that has no .npmignore beside it; the build output it lists must still ship.
-    mkdir -p "$srcdir/lib" || exit 1
-    printf 'out/\n' > "$srcdir/.gitignore"
-    printf '*\n' > "$srcdir/lib/.gitignore"
+    printf 'out/\n' > "$root/.gitignore"
+    printf '*\n' > "$root/lib/.gitignore"
     check_node_install standalone cli.js standalone-1.0.0.tgz symlink
     for built in out/cli.js lib/cli.js; do
         if [[ ! -f "$tmp/node stage standalone/usr/lib/node_modules/standalone/$built" ]]; then
@@ -238,9 +240,9 @@ EOF
     # pack directory, so a rebuild without makepkg -C does not repack it.
     check_node_failure() {
         local mode="$1" pkgdir="$tmp/node stage failing $1"
-        mkdir -p "$srcdir" "$pkgdir" || exit 1
-        printf '{"name":"failing","version":"1.0.0","bin":"cli.js"}\n' > "$srcdir/package.json"
-        printf '#!/usr/bin/env node\n' > "$srcdir/cli.js" || exit 1
+        mkdir -p "$root" "$pkgdir" || exit 1
+        printf '{"name":"failing","version":"1.0.0","bin":"cli.js"}\n' > "$root/package.json"
+        printf '#!/usr/bin/env node\n' > "$root/cli.js" || exit 1
         if ( npm() {
                  if [[ "$1" == install && "$mode" == install ]]; then return 1; fi
                  if [[ "$1" == pack && "$mode" == pack ]]; then echo 'not-a-tarball'; return 0; fi
@@ -266,7 +268,7 @@ check_pkgbuild rust
     cd "$repo" || exit 1
     # shellcheck disable=SC1091
     source ./aur/PKGBUILD.0 || exit 1
-    export srcdir="$repo"
+    srcdir="$tmp/rust source"
     bindir="$tmp/custom target/release"
     mkdir -p "$bindir/other" || exit 1
 
@@ -286,6 +288,7 @@ check_pkgbuild rust
 
     check_cargo_install() {
         local pkgname="$1" pkgdir="$tmp/$1"
+        unpack_source
         (build) || exit 1
         (package) || exit 1
         [[ "$("$pkgdir/usr/bin/${pkgname%-git}")" == "$2" ]] || exit 1
@@ -370,6 +373,7 @@ check_pkgbuild rust
     rm -rf -- "$marker"
     mkdir -- "$marker"
     bins=(blocked)
+    pkgname=demo-blocked unpack_source
     if pkgname=demo-blocked build 2>/dev/null; then
         echo "Rust build succeeded when executable marker path is a directory"
         exit 1
@@ -381,6 +385,7 @@ check_pkgbuild rust
     rmdir -- "$marker"
 
     pkgname=demo
+    unpack_source
     check_cargo_error
     check_cargo_error cleaner helper
     check_cargo_error demo other/demo
@@ -396,7 +401,7 @@ check_pkgbuild go
     cd "$repo" || exit 1
     # shellcheck disable=SC1091
     source ./aur/PKGBUILD.0 || exit 1
-    export srcdir="$repo"
+    srcdir="$tmp/go source"
 
     # Main packages produce a runnable command. Libraries produce an archive.
     # shellcheck disable=SC2329 # Called by the generated build().
@@ -430,6 +435,7 @@ check_pkgbuild go
 
     check_go_install() {
         local pkgname="$1" pkgdir="$tmp/$1" got
+        unpack_source
         (build) || exit 1
         (package) || exit 1
         if ! got=$("$pkgdir/usr/bin/testpkg") || [[ "$got" != "$2" ]]; then
@@ -533,11 +539,13 @@ run_make_package() {
     rm -rf "$stage_dir"
     mkdir -p "$stage_dir"
     (
-        cd "$target_repo" || exit 1
-        export srcdir="$target_repo"
+        repo="$target_repo" srcdir="$stage_dir-src"
         export pkgdir="$stage_dir"
         # shellcheck disable=SC1090
         source "$target_repo/aur/PKGBUILD.0" || exit 1
+        rm -rf "$srcdir"
+        unpack_source
+        cd "$srcdir" || exit 1
         package
     ) >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
 }

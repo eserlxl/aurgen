@@ -67,10 +67,15 @@ run_gen() {
     fi
 }
 
+# Run package() on a copy of the tree in $1, unpacked where makepkg puts it. A tree named
+# $1-sibling goes beside it.
 run_package() (
-    cd "$1" || exit 1
+    srcdir="$(mktemp -d "$tmp/srcdir.XXXXXX")" || exit 1
     # shellcheck disable=SC1090
     source "$pkgbuild" || exit 1
+    # shellcheck disable=SC2154 # set by the recipe
+    cp -a "$1" "$srcdir/$pkgname-$pkgver" && cd "$srcdir" || exit 1
+    [[ ! -d "$1-sibling" ]] || cp -a "$1-sibling" "$srcdir/$pkgname-$pkgver-sibling" || exit 1
     pkgdir="$2" package
 )
 
@@ -167,7 +172,7 @@ fi
 
 # A sibling with the same path prefix is outside the project. The later lib rule must not mask the failure.
 mkdir -p "$tmp/rejected"
-ln -s ../deep-sibling "$deep/bin"
+ln -s "../testpkg-$(sed -n 's/^pkgver=//p' "$pkgbuild")-sibling" "$deep/bin"
 if run_package "$deep" "$tmp/rejected" 2>"$tmp/rejected.err"; then
     fail "package accepted a copy root linked to a sibling directory"
 fi

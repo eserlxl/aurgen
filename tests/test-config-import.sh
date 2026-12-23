@@ -200,15 +200,26 @@ done
                 { echo "package() refused $cd_line with DESTDIR=$destdir"; exit 1; }
             [[ "$tail_out" == 'P echo done' ]] || { echo "package() $cd_line gave: $tail_out"; exit 1; }
         done
-        prepare_out="$(_import_prepare_lines "$(printf 'prepare ()\n{\n    %s;\n    ./gen.sh;\n    cd docs\n}' "$cd_line")" PKGBUILD archive)" ||
+        prepare_out="$(_import_prepare_lines "$(printf 'prepare ()\n{\n    %s;\n    ./gen.sh;\n    cd docs\n}' "$cd_line")" PKGBUILD)" ||
             { echo "prepare() refused $cd_line"; exit 1; }
         [[ "$prepare_out" == $'./gen.sh\ncd docs' ]] || { echo "prepare() $cd_line gave: $prepare_out"; exit 1; }
+        for check_line in "$cd_line;"$'\n    ./run.sh' "${cd_line%% ||*} && ./run.sh"; do
+            check_out="$(_import_check_command "$(printf 'check ()\n{\n    %s\n}' "$check_line")")"
+            [[ "$check_out" == ./run.sh ]] || { echo "check() $check_line gave: $check_out"; exit 1; }
+        done
     done
+    # Generation enters the source directory before every prepare line, for each source kind.
+    if _import_prepare_lines $'prepare ()\n{\n    ./gen.sh;\n    cd "$srcdir/$pkgname-$pkgver"\n}' PKGBUILD >/dev/null 2>|"$tmp/first-cd.err"; then
+        echo "prepare() accepted a command before the source-root cd"
+        exit 1
+    fi
+    grep -Fq 'prepare() runs ./gen.sh before it enters the source tree' "$tmp/first-cd.err" ||
+        { echo "missing message for a command before the source-root cd"; cat "$tmp/first-cd.err"; exit 1; }
     for cd_line in 'cd src' 'cd vendor' 'cd' 'cd ..' 'cd ../other' 'cd "$pkgname/src"' 'cd /tmp' 'cd "$pkgdir"'; do
         for phase in package prepare; do
             reader=_import_package_tail
             [[ "$phase" == prepare ]] && reader=_import_prepare_lines
-            if "$reader" "$(printf '%s ()\n{\n    %s;\n    make install\n}' "$phase" "$cd_line")" PKGBUILD archive >/dev/null 2>|"$tmp/first-cd.err"; then
+            if "$reader" "$(printf '%s ()\n{\n    %s;\n    make install\n}' "$phase" "$cd_line")" PKGBUILD >/dev/null 2>|"$tmp/first-cd.err"; then
                 echo "$phase() accepted a first $cd_line"
                 exit 1
             fi
@@ -218,7 +229,7 @@ done
     done
     # After another cd the same relative words name a subdirectory, not the source root.
     for reader in _import_package_tail _import_prepare_lines; do
-        if "$reader" $'phase ()\n{\n    cd "$pkgname-$pkgver";\n    cd "$pkgname";\n    make install\n}' PKGBUILD archive >/dev/null 2>|"$tmp/first-cd.err"; then
+        if "$reader" $'phase ()\n{\n    cd "$pkgname-$pkgver";\n    cd "$pkgname";\n    make install\n}' PKGBUILD >/dev/null 2>|"$tmp/first-cd.err"; then
             echo "$reader dropped a second relative cd as the source root"
             exit 1
         fi
@@ -1146,7 +1157,7 @@ checkdepends=('bats' 'python-pytest>=8')
 _arch=$CARCH
 
 build() {
-  cd -- "${srcdir}/" || return 1
+  cd -- "${srcdir}/${pkgname}-${pkgver}/" || return 1
   make
 }
 

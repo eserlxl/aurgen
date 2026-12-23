@@ -394,7 +394,7 @@ run_check_targets() {
 repo="$(new_repo singleline-check-pass)"
 commit_makefile "$repo" $'all:\n\t@true\ncheck:\n\t@true\n'
 git -C "$repo" tag v1.0.0
-write_pkgbuild0_with_check "$repo" 'check() { MSG="{keep}"; make check; }' $'package() {\n    make nonexistent_in_package\n}'
+write_pkgbuild0_with_check "$repo" 'check() { cd "$srcdir/$pkgname-$pkgver"; MSG="{keep}"; make check; }' $'package() {\n    make nonexistent_in_package\n}'
 run_check_targets "$repo"
 status=$?
 if (( status != 0 )); then
@@ -405,7 +405,7 @@ fi
 repo="$(new_repo singleline-check-fail)"
 commit_makefile "$repo" $'all:\n\t@true\ncheck:\n\t@true\n'
 git -C "$repo" tag v1.0.0
-write_pkgbuild0_with_check "$repo" 'check() { make nonexistent; }' $'package() {\n    true\n}'
+write_pkgbuild0_with_check "$repo" 'check() { cd "$srcdir/$pkgname-$pkgver"; make nonexistent; }' $'package() {\n    true\n}'
 run_check_targets "$repo"
 status=$?
 if (( status == 0 )); then
@@ -419,7 +419,7 @@ fi
 repo="$(new_repo quoted-sep-pass)"
 commit_makefile "$repo" $'all:\n\t@true\ncheck:\n\t@true\n'
 git -C "$repo" tag v1.0.0
-write_pkgbuild0_with_check "$repo" $'check() {\n    FOO="a; b | c && make bogus_inside_dq" BAR=\'x||y;make also_bogus\' make check\n}' $'package() {\n    true\n}'
+write_pkgbuild0_with_check "$repo" $'check() {\n    cd "$srcdir/$pkgname-$pkgver"\n    FOO="a; b | c && make bogus_inside_dq" BAR=\'x||y;make also_bogus\' make check\n}' $'package() {\n    true\n}'
 run_check_targets "$repo"
 status=$?
 if (( status != 0 )); then
@@ -430,7 +430,7 @@ fi
 repo="$(new_repo quoted-sep-fail)"
 commit_makefile "$repo" $'all:\n\t@true\ncheck:\n\t@true\n'
 git -C "$repo" tag v1.0.0
-write_pkgbuild0_with_check "$repo" $'check() {\n    FOO="ok;ok|ok" make nonexistent\n}' $'package() {\n    true\n}'
+write_pkgbuild0_with_check "$repo" $'check() {\n    cd "$srcdir/$pkgname-$pkgver"\n    FOO="ok;ok|ok" make nonexistent\n}' $'package() {\n    true\n}'
 run_check_targets "$repo"
 status=$?
 if (( status == 0 )); then
@@ -441,8 +441,13 @@ if ! grep -F -q "$(refuse_msg nonexistent)" "$tmp/run.err"; then
     fail "quoted-separator check() missing nonexistent target refusal"
 fi
 
+# Usage: check_command <commands> [source kind]. Without a kind, the commands run in the source
+# root of a release template.
 check_command() {
-    write_pkgbuild0_with_check "$repo" "check() { $1; }" 'package() { :; }'
+    local enter=""
+    # shellcheck disable=SC2016 # the recipe expands these
+    (( $# > 1 )) || enter='cd "$srcdir/$pkgname-$pkgver"; '
+    write_pkgbuild0_with_check "$repo" "check() { $enter$1; }" 'package() { :; }'
     run_check_targets "$repo" "${2:-release}"
 }
 
@@ -653,7 +658,8 @@ commit_makefile "$repo" $'all:\n\t@true\n'
 git -C "$repo" tag v1.0.0
 for source_kind in release archive; do
     for goal in notes.txt data/sub/table.txt data; do
-        cd_prefix=""
+        # shellcheck disable=SC2016 # the recipe expands these
+        cd_prefix='cd "$srcdir/$pkgname-$pkgver" && '
         [[ "$source_kind" != archive ]] || cd_prefix="$archive_cd"
         if check_command "${cd_prefix}make $goal" "$source_kind"; then
             fail "$source_kind should refuse the export-ignored goal $goal"

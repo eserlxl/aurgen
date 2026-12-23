@@ -8,7 +8,7 @@
 
 # Read-only recipe verification for aur mode: the check() Make target verifier and
 # the PKGBUILD source= parser and archive-tag validator. A leaf library sourced by
-# lib/modes/aur.sh after lib/aur-archive.sh, which provides aurgen_template_source_dir; it
+# lib/modes/aur.sh after lib/aur-archive.sh, which provides aurgen_source_dir; it
 # reads the caller's dynamic scope (PKGVER, PKGNAME, GH_USER, REPO_NAME, repo_name,
 # PKGBUILD0, PROJECT_ROOT, dry_run) and never publishes anything.
 
@@ -19,7 +19,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 fi
 
 # Print a directory in the selected Git tree, rooted at /. Empty means unknown, and a literal
-# $srcdir is the directory above a source root that is not flat.
+# $srcdir is the directory above the source root.
 # source_root is the unpacked tree below a literal $srcdir, set by the caller.
 # shellcheck disable=SC2016 # These variables belong to makepkg.
 _aur_make_check_dir() {
@@ -212,16 +212,9 @@ _aur_close_check_group() {
 
 # shellcheck disable=SC2016 # $srcdir stays literal in the paths _aur_make_check_dir reads.
 _aur_check_make_commands() {
-    local body="$1"$'\n' cwd=/ source_root='$srcdir' source_dir=""
-    # write_source_cd enters these directories in non-flat sources. A hand-written release
-    # template names its own, which local and aur mode pack the tarball under.
-    case "${PKG_SOURCE:-release}" in
-        archive) source_dir="${GH_REPO:-${REPO_NAME:-$PKGNAME}}-$PKGVER" ;;
-        signed-tag) source_dir="$PKGNAME" ;;
-        release) source_dir=$(aurgen_template_source_dir "$PKGBUILD0") || return 1 ;;
-    esac
-    # makepkg starts check() in $srcdir, above such a directory.
-    if [[ -n "$source_dir" ]]; then source_root+="/$source_dir" cwd='$srcdir'; fi
+    # makepkg starts check() in $srcdir, above the source directory.
+    local body="$1"$'\n' cwd='$srcdir' source_root='$srcdir/'
+    source_root+=$(aurgen_source_dir)
     local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=()
     # An open group records its kind, entry and list directories, skipped path, pipeline
     # flag, preceding separator and negation.

@@ -298,9 +298,11 @@ if ! (
     detect_runtime_deps() { :; }
     load_aurgen_config || exit 1
     gen_pkgbuild0 || exit 1
-    cd "$repo" || exit 1
+    srcdir="$tmp/example-src"
     # shellcheck disable=SC1091 # generated at test time
     source "$AUR_DIR/PKGBUILD.0" || exit 1
+    # shellcheck disable=SC2154 # set by the recipe
+    mkdir -p "$srcdir" && cp -a "$repo" "$srcdir/$pkgname-$pkgver" && cd "$srcdir" || exit 1
     pkgdir="$tmp/example-pkgdir" package
 ) >| "$tmp/example-package.out" 2>| "$tmp/example-package.err"; then
     cat "$tmp/example-package.out"
