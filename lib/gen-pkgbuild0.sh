@@ -447,6 +447,7 @@ _pkgbuild0_resolve_metadata() {
     if [[ "$BUILDSYS" == "none" ]]; then
         log "[gen-pkgbuild0] Detected no-build project (scripts/configs/data)"
     elif [[ "$BUILDSYS" == "unknown" ]]; then
+        # shellcheck disable=SC2153 # load_aurgen_config sets PKG_BUILD
         if (( ${#PKG_BUILD[@]} )); then
             echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: Could not detect build system. Using package.build for build(); package() keeps placeholder install steps.${RESET:-}" >&2
         else

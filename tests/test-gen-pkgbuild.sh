@@ -1681,6 +1681,7 @@ if ! (
     # shellcheck source=../lib/config-import.sh
     source "$ROOT/lib/config-import.sh"
     load_aurgen_config || exit 1
+    # shellcheck disable=SC2153 # load_aurgen_config sets PKG_BUILD
     (( ${#PKG_BUILD[@]} == 4 )) || { echo "fixture config did not load package.build"; exit 1; }
     # _import_generated_build reads the source kind its caller (config import) sets.
     source_kind=release archive_repo=cmakepkg
@@ -1924,6 +1925,7 @@ if (
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
     load_aurgen_config || exit 1
+    # shellcheck disable=SC2034 # Read by gen_pkgbuild0
     PKG_MESON_ARGS=("$unsafe_meson_token")
     gen_pkgbuild0
 ) >"$tmp/meson-emit-unsafe.out" 2>"$tmp/meson-emit-unsafe.err"; then

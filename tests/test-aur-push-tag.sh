@@ -179,9 +179,11 @@ run_lib() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
+        # shellcheck disable=SC2034 # Read by the functions of lib/modes/aur.sh
         select_gpg_key() { GPG_KEY_ID=TESTKEY; }
         aur_create_tarball() { echo "tarball $1" >> "$tmp/tarball.log"; printf 'x\n' >| "$2"; }
         _aur_sign_tarball() { echo "signed" >> "$tmp/tarball.log"; printf 's\n' >| "$1"; }
+        # shellcheck disable=SC2034 # Read by the functions of lib/modes/aur.sh
         out="$asset_dir" repo_name=demo RELEASE_TAG="" RELEASE_COMMIT="" TARBALL_URL=""
         TARBALL="demo-${PKGVER}.tar.gz"
         "$@"

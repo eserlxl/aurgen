@@ -889,7 +889,7 @@ fi
 inst="$tmp/inst"
 mkdir -p "$inst/usr/bin" "$inst/usr/lib/aurgen"
 cp "$ROOT/bin/aurgen" "$inst/usr/bin/aurgen"
-cp -r "$ROOT/lib/." "$inst/usr/lib/aurgen/"
+cp -R "$ROOT/lib/." "$inst/usr/lib/aurgen/"
 printf '9.9.9\n' > "$inst/usr/lib/aurgen/VERSION"
 if ! RELEASE=0 AURGEN_LIB_DIR="$inst/usr/lib/aurgen" "$inst/usr/bin/aurgen" --version >"$tmp/inst.out" 2>&1; then
     fail "installed aurgen --version failed" "$tmp/inst.out"
