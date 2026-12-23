@@ -188,6 +188,50 @@ done
     [[ -z "$(ls -A "$tmp/no-bwrap-tmp")" ]] || { echo "import without bwrap left scratch files"; exit 1; }
 ) || exit 1
 
+# The phase readers need no sandbox: a relative first cd into the source tree is the
+# source-root cd, any other first cd is refused, and DESTDIR may end in one slash.
+(
+    # shellcheck disable=SC2034 # read by _import_root_component through dynamic scope
+    pkg_name=demo
+    for cd_line in 'cd "$srcdir/$pkgname-$pkgver"' 'cd "$pkgname-$pkgver"' 'cd "${pkgname}-${pkgver}/"' \
+        'cd $pkgname-$pkgver' 'cd demo-1.0 || exit 1' 'cd -- "demo"'; do
+        for destdir in '"$pkgdir"' '"$pkgdir/"' '${pkgdir}/'; do
+            tail_out="$(_import_package_tail "$(printf 'package ()\n{\n    %s;\n    make DESTDIR=%s PREFIX=/usr install;\n    echo done\n}' "$cd_line" "$destdir")" PKGBUILD)" ||
+                { echo "package() refused $cd_line with DESTDIR=$destdir"; exit 1; }
+            [[ "$tail_out" == 'P echo done' ]] || { echo "package() $cd_line gave: $tail_out"; exit 1; }
+        done
+        prepare_out="$(_import_prepare_lines "$(printf 'prepare ()\n{\n    %s;\n    ./gen.sh;\n    cd docs\n}' "$cd_line")" PKGBUILD archive)" ||
+            { echo "prepare() refused $cd_line"; exit 1; }
+        [[ "$prepare_out" == $'./gen.sh\ncd docs' ]] || { echo "prepare() $cd_line gave: $prepare_out"; exit 1; }
+    done
+    for cd_line in 'cd src' 'cd vendor' 'cd' 'cd ..' 'cd ../other' 'cd "$pkgname/src"' 'cd /tmp' 'cd "$pkgdir"'; do
+        for phase in package prepare; do
+            reader=_import_package_tail
+            [[ "$phase" == prepare ]] && reader=_import_prepare_lines
+            if "$reader" "$(printf '%s ()\n{\n    %s;\n    make install\n}' "$phase" "$cd_line")" PKGBUILD archive >/dev/null 2>|"$tmp/first-cd.err"; then
+                echo "$phase() accepted a first $cd_line"
+                exit 1
+            fi
+            grep -Fxq "[config] Cannot import PKGBUILD: $phase() changes directory with $cd_line" "$tmp/first-cd.err" ||
+                { echo "missing $phase() message for $cd_line"; cat "$tmp/first-cd.err"; exit 1; }
+        done
+    done
+    # After another cd the same relative words name a subdirectory, not the source root.
+    for reader in _import_package_tail _import_prepare_lines; do
+        if "$reader" $'phase ()\n{\n    cd "$pkgname-$pkgver";\n    cd "$pkgname";\n    make install\n}' PKGBUILD archive >/dev/null 2>|"$tmp/first-cd.err"; then
+            echo "$reader dropped a second relative cd as the source root"
+            exit 1
+        fi
+        grep -Fq 'changes directory with cd "$pkgname"' "$tmp/first-cd.err" || { echo "missing second cd message"; cat "$tmp/first-cd.err"; exit 1; }
+    done
+    for destdir in '"$pkgdir/stage"' '"$pkgdir//"' "'\$pkgdir/'" '/'; do
+        if _import_package_tail "$(printf 'package ()\n{\n    make DESTDIR=%s install\n}' "$destdir")" PKGBUILD >/dev/null 2>&1; then
+            echo "package() accepted DESTDIR=$destdir"
+            exit 1
+        fi
+    done
+) || exit 1
+
 # Every row below reads a recipe in the real bubblewrap sandbox.
 if ! fixture_bwrap_works; then
     echo "SKIP: real PKGBUILD import checks need bubblewrap (bwrap)"
@@ -2142,6 +2186,61 @@ for bad_cd in 'cd /tmp' 'cd ../other'; do
     fi
     grep -Fq "prepare() changes directory with $bad_cd" "$tmp/prep-bad.err" || { echo "missing prepare() cd message for $bad_cd"; cat "$tmp/prep-bad.err"; exit 1; }
 done
+# makepkg starts prepare() and package() in $srcdir, so a relative first cd into the
+# source tree and DESTDIR="$pkgdir/" import like the $srcdir and $pkgdir spellings.
+write_rel_pkgbuild() {
+    {
+        printf '%s\n' 'pkgname=prep-import' 'pkgver=1.0.0' 'pkgrel=1' "pkgdesc='relative cd'" "arch=('any')" "license=('MIT')" \
+            'source=("$pkgname-$pkgver.tar.gz::https://github.com/example/prep-import/archive/refs/tags/v$pkgver.tar.gz")'
+        printf 'prepare() {\n  %s\n  patch -Np1 -i ../fix.patch\n  cd docs\n}\n' "$1"
+        printf 'package() {\n  %s\n  make DESTDIR=%s PREFIX=/usr install\n  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"\n}\n' "$1" "$2"
+    } >| "$prep_repo/aur/PKGBUILD"
+    rm -f "$prep_repo/aur/aurgen.install.yaml"
+}
+write_rel_pkgbuild 'cd "$srcdir/$pkgname-$pkgver"' '"$pkgdir"'
+if ! (
+    export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+    mode_config import || exit 1
+    load_aurgen_config || exit 1
+    [[ "$PKG_SOURCE" == archive && "${#PKG_POST_PACKAGE[@]}" == 1 ]] || exit 1
+    [[ "${#PKG_PREPARE[@]}" == 2 && "${PKG_PREPARE[1]}" == "cd docs" ]] || exit 1
+) >|"$tmp/rel.out" 2>|"$tmp/rel.err"; then
+    echo "the \$srcdir spelling of an archive recipe did not import"
+    cat "$tmp/rel.out" "$tmp/rel.err"
+    exit 1
+fi
+cp "$prep_repo/aur/aurgen.install.yaml" "$tmp/rel-expected.yaml" || exit 1
+for rel_case in 'cd "$pkgname-$pkgver"@"$pkgdir/"' 'cd "${pkgname}-${pkgver}/"@"${pkgdir}/"' \
+    'cd $pkgname-$pkgver@$pkgdir/' 'cd -- prep-import-1.0.0 || exit 1@"$pkgdir"'; do
+    write_rel_pkgbuild "${rel_case%@*}" "${rel_case#*@}"
+    if ! (
+        export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+        mode_config import
+    ) >|"$tmp/rel.out" 2>|"$tmp/rel.err"; then
+        echo "a relative source-root cd did not import: $rel_case"
+        cat "$tmp/rel.out" "$tmp/rel.err"
+        exit 1
+    fi
+    if ! diff "$tmp/rel-expected.yaml" "$prep_repo/aur/aurgen.install.yaml"; then
+        echo "a relative source-root cd imported another package: section: $rel_case"
+        exit 1
+    fi
+done
+# Only the first cd is relative to $srcdir: after another cd the same words name a
+# subdirectory, so dropping that cd would run the next lines in the wrong directory.
+for rel_case in 'package@cd "$srcdir"' 'package@cd "$pkgname-$pkgver"' 'prepare@cd "$pkgname-$pkgver"'; do
+    write_prep_pkgbuild ''
+    printf '%s() {\n  %s\n  cd "$pkgname"\n  make install DESTDIR="$pkgdir/" PREFIX=/usr\n}\n' \
+        "${rel_case%%@*}" "${rel_case#*@}" >> "$prep_repo/aur/PKGBUILD"
+    if (
+        export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+        mode_config import
+    ) >|"$tmp/rel.out" 2>|"$tmp/rel.err"; then
+        echo "a second relative cd was dropped as the source root: $rel_case"
+        exit 1
+    fi
+    grep -Fq "${rel_case%%@*}() changes directory with cd \"\$pkgname\"" "$tmp/rel.err" || { echo "missing second cd message: $rel_case"; cat "$tmp/rel.err"; exit 1; }
+done
 # An archive source gets a generated cd before every prepare line: a command
 # before the PKGBUILD's own cd, or a cd back to the root after a sub cd,
 # would run elsewhere, so both stop the import.
@@ -2156,6 +2255,8 @@ for bad_prep in 'patch -Np1 -d "$pkgname-$pkgver" -i ../fix.patch|before it ente
     'cd "$srcdir"
   bsdtar -xf extra.tar.gz
   cd "$srcdir/$pkgname-$pkgver"|changes directory with cd "$srcdir"' \
+    'cd vendor
+  make|changes directory with cd vendor' \
     'cd "$srcdir/vendor"
   make|changes directory with cd "$srcdir/vendor"' \
     'cd "$srcdir/vendor/lib"

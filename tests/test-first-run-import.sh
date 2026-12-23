@@ -150,6 +150,28 @@ EOF
     expect_import_failure < <(cat "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD"; printf '\nepoch=0\n')
     grep -Fq "Invalid package.epoch '0'" "$tmp/git.err" || fail "missing imported epoch validation error"
 
+    # The usual AUR spellings, a relative first cd and DESTDIR="$pkgdir/", import on the first run.
+    cat >| "$repo/aur/PKGBUILD" <<'EOF' || exit 1
+pkgname=linux-tmpcleaner
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='relative source cd'
+arch=('any')
+license=('MIT')
+prepare() {
+  cd "$pkgname-$pkgver"
+  touch prepared
+}
+package() {
+  cd "$pkgname-$pkgver"
+  make DESTDIR="$pkgdir/" PREFIX=/usr install
+}
+EOF
+    run_preview || fail "the first run refused a relative source-root cd"
+    grep -Fxq "pkgdesc='relative source cd'" "$repo/aur/dry-run/PKGBUILD.0" ||
+        fail "the first run did not import the relative-cd recipe" "$repo/aur/dry-run/PKGBUILD.0"
+    rm -rf -- "$repo/aur/dry-run" || exit 1
+
     cp "$ROOT/tests/fixtures/tmpcleaner/hand/PKGBUILD" "$repo/aur/PKGBUILD" || exit 1
 
     run_preview || fail "aurgen git failed"

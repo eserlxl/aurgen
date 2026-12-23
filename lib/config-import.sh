@@ -598,6 +598,21 @@ _import_cd_place() {
     fi
 }
 
+# makepkg starts each phase in $srcdir, so a first cd to one relative component, such as
+# cd "$pkgname-$pkgver", enters $srcdir/<component>. Prints such a line in that form and
+# any other line unchanged. Call it only for the first cd of a phase.
+# shellcheck disable=SC2016 # literal $srcdir as written in the PKGBUILD
+_import_first_cd_line() {
+    local quote="" inner=""
+    if _import_cd_target "$1" inner quote; then
+        case "$inner" in
+            ''|*/*|..*|'$srcdir'*|'${srcdir}'*) ;;
+            *) printf 'cd %s$srcdir/%s%s\n' "$quote" "$inner" "$quote"; return 0 ;;
+        esac
+    fi
+    printf '%s\n' "$1"
+}
+
 # 0 when a directory name under $srcdir is the package's own source tree: it names pkgver or
 # pkgname, or is the literal package name alone or with a version (demo, demo-1.0; demo for
 # demo-git). pkg_name is config_import's local, read through dynamic scope.
@@ -663,12 +678,12 @@ _import_is_make_install() {
 }
 
 # Read install_vars on either side of the install target. DESTDIR must expand to
-# $pkgdir. Keep literal assignments that override PREFIX=/usr or set other variables.
+# $pkgdir or $pkgdir/. Keep literal assignments that override PREFIX=/usr or set other variables.
 # Only a source-root cd may precede make install. Later lines become post_package,
 # except that a heredoc stops the import. Prints "V <var>" and "P <line>".
 _import_package_tail() {
     local LC_ALL=C
-    local line seen=0 has_make_install=0 tok value prefix=/usr place skipped_install=0
+    local line seen=0 has_make_install=0 tok value prefix=/usr place skipped_install=0 seen_cd=0
     local -a toks=() lines=()
     mapfile -t lines < <(_import_fn_lines "$1")
     if (( ${#lines[@]} == 0 )); then
@@ -704,7 +719,7 @@ _import_package_tail() {
                         if [[ "$tok" == DESTDIR=* ]]; then
                             # Single quotes leave $pkgdir literal.
                             # shellcheck disable=SC2016
-                            if [[ "$tok" != "DESTDIR='"* && ( "$value" == '$pkgdir' || "$value" == '${pkgdir}' ) ]]; then
+                            if [[ "$tok" != "DESTDIR='"* && ( "${value%/}" == '$pkgdir' || "${value%/}" == '${pkgdir}' ) ]]; then
                                 continue
                             fi
                             printf '[config] Cannot import %s: package() uses unsupported staging assignment %s\n' "$2" "$tok" >&2
@@ -725,7 +740,12 @@ _import_package_tail() {
                 continue
             fi
             if [[ "$line" == cd || "$line" == cd[[:space:]]* ]]; then
-                place="$(_import_named_cd_place "$line")"
+                if (( seen_cd )); then
+                    place="$(_import_named_cd_place "$line")"
+                else
+                    place="$(_import_named_cd_place "$(_import_first_cd_line "$line")")"
+                fi
+                seen_cd=1
                 [[ "$place" == root ]] && continue
                 printf '[config] Cannot import %s: package() changes directory with %s\n' "$2" "$line" >&2
                 return 1
@@ -742,23 +762,27 @@ _import_package_tail() {
 }
 
 # Commands in prepare(), for package.prepare. Generation writes the source-root
-# cd itself (archive and signed-tag sources), so that cd is dropped, and a
-# command before it would change directory, so it stops the import. One cd
-# deeper into the tree (a $srcdir/<root>/<sub> cd, or a plain relative cd
-# after the root cd) is kept; any cd after that one, any other cd, and a
-# heredoc stop the import, so every line runs where makepkg ran it.
+# cd itself (archive and signed-tag sources), so that cd is dropped, also as a
+# relative first cd (cd "$pkgname-$pkgver"), and a command before it would
+# change directory, so it stops the import. One cd deeper into the tree (a
+# $srcdir/<root>/<sub> cd, or a plain relative cd after the root cd) is kept;
+# any cd after that one, any other cd, and a heredoc stop the import, so every
+# line runs where makepkg ran it.
 _import_prepare_lines() {
     local LC_ALL=C
-    local line place comp at_root=0 moved=0 kind="${3:-release}"
+    local line cd_line place comp at_root=0 moved=0 kind="${3:-release}"
     while IFS= read -r line; do
         if [[ "$line" == cd || "$line" == cd[[:space:]]* ]]; then
-            place="$(_import_cd_place "$line")"
+            # Every accepted cd sets at_root, so until then this is the first cd.
+            cd_line="$line"
+            (( at_root )) || cd_line="$(_import_first_cd_line "$line")"
+            place="$(_import_cd_place "$cd_line")"
             if (( moved )); then
                 place=other
             elif [[ "$place" == root || "$place" == sub[[:space:]]* ]]; then
                 # Only the version- or package-named directory is the tree the
                 # generated cd enters; $srcdir itself or $srcdir/vendor is not.
-                comp="${line#cd}"
+                comp="${cd_line#cd}"
                 comp="${comp//\"/}"
                 comp="${comp#"${comp%%[![:space:]]*}"}"
                 comp="${comp#--}"
