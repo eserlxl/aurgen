@@ -481,11 +481,7 @@ _buildsys_installed_sources() (
         cmake|meson|autotools|python|python-pep517) ;;
         make) makefile_has_install_rule "$PROJECT_ROOT/Makefile" || exit 0 ;;
         node)
-            # Without jq the fields are unknown, and every default rule stays.
-            if jq -e '[(.bin, .directories.bin?) | strings, arrays, objects | length > 0] | any' \
-                "$PROJECT_ROOT/package.json" >/dev/null 2>&1; then
-                echo "bin lib"
-            fi
+            package_json_declares_commands "$PROJECT_ROOT" && echo "bin lib"
             exit 0
             ;;
         *) exit 0 ;;

@@ -541,12 +541,22 @@ has_autotools_input() {
     return 1
 }
 
+# Whether package.json declares commands, which npm installs together with the modules they
+# load. Without jq the fields are unknown and count as absent.
+# Usage: package_json_declares_commands <project_root>
+package_json_declares_commands() {
+    jq -e '[(.bin, .directories.bin?) | strings, arrays, objects | length > 0] | any' \
+        "$1/package.json" >/dev/null 2>&1
+}
+
 # The build system a project's marker file names, first match wins. Prints
 # nothing when none exists; gen_pkgbuild0 then tells no-build from unknown.
+# A Makefile without an install rule holds developer shortcuts when another manifest
+# installs the project, so that manifest wins.
 # A configured package.build or package.post_package owns the build and install steps of
 # an Autotools project (an out-of-tree build has no root Makefile), so none is named then.
 detect_buildsys() {
-    local root="$1"
+    local root="$1" manifest=""
     local pyproject="$root/pyproject.toml"
     local pyproject_pep517=0 pyproject_compiled=0
     if pyproject_is_pep517 "$pyproject"; then
@@ -559,6 +569,19 @@ detect_buildsys() {
     if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]] && has_autotools_input "$root"; then
         autotools=1
     fi
+    if (( pyproject_pep517 )); then
+        manifest=python-pep517
+    elif [[ -f "$root/setup.py" ]]; then
+        manifest=python
+    elif [[ -f "$root/package.json" ]]; then
+        manifest=node
+    elif [[ -f "$root/Cargo.toml" ]]; then
+        manifest=rust
+    elif [[ -f "$root/go.mod" ]]; then
+        manifest=go
+    elif [[ -f "$root/meson.build" ]]; then
+        manifest=meson
+    fi
     if [[ -f "$root/CMakeLists.txt" ]]; then
         if (( pyproject_compiled )); then
             echo python-pep517
@@ -567,20 +590,12 @@ detect_buildsys() {
         fi
     # Beside configure.ac, an untracked Makefile is what a local ./configure wrote: it never ships,
     # also when a configured key keeps the autotools flag off.
-    elif [[ -f "$root/Makefile" ]] && { ! has_autotools_input "$root" || project_lock_file_tracked "$root" Makefile; }; then
+    elif [[ -f "$root/Makefile" ]] && { ! has_autotools_input "$root" || project_lock_file_tracked "$root" Makefile; } &&
+        { [[ -z "$manifest" ]] || makefile_has_install_rule "$root/Makefile" ||
+            { [[ "$manifest" == node ]] && ! package_json_declares_commands "$root"; }; }; then
         echo make
-    elif (( pyproject_pep517 )); then
-        echo python-pep517
-    elif [[ -f "$root/setup.py" ]]; then
-        echo python
-    elif [[ -f "$root/package.json" ]]; then
-        echo node
-    elif [[ -f "$root/Cargo.toml" ]]; then
-        echo rust
-    elif [[ -f "$root/go.mod" ]]; then
-        echo go
-    elif [[ -f "$root/meson.build" ]]; then
-        echo meson
+    elif [[ -n "$manifest" ]]; then
+        echo "$manifest"
     elif (( autotools )); then
         echo autotools
     fi

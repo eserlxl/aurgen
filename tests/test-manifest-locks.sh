@@ -357,6 +357,49 @@ printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.b
 run_gen "$node_repo"
 assert_array_contains "$node_pkg" depends nodejs 0
 
+# A Makefile without an install rule does not hide the manifest that installs the project.
+(
+    export LIB_INSTALL_DIR="$ROOT/lib" color_enabled=0
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    pep517='[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n'
+    helper='.DEFAULT_GOAL := help\nhelp:\n\t@true\ntest:\n\t@true\nlint:\n\t@true\n'
+    build='all: app\napp:\n\ttrue\n'
+    install='test:\n\t@true\ninstall:\n\ttrue\n'
+    # Usage: expect_choice <expected> <Makefile text> <manifest> [text]
+    expect_choice() {
+        local dir got
+        dir="$(mktemp -d "$tmp/choice.XXXXXX")" || exit 1
+        git -C "$dir" init -q
+        printf '%b' "$2" > "$dir/Makefile"
+        printf '%b' "${4:-}" > "$dir/$3"
+        git -C "$dir" add -A
+        got="$(detect_buildsys "$dir")"
+        [[ "$got" == "$1" ]] || { printf 'expected %s, got %s for %s beside the Makefile:\n%b' "$1" "$got" "$3" "$2"; exit 1; }
+    }
+    for text in "$helper" "$build"; do
+        expect_choice python-pep517 "$text" pyproject.toml "$pep517"
+        expect_choice python "$text" setup.py
+        expect_choice node "$text" package.json '{"bin": "cli.js"}'
+        expect_choice node "$text" package.json '{"directories": {"bin": "bin"}}'
+        expect_choice rust "$text" Cargo.toml
+        expect_choice go "$text" go.mod
+        expect_choice meson "$text" meson.build
+        expect_choice cmake "$text" CMakeLists.txt
+        # These install nothing themselves.
+        expect_choice make "$text" package.json '{"devDependencies": {"eslint": "9"}}'
+        expect_choice make "$text" pyproject.toml '[tool.ruff]\n'
+        expect_choice make "$text" configure.ac
+        expect_choice make "$text" README.md
+    done
+    expect_choice make "$install" pyproject.toml "$pep517"
+    expect_choice make "$install" setup.py
+    expect_choice make "$install" package.json '{"bin": "cli.js"}'
+    expect_choice make "$install" Cargo.toml
+    expect_choice make "$install" go.mod
+    expect_choice make "$install" meson.build
+) || exit 1
+
 # 5. Placeholder invalid Cargo.toml/package.json falls back cleanly without failing; tr_TR locale check when available
 bad_repo="$(new_repo bad-manifests)"
 printf 'x\n' > "$bad_repo/Cargo.toml"
