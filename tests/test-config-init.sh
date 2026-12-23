@@ -178,6 +178,32 @@ fi
 run_aurgen "$rust_repo" "$tmp/rust-val.out" "$tmp/rust-val.err" -c custom/init.yaml config validate || \
     fail_with "config validate failed on custom init file" "$tmp/rust-val.out" "$tmp/rust-val.err"
 
+# npm installs only what package.json declares, so init activates the sections that config detect
+# previews, and the detected copy_dirs stay the same once the file exists.
+node_repo="$tmp/node-repo"
+mkdir -p "$node_repo"/{bin,lib,etc,share/man/man1}
+git -C "$node_repo" init -q -b main
+git -C "$node_repo" config user.name Tester
+git -C "$node_repo" config user.email test@example.com
+git -C "$node_repo" config commit.gpgsign false
+git -C "$node_repo" remote add origin "https://github.com/example/node-init.git"
+printf '{"name": "node-init", "version": "1.0.0", "bin": {"node-init": "bin/node-init.js"}}\n' >| "$node_repo/package.json"
+touch "$node_repo"/{bin/node-init.js,lib/greet.js,etc/node-init.conf,share/man/man1/node-init.1}
+git -C "$node_repo" add -A
+git -C "$node_repo" commit -q -m "node init"
+want='  copy_dirs: etc -> etc/$pkgname (644), share -> usr/share (644)'
+for state in before after; do
+    run_aurgen "$node_repo" "$tmp/node-$state.out" "$tmp/node-$state.err" config detect || \
+        fail_with "config detect failed $state config init on a Node project" "$tmp/node-$state.out" "$tmp/node-$state.err"
+    grep -Fxq "$want" "$tmp/node-$state.out" || fail_with "wrong copy_dirs $state config init on a Node project" "$tmp/node-$state.out"
+    [[ "$state" == before ]] || break
+    run_aurgen "$node_repo" "$tmp/node-init.out" "$tmp/node-init.err" config init || \
+        fail_with "config init failed on a Node project" "$tmp/node-init.out" "$tmp/node-init.err"
+done
+node_cfg="$node_repo/aur/aurgen.install.yaml"
+[[ "$(grep -E '^[a-z_]+:' "$node_cfg")" == $'package:\nconfig:\nshared_data:' ]] || fail_with "config init wrote the wrong sections for a Node project" "$node_cfg"
+grep -Fxq '  backup: [etc/node-init/node-init.conf]' "$node_cfg" || fail_with "config init lists no backup file for the active etc rule" "$node_cfg"
+
 # Importing a PKGBUILD reads it in the real bubblewrap sandbox.
 sandbox=1
 if ! fixture_bwrap_works; then

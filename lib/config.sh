@@ -1417,16 +1417,16 @@ generate_init_config() {
             printf '  # optdepends: []\n\n'
         fi
 
-        if [[ "$install_mode" == "build-system" ]]; then
-            printf '# Build system '\''%s'\'' handles installation; uncomment copy sections only for extra files.\n' "$build_system"
-            _write_init_copy_section "bin" 1
-        elif [[ -n "$copy_dirs" ]]; then
+        if [[ -n "$copy_dirs" ]]; then
             local -a dir_list=()
             local d
             IFS=',' read -ra dir_list <<< "$copy_dirs"
             for d in "${dir_list[@]}"; do
                 [[ -n "$d" ]] && _write_init_copy_section "$d" 0
             done
+        elif [[ "$install_mode" == "build-system" ]]; then
+            printf '# Build system '\''%s'\'' handles installation; uncomment copy sections only for extra files.\n' "$build_system"
+            _write_init_copy_section "bin" 1
         else
             printf '# No standard copy directories found yet; uncomment and adjust when adding files.\n'
             _write_init_copy_section "bin" 1

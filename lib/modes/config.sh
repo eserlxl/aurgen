@@ -599,9 +599,9 @@ _config_collect_detected() {
         done
     fi
 
-    # Files under /etc that package.backup should name. A build system that installs the
-    # project decides what lands there, and a configured list is the maintainer's choice.
-    if [[ "$install_mode" != "build-system" ]] && (( ${#PKG_BACKUP[@]} == 0 )); then
+    # Files that a copy rule installs under /etc and package.backup should name. A configured
+    # list is the maintainer's choice.
+    if (( ${#PKG_BACKUP[@]} == 0 )); then
         mapfile -t _CFG_DETECT_BACKUP_ITEMS < <(_etc_backup_files "$pkgname" "${copy_rules[@]}")
     fi
 
