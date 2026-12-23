@@ -636,6 +636,43 @@ aurgen_select_archive_files() (
         }' "$submodules" "$selected"
 )
 
+# Print those of the paths on stdin, one per line, that git archive ships. It leaves out a file
+# whose export-ignore attribute is set and every file below a directory that has it.
+# Usage: aurgen_drop_export_ignored [--source=<commit>]
+aurgen_drop_export_ignored() {
+    local file ancestor i
+    local -a files=() query=() attrs=()
+    local -A queued=() ignored=()
+    mapfile -t files
+    (( ${#files[@]} )) || return 0
+    # git archive tests each directory with a trailing slash, as in _aur_build_archive_exclusions.
+    for file in "${files[@]}"; do
+        ancestor="$file"
+        while [[ "$ancestor" == */* ]]; do
+            ancestor="${ancestor%/*}"
+            [[ ! -v 'queued[$ancestor/]' ]] || break
+            queued["$ancestor/"]=1
+            query+=("$ancestor/")
+        done
+        query+=("$file")
+    done
+    mapfile -d '' attrs < <(printf '%s\0' "${query[@]}" |
+        git -C "$PROJECT_ROOT" check-attr "$@" --stdin -z export-ignore 2>>"${AURGEN_ERROR_LOG:-/dev/null}")
+    (( ${#attrs[@]} == 3 * ${#query[@]} )) || return 1
+    for (( i = 0; i < ${#attrs[@]}; i += 3 )); do
+        [[ "${attrs[i+2]}" != set ]] || ignored["${attrs[i]}"]=1
+    done
+    for file in "${files[@]}"; do
+        [[ ! -v 'ignored[$file]' ]] || continue
+        ancestor="$file"
+        while [[ "$ancestor" == */* ]]; do
+            ancestor="${ancestor%/*}"
+            [[ ! -v 'ignored[$ancestor/]' ]] || continue 2
+        done
+        printf '%s\n' "$file"
+    done
+}
+
 # Check whether passing all selected paths to git archive fits within execve argv limits.
 _aur_paths_fit_argv() {
     local LC_ALL=C

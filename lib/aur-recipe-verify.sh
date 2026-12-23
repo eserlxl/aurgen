@@ -619,9 +619,8 @@ _aur_path_crosses_symlink() {
 # filter_shipped_sources selects, and git archive and the tag archive both drop
 # export-ignore paths. signed-tag checks out the whole tag.
 _aur_path_is_shipped() {
-    local path="$1" source_kind="${PKG_SOURCE:-release}" rec file ancestor gitlinks=0 i
-    local -a entries=() files=() query=() attrs=()
-    local -A queued=() ignored=()
+    local path="$1" source_kind="${PKG_SOURCE:-release}" rec file archived gitlinks=0
+    local -a entries=() files=()
     case "$source_kind" in
         signed-tag) return 0 ;;
         release|archive) ;;
@@ -652,32 +651,8 @@ _aur_path_is_shipped() {
         (( gitlinks )) && return 2
         return 1
     fi
-    # git archive tests each directory with a trailing slash, as in _aur_build_archive_exclusions.
-    for file in "${files[@]}"; do
-        ancestor="$file"
-        while [[ "$ancestor" == */* ]]; do
-            ancestor="${ancestor%/*}"
-            [[ ! -v 'queued[$ancestor/]' ]] || break
-            queued["$ancestor/"]=1
-            query+=("$ancestor/")
-        done
-        query+=("$file")
-    done
-    mapfile -d '' attrs < <(printf '%s\0' "${query[@]}" |
-        git -C "$PROJECT_ROOT" check-attr --source="$git_ref" --stdin -z export-ignore 2>>"$AURGEN_ERROR_LOG")
-    (( ${#attrs[@]} == 3 * ${#query[@]} )) || return 2
-    for (( i = 0; i < ${#attrs[@]}; i += 3 )); do
-        [[ "${attrs[i+2]}" != set ]] || ignored["${attrs[i]}"]=1
-    done
-    for file in "${files[@]}"; do
-        [[ ! -v 'ignored[$file]' ]] || continue
-        ancestor="$file"
-        while [[ "$ancestor" == */* ]]; do
-            ancestor="${ancestor%/*}"
-            [[ ! -v 'ignored[$ancestor/]' ]] || continue 2
-        done
-        return 0
-    done
+    archived=$(printf '%s\n' "${files[@]}" | aurgen_drop_export_ignored --source="$git_ref") || return 2
+    [[ -z "$archived" ]] || return 0
     (( gitlinks )) && return 2
     return 1
 }

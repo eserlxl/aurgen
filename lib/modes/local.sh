@@ -34,6 +34,7 @@ _local_write_tarball() (
     tar czf "$@"
 )
 
+# Drop from the list what is no file any more and what the published archive leaves out.
 # Check every parent component from the project root so a symlinked directory
 # cannot route tar outside the checkout, while leaving leaf symlinks as links.
 _local_filter_archive_files() {
@@ -72,11 +73,18 @@ _local_filter_archive_files() {
             kept+=("$f")
         fi
     done
-    if (( ${#kept[@]} )); then
-        printf '%s\n' "${kept[@]}" >| "$list_file" || return 1
-    else
-        : >| "$list_file" || return 1
+    : >| "$list_file" || return 1
+    (( ${#kept[@]} )) || return 0
+    # The published tarball and a tag archive hold no path that .gitattributes marks export-ignore;
+    # a signed-tag recipe checks out the whole tag.
+    if [[ "${PKG_SOURCE:-release}" == signed-tag ]]; then
+        printf '%s\n' "${kept[@]}" >| "$list_file"
+        return
     fi
+    printf '%s\n' "${kept[@]}" | aurgen_drop_export_ignored >| "$list_file" || return 1
+    mapfile -t files < "$list_file"
+    (( ${#files[@]} == ${#kept[@]} )) ||
+        log "[local] Left out $(( ${#kept[@]} - ${#files[@]} )) tracked file(s) that .gitattributes marks export-ignore, as in the published archive."
 }
 
 mode_local() {

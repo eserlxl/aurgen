@@ -167,7 +167,7 @@ prepare_repo() {
 run_local() {
     (
         mode_local
-    ) >"$tmp/local.out" 2>"$tmp/local.err"
+    ) >|"$tmp/local.out" 2>|"$tmp/local.err"
 }
 
 list_tar() {
@@ -245,11 +245,29 @@ for source_row in 'release|demo-1.0.0' 'archive|upstream-demo-1.0.0' 'signed-tag
     done
 done
 
+# The local tarball leaves out what git archive leaves out: export-ignore files and everything
+# below an export-ignore directory. A signed-tag recipe checks out the whole tag.
+prepare_repo "$tmp/export-ignore" '    cd "$srcdir/$pkgname-$pkgver"'
+mkdir -p "$PROJECT_ROOT"/{tests/unit,.github/workflows,'a dir',src/tests}
+touch "$PROJECT_ROOT"/{tests/run.sh,tests/unit/one.sh,.github/workflows/ci.yml,notes.txt,'a dir/café x.txt','a dir/keep.txt',src/tests/data,src/main.sh}
+printf '%s\n' '/tests export-ignore' '/.github export-ignore' 'notes.txt export-ignore' '"a dir/*" export-ignore' \
+    '"a dir/keep.txt" -export-ignore' 'src/ export-ignore=no' > "$PROJECT_ROOT/.gitattributes"
+git -C "$PROJECT_ROOT" add -A -- . ':!aur'
+git -C "$PROJECT_ROOT" commit -q -m attributes
+( set -o noclobber; run_local ) || fail "mode_local failed with export-ignore attributes" "$tmp/local.err"
+list_tar "$PROJECT_ROOT" || fail "tar -tzf failed with export-ignore attributes"
+git -C "$PROJECT_ROOT" archive --prefix=demo-1.0.0/ HEAD | tar -t | LC_ALL=C sort | grep -v '/$' > "$tmp/published"
+diff "$tmp/published" <(LC_ALL=C sort "$tmp/list") >&2 || fail "the local tarball differs from git archive"
+grep -Fxq 'demo-1.0.0/src/tests/data' "$tmp/list" || fail "a root-anchored export-ignore dropped a directory of the same name"
+grep -Fq 'Left out 5 tracked file(s) that .gitattributes marks export-ignore' "$tmp/local.out" || fail "no line about the files left out" "$tmp/local.out"
+PKG_SOURCE=signed-tag run_local || fail "signed-tag mode_local failed with export-ignore attributes" "$tmp/local.err"
+list_tar "$PROJECT_ROOT"
+grep -Fxq 'demo/tests/unit/one.sh' "$tmp/list" || fail "the signed-tag tarball lacks a file of the tag"
+
 # A project without a file to ship still unpacks into the directory its recipe enters.
 prepare_repo "$tmp/empty" '    cd "$srcdir/$pkgname-$pkgver"'
 (
     filter_shipped_sources() { cat > /dev/null; }
-    rm -f -- "$tmp/local.out" "$tmp/local.err"
     set -o noclobber # as bin/aurgen does
     run_local
 ) || fail "mode_local failed without a file to ship"
