@@ -356,8 +356,7 @@ run_aurgen "$opt_repo" "$tmp/opt-val.out" "$tmp/opt-val.err" config validate || 
     fail_with "config validate rejected config init output with optdepends lines" "$tmp/opt-val.out" "$tmp/opt-val.err"
 
 # config init and config generate write system paths for FHS-mirroring lib, etc and share trees,
-# also with untracked files beside them. A tracked loose file keeps the package directory, also
-# one the source filter drops from the release tarball.
+# also with untracked files beside them. A tracked loose file keeps the package directory.
 fhs_repo="$tmp/fhs-repo"
 mkdir -p "$fhs_repo/share/applications" "$fhs_repo/share/fhs-init" "$fhs_repo/etc/fhs-init" "$fhs_repo/lib/systemd/system"
 git -C "$fhs_repo" init -q -b main
@@ -417,18 +416,18 @@ grep -Fxq '  backup: [etc/svc7/svc7.conf]' "$etc_cfg" || \
 grep -Fxq "backup=('etc/svc7/svc7.conf')" "$etc_repo/aur/PKGBUILD.0" || \
     fail_with "the generated PKGBUILD lacks the backup array" "$etc_repo/aur/PKGBUILD.0"
 
-# Names with YAML syntax survive the round trip. Symlinks, untracked files and files the
-# release tarball drops are left out.
+# Names with YAML syntax survive the round trip. Symlinks, untracked files and key files, which
+# the release package does not install, are not listed.
 new_etc_repo odd7
 odd_name="it's, a #1 [x].conf"
-touch "$etc_repo/etc/odd7/$odd_name" "$etc_repo/etc/odd7/z.conf" "$etc_repo/etc/odd7/README.md"
+touch "$etc_repo/etc/odd7/$odd_name" "$etc_repo/etc/odd7/z.conf" "$etc_repo/etc/odd7/README.md" "$etc_repo/etc/odd7/z.key"
 ln -s z.conf "$etc_repo/etc/odd7/link.conf"
 git -C "$etc_repo" add bin etc VERSION
 touch "$etc_repo/etc/odd7/untracked.conf"
 init_etc_repo
 run_aurgen "$etc_repo" "$tmp/etc-eff.out" "$tmp/etc-eff.err" config show effective || \
     fail_with "config show effective failed on a quoted backup list" "$tmp/etc-eff.err" "$etc_cfg"
-printf '%s\n' "backup:" "  - etc/odd7/$odd_name" "  - etc/odd7/z.conf" >| "$tmp/etc-want.out"
+printf '%s\n' "backup:" "  - etc/odd7/README.md" "  - etc/odd7/$odd_name" "  - etc/odd7/z.conf" >| "$tmp/etc-want.out"
 sed -n '/^backup:$/,/^[^ b]/{/^backup:$/p;/^  - /p}' "$tmp/etc-eff.out" >| "$tmp/etc-got.out"
 cmp -s "$tmp/etc-want.out" "$tmp/etc-got.out" || \
     fail_with "wrong package.backup for unusual etc files" "$tmp/etc-got.out" "$etc_cfg"

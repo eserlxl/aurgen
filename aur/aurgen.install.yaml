@@ -88,6 +88,5 @@ package:
     - "namcap: PKGBUILD checks in test mode"
     - "bubblewrap: PKGBUILD import and sandboxed make install for runtime dependency detection"
   makedepends: []
-  keep: [doc/]
   post_package:
     - echo "$pkgver" > "$pkgdir/usr/lib/aurgen/VERSION"

@@ -173,7 +173,6 @@ fi
     printf '%s\n' 'share/help/a.md export-ignore' 'share/helper/a.md export-ignore' \
         'README.md export-ignore' '*.png binary' \
         '# BEGIN aurgen export-ignore' \
-        '/README.md export-ignore' \
         '/VERSION -export-ignore' \
         '/share/help/** -export-ignore' \
         '# END aurgen export-ignore'
@@ -707,7 +706,28 @@ if grep -q '^pkgver=9\.9\.9$' "$fresh/aur/PKGBUILD.0"; then
     exit 1
 fi
 
-# filter_pkgbuild_sources decides what ships; every other test stubs it with cat.
+# filter_shipped_sources decides what the release tarball holds: everything but aur/ and the
+# key and secret files, in any directory.
+got=$(
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$tmp"
+    export AURGEN_ERROR_LOG="$tmp/err-ship.log"
+    export color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    PKG_KEEP=(aur/kept.txt keys/)
+    PKG_EXCLUDE=(LICENSE drop/)
+    printf '%s\n' .env .env.local conf/.env conf/.env.prod secrets.yml .env.example conf/.env.sample secrets.go .netrc ci/id_ed25519 ci/id_ed25519.pub .ssh/config \
+        .server.key.swp conf/.env~ ci.token tls/server.pem release.sig.asc a.gpg b.p12 .envrc conf/.my.cnf .vault-token \
+        aur/PKGBUILD.0 drop/x LICENSE LICENSE-MIT aur/kept.txt keys/pub.asc node_modules/x.sh src/a.pyc lib/x.so \
+        doc/guide.md VERSION .github/ci.yml dist/x.zip -n -e 'two words.html' café.csv | filter_shipped_sources
+) || { echo "filter_shipped_sources failed"; exit 1; }
+if [[ "$got" != $'.env.example\nconf/.env.sample\nsecrets.go\nci/id_ed25519.pub\nLICENSE\nLICENSE-MIT\naur/kept.txt\nkeys/pub.asc\nnode_modules/x.sh\nsrc/a.pyc\nlib/x.so\ndoc/guide.md\nVERSION\n.github/ci.yml\ndist/x.zip\n-n\n-e\ntwo words.html\ncafé.csv' ]]; then
+    echo "filter_shipped_sources kept the wrong files:"
+    printf '%s\n' "$got"
+    exit 1
+fi
+
+# filter_pkgbuild_sources decides what detection looks at.
 got=$(
     export LIB_INSTALL_DIR="$ROOT/lib"
     export AURGEN_ERROR_LOG="$tmp/err-filter.log"
@@ -723,8 +743,8 @@ if [[ "$got" != $'LICENSE.md\nbin/tool\n-n\n-e\nlib/x.sh' ]]; then
     exit 1
 fi
 
-# LICENSE-* files ship only when no standard license file exists (a dual-licensed repo);
-# next to a LICENSE they follow the usual rules, so LICENSE-THIRD-PARTY.md is dropped.
+# LICENSE-* files are license files only when no standard one exists (a dual-licensed repo);
+# next to a LICENSE they follow the usual rules, so LICENSE-THIRD-PARTY.md is passed over.
 lic_root="$tmp/filter-lic"
 mkdir -p "$lic_root"
 for with_license in 1 0; do
@@ -905,7 +925,7 @@ litrepo="$tmp/literal-gitattr"
 mkdir -p "$litrepo/bin" "$litrepo/docs" "$litrepo/aur"
 printf '#!/bin/bash\nexit 0\n' > "$litrepo/bin/[draft]+1.sh"
 printf 'keep me\n' >| "$litrepo/docs/[draft]+1.txt"
-printf 'ignore me\n' >| "$litrepo/docs/temp.log"
+printf 'ignore me\n' >| "$litrepo/docs/temp.key"
 : > "$litrepo/.gitattributes"
 cat > "$litrepo/aur/aurgen.install.yaml" <<'YAML'
 executables:
@@ -916,7 +936,7 @@ YAML
 git -C "$litrepo" init -q
 git -C "$litrepo" config user.email "t@example.com"
 git -C "$litrepo" config user.name "t"
-git -C "$litrepo" add 'bin/[draft]+1.sh' 'docs/[draft]+1.txt' docs/temp.log aur/aurgen.install.yaml .gitattributes
+git -C "$litrepo" add 'bin/[draft]+1.sh' 'docs/[draft]+1.txt' docs/temp.key aur/aurgen.install.yaml .gitattributes
 git -C "$litrepo" commit -q -m "literal path test"
 if ! (
     export LIB_INSTALL_DIR="$ROOT/lib"
@@ -941,8 +961,8 @@ for kept_path in 'bin/[draft]+1.sh' 'docs/[draft]+1.txt'; do
         exit 1
     fi
 done
-[[ "$(git -C "$litrepo" check-attr -z export-ignore -- docs/temp.log | tr '\0' '|')" == *"|set|" ]] || {
-    echo "non-kept path docs/temp.log should be marked export-ignore:"
+[[ "$(git -C "$litrepo" check-attr -z export-ignore -- docs/temp.key | tr '\0' '|')" == *"|set|" ]] || {
+    echo "non-kept path docs/temp.key should be marked export-ignore:"
     cat "$litrepo/.gitattributes"
     exit 1
 }
@@ -1057,7 +1077,7 @@ if ! (
     grep -Fqx 'go.mod' <<< "$filtered" || { echo "filter_pkgbuild_sources dropped go.mod"; exit 1; }
     grep -Fqx 'cmd/tool/go.mod' <<< "$filtered" || { echo "filter_pkgbuild_sources dropped cmd/tool/go.mod"; exit 1; }
     grep -Fqx 'main.go' <<< "$filtered" || { echo "filter_pkgbuild_sources dropped main.go"; exit 1; }
-    for dropped in extra.mod doc/go.mod aur/go.mod .cache/go.mod .go.mod; do
+    for dropped in extra.mod aur/go.mod .cache/go.mod .go.mod; do
         if grep -Fqx "$dropped" <<< "$filtered"; then
             echo "filter_pkgbuild_sources unexpectedly kept $dropped"
             exit 1
@@ -1077,18 +1097,16 @@ if ! (
         fi
     ) || exit 1
 
-    for kept in go.mod cmd/tool/go.mod; do
+    for kept in go.mod cmd/tool/go.mod extra.mod doc/go.mod .cache/go.mod .go.mod; do
         if [[ "$(git -C "$go_repo" check-attr -z export-ignore -- "$kept" | tr '\0' '|')" == *"|set|" ]]; then
             echo "$kept was wrongly marked export-ignore"
             exit 1
         fi
     done
-    for ignored in extra.mod doc/go.mod aur/go.mod .cache/go.mod .go.mod; do
-        [[ "$(git -C "$go_repo" check-attr -z export-ignore -- "$ignored" | tr '\0' '|')" == *"|set|" ]] || {
-            echo "$ignored was not marked export-ignore"
-            exit 1
-        }
-    done
+    [[ "$(git -C "$go_repo" check-attr -z export-ignore -- aur/go.mod | tr '\0' '|')" == *"|set|" ]] || {
+        echo "aur/go.mod was not marked export-ignore"
+        exit 1
+    }
 
     stamp_before=$(pkgbuild0_input_stamp)
     printf '\n// updated\n' >> "$go_repo/go.mod"
@@ -2291,6 +2309,7 @@ if ! (
     export LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-qa.log"
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
+    PKG_EXCLUDE=("docs/user guide.md" "#notes.md" "!bang.md" 'say "hi".md')
     generate_gitattributes_from_filter || exit 1
 ) >"$tmp/qa.out" 2>"$tmp/qa.err"; then
     echo "generate_gitattributes_from_filter failed on quoted names"
@@ -2353,6 +2372,8 @@ if ! (
     export LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-anchor.log"
     # shellcheck source=../lib/gen-pkgbuild0.sh
     source "$ROOT/lib/gen-pkgbuild0.sh"
+    # shellcheck disable=SC2034 # Read by pkg_path_is_excluded
+    PKG_EXCLUDE=(VERSION)
     generate_gitattributes_from_filter || exit 1
 ) >"$tmp/anchor.out" 2>"$tmp/anchor.err"; then
     echo "generate_gitattributes_from_filter failed on the anchoring repo"
@@ -2441,7 +2462,7 @@ git -C "$marked_repo" add -- VERSION.txt
 marked_rc=0
 PROJECT_ROOT="$marked_repo" AUR_DIR="$marked_repo/aur" PKGNAME=marked color_enabled=0 dry_run=0 \
     LIB_INSTALL_DIR="$ROOT/lib" AURGEN_ERROR_LOG="$tmp/err-marked.log" \
-    bash -c 'set -euo pipefail; source "$1/lib/gen-pkgbuild0.sh"; generate_gitattributes_from_filter' _ "$ROOT" \
+    bash -c 'set -euo pipefail; source "$1/lib/gen-pkgbuild0.sh"; PKG_EXCLUDE=(VERSION.txt docs/guide.md); generate_gitattributes_from_filter' _ "$ROOT" \
     >"$tmp/marked.out" 2>"$tmp/marked.err" || marked_rc=$?
 if (( marked_rc != 0 )); then
     echo "generate_gitattributes_from_filter failed on a file with an existing managed block"

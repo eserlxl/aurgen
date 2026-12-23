@@ -802,16 +802,11 @@ _runtime_fill_copy_rules() {
 }
 
 _runtime_fill_tracked() {
-    local file path real root_real full_checkout=0
+    local file path real root_real
     root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 0
-    [[ "$(pkg_source_mode)" == release ]] || full_checkout=1
     while IFS= read -r -d '' file; do
-        case "$file" in
-            tests/*|test/*|doc/*|docs/*) continue ;;
-        esac
-        # A full checkout also carries generated, CI, editor and build trees that are
-        # not part of the program; the release filter already drops them.
-        if (( full_checkout )) && pkg_checkout_path_is_unscanned "$file"; then
+        # Tests, docs, generated files and CI, editor and build trees are not the program.
+        if pkg_path_is_unscanned "$file"; then
             continue
         fi
         path="$PROJECT_ROOT/$file"
@@ -893,9 +888,8 @@ _runtime_script_kind() {
 # depends for shipped scripts: shebang interpreter, mapped shell commands, and
 # python-<module> only when that name is in the mapping table. An install
 # target is scanned from the files it installs; otherwise copy-rule sources;
-# otherwise tracked files except tests/, test/, doc/ and docs/. Each source mode scans
-# the files it ships: release the filtered tree, archive and signed-tag the checkout,
-# and only entries physically inside the project are opened. A presence check
+# otherwise tracked files except those pkg_path_is_unscanned names. Each source mode scans
+# the files it ships, and only entries physically inside the project are opened. A presence check
 # suggests an optdepend unless its missing branch fails for want of that package alone
 # or depends holds the package anyway. Unguarded calls still contribute depends.
 # With --units, detected depends that the scripts also probe for are named on stderr.

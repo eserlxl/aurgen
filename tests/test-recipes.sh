@@ -220,8 +220,19 @@ EOF
     check_node_install cli packages/cli/main.js
 
     mkdir -p "$srcdir" || exit 1
-    printf '{"name":"standalone","version":"1.0.0","bin":"cli.js"}\n' > "$srcdir/package.json"
+    printf '{"name":"standalone","version":"1.0.0","bin":"cli.js","scripts":{"build":"mkdir out && cp cli.js out/ && cp cli.js lib/"}}\n' \
+        > "$srcdir/package.json"
+    # npm reads each .gitignore that has no .npmignore beside it; the build output it lists must still ship.
+    mkdir -p "$srcdir/lib" || exit 1
+    printf 'out/\n' > "$srcdir/.gitignore"
+    printf '*\n' > "$srcdir/lib/.gitignore"
     check_node_install standalone cli.js standalone-1.0.0.tgz symlink
+    for built in out/cli.js lib/cli.js; do
+        if [[ ! -f "$tmp/node stage standalone/usr/lib/node_modules/standalone/$built" ]]; then
+            echo "npm pack left out $built, build output that a .gitignore lists"
+            exit 1
+        fi
+    done
 
     # A failed npm install -g or an unexpected npm pack result must remove the
     # pack directory, so a rebuild without makepkg -C does not repack it.

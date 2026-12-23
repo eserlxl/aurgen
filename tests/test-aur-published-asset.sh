@@ -402,7 +402,7 @@ run_aur() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
-        filter_pkgbuild_sources() { cat; }
+        filter_shipped_sources() { cat; }
         mode_aur
     ) >"$tmp/aur.out" 2>"$tmp/aur.err" < /dev/null
 }

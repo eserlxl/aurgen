@@ -303,7 +303,7 @@ run_aur() {
         source "$ROOT/lib/helpers.sh"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
-        filter_pkgbuild_sources() { cat; }
+        filter_shipped_sources() { cat; }
         export FAIL_RECIPE_STEP="${1:-}"
         if [[ "$FAIL_RECIPE_STEP" == key ]]; then
             write_validpgpkeys() { echo "injected key failure" >> "$GH_LOG"; return 1; }

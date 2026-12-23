@@ -180,18 +180,18 @@ run_init "$scanned" scannedsame || fail "aurgen_init with unchanged script faile
 
 # The archive rules follow excluded tracked paths even when the template is current.
 attrs_before=$(sha256sum "$attrs")
-printf 'before\n' > "$scanned/design.md"
-"$real_git" -C "$scanned" add -- design.md
-dry_run=1 run_init "$scanned" designpreview || fail "dry run after adding design.md failed" "$tmp/designpreview.err"
+printf 'before\n' > "$scanned/design.pem"
+"$real_git" -C "$scanned" add -- design.pem
+dry_run=1 run_init "$scanned" designpreview || fail "dry run after adding design.pem failed" "$tmp/designpreview.err"
 [[ "$(sha256sum "$attrs")" == "$attrs_before" ]] || fail "dry run changed .gitattributes" "$attrs"
-run_init "$scanned" designadd || fail "aurgen_init after adding design.md failed" "$tmp/designadd.err"
-grep -Fxq '/design.md export-ignore' "$attrs" || fail "missing managed rule for design.md" "$attrs"
-[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "tracking design.md regenerated PKGBUILD.0"
+run_init "$scanned" designadd || fail "aurgen_init after adding design.pem failed" "$tmp/designadd.err"
+grep -Fxq '/design.pem export-ignore' "$attrs" || fail "missing managed rule for design.pem" "$attrs"
+[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "tracking design.pem regenerated PKGBUILD.0"
 
 # Content-only edits to excluded paths keep both the template and the archive rules current.
 touch -t 200001010000 "$attrs"
 attrs_mtime=$(stat -c %y "$attrs")
-for file in design.md doc/notes.txt aur/notes.txt .notes; do
+for file in design.pem doc/notes.txt aur/notes.txt .notes; do
     printf 'after\n' >| "$scanned/$file"
     "$real_git" -C "$scanned" add -- "$file"
     run_init "$scanned" excluded || fail "aurgen_init after excluded file edit failed" "$tmp/excluded.err"
@@ -200,10 +200,10 @@ for file in design.md doc/notes.txt aur/notes.txt .notes; do
 done
 [[ "$(stat -c %y "$attrs")" == "$attrs_mtime" ]] || fail "excluded content edit rewrote .gitattributes"
 
-"$real_git" -C "$scanned" rm -q --cached -- design.md
-run_init "$scanned" designremove || fail "aurgen_init after untracking design.md failed" "$tmp/designremove.err"
-[[ "$(sha256sum "$attrs")" == "$attrs_before" ]] || fail "untracking design.md did not restore the archive rules" "$attrs"
-[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "untracking design.md regenerated PKGBUILD.0"
+"$real_git" -C "$scanned" rm -q --cached -- design.pem
+run_init "$scanned" designremove || fail "aurgen_init after untracking design.pem failed" "$tmp/designremove.err"
+[[ "$(sha256sum "$attrs")" == "$attrs_before" ]] || fail "untracking design.pem did not restore the archive rules" "$attrs"
+[[ ! -e "$scanned/aur/PKGBUILD.0.bak" ]] || fail "untracking design.pem regenerated PKGBUILD.0"
 
 # A staged source edit also invalidates the stamp before it is committed.
 printf '# staged source edit\n' >> "$scanned/tool script.sh"
@@ -212,15 +212,19 @@ run_init "$scanned" scannedstaged || fail "aurgen_init after staged script edit 
 [[ -f "$scanned/aur/PKGBUILD.0.bak" ]] || fail "staged script edit should back up PKGBUILD.0"
 
 # A non-ASCII name must reach the index lookup unquoted, or its edits never change the stamp.
+# The text of a license file decides license=, so its edits count too, also in Markdown.
 printf '#!/bin/bash\nprintf hi\\n\n' >| "$scanned/café.sh"
-"$real_git" -C "$scanned" add -- 'café.sh'
-"$real_git" -C "$scanned" commit -q -m 'add café.sh'
+printf 'terms\n' >| "$scanned/LICENSE.md"
+"$real_git" -C "$scanned" add -- 'café.sh' LICENSE.md
+"$real_git" -C "$scanned" commit -q -m 'add café.sh and LICENSE.md'
 run_init "$scanned" cafeadd || fail "aurgen_init after adding café.sh failed" "$tmp/cafeadd.err"
-rm -f "$scanned/aur/PKGBUILD.0.bak"
-printf '# content change\n' >> "$scanned/café.sh"
-"$real_git" -C "$scanned" commit -q -am 'edit café.sh'
-run_init "$scanned" cafeedit || fail "aurgen_init after editing café.sh failed" "$tmp/cafeedit.err"
-[[ -f "$scanned/aur/PKGBUILD.0.bak" ]] || fail "a non-ASCII script edit should regenerate PKGBUILD.0"
+for file in café.sh LICENSE.md; do
+    rm -f "$scanned/aur/PKGBUILD.0.bak"
+    printf '# content change\n' >> "$scanned/$file"
+    "$real_git" -C "$scanned" commit -q -am "edit $file"
+    run_init "$scanned" contentedit || fail "aurgen_init after editing $file failed" "$tmp/contentedit.err"
+    [[ -f "$scanned/aur/PKGBUILD.0.bak" ]] || fail "an edit of $file should regenerate PKGBUILD.0"
+done
 
 plain="$tmp/plain"
 prepare_repo "$plain"
@@ -496,10 +500,10 @@ run_init "$sym_attr" symattr-first || fail "initial aurgen_init with symlinked .
     || fail "initial aurgen_init replaced symlinked .gitattributes" "$sym_attr/.gitattributes"
 cmp -s "$tmp/external-gitattributes.want" "$ext_attrs" \
     || fail "initial aurgen_init modified external .gitattributes target" "$ext_attrs"
-printf 'notes\n' >| "$sym_attr/design.md"
-"$real_git" -C "$sym_attr" add -- design.md 2>/dev/null || fail "git add design.md failed"
+printf 'notes\n' >| "$sym_attr/design.pem"
+"$real_git" -C "$sym_attr" add -- design.pem 2>/dev/null || fail "git add design.pem failed"
 run_init "$sym_attr" symattr-cached || fail "cached-template aurgen_init with symlinked .gitattributes failed" "$tmp/symattr-cached.err"
-[[ ! -e "$sym_attr/aur/PKGBUILD.0.bak" ]] || fail "tracking design.md regenerated PKGBUILD.0"
+[[ ! -e "$sym_attr/aur/PKGBUILD.0.bak" ]] || fail "tracking design.pem regenerated PKGBUILD.0"
 [[ -L "$sym_attr/.gitattributes" && "$(readlink "$sym_attr/.gitattributes")" == "$ext_attrs" ]] \
     || fail "cached-template aurgen_init replaced symlinked .gitattributes" "$sym_attr/.gitattributes"
 cmp -s "$tmp/external-gitattributes.want" "$ext_attrs" \
@@ -513,6 +517,7 @@ fi
 nested_rule="$tmp/nested-rule"
 prepare_repo "$nested_rule"
 write_config "$nested_rule" "nested rule desc"
+printf '  exclude: [VERSION.txt]\n' >> "$nested_rule/aur/aurgen.install.yaml"
 mkdir -p "$nested_rule/sub"
 printf 'nested\n' >| "$nested_rule/sub/VERSION.txt"
 printf 'VERSION.txt export-ignore\n' >| "$nested_rule/.gitattributes"

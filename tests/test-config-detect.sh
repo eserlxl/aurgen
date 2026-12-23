@@ -459,7 +459,7 @@ run_aurgen "$fhs_repo" "$tmp/fhs-stray.out" "$tmp/fhs-stray.err" config detect |
     fail_with "config detect failed with untracked files in share/" "$tmp/fhs-stray.out" "$tmp/fhs-stray.err"
 grep -Fxq "  copy_dirs: lib -> usr/lib (644), etc -> etc (644), share -> usr/share (644)" "$tmp/fhs-stray.out" || \
     fail_with "untracked files changed the detected destination" "$tmp/fhs-stray.out"
-# A tracked loose file counts, also one the source filter drops from the release tarball.
+# A tracked loose file counts.
 git -C "$fhs_repo" add share/README.md
 run_aurgen "$fhs_repo" "$tmp/fhs-readme.out" "$tmp/fhs-readme.err" config detect || \
     fail_with "config detect failed with a tracked share/README.md" "$tmp/fhs-readme.out" "$tmp/fhs-readme.err"
@@ -561,6 +561,18 @@ etc_config() {
 }
 
 assert_backup "no configuration" "etc/svc7/svc7.conf, etc/svc7/test/t.conf"
+# A file the copy rule does not install gets no entry: a placeholder, and a page directly below
+# the source of an executable rule.
+touch "$etc_repo/etc/svc7/.gitkeep" "$etc_repo/etc/svc7/README.md"
+git -C "$etc_repo" add -f etc
+assert_backup "a placeholder and a page" "etc/svc7/README.md, etc/svc7/svc7.conf, etc/svc7/test/t.conf"
+touch "$etc_repo/etc/README.md"
+git -C "$etc_repo" add -f etc
+etc_config etc "[]"
+assert_backup "a page in the source root" "etc/README.md, etc/svc7/README.md, etc/svc7/svc7.conf, etc/svc7/test/t.conf" -c custom/etc.yaml
+sed -i 's|read-only$|executable|' "$etc_repo/custom/etc.yaml"
+assert_backup "an executable rule" "etc/svc7/README.md, etc/svc7/svc7.conf, etc/svc7/test/t.conf" -c custom/etc.yaml
+git -C "$etc_repo" rm -q -f --cached etc/README.md etc/svc7/.gitkeep etc/svc7/README.md
 etc_config etc "[svc7/test]"
 assert_backup "excluded directory" "etc/svc7/svc7.conf" -c custom/etc.yaml
 etc_config "/etc/./x//" "[svc7/te*]"

@@ -178,12 +178,13 @@ grep -Fq 'python -m build --wheel --no-isolation' "$pkg" || fail "missing PEP 51
 grep -Fq 'python -m installer --destdir="$pkgdir" dist/*.whl' "$pkg" || fail "missing PEP 517 install command" "$pkg"
 
 # Running build() and package() with a python stub records exact PEP 517 commands.
+# A tracked wheel of an older version must not reach the installer.
 mkdir -p "$repo_pep621/dist"
-: > "$repo_pep621/dist/demo-0.1.0-py3-none-any.whl"
+: > "$repo_pep621/dist/demo-0.0.9-py3-none-any.whl"
 cat > "$stub/python" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$PY_LOG"
-exit 0
+[[ "$*" != "-m build "* ]] || : > dist/demo-0.1.0-py3-none-any.whl
 EOF
 chmod +x "$stub/python"
 export PY_LOG="$tmp/py.log"
@@ -422,196 +423,44 @@ else
     printf 'SKIP: tr_TR.UTF-8 unavailable\n'
 fi
 
-# 6. Release file selection keeps the readme a PEP 517 manifest names (the backend
-# aborts without it); other *.md files, non-Python projects and excluded readmes stay out.
-release_files() {
-    local repo="$1"
-    shift
+# 6. The release tarball ships every readme and package data file without reading the manifest,
+# so the backend finds what it needs and a Makefile or CMake build gets the same files. Key
+# files and package.exclude stay out. Detection scans none of the documents and data files.
+# Usage: selected_files <filter function> <repo> [package.exclude entry...]
+selected_files() {
+    local filter="$1" repo="$2"
+    shift 2
     (
         export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" LC_ALL=C
-        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources.
+        # shellcheck disable=SC2034 # Read by the source filters.
         PKG_EXCLUDE=("$@")
         # shellcheck source=../lib/project-metadata.sh
         # shellcheck disable=SC1091
         source "$ROOT/lib/project-metadata.sh" || exit 1
-        aurgen_ls_files "$repo" | filter_pkgbuild_sources
+        aurgen_ls_files "$repo" | "$filter"
     )
 }
-
-readme_repo() {
-    local name="$1" readme_lines="$2" backend="${3:-hatchling.build}" repo
-    repo="$(new_repo "$name")"
-    {
-        printf '[build-system]\nrequires = ["%s"]\nbuild-backend = "%s"\n\n' "${backend%%.*}" "$backend"
-        printf '[project]\nname = "%s"\nversion = "1.0.0"\n%s\n' "$name" "$readme_lines"
-    } > "$repo/pyproject.toml"
-    mkdir -p "$repo/doc"
-    printf 'notes\n' > "$repo/CHANGES.md"
-    printf 'doc readme\n' > "$repo/doc/README.md"
-    git -C "$repo" add -A
-    git -C "$repo" commit -q -m readme
-    printf '%s\n' "$repo"
-}
-
-selection_has() {
-    grep -qxF -- "$2" <<< "$1"
-}
-
-repo_rd="$(readme_repo readme-string 'readme = "README.md"')"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-string"
-selection_has "$sel" README.md || fail "release selection dropped the pyproject readme README.md"
-selection_has "$sel" pyproject.toml || fail "release selection dropped pyproject.toml"
-! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md, which no manifest names"
-! selection_has "$sel" doc/README.md || fail "release selection kept doc/README.md, which no manifest names"
-sel="$(release_files "$repo_rd" README.md)" || fail "release selection failed with exclude"
-! selection_has "$sel" README.md || fail "package.exclude did not drop the pyproject readme"
-
-repo_rd="$(readme_repo readme-table 'readme = { content-type = "text/markdown", file = "./doc/README.md" }')"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-table"
-selection_has "$sel" doc/README.md || fail "release selection dropped the inline-table pyproject readme"
-! selection_has "$sel" README.md || fail "release selection kept README.md, which the manifest does not name"
-
-repo_rd="$(readme_repo readme-section "$(printf '\n[project.readme]\nfile = %s\ncontent-type = "text/markdown"' "'README.md'")")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-section"
-selection_has "$sel" README.md || fail "release selection dropped the [project.readme] file"
-
-n=0
-for bad in '"../README.md"' '"/README.md"' '"doc/../README.md"'; do
-    n=$((n + 1))
-    repo_rd="$(readme_repo "readme-bad-$n" "readme = $bad")"
-    sel="$(release_files "$repo_rd")" || fail "release selection failed for readme = $bad"
-    ! selection_has "$sel" README.md || fail "release selection honoured readme = $bad"
-done
-
-repo_rd="$(readme_repo readme-none '')"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-none"
-! selection_has "$sel" README.md || fail "release selection kept README.md for a pyproject without readme"
-
-repo_rd="$(new_repo readme-make)"
-printf 'all:\n\ttrue\n' > "$repo_rd/Makefile"
-printf '[tool.other]\nreadme = "README.md"\n' > "$repo_rd/pyproject.toml"
-git -C "$repo_rd" add -A
-git -C "$repo_rd" commit -q -m make
-sel="$(release_files "$repo_rd")" || fail "release selection failed for readme-make"
-! selection_has "$sel" README.md || fail "release selection kept README.md in a Makefile project"
-
-# Backends that abort without the readme keep it; setuptools only warns, so its
-# release tarball (possibly already published) stays byte-identical without it.
-for backend in flit_core.buildapi pdm.backend; do
-    repo_rd="$(readme_repo "readme-${backend%%.*}" 'readme = "README.md"' "$backend")"
-    sel="$(release_files "$repo_rd")" || fail "release selection failed for $backend"
-    selection_has "$sel" README.md || fail "release selection dropped the $backend readme"
-done
-repo_rd="$(readme_repo readme-setuptools 'readme = "README.md"' setuptools.build_meta)"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for setuptools"
-! selection_has "$sel" README.md || fail "release selection kept README.md for setuptools, changing its release tarball"
-repo_rd="$(readme_repo readme-setuptools-poetry "$(printf '\n[tool.poetry]\nreadme = "README.md"')" setuptools.build_meta)"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for setuptools with [tool.poetry]"
-! selection_has "$sel" README.md || fail "release selection read [tool.poetry] readme for setuptools"
-
-# poetry-core aborts without its readme too; it reads [project] readme, else
-# [tool.poetry] readme as a string or a list of strings.
-poetry_backend=poetry.core.masonry.api
-repo_rd="$(readme_repo readme-poetry-project 'readme = "README.md"' "$poetry_backend")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for poetry [project] readme"
-selection_has "$sel" README.md || fail "release selection dropped the poetry [project] readme"
-! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for poetry"
-
-repo_rd="$(readme_repo readme-poetry-tool "$(printf '\n[tool.poetry]\nname = "x"\nreadme = "README.md"')" "$poetry_backend")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for [tool.poetry] readme"
-selection_has "$sel" README.md || fail "release selection dropped the [tool.poetry] readme"
-! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for [tool.poetry] readme"
-sel="$(release_files "$repo_rd" README.md)" || fail "release selection failed for [tool.poetry] readme with exclude"
-! selection_has "$sel" README.md || fail "package.exclude did not drop the [tool.poetry] readme"
-
-repo_rd="$(readme_repo readme-poetry-list "$(printf '\n[tool.poetry]\nreadme = ["README.md", %s]' "'doc/README.md'")" "$poetry_backend")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for a [tool.poetry] readme list"
-selection_has "$sel" README.md || fail "release selection dropped README.md from a [tool.poetry] readme list"
-selection_has "$sel" doc/README.md || fail "release selection dropped doc/README.md from a [tool.poetry] readme list"
-! selection_has "$sel" CHANGES.md || fail "release selection kept CHANGES.md for a [tool.poetry] readme list"
-
-repo_rd="$(readme_repo readme-poetry-multiline "$(printf '\n[tool.poetry]\nreadme = [\n    "./README.md", # main\n    "../CHANGES.md",\n]\nversion = "1.0.0"')" "$poetry_backend")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for a multi-line [tool.poetry] readme list"
-selection_has "$sel" README.md || fail "release selection dropped README.md from a multi-line [tool.poetry] readme list"
-! selection_has "$sel" CHANGES.md || fail "release selection honoured ../CHANGES.md in a [tool.poetry] readme list"
-
-# [project] readme wins over [tool.poetry] readme, whichever comes first.
-repo_rd="$(readme_repo readme-poetry-both "$(printf 'readme = "CHANGES.md"\n\n[tool.poetry]\nreadme = "README.md"')" "$poetry_backend")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for poetry with both readmes"
-selection_has "$sel" CHANGES.md || fail "release selection dropped the poetry [project] readme next to [tool.poetry]"
-! selection_has "$sel" README.md || fail "release selection kept the [tool.poetry] readme over [project] readme"
-
-# Another backend never reads [tool.poetry].
-repo_rd="$(readme_repo readme-hatch-poetry "$(printf '\n[tool.poetry]\nreadme = "README.md"')")"
-sel="$(release_files "$repo_rd")" || fail "release selection failed for hatchling with [tool.poetry]"
-! selection_has "$sel" README.md || fail "release selection read [tool.poetry] readme for hatchling"
-
-# A Makefile or CMake build next to a hatchling manifest never runs the backend,
-# so its release tarball stays as before.
-for marker in Makefile CMakeLists.txt; do
-    repo_rd="$(readme_repo "readme-hatch-$marker" 'readme = "README.md"')"
-    printf '# build\n' > "$repo_rd/$marker"
-    git -C "$repo_rd" add -A
-    git -C "$repo_rd" commit -q -m marker
-    sel="$(release_files "$repo_rd")" || fail "release selection failed for hatchling with $marker"
-    ! selection_has "$sel" README.md || fail "release selection kept README.md for a $marker build"
-done
-
-# Data files inside a package directory (one with a tracked __init__.py) ship for a PEP 517
-# or setup.py build. Compiled files, secrets, dotfiles, excluded files and directories, and
-# files outside a package stay out, and a Makefile or CMake build keeps the usual rules.
-pkgdata_repo() {
-    local name="$1" repo file
-    repo="$(new_repo "$name")"
-    for file in src/pkg/__init__.py src/pkg/templates/page.html src/pkg/data/deep/rows.csv src/pkg/data/a.zip \
-        "src/pkg/data/two words.md" src/pkg/x.pyc src/pkg/x.so src/pkg/tls.key src/pkg/tls.crt src/pkg/.hidden.html \
-        src/pkgs/page.html build/lib/__init__.py build/lib/page.html __init__.py notes.md web/page.html; do
-        mkdir -p "$repo/$(dirname "$file")"
-        printf 'x\n' > "$repo/$file"
+for marker in pyproject.toml setup.py Makefile CMakeLists.txt; do
+    repo_pd="$(new_repo "pkgdata-$marker")"
+    for file in README.md doc/README.md src/pkg/__init__.py src/pkg/templates/page.html src/pkg/.hidden.html \
+        "src/pkg/data/two words.md" src/pkg/x.so src/pkg/tls.key src/pkg/tls.crt web/page.html; do
+        mkdir -p "$repo_pd/$(dirname "$file")"
+        printf 'x\n' > "$repo_pd/$file"
     done
-    printf '%s\n' "$repo"
-}
-commit_all() {
-    git -C "$1" add -A -f && git -C "$1" commit -q -m data
-}
-pkgdata_want='src/pkg/data/a.zip
-src/pkg/data/deep/rows.csv
-src/pkg/data/two words.md
-src/pkg/templates/page.html'
-pkgdata_kept() {
-    grep -E '\.(html|csv|zip|md|pyc|so|key|crt)$' <<< "$1"
-}
-
-repo_pd="$(pkgdata_repo pkgdata-pep517)"
-printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$repo_pd/pyproject.toml"
-commit_all "$repo_pd"
-sel="$(release_files "$repo_pd")" || fail "release selection failed for package data"
-[[ "$(pkgdata_kept "$sel")" == "$pkgdata_want" ]] || fail "PEP 517 release selection kept the wrong data files: $sel"
-sel="$(release_files "$repo_pd" src/pkg/data/)" || fail "release selection failed for excluded package data"
-[[ "$(pkgdata_kept "$sel")" == src/pkg/templates/page.html ]] || fail "package.exclude did not drop package data: $sel"
-# A caller may ask about one path only; the index still names the package directory.
-sel="$(
-    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo_pd"
-    # shellcheck source=../lib/project-metadata.sh
-    # shellcheck disable=SC1091
-    source "$ROOT/lib/project-metadata.sh" || exit 1
-    printf 'src/pkg/templates/page.html\n' | filter_pkgbuild_sources
-)" || fail "release selection failed for a single path"
-[[ "$sel" == src/pkg/templates/page.html ]] || fail "a single package data path was dropped"
-
-repo_pd="$(pkgdata_repo pkgdata-setup)"
-printf 'from setuptools import setup\nsetup()\n' > "$repo_pd/setup.py"
-commit_all "$repo_pd"
-sel="$(release_files "$repo_pd")" || fail "release selection failed for setup.py package data"
-[[ "$(pkgdata_kept "$sel")" == "$pkgdata_want" ]] || fail "setup.py release selection kept the wrong data files: $sel"
-
-for marker in Makefile CMakeLists.txt; do
-    repo_pd="$(pkgdata_repo "pkgdata-$marker")"
-    printf '[build-system]\nrequires = ["setuptools"]\n' > "$repo_pd/pyproject.toml"
-    printf '# build\n' > "$repo_pd/$marker"
-    commit_all "$repo_pd"
-    sel="$(release_files "$repo_pd")" || fail "release selection failed for package data with $marker"
-    [[ -z "$(pkgdata_kept "$sel")" ]] || fail "a $marker build kept Python package data: $sel"
+    printf '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n' > "$repo_pd/pyproject.toml"
+    [[ "$marker" == pyproject.toml ]] || printf '# build\n' > "$repo_pd/$marker"
+    [[ "$marker" != setup.py ]] || rm -f -- "$repo_pd/pyproject.toml"
+    git -C "$repo_pd" add -A -f
+    git -C "$repo_pd" commit -q -m data
+    git -C "$repo_pd" ls-files | grep -v -e '^aur/' -e '^src/pkg/tls\.' > "$tmp/pkgdata.want"
+    sel="$(selected_files filter_shipped_sources "$repo_pd")" || fail "release selection failed with $marker"
+    [[ "$sel" == "$(<"$tmp/pkgdata.want")" ]] || fail "the release selection with $marker is wrong: $sel" "$tmp/pkgdata.want"
+    sel="$(selected_files filter_shipped_sources "$repo_pd" README.md src/pkg/data/)" || fail "release selection failed with exclude"
+    [[ "$sel" == "$(grep -vx -e 'README\.md' -e 'src/pkg/data/.*' "$tmp/pkgdata.want")" ]] \
+        || fail "package.exclude did not drop a readme or package data with $marker: $sel"
+    sel="$(selected_files filter_pkgbuild_sources "$repo_pd")" || fail "scan selection failed with $marker"
+    [[ "$(grep -E '^(README|doc|src|web)' <<< "$sel")" == $'src/demo/__init__.py\nsrc/pkg/__init__.py' ]] \
+        || fail "detection scans documents or data files with $marker: $sel"
 done
 
 # 7. The manifest readers live in lib/manifest-read.sh, a leaf library. Sourcing
@@ -632,7 +481,7 @@ for lib_dir in "$ROOT/lib" "$tmp/nolib"; do
         # shellcheck disable=SC1091
         source "$ROOT/lib/project-metadata.sh" || exit 1
         for fn in pyproject_is_pep517 pyproject_readme_path pyproject_is_compiled _toml_extract \
-            _package_json_description filter_pkgbuild_sources; do
+            _package_json_description filter_pkgbuild_sources filter_shipped_sources; do
             declare -F "$fn" >/dev/null || { echo "missing $fn"; exit 1; }
         done
         for fn in detect_makedepends detect_runtime_deps _pyproject_makedepends; do

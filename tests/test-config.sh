@@ -1143,8 +1143,8 @@ if ! (
     done
     build_file=""
 
-    # In a Git work tree every tracked file counts, also one the source filter drops from the
-    # release tarball: git, archive and signed-tag builds install it.
+    # In a Git work tree every tracked file counts, also one the release tarball
+    # leaves out: git, archive and signed-tag builds install it.
     # expect_git_dest <destination> <label>: the share destination of the current tree.
     expect_git_dest() {
         load_aurgen_config || exit 1
@@ -1173,6 +1173,9 @@ if ! (
         git -C "$PROJECT_ROOT" rm -q --cached "share/$entry"
         expect_git_dest usr/share "$entry no longer tracked"
     done
+    touch "$share/.gitkeep" "$share/.keep"
+    git -C "$PROJECT_ROOT" add share/.gitkeep share/.keep
+    expect_git_dest usr/share "tracked placeholders"
     ln -s ../target "$share/man"
     git -C "$PROJECT_ROOT" add share/man
     expect_git_dest 'usr/share/$pkgname' "tracked symlink"

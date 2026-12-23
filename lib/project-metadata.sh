@@ -97,7 +97,7 @@ detect_license_spdx() {
 }
 
 # Root-level license file names, in the order detection and package() try them.
-# GitHub projects often use LICENSE.md, which the *.md exclusion below would drop.
+# The release tarball ships them whatever package.exclude says.
 LICENSE_FILE_NAMES=(LICENSE LICENSE.txt LICENSE.md LICENCE COPYING COPYING.md)
 
 # Match exact kept paths or directory prefixes ending in a slash.
@@ -124,261 +124,60 @@ pkg_path_is_excluded() {
     return 1
 }
 
-# Print the shell words on stdin, one per line with their quotes removed. Comments and
-# here-document bodies are skipped; commands in $(...) and backticks are scanned too.
-# A leading ./, $srcdir/ or source directory named after $pkgname or $pkgver is dropped, so
-# a word that names a project file is its repo-relative path. The words of a make command are
-# goals, not files (aur_check_make_targets refuses a goal the tarball lacks), except after -f.
-# With phases, only words in the prepare(), build(), check() and package() (also
-# package_<name>()) functions are printed.
-# Usage: _recipe_shell_words [phases]
-_recipe_shell_words() {
-    LC_ALL=C awk -v phases="${1:+1}" -v sq="'" '
-        function add(s) { word = word s; started = 1 }
-        function is_phase(name) { return name ~ /^(prepare|build|check|package(_.*)?)$/ }
-        function flush(    w) {
-            if (!started) return
-            w = word
-            # Assignments and these keywords come before the command name.
-            if (cmd == "" && w !~ /^([A-Za-z_][A-Za-z0-9_]*=|(if|then|elif|else|while|until|do|!|time|[{}])$)/) cmd = w
-            if (!quoted && w == "{") { depth++; cmd = "" }
-            else if (!quoted && w == "}") {
-                if (depth > 0) depth--
-                if (depth == 0) in_phase = 0
-            }
-            else if (phases && depth == 0 && prev == "function") in_phase = is_phase(w)
-            else if ((!phases || in_phase) && w !~ /\n/ && (cmd != "make" || prev ~ /^(-f|--file|--makefile)$/)) {
-                while (sub(/^\.\//, "", w)) continue
-                sub(/^\$(srcdir|[{]srcdir[}])\//, "", w)
-                sub(/^[^\/]*\$[{]?pkg(name|ver)[^\/]*\//, "", w)
-                if (w != "") print w
-            }
-            prev = word; word = ""; started = 0; quoted = 0
-        }
-        # A nested command suspends the word around it.
-        function push(k) {
-            top++
-            kind[top] = k; outer[top] = word; outer_started[top] = started; outer_cmd[top] = cmd
-            arith[top] = arith[top - 1]
-            word = ""; started = 0; quoted = 0; cmd = ""
-        }
-        function pop() {
-            flush()
-            word = outer[top]; started = outer_started[top]; cmd = outer_cmd[top]
-            top--
-        }
-        # Position of the brace that closes the parameter expansion at i.
-        function expansion_end(i,    d, two) {
-            for (; i <= n; i++) {
-                two = substr(text, i, 2)
-                if (two == "${") { d++; i++ }
-                else if (substr(two, 1, 1) == "\\") i++
-                else if (substr(two, 1, 1) == "}") { d--; if (d == 0) return i }
-            }
-            return n
-        }
-        # Queue the here-document whose << is at i; return the last position read.
-        function heredoc(i,    ch, d) {
-            i += 2
-            pending++
-            strip[pending] = (substr(text, i, 1) == "-")
-            if (strip[pending]) i++
-            while (substr(text, i, 1) ~ /[ \t]/) i++
-            for (; i <= n; i++) {
-                ch = substr(text, i, 1)
-                if (ch ~ /[ \t\n;&|<>()]/) break
-                if (ch != sq && ch != "\"" && ch != "\\") d = d ch
-            }
-            delim[pending] = d
-            return i - 1
-        }
-        # Skip the queued bodies after the newline at i; return the newline ending the last one.
-        function skip_bodies(i,    h, e, line) {
-            for (h = 1; h <= pending; h++) {
-                while ((e = index(substr(text, i + 1), "\n")) > 0) {
-                    line = substr(text, i + 1, e - 1)
-                    i += e
-                    if (strip[h]) sub(/^\t+/, "", line)
-                    if (line == delim[h]) break
-                }
-            }
-            pending = 0
-            return i
-        }
-        { text = text $0 "\n" }
-        END {
-            n = length(text)
-            for (i = 1; i <= n; i++) {
-                c = substr(text, i, 1)
-                after = substr(text, i + 1, 1)
-                in_dq = (kind[top] == "\"")
-                if (c == "\\") {
-                    i++
-                    if (after != "\n") {
-                        # Inside double quotes a backslash escapes only these characters.
-                        if (in_dq && index("\"$`\\", after) == 0) add(c)
-                        add(after)
-                        quoted = 1
-                    }
-                } else if (c == "$" && after == "{") {
-                    j = expansion_end(i)
-                    add(substr(text, i, j - i + 1))
-                    i = j
-                } else if (c == "$" && after == "(") {
-                    add("$()")
-                    push("(")
-                    i++
-                } else if (c == "`") {
-                    if (kind[top] == "`") pop()
-                    else { add("$()"); push("`") }
-                } else if (in_dq) {
-                    if (c == "\"") top--
-                    else add(c)
-                } else if (c == "\"") {
-                    add("")
-                    quoted = 1
-                    top++
-                    kind[top] = c; arith[top] = arith[top - 1]
-                } else if (c == sq || (c == "$" && after == sq)) {
-                    ansi = (c == "$")
-                    if (ansi) i++
-                    add("")
-                    quoted = 1
-                    for (i++; i <= n; i++) {
-                        c = substr(text, i, 1)
-                        if (c == sq) break
-                        if (ansi && c == "\\") { i++; c = c substr(text, i, 1) }
-                        add(c)
-                    }
-                } else if (c == "#" && !started) {
-                    i += index(substr(text, i), "\n") - 2
-                } else if (c == "(") {
-                    if (phases && depth == 0 && substr(text, i) ~ /^\([ \t]*\)/) {
-                        # A blank before the parentheses has already ended the name.
-                        in_phase = is_phase(started ? word : prev)
-                        word = ""; started = 0
-                    }
-                    flush()
-                    push(c)
-                    # << is a shift inside (( )) and $(( )).
-                    if (substr(text, i - 1, 1) == "(") arith[top] = 1
-                } else if (c == ")") {
-                    flush()
-                    # An unmatched ) ends a case pattern.
-                    if (kind[top] == "(") pop()
-                    else cmd = ""
-                } else if (c == "<" && after == "<" && !arith[top]) {
-                    flush()
-                    if (substr(text, i + 2, 1) == "<") i += 2
-                    else i = heredoc(i)
-                } else if (c == "\n") {
-                    flush()
-                    prev = ""; cmd = ""
-                    if (pending) i = skip_bodies(i)
-                } else if (c ~ /[ \t;&|<>]/) {
-                    flush()
-                    if (c ~ /[;&|]/) cmd = ""
-                } else {
-                    add(c)
-                }
-            }
-        }'
-}
-
-# Print the words of the recipe lines that can name project files: package.prepare, build,
-# check and post_package, and the phase functions of a hand-written (stamp-less) PKGBUILD.0.
-# pkg_recipe_scan=config leaves the template out, pkg_recipe_scan=none prints nothing.
-_pkg_recipe_words() {
-    local template="${PKGBUILD0:-${AUR_DIR:+$AUR_DIR/PKGBUILD.0}}" scan="${pkg_recipe_scan:-all}"
-    local -a lines=(
-        ${PKG_PREPARE[@]+"${PKG_PREPARE[@]}"} ${PKG_BUILD[@]+"${PKG_BUILD[@]}"}
-        ${PKG_CHECK:+"$PKG_CHECK"} ${PKG_POST_PACKAGE[@]+"${PKG_POST_PACKAGE[@]}"}
-    )
-    [[ "$scan" != none ]] || return 0
-    if (( ${#lines[@]} )); then
-        printf '%s\n' "${lines[@]}" | _recipe_shell_words
-    fi
-    if [[ "$scan" == all && -f "$template" && ! -f "$(dirname -- "$template")/.PKGBUILD.0.stamp" ]]; then
-        _recipe_shell_words phases < "$template"
-    fi
-}
-
-# Print the paths on stdin that filter_pkgbuild_sources keeps only because a recipe line
-# names them. The archive selection calls this once per tarball, so it also logs to stderr
-# the files the filter keeps as Python package data.
-# Usage: pkg_recipe_kept_files [gitlinks-file]
-pkg_recipe_kept_files() {
-    local name
-    local -A named=()
-    local -a paths=() selected=()
-    mapfile -t selected
-    (( ${#selected[@]} )) || return 0
-    printf '%s\n' "${selected[@]}" \
-        | pkg_recipe_scan=none pkg_log_package_data=1 filter_pkgbuild_sources "${1:-}" >/dev/null || true
-    while IFS= read -r name; do
-        named["$name"]=1
-    done < <(_pkg_recipe_words)
-    for name in "${selected[@]}"; do
-        if [[ -n "$name" && -n "${named[$name]+x}" ]]; then
-            paths+=("$name")
-        fi
-    done
-    (( ${#paths[@]} )) || return 0
-    named=()
-    while IFS= read -r name; do
-        named["$name"]=1
-    done < <(printf '%s\n' "${paths[@]}" | pkg_recipe_scan=none filter_pkgbuild_sources "${1:-}")
-    for name in "${paths[@]}"; do
-        [[ -n "${named[$name]+x}" ]] || printf '%s\n' "$name"
-    done
-}
-
-# Whether <path> lies in or below a directory filter_pkgbuild_sources put in package_dirs.
-_pkg_in_python_package() {
-    local dir="$1"
-    while [[ "$dir" == */* ]]; do
-        dir="${dir%/*}"
-        [[ -z "${package_dirs[$dir]+x}" ]] || return 0
-    done
+# Whether the source scans pass over <path>: aurgen's own output, build output, caches,
+# vendored modules and everything whose name starts with a dot.
+_pkg_in_unscanned_tree() {
+    case "$1" in
+        .*|*/.*) return 0 ;;
+        aur/*|build/*|dist/*|out/*|target/*|node_modules/*|coverage/*|docs/_build/*) return 0 ;;
+    esac
     return 1
 }
 
-# Filter files for PKGBUILD source array, applying all recommended exclusions
-# shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
-filter_pkgbuild_sources() {
-    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path="" buildsys
+# Whether the source scans pass over <path> because its type is no source and no script.
+_pkg_is_unscanned_type() {
+    case "$1" in
+        go.mod|*/go.mod) return 1 ;;
+        # Compiled artifacts
+        *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.dSYM) return 0 ;;
+        # Version files
+        VERSION|version|VERSION.txt|version.txt) return 0 ;;
+        # Documents, archives, images and editor leftovers
+        *.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz) return 0 ;;
+    esac
+    return 1
+}
+
+# Whether the name of <path> marks a private key, a certificate, a signature or credentials.
+_pkg_is_secret_path() {
+    local path="/$1"
+    # A backup or editor copy of such a file is one too.
+    case "$path" in
+        *~) path="${path%\~}" ;;
+        *.bak|*.orig|*.sw[op]) path="${path%.*}" ;;
+    esac
+    case "$path" in
+        # A template of a settings file and the source code that handles secrets hold none.
+        */.env.example|*/.env.sample|*/.env.template|/secrets.go|/secrets.rs|/secrets.[ch]|/secrets.cpp|/secrets.hpp) return 1 ;;
+        */.env|*/.env.*|/secrets.*|*.token|*.secret|*.password|*.passwd|*.credentials) return 0 ;;
+        *.key|*.pem|*.crt|*.csr|*.pfx|*.p12|*.jks|*.keystore|*.asc|*.gpg|*.age|*.enc|*.dec) return 0 ;;
+        */.netrc|*/.pypirc|*/.git-credentials|*/.htpasswd|*/.pgpass|*/.docker/config.json|*/.dockercfg) return 0 ;;
+        */.envrc|*/.my.cnf|*/.mylogin.cnf|*/.vault-token|*/.s3cfg|*/.boto) return 0 ;;
+        */id_rsa|*/id_dsa|*/id_ecdsa|*/id_ed25519|*/.ssh/*|*/.gnupg/*|*/.aws/*|*/.kube/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Print the paths on stdin that a release tarball ships (ship), or the ones that build system,
+# architecture and dependency detection look at (scan). package.keep paths and the root license
+# files pass both, and package.exclude drops any other path from both.
+# Usage: _pkg_select_paths ship|scan [gitlinks-file]
+_pkg_select_paths() {
+    local selection="$1" gitlinks_file="${2:-}"
+    local name file="" pattern_licenses=1 has_gitlinks=0 is_gitlink=0 dir_path=""
     local -a files=()
-    local -A gitlinks=() readme_paths=() recipe_paths=() package_dirs=()
+    local -A gitlinks=()
     mapfile -t files
-    buildsys="$(detect_buildsys "${PROJECT_ROOT:-.}")"
-    # The readmes a PEP 517 manifest names ship unless package.exclude names them:
-    # the build backend aborts without them. Only when the generated build runs
-    # that backend; a Makefile or CMake build never reads the manifest.
-    if [[ "$buildsys" == python-pep517 ]]; then
-        while IFS= read -r name; do
-            if [[ -n "$name" ]]; then
-                readme_paths["$name"]=1
-            fi
-        done < <(pyproject_readme_path "${PROJECT_ROOT:-.}")
-    fi
-    # So do the files a configured line or a hand-written template names: the recipe
-    # fails without them.
-    while IFS= read -r name; do
-        recipe_paths["$name"]=1
-    done < <(_pkg_recipe_words)
-    # A Python build can install the data files inside a package directory (one holding a
-    # tracked __init__.py, below the root), and the program fails at run time without them.
-    # The input may be a few paths only, so the index names package directories too.
-    if [[ "$buildsys" == python-pep517 || "$buildsys" == python ]]; then
-        while IFS= read -r name; do
-            if [[ "$name" == */__init__.py ]]; then
-                package_dirs["${name%/*}"]=1
-            fi
-        done < <(
-            printf '%s\n' ${files[@]+"${files[@]}"}
-            aurgen_ls_files "${PROJECT_ROOT:-.}" ':(glob)**/__init__.py' 2>/dev/null || true
-        )
-    fi
     # Git lists gitlinks (mode 160000) without a trailing slash; match them as
     # directories against slash-terminated keep/exclude and built-in directory
     # rules without applying directory rules to regular files or file-only rules
@@ -425,50 +224,47 @@ filter_pkgbuild_sources() {
         if pkg_path_is_excluded "$file" || { (( is_gitlink )) && pkg_path_is_excluded "$dir_path"; }; then
             continue
         fi
-        if (( ! is_gitlink )) && [[ -n "$file" && -n "${readme_paths[$file]+x}${recipe_paths[$file]+x}" ]]; then
-            printf '%s\n' "$file"
+        if (( is_gitlink )); then
+            # No tarball can hold a submodule: one in doc/ or an unscanned tree is left out,
+            # any other one is selected and refused (aurgen_select_archive_files).
+            if [[ "$dir_path" != doc/* ]] && ! _pkg_in_unscanned_tree "$dir_path"; then
+                printf '%s\n' "$file"
+            fi
             continue
         fi
-        # Exclude directories
-        if [[ "$dir_path" == .git/* || "$dir_path" == aur/* || "$dir_path" == doc/* || "$dir_path" == build/* || "$dir_path" == dist/* || "$dir_path" == out/* || "$dir_path" == target/* || "$dir_path" == node_modules/* || "$dir_path" == coverage/* || "$dir_path" == .tox/* || "$dir_path" == .pytest_cache/* || "$dir_path" == .mypy_cache/* || "$dir_path" == .cache/* || "$dir_path" == .eggs/* || "$dir_path" == .gradle/* || "$dir_path" == .idea/* || "$dir_path" == .vscode/* || "$dir_path" == docs/_build/* || "$dir_path" == doc/_build/* ]]; then
+        [[ "$file" != aur/* ]] || continue
+        if _pkg_is_secret_path "$file"; then
+            if [[ "$selection" == ship && -n "${pkg_warn_secrets:-}" ]]; then
+                # mode is the caller's (aurgen_select_archive_files).
+                printf '%sLeaving %s out of the tarball because its name matches a key or secret file pattern; list it in package.keep to ship it.\n' \
+                    "${mode:+[$mode] }" "$file" >&2
+            fi
             continue
         fi
-        # Exclude dotfiles and files in dot-directories
-        if [[ "$file" == .* || "$file" == */.* ]]; then
+        if [[ "$selection" == scan ]] && { _pkg_in_unscanned_tree "$file" || _pkg_is_unscanned_type "$file"; }; then
             continue
-        fi
-        if (( ! is_gitlink )); then
-            # Exclude compiled artifacts and private keys
-            case "$file" in
-                *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.dSYM|*.key|*.pem) continue ;;
-            esac
-            # Exclude secret/config files
-            case "$file" in
-                .env|.env.*|secrets.*|*.token|*.secret|*.password|*.passwd|*.credentials|*.pem|*.crt|*.csr|*.pfx|*.p12|*.jks|*.keystore|*.asc|*.gpg|*.age|*.enc|*.dec) continue ;;
-            esac
-            # Exclude version files
-            case "$file" in
-                VERSION|version|VERSION.txt|version.txt) continue ;;
-            esac
-            # Exclude the other file patterns, except data files of a Python package
-            case "$file" in
-                go.mod|*/go.mod) ;;
-                *.bin|*.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz)
-                    _pkg_in_python_package "$file" || continue
-                    if [[ -n "${pkg_log_package_data:-}" ]]; then
-                        # mode is the caller's (aurgen_select_archive_files).
-                        printf '%sKeeping %s in the tarball because it is in a Python package directory; list it in package.exclude to drop it.\n' \
-                            "${mode:+[$mode] }" "$file" >&2
-                    fi
-                    ;;
-            esac
         fi
         printf '%s\n' "$file"
     done
 }
 
-# Write the index's gitlink (mode 160000) paths to <file>, one per line, for
-# filter_pkgbuild_sources. Outside a git work tree, or when git fails, <file> is empty.
+# Select the files the release tarball ships: every path except aur/, key and secret files
+# and package.exclude. With pkg_warn_secrets set, each key or secret file left out is named
+# on stderr. Usage: filter_shipped_sources [gitlinks-file]
+# shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
+filter_shipped_sources() {
+    _pkg_select_paths ship "${1:-}"
+}
+
+# Select the files build system, architecture and dependency detection look at; the release
+# tarball ships more (filter_shipped_sources). Usage: filter_pkgbuild_sources [gitlinks-file]
+# shellcheck disable=SC2120 # Stamp selection passes an optional list of gitlinks.
+filter_pkgbuild_sources() {
+    _pkg_select_paths scan "${1:-}"
+}
+
+# Write the index's gitlink (mode 160000) paths to <file>, one per line, for the
+# source filters. Outside a git work tree, or when git fails, <file> is empty.
 # Usage: pkg_write_gitlinks <file>
 pkg_write_gitlinks() {
     { git -C "${PROJECT_ROOT:-.}" ls-files --stage -z 2>/dev/null \
@@ -502,16 +298,16 @@ aurgen_owner_override_url() {
     printf 'https://github.com/%s/%s\n' "$GH_USER" "${REPO_NAME:-${PKGNAME:-}}"
 }
 
-# Tracked files the active source mode ships, one per line. A release tarball holds the
-# filtered local files. archive and signed-tag build from a full checkout of the tag; its
-# aur/ holds generated output, left out unless kept so regenerating it changes nothing.
-# package.exclude paths stay out of dependency detection in every mode.
-# [gitlinks-file] lists submodule paths, matched as directories (see filter_pkgbuild_sources).
+# Tracked files the active source mode ships, one per line. A release tarball holds what
+# filter_shipped_sources selects. archive and signed-tag build from a full checkout of the
+# tag; its aur/ holds generated output, left out unless kept so regenerating it changes
+# nothing. package.exclude paths stay out of dependency detection in every mode.
+# [gitlinks-file] lists submodule paths, matched as directories (see _pkg_select_paths).
 # Usage: pkg_shipped_source_files [gitlinks-file]
 pkg_shipped_source_files() {
     local file gitlinks_file="${1:-}" dir_path name
     if [[ "$(pkg_source_mode)" == release ]]; then
-        aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources "$gitlinks_file"
+        aurgen_ls_files "$PROJECT_ROOT" | filter_shipped_sources "$gitlinks_file"
         return
     fi
     local -A gitlinks=()
@@ -535,34 +331,27 @@ pkg_shipped_source_files() {
     done
 }
 
-# Whether the tracked-file dependency scan of a full checkout skips <path>: tests and docs
-# in every mode, and, unless kept, dot-paths and build or vendor trees, which the release
-# filter drops too. Usage: pkg_checkout_path_is_unscanned <repo-path>
-pkg_checkout_path_is_unscanned() {
+# Whether the tracked-file dependency scan skips <path>: tests and docs, and, unless kept,
+# what the other source scans pass over. Usage: pkg_path_is_unscanned <repo-path>
+pkg_path_is_unscanned() {
     case "$1" in
         tests/*|test/*|doc/*|docs/*) return 0 ;;
+        # The text of a root license file decides license=, whatever the file's type.
+        LICENSE*|LICENCE*|COPYING*) [[ "$1" == */* ]] || return 1 ;;
     esac
     pkg_path_is_kept "$1" && return 1
-    case "$1" in
-        aur/*|.*|*/.*|build/*|dist/*|out/*|target/*|node_modules/*|coverage/*) return 0 ;;
-    esac
-    return 1
+    _pkg_in_unscanned_tree "$1" || _pkg_is_unscanned_type "$1"
 }
 
-# The files a PKGBUILD.0 stamp covers: the release filter's output, or in a checkout mode
-# the shipped files the dependency scan reads, so edits to tests, docs, CI or dotfiles
-# (aurgen rewrites .gitattributes itself) leave PKGBUILD.0 current. The copy-rule scan
-# reads every shipped file under a copy root, so those stay even in an unscanned tree
-# such as dist/; the root resolution and exclusions follow _runtime_fill_copy_rules
-# (lib/detect-deps.sh).
+# The files a PKGBUILD.0 stamp covers: the shipped files the dependency scan reads, so edits
+# to tests, docs, CI or dotfiles (aurgen rewrites .gitattributes itself) leave PKGBUILD.0
+# current. The copy-rule scan reads every shipped file under a copy root, so those stay
+# even in an unscanned tree such as dist/; the root resolution and exclusions follow
+# _runtime_fill_copy_rules (lib/detect-deps.sh).
 # Usage: pkgbuild0_stamp_files [gitlinks-file]
 pkgbuild0_stamp_files() {
     local file rule src excludes exclude real root_real i
     local -a rules=() prefixes=() prefix_excludes=() patterns=()
-    if [[ "$(pkg_source_mode)" == release ]]; then
-        pkg_shipped_source_files "${1:-}"
-        return
-    fi
     if declare -F get_copy_directories >/dev/null 2>&1 \
         && root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null); then
         mapfile -t rules < <(get_copy_directories 2>/dev/null)
@@ -583,7 +372,7 @@ pkgbuild0_stamp_files() {
         done
     fi
     pkg_shipped_source_files "${1:-}" | while IFS= read -r file; do
-        if ! pkg_checkout_path_is_unscanned "$file"; then
+        if ! pkg_path_is_unscanned "$file"; then
             printf '%s\n' "$file"
             continue
         fi
@@ -604,7 +393,7 @@ pkgbuild0_stamp_files() {
 
 # Print <repo-path> as a .gitattributes pattern that matches only that path: anchored with
 # a leading /, glob characters escaped (git reads every line as a wildmatch pattern, while
-# filter_pkgbuild_sources compares literal paths), then C-quoted when it holds a space,
+# the source filters compare literal paths), then C-quoted when it holds a space,
 # tab, quote or backslash. [glob-suffix] (for example ** for a directory) stays unescaped.
 _gitattr_pattern() {
     local p="$1" suffix="${2:-}"
@@ -653,7 +442,7 @@ _gitattr_write_contents() {
 
 # Generate or merge .gitattributes to mark excluded files as export-ignore
 # Usage: generate_gitattributes_from_filter
-# This ensures that only filtered files are included in source tarballs and VCS-based AUR packages
+# The tag archive an archive source downloads then leaves out what the release tarball does.
 
 generate_gitattributes_from_filter() {
     (( ${dry_run:-0} == 0 )) || return 0
@@ -686,7 +475,7 @@ generate_gitattributes_from_filter() {
     # Submodules excluded by a slash-terminated rule get export-ignore too.
     gitlinks_file=$(mktemp "${TMPDIR:-/tmp}/aurgen-gitlinks.XXXXXX") || return 1
     pkg_write_gitlinks "$gitlinks_file"
-    if ! filtered_files=$(filter_pkgbuild_sources "$gitlinks_file" <<< "$all_files"); then
+    if ! filtered_files=$(filter_shipped_sources "$gitlinks_file" <<< "$all_files"); then
         rm -f -- "$gitlinks_file"
         return 1
     fi
@@ -933,7 +722,7 @@ pkgbuild0_has_configured_install() {
 # Checksums of the files baked into PKGBUILD.0, one per line.
 # A missing file is a blank line so creating it later still mismatches.
 # VERSION is included because, without a tag, it is pkgver.
-# The index records of the files the source mode scans cover staged or committed changes.
+# The index records of the files dependency detection reads cover staged or committed changes.
 # The latest tag (pkgver) and the aurgen version (generator output) follow,
 # so a new release tag or an aurgen upgrade regenerates PKGBUILD.0.
 # Usage: pkgbuild0_input_stamp [config_file] [header_file]
@@ -956,10 +745,6 @@ pkgbuild0_input_stamp() {
         fi
     fi
     local file sum scanned="" gitlinks_file=""
-    # Only a generated template has a stamp, and its text is output, not input. Otherwise
-    # its first stamp, written before the stamp file exists, would scan it as hand-written.
-    # shellcheck disable=SC2034 # Read by _pkg_recipe_words
-    local pkg_recipe_scan=config
     for file in "$config_file" "$header_file" "$PROJECT_ROOT/VERSION" "$PROJECT_ROOT/Makefile" "$PROJECT_ROOT/README.md"; do
         if [[ -f "$file" ]]; then
             sum=$(sha256sum -- "$file")
@@ -978,12 +763,10 @@ pkgbuild0_input_stamp() {
     fi
     scanned=$(pkgbuild0_stamp_files "$gitlinks_file" 2>/dev/null \
         | xargs -r -d '\n' git -c core.quotePath=off --literal-pathspecs -C "$PROJECT_ROOT" ls-files -s -- 2>/dev/null) || scanned=""
-    # makedepends detection looks at the names the release filter selects (a first .c,
-    # .vala, .po or .adoc file, in tests/ or docs/ too). A checkout stamp leaves those trees
-    # out, so their names count here while edits to their contents still do not.
-    if [[ "$(pkg_source_mode)" != release ]]; then
-        scanned+=$'\n'$({ aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources; } 2>/dev/null || true)
-    fi
+    # makedepends detection looks at the names filter_pkgbuild_sources selects (a first .c,
+    # .vala, .po or .adoc file, in tests/ or docs/ too). The stamp leaves those trees out,
+    # so their names count here while edits to their contents still do not.
+    scanned+=$'\n'$({ aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources; } 2>/dev/null || true)
     sum=$(printf '%s' "$scanned" | sha256sum)
     printf '%s\n' "${sum%% *}"
     # The index records miss an edit that is not staged yet, which local mode still packages;

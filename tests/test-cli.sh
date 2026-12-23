@@ -123,7 +123,7 @@ for guide in doc/AUR.md doc/DEVELOPER_GUIDE.md; do
 done
 
 # CONTRIBUTING.md is the page GitHub shows on a pull request, so it must name the local gate and
-# point at the developer guide. .gitattributes export-ignores .github/, so an exported tree may lack it.
+# point at the developer guide. An exported tree may come from a release that export-ignored .github/.
 contributing="$ROOT/.github/CONTRIBUTING.md"
 if [[ ! -f "$contributing" ]]; then
     printf 'SKIP: .github/CONTRIBUTING.md absent (exported source tree), local gate row not run\n'
@@ -806,7 +806,7 @@ else
                 load_aurgen_config || exit 1
                 gen_pkgbuild0
             ) || { echo "gen_pkgbuild0 failed"; exit 1; }
-            # gen_pkgbuild0 rewrites the export-ignore block from package.keep; the tracked file must match.
+            # gen_pkgbuild0 rewrites the export-ignore block; the tracked file must match.
             cmp -- "$ROOT/.gitattributes" "$own/.gitattributes" || { diff -u -- "$ROOT/.gitattributes" "$own/.gitattributes"; exit 1; }
             cd "$own" || exit 1
             # shellcheck disable=SC1091 # Generated at run time.

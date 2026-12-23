@@ -514,10 +514,9 @@ _pkgbuild0_emit_header() {
     # SOURCE_FILES stays populated for callers. Release source= is one tarball name.
     SOURCE_FILES=()
     if git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        # Use filter_pkgbuild_sources to ensure only allowed files are included
         while IFS= read -r file; do
             SOURCE_FILES+=("$file")
-        done < <(aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources)
+        done < <(aurgen_ls_files "$PROJECT_ROOT" | filter_shipped_sources)
         if [[ ${#SOURCE_FILES[@]} -eq 0 ]]; then
             echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: git ls-files returned no files after exclusions.${RESET:-}" >&2
         fi
@@ -833,6 +832,8 @@ EOF
                 ;;
             python-pep517)
                 cat >> "$PKGBUILD0" <<'EOB'
+    # package() installs dist/*.whl: a wheel of another version there would stop it.
+    rm -f dist/*.whl
     python -m build --wheel --no-isolation
 EOB
                 ;;
@@ -1225,6 +1226,15 @@ copy_tree() {
     local -a parts=()
     for file in "${files[@]}"; do
         IFS= read -r -d '' relpath < <(realpath -sz --relative-to="$abs_src" -- "$file") || return 1
+        # An executable rule installs programs, not the notes and leftovers beside them. Files in
+        # a subdirectory are data that a program can need.
+        if (( 8#$mode & 8#111 )); then
+            case "$relpath" in
+                .*) continue ;;
+                */*) ;;
+                README|README.*|*.md|*~|*.bak|*.orig|*.sw[op]) continue ;;
+            esac
+        fi
         rest="$destbase/$relpath"
         parts=()
         while [[ -n "$rest" ]]; do
@@ -1265,6 +1275,8 @@ copy_tree() {
                 mkdir -m755 -- "$cur" || return 1
             fi
         done
+        # Git keeps no empty directory, so a placeholder stands for its directory.
+        [[ "${parts[last]}" != .gitkeep && "${parts[last]}" != .keep ]] || continue
         dest="${cur%/}/${parts[last]}"
         if [[ -L "$dest" || -d "$dest" ]]; then
             printf 'Copy destination %s/%s targets existing symlink or directory %s\n' "$destbase" "$relpath" "$dest" >&2
@@ -1404,6 +1416,8 @@ EOB
         pack_target=("$PWD")
     fi
     rm -rf -- "$srcdir"/.aurgen-npm-pack.*
+    # npm leaves out what a .gitignore lists, such as the build output, unless an .npmignore is beside it.
+    find . -name node_modules -prune -o -name .gitignore -exec rm -f -- {} + || return 1
     pack_dir=$(mktemp -d -- "$srcdir/.aurgen-npm-pack.XXXXXX") || return 1
     tarball=$(npm pack "${pack_target[@]}" --pack-destination "$pack_dir" --no-json --foreground-scripts=false) ||
         { rm -rf -- "$pack_dir"; return 1; }

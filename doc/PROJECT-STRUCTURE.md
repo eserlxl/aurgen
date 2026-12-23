@@ -51,7 +51,7 @@ Helper libraries and mode scripts that provide the core functionality:
 - `tool-mapping.sh` — Tool to package mapping for Arch Linux
 - `expand-mapping.sh` — Tool mapping expansion and update system
 - `gen-pkgbuild0.sh` — PKGBUILD generation with install function creation
-- `project-metadata.sh` — Read-only project inspection, license SPDX detection, source filtering, and input-stamp calculation
+- `project-metadata.sh` — Read-only project inspection, license SPDX detection, selection of the tracked files the tarball ships and detection scans, and input-stamp calculation
 - `manifest-read.sh` — Read-only `pyproject.toml` and `package.json` readers; a leaf library that `project-metadata.sh` and `detect-deps.sh` both source (`detect-deps.sh` sources `project-metadata.sh`, never the reverse)
 - `check-pkgbuild0.sh` — PKGBUILD validation and checking
 - `config.sh` — Loading and validating `aur/aurgen.install.yaml`

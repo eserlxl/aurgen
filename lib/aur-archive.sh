@@ -646,10 +646,10 @@ aur_create_tarball() {
     aurgen_write_artifact "$2" _aur_write_tarball "$1" "${3:-}"
 }
 
-# Define filter_pkgbuild_sources when this file is sourced without the metadata helpers.
+# Define filter_shipped_sources when this file is sourced without the metadata helpers.
 _aur_load_source_filter() {
     local _meta_dir
-    declare -F filter_pkgbuild_sources >/dev/null 2>&1 && return 0
+    declare -F filter_shipped_sources >/dev/null 2>&1 && return 0
     _meta_dir="${LIB_INSTALL_DIR:-}"
     if [[ -z "$_meta_dir" || ! -f "$_meta_dir/project-metadata.sh" ]]; then
         _meta_dir="$(dirname -- "${BASH_SOURCE[0]}")"
@@ -662,12 +662,16 @@ _aur_load_source_filter() {
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" scratch submodules file
+    local mode="$1" selected="$2" scratch submodules warn_secrets=""
     shift 2
     _aur_load_source_filter || exit 1
     scratch=$(mktemp -d) || exit 1
     trap 'rm -rf -- "$scratch"' EXIT
     submodules="$scratch/submodules"
+    # An archive or signed-tag aur run only checks the selection; it builds no tarball from it.
+    if [[ "$mode" == local || "${PKG_SOURCE:-release}" == release ]]; then
+        warn_secrets=1
+    fi
     if ! git -C "$PROJECT_ROOT" "$@" |
         LC_ALL=C awk -v RS='\0' -v mode="$mode" '
             /\n/ {
@@ -679,16 +683,9 @@ aurgen_select_archive_files() (
                 if ($1 == "160000") print path > "/dev/fd/3"
                 print path
             }' 3>| "$submodules" > "$scratch/paths" ||
-        ! filter_pkgbuild_sources "$submodules" < "$scratch/paths" >| "$selected"; then
+        ! pkg_warn_secrets="$warn_secrets" filter_shipped_sources "$submodules" < "$scratch/paths" >| "$selected"; then
         err "[$mode] Failed to list project files"
         exit 1
-    fi
-    # An archive or signed-tag aur run only checks the selection; it builds no tarball from it.
-    if [[ "$mode" == local || "${PKG_SOURCE:-release}" == release ]] &&
-        declare -F pkg_recipe_kept_files >/dev/null 2>&1; then
-        while IFS= read -r file; do
-            log "[$mode] Keeping $file in the tarball because a recipe line names it; list it in package.exclude to drop it."
-        done < <(pkg_recipe_kept_files "$submodules" < "$selected")
     fi
 
     [[ -s "$submodules" ]] || exit 0

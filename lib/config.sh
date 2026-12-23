@@ -480,7 +480,7 @@ _buildsys_installs_project() {
 
 # Print the paths below the project directory <tree>, relative to it, one per line; a
 # directory ends in a slash. In a Git work tree these are all tracked files, so an untracked
-# or ignored file never counts. The source filter does not apply: it shapes only the release
+# or ignored file never counts. package.exclude does not apply: it shapes only the release
 # tarball, while git, archive and signed-tag builds install every tracked file. Elsewhere
 # they are the first two levels of the directory.
 # Usage: _copy_source_paths <tree>
@@ -545,7 +545,8 @@ _default_copy_destination() {
         name="$(printf '%s' "$name" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
         paths="$(_copy_source_paths "$tree")" || true
         while IFS= read -r path; do
-            [[ -n "$path" ]] || continue
+            # copy_tree installs no placeholder file.
+            [[ -n "$path" && "$path" != .gitkeep && "$path" != .keep ]] || continue
             entry="${path%%/*}"
             # copy_tree installs a symlink as a link, so a linked directory is a loose entry.
             if [[ "$path" == */* ]]; then
@@ -570,13 +571,26 @@ _default_copy_destination() {
     printf '%s\n' "$dest"
 }
 
+# Whether copy_tree (lib/gen-pkgbuild0.sh) installs nothing for a file: a placeholder that
+# only keeps its directory in Git, and what an executable rule leaves out.
+# Usage: copy_rule_skips <octal mode> <path below the source>
+copy_rule_skips() {
+    case "/$2" in
+        */.gitkeep|*/.keep) return 0 ;;
+        /.*) (( 8#$1 & 8#111 )) ;;
+        /*/*) return 1 ;;
+        /README|/README.*|*.md|*~|*.bak|*.orig|*.sw[op]) (( 8#$1 & 8#111 )) ;;
+        *) return 1 ;;
+    esac
+}
+
 # Print the installed path, without a leading slash, of each tracked regular file that the
 # etc copy rules among <rule>... put under etc/, one per line. Only files the active source
-# mode ships count, since makepkg warns about a backup entry the package does not hold.
+# mode installs count, since makepkg warns about a backup entry the package does not hold.
 # $pkgname in a destination is expanded, because backup=() entries are written as literals.
 # Usage: _etc_backup_files <pkgname> <rule as get_copy_directories prints it>...
 _etc_backup_files() {
-    local pkgname="$1" rule src dest excludes root real prefix="" shipped file path part exclude
+    local pkgname="$1" rule src dest perms excludes root real prefix="" shipped file path part exclude
     local -a parts=() patterns=()
     local -A seen=()
     shift
@@ -591,7 +605,7 @@ _etc_backup_files() {
     _config_load_project_metadata pkg_shipped_source_files
     shipped="$(pkg_shipped_source_files 2>/dev/null)" || return 0
     for rule in "$@"; do
-        IFS=':' read -r src dest _ excludes <<< "$rule"
+        IFS=':' read -r src dest perms excludes <<< "$rule"
         [[ "$src" == etc ]] || continue
         # copy_tree drops empty and "." destination components.
         IFS='/' read -ra parts <<< "${dest//\$pkgname/"$pkgname"}"
@@ -605,6 +619,7 @@ _etc_backup_files() {
             [[ -n "$file" && "$file" == "$prefix"* ]] || continue
             [[ -f "$root/$file" && ! -L "$root/$file" ]] || continue
             path="${file#"$prefix"}"
+            ! copy_rule_skips "$perms" "$path" || continue
             for exclude in "${patterns[@]}"; do
                 exclude="$(_yaml_trim "$exclude")"
                 # Copy-rule exclusions are glob patterns, so $exclude stays unquoted.
@@ -1104,7 +1119,8 @@ _write_config_template() {
 # prepare lines are shell code for a prepare() run in the source tree before build().
 # build lines replace the generated build() body (build_vars, cmake_args and meson_args
 # then have no effect); package() still expects the detected build system's output.
-# keep preserves exact repo-relative paths or directory prefixes ending in /.
+# keep ships exact repo-relative paths or directory prefixes ending in / that the release
+# tarball leaves out by default: key and secret files such as *.pem, and aur/.
 # exclude drops exact repo-relative paths or directory prefixes ending in / from package sources.
 # package:
 #   name: linux-mytool

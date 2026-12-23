@@ -2408,8 +2408,8 @@ mkdir -p "$outside27/tools" "$repo27/tools" "$repo27/scripts/share" "$repo27/bin
 printf '#!/bin/sh\nrsync -a a b\naurgen_outside_sentinel\n' > "$outside27/tools/run.sh"
 printf '#!/bin/sh\njq .\n' > "$repo27/tools/run.sh"
 printf '#!/bin/sh\nwget -q x\n' > "$repo27/scripts/share/fetch.sh"
-# The release filter drops *.bin; a checkout ships it, and its shebang marks it a script.
-printf '#!/bin/sh\ncurl -fsS x\n' > "$repo27/bin/vcs-only.bin"
+# A shebang marks a script whatever its name.
+printf '#!/bin/sh\ncurl -fsS x\n' > "$repo27/bin/plain.bin"
 # package.exclude keeps examples/ out of dependency detection in every source mode.
 printf '#!/bin/sh\npatch -p1 < x\n' > "$repo27/examples/demo.sh"
 printf 'notes\n' > "$repo27/docs/notes.txt"
@@ -2453,9 +2453,9 @@ check_outside27() {
 
 got27="$(scan27 '' '' 2>"$tmp/scan27a.err")" || fail "release tracked scan failed" "$tmp/scan27a.err"
 check_outside27 "release tracked scan" "$got27" "$tmp/scan27a.err"
-[[ " $got27 " == *" wget "* ]] || fail "release tracked scan missed a shipped script (got: $got27)"
-for unwanted in curl zip unzip patch; do
-    [[ " $got27 " != *" $unwanted "* ]] || fail "release tracked scan read a file the release does not ship: $unwanted (got: $got27)"
+[[ " $got27 " == *" curl "* && " $got27 " == *" wget "* ]] || fail "release tracked scan missed a shipped script (got: $got27)"
+for unwanted in zip unzip patch; do
+    [[ " $got27 " != *" $unwanted "* ]] || fail "release tracked scan read a CI, aur/ or excluded script: $unwanted (got: $got27)"
 done
 
 got27="$(scan27 '' '' 'share:usr/share/demo::' 'ext:usr/lib/demo::' 2>"$tmp/scan27b.err")" || fail "copy-rule scan failed" "$tmp/scan27b.err"
@@ -2500,5 +2500,5 @@ printf 'more\n' >> "$repo27/docs/notes.txt"
 [[ "$(stamp27)" == "$stamp27_before" ]] || fail "a docs/ edit invalidated a signed-tag PKGBUILD.0 stamp"
 printf 'echo changed\n' >> "$repo27/examples/demo.sh"
 [[ "$(stamp27)" == "$stamp27_before" ]] || fail "a package.exclude path invalidated a signed-tag PKGBUILD.0 stamp"
-printf 'echo changed\n' >> "$repo27/bin/vcs-only.bin"
+printf 'echo changed\n' >> "$repo27/bin/plain.bin"
 [[ "$(stamp27)" != "$stamp27_before" ]] || fail "a script the signed-tag checkout ships did not change the stamp"

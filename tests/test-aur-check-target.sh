@@ -616,28 +616,30 @@ check_command 'make integration' || fail "a variable-defined Make target should 
 grep -Fq 'dynamic target' "$tmp/run.out" || fail "expected a dynamic Makefile target warning"
 
 # A tracked file is an up-to-date goal only if the source mode delivers it. The release
-# filter drops README.md, and no rule creates it.
+# filter drops server.key, and no rule creates it.
 repo="$(new_repo filtered-goal)"
+touch "$repo/server.key"
+git -C "$repo" add server.key
 commit_makefile "$repo" $'all:\n\t@true\n'
 git -C "$repo" tag v1.0.0
-write_config "$repo" "make README.md"
+write_config "$repo" "make server.key"
 if run_aur "$repo"; then
-    fail "a release check() running make README.md should fail when the filter drops README.md"
+    fail "a release check() running make server.key should fail when the filter drops server.key"
 fi
-grep -Fq "$(refuse_msg README.md | sed 's/ Tag a release.*//') The tracked README.md is left out of the release tarball; list it in package.keep" "$tmp/run.err" ||
-    fail "expected the refusal to name the filtered README.md"
-printf 'package:\n  check: make README.md\n  keep: [README.md]\n' > "$repo/aur/aurgen.install.yaml"
-run_aur "$repo" || fail "make README.md should pass when package.keep ships README.md"
-grep -Fq "README.md" "$tmp/run.out" && fail "a delivered README.md goal should not warn"
+grep -Fq "$(refuse_msg server.key | sed 's/ Tag a release.*//') The tracked server.key is left out of the release tarball; list it in package.keep" "$tmp/run.err" ||
+    fail "expected the refusal to name the filtered server.key"
+printf 'package:\n  check: make server.key\n  keep: [server.key]\n' > "$repo/aur/aurgen.install.yaml"
+run_aur "$repo" || fail "make server.key should pass when package.keep ships server.key"
+grep -Fq "server.key" "$tmp/run.out" && fail "a delivered server.key goal should not warn"
 # archive and signed-tag recipes enter the source directory before make.
 archive_cd='cd "${srcdir}/demo-$pkgver" && '
 signed_cd='cd "$srcdir/$pkgname" && '
-check_command "${signed_cd}make README.md" signed-tag || fail "a signed-tag checkout delivers every tracked file"
-[[ ! -s "$tmp/run.out" ]] || fail "a signed-tag checkout of README.md should not warn"
-check_command 'make Makefile' || fail "a delivered file goal should pass"
+check_command "${signed_cd}make server.key" signed-tag || fail "a signed-tag checkout delivers every tracked file"
+[[ ! -s "$tmp/run.out" ]] || fail "a signed-tag checkout of server.key should not warn"
+check_command 'make Makefile README.md' || fail "a delivered file goal should pass"
 [[ ! -s "$tmp/run.out" ]] || fail "a delivered file goal should not warn"
-check_command "${archive_cd}make README.md" archive || fail "the tag archive keeps README.md without export-ignore"
-[[ ! -s "$tmp/run.out" ]] || fail "the tag archive's README.md goal should not warn"
+check_command "${archive_cd}make server.key" archive || fail "the tag archive keeps server.key without export-ignore"
+[[ ! -s "$tmp/run.out" ]] || fail "the tag archive's server.key goal should not warn"
 
 # export-ignore removes a file from the release tarball and from the tag archive. A
 # directory rule applies to the files under it.
@@ -671,9 +673,11 @@ grep -Fq 'The tracked data/sub/table.txt is left out of the tag archive' "$tmp/r
 
 # Without a tag, the release tree is not final, so a left-out file only warns.
 repo="$(new_repo filtered-goal-head)"
+touch "$repo/server.key"
+git -C "$repo" add server.key
 commit_makefile "$repo" $'all:\n\t@true\n'
-check_command 'make README.md' || fail "a left-out file at the HEAD fallback should only warn"
-grep -Fq "Cannot verify that the release tarball delivers 'README.md'" "$tmp/run.out" ||
+check_command 'make server.key' || fail "a left-out file at the HEAD fallback should only warn"
+grep -Fq "Cannot verify that the release tarball delivers 'server.key'" "$tmp/run.out" ||
     fail "expected a warning for the left-out file at the HEAD fallback"
 
 # Make cannot see a goal reached through a symbolic link in the tree.
@@ -691,16 +695,17 @@ check_command 'make real/missing.txt' && fail "a missing goal under a real direc
 # .SUFFIXES rules: .c.o is the pattern %.o, and .in builds a goal only from goal.in.
 repo="$(new_repo suffix-rules)"
 printf 'tool\n' > "$repo/tool.in"
-git -C "$repo" add tool.in
-commit_makefile "$repo" $'.SUFFIXES: .in .md\n.in:\n\tcp $< $@\n.md:\n\tcp $< $@\n.c.o:\n\t@true\n'
+touch "$repo/server.key"
+git -C "$repo" add tool.in server.key
+commit_makefile "$repo" $'.SUFFIXES: .in .key\n.in:\n\tcp $< $@\n.key:\n\tcp $< $@\n.c.o:\n\t@true\n'
 git -C "$repo" tag v1.0.0
 check_command 'make tool' || fail "a single-suffix rule with its source file should warn"
 grep -Fq "suffix rule '.in'" "$tmp/run.out" || fail "expected a single-suffix rule warning"
-# The release filter drops README.md, so the .md rule has no source in the tarball.
-check_command 'make README' && fail "a single-suffix rule whose source is left out should not supply README"
-grep -Fq "$(refuse_msg README)" "$tmp/run.err" || fail "expected a refusal for README"
-check_command 'cd "$srcdir/$pkgname" && make README' signed-tag || fail "a signed-tag checkout has README.md for the .md rule"
-grep -Fq "suffix rule '.md'" "$tmp/run.out" || fail "expected a .md suffix rule warning"
+# The release filter drops server.key, so the .key rule has no source in the tarball.
+check_command 'make server' && fail "a single-suffix rule whose source is left out should not supply server"
+grep -Fq "$(refuse_msg server)" "$tmp/run.err" || fail "expected a refusal for server"
+check_command 'cd "$srcdir/$pkgname" && make server' signed-tag || fail "a signed-tag checkout has server.key for the .key rule"
+grep -Fq "suffix rule '.key'" "$tmp/run.out" || fail "expected a .key suffix rule warning"
 check_command 'make main.o' || fail "a double-suffix rule should warn like a pattern rule"
 grep -Fq "pattern rule '%.o'" "$tmp/run.out" || fail "expected the double-suffix rule as %.o"
 check_command 'make other' && fail "a single-suffix rule without other.in should not supply other"

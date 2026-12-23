@@ -81,6 +81,7 @@ fi
 listing=$(tar -tzf "$out1")
 if [[ "$listing" != "-e
 -n
+README.md
 café.txt
 src.txt" ]]; then
     fail "tarball should be the flat filtered tag, got: ${listing}"
@@ -116,7 +117,7 @@ for lib_state in unset "$ROOT/lib" "$tmp/nolib"; do
                 aurgen_select_archive_files _aur_paths_fit_argv _aur_build_archive_exclusions _aur_write_tarball; do
                 declare -F "$fn" >/dev/null || { echo "missing $fn"; exit 1; }
             done
-            for fn in mode_aur aur_save_install_baseline _aur_make_check_dir filter_pkgbuild_sources; do
+            for fn in mode_aur aur_save_install_baseline _aur_make_check_dir filter_shipped_sources; do
                 if declare -F "$fn" >/dev/null; then echo "unexpected $fn"; exit 1; fi
             done
             aur_create_tarball v1.0.0 "$2"
@@ -148,7 +149,7 @@ done
     (( ${#_AURGEN_RUN_ARTIFACTS[@]} == 0 )) || fail "a failed archive was registered for recovery"
 ) || exit 1
 
-filter_pkgbuild_sources() { cat >/dev/null; }
+filter_shipped_sources() { cat >/dev/null; }
 empty="$tmp/empty.tar.gz"
 if ! TAR_OPTIONS=--gzip aur_create_tarball v1.0.0 "$empty"; then
     fail "empty filtered archive failed" "$AURGEN_ERROR_LOG"
@@ -164,7 +165,7 @@ if aur_create_tarball no-such-ref "$missing" 2>/dev/null; then
     fail "a missing ref should fail the archive"
 fi
 [[ ! -e "$missing" ]] || fail "a missing ref left an archive behind"
-filter_pkgbuild_sources() { cat >/dev/null; return 1; }
+filter_shipped_sources() { cat >/dev/null; return 1; }
 failed="$tmp/failed-filter.tar.gz"
 if aur_create_tarball v1.0.0 "$failed"; then
     fail "a failing source filter should fail the archive"
@@ -188,7 +189,7 @@ ln -s version "$repo/tools/link"
 git -C "$repo" add -- ':(literal):colon.txt' ':(literal)star*.txt' starX.txt 'quote"q.txt' .gitattributes tools outer
 git -C "$repo" commit -q -m names
 git -C "$repo" tag v2.0.0
-filter_pkgbuild_sources() {
+filter_shipped_sources() {
     grep -vxF -e 'starX.txt' -e 'src.txt' -e 'extra.txt' -e 'README.md' -e 'café.txt' -e '.gitattributes' \
         -e 'tools/dropped/file' -e 'outer/dropped'
 }
@@ -215,7 +216,7 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     blob=$(git -C "$repo" rev-parse v1.0.0:src.txt) || exit 1
     tree=$( { cat "$tmp/large.paths"; echo skip.txt; } |
         sed "s/^/100644 blob $blob\t/" | git -C "$repo" mktree) || exit 1
-    filter_pkgbuild_sources() { grep -vxF skip.txt; }
+    filter_shipped_sources() { grep -vxF skip.txt; }
     for archive in "$tmp/large-a.tar.gz" "$tmp/large-b.tar.gz"; do
         aur_create_tarball "$tree" "$archive" || fail "archive of oversized selection failed"
     done
@@ -264,7 +265,7 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
 
     export PROJECT_ROOT="$direct_repo"
     export ARCHIVE_MTIME="--mtime=@1700003000"
-    filter_pkgbuild_sources() {
+    filter_shipped_sources() {
         grep -vxF -e '.gitattributes' -e 'a-excluded.txt' -e 'big-excluded.bin' \
             -e 'tools/dropped/file' -e 'outer/dropped' -e 'vendor/sub'
     }
@@ -333,7 +334,7 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     } | git -C "$direct_repo" mktree) || exit 1
     ov_commit=$(GIT_AUTHOR_DATE="@1700003000" GIT_COMMITTER_DATE="@1700003000" \
         git -C "$direct_repo" commit-tree "$ov_tree" -m "overflow") || exit 1
-    filter_pkgbuild_sources() { grep -vxF "deep/${ov_drop_path}"; }
+    filter_shipped_sources() { grep -vxF "deep/${ov_drop_path}"; }
     ov_out="$tmp/overflow.tar.gz"
     (
         ulimit -S -s 512 || exit 1
@@ -357,7 +358,7 @@ git --literal-pathspecs -C "$repo" archive --format=tar "$ARCHIVE_MTIME" v2.0.0 
     git --literal-pathspecs -C "$direct_repo" archive --format=tar --prefix=demo-1.0.0/ "$ARCHIVE_MTIME" "$ov_commit" -- \
         "${ov_ref_paths[@]}" | gzip -n | cmp - "$prefix_out" \
         || fail "prefixed overflow archive differs from Git's literal selection"
-    filter_pkgbuild_sources() {
+    filter_shipped_sources() {
         grep -vxF -e '.gitattributes' -e 'a-excluded.txt' -e 'big-excluded.bin' \
             -e 'tools/dropped/file' -e 'outer/dropped' -e 'vendor/sub'
     }
@@ -701,7 +702,7 @@ tar -xzf "$untagged_collision/aur/demo-1.0.0.tar.gz" -C "$tmp/uc-extract"
 
     export PROJECT_ROOT="$race_repo"
     export ARCHIVE_MTIME="--mtime=@1700001000"
-    filter_pkgbuild_sources() {
+    filter_shipped_sources() {
         git -C "$race_repo" tag -f v4.0.0 "$c2" >/dev/null
         cat
     }
@@ -846,7 +847,7 @@ fi
 [[ -e "$tmp/pt.raced" ]] || fail "tag race trigger did not fire"
 [[ "$(git -C "$pinned_tag" rev-parse "refs/tags/v1.0.0^{commit}")" == "$tag_c2" ]] || fail "tag race did not move v1.0.0"
 pt_listing=$(tar -tzf "$pinned_tag/aur/demo-1.0.0.tar.gz")
-if [[ "$pt_listing" != $'only-first.txt\nsrc.txt' ]]; then
+if [[ "$pt_listing" != $'README.md\nonly-first.txt\nsrc.txt' ]]; then
     fail "retagged release archived wrong file list: ${pt_listing}"
 fi
 mkdir -p "$tmp/pt-extract"
@@ -892,7 +893,7 @@ fi
 [[ -e "$tmp/ph.raced" ]] || fail "HEAD race trigger did not fire"
 [[ "$(git -C "$pinned_head" rev-parse HEAD)" == "$head_c2" ]] || fail "HEAD race did not advance HEAD"
 ph_listing=$(tar -tzf "$pinned_head/aur/demo-1.0.0.tar.gz")
-if [[ "$ph_listing" != $'only-first.txt\nsrc.txt' ]]; then
+if [[ "$ph_listing" != $'README.md\nVERSION\nonly-first.txt\nsrc.txt' ]]; then
     fail "concurrent HEAD commit archived wrong file list: ${ph_listing}"
 fi
 mkdir -p "$tmp/ph-extract"
@@ -1047,51 +1048,8 @@ run_unknown_cli git || fail "git refused a dependency-only metapackage" "$tmp/un
 grep -Fq '# Add your installation steps here' "$unknown_repo/aur/PKGBUILD.0" \
     || fail "the metapackage did not take the unknown build system path" "$unknown_repo/aur/PKGBUILD.0"
 
-# The recipe word scanner: k*.md are words that name a file, no*.md are not.
-cat > "$tmp/recipe-words" <<'WORDS'
-install -Dm644 k1.md 'k2 b.md' "./k3.md" "$srcdir/$pkgname-$pkgver/k4.md" ${srcdir}/k5.md # no1.md
-v="$(cat k6.md)"; docs=(k7.md k8.md); echo "see no2.md"; x=$(( 1 << n )); y=`cat k9.md`
-cat <<-'END' > k10.md
-	no3.md don't
-	END
-case $x in a) cat k11.md;; esac; cat k12.md>k13.md; echo "${x%"${y}"}" k14.md \
-    k15.md; echo $'it\'s' k16.md; cat <<< k17.md; echo a#b $# k18.md; echo "$pkgdir/no4.md"
-CC=cc make no5.md -f k19.md && cat k20.md; if make no6.md; then cat "$(make no7.md)" k21.md; fi
-WORDS
-cat > "$tmp/recipe-phases" <<'PHASES'
-source=(no1.md)
-_helper() { cat no2.md; }
-prepare() { cat k1.md; }
-package_demo()
-{
-    if true; then { cat k2.md; }; fi
-    find . -exec cat {} \;
-    cat k3.md
-}
-other() {
-    cat no3.md
-}
-function check { cat k4.md; }
-cat no4.md
-package () {
-    cat k5.md
-}
-_helper () { cat no5.md; }
-check	( ) { cat k6.md; }
-function package_demo () { cat k7.md; }
-function other () { cat no6.md; }
-build() (
-    cat k8.md
-)
-PHASES
-got="$(_recipe_shell_words < "$tmp/recipe-words" | grep -E '^(k|no)[0-9]')"
-want="$(printf 'k%s.md\n' 1 '2 b' 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)"
-[[ "$got" == "$want" ]] || fail "the recipe word scanner printed: $got"
-got="$(_recipe_shell_words phases < "$tmp/recipe-phases" | grep -E '^(k|no)[0-9]')"
-[[ "$got" == $'k1.md\nk2.md\nk3.md\nk4.md\nk5.md\nk6.md\nk7.md\nk8.md' ]] || fail "the recipe phase scanner printed: $got"
-
-# A tracked file that a configured line or a hand-written template installs ships in the release
-# tarball, although the filter drops its kind. Other documentation stays out.
+# The release tarball holds every tracked file except aur/, key and secret files and
+# package.exclude, whatever its name or type. package.keep brings a key file back.
 named_repo="$tmp/named-files"
 named_tarball="$named_repo/aur/demo-1.0.0.tar.gz"
 # Usage: run_named_cli <aurgen arguments...>
@@ -1116,7 +1074,9 @@ printf '#!/bin/bash\nexit 0\n' > "$tmp/named-bin/namcap"
 chmod +x "$tmp/named-bin/namcap"
 # Usage: named_config <package lines...>
 named_config() {
-    printf '%s\n' 'package:' '  name: demo' '  check: false' "$@" >| "$named_repo/aur/aurgen.install.yaml"
+    printf '%s\n' 'shared_data:' '  source: share' '  destination: usr/share/demo' '  permissions: read-only' \
+        'executables:' '  source: bin' '  destination: usr/bin' '  permissions: executable' \
+        'package:' '  name: demo' '  check: false' "$@" >| "$named_repo/aur/aurgen.install.yaml"
 }
 # Fail unless the tarball holds exactly these files. git archive lists directories too.
 # Usage: expect_named_members <row> <file...>
@@ -1155,89 +1115,79 @@ git -C "$named_repo" config tag.gpgsign false
 git -C "$named_repo" remote add origin "https://github.com/testuser/demo.git"
 printf '#!/bin/sh\necho demo\n' > "$named_repo/bin/demo"
 chmod +x "$named_repo/bin/demo"
-for name in README CHANGELOG NOTES; do
-    printf '%s\n' "$name" > "$named_repo/$name.md"
-done
+mkdir -p "$named_repo"/{doc,.config,share/web,notes,build}
+printf '1.0.0\n' > "$named_repo/VERSION"
+printf 'readme\n' > "$named_repo/README.md"
+printf 'x\n' | tee "$named_repo"/{doc/x.1,.config/a,share/web/index.html,notes/drop.txt,server.key} >/dev/null
+# Detection must keep passing over build/, or this source makes vala a makedepend and arch specific.
+printf 'void main () {}\n' > "$named_repo/build/gen.vala"
 printf '* text=auto\n' > "$named_repo/.gitattributes"
-git -C "$named_repo" add bin/demo README.md CHANGELOG.md NOTES.md .gitattributes
+doc_line="    - 'install -Dm644 README.md doc/x.1 -t \"\$pkgdir/usr/share/doc/\$pkgname/\"'"
+named_config '  exclude: [notes/drop.txt]' '  post_package:' "$doc_line"
+git -C "$named_repo" add -f bin doc .config share notes build VERSION README.md server.key .gitattributes
 git -C "$named_repo" commit -q -m init
 git -C "$named_repo" tag v1.0.0
-
-named_config
-run_named_cli local --build-only || fail "local failed without a post_package line" "$tmp/unknown.out"
-expect_named_members "no line names a file" bin/demo
-grep -Fq 'Keeping ' "$tmp/unknown.out" && fail "local logged a kept file although no line names one" "$tmp/unknown.out"
-grep -Fxq '/README.md export-ignore' "$named_repo/.gitattributes" || fail "README.md is not export-ignored by default" "$named_repo/.gitattributes"
-
-# The changed config regenerates the template, and the next run finds that template current.
-doc_line="    - 'install -Dm644 README.md \"CHANGELOG.md\" -t \"\$pkgdir/usr/share/doc/\$pkgname/\"'"
-named_config '  post_package:' "$doc_line"
-run_named_cli local --build-only || fail "local failed with a post_package line" "$tmp/unknown.out"
-grep -Fq 'changed since PKGBUILD.0 was generated' "$tmp/unknown.out" || fail "a new post_package line did not regenerate the template" "$tmp/unknown.out"
-expect_named_members "post_package" CHANGELOG.md README.md bin/demo
-expect_named_package "post_package" usr/share/doc/demo/README.md usr/share/doc/demo/CHANGELOG.md
-[[ "$(grep -o 'Keeping [^ ]*' "$tmp/unknown.out")" == $'Keeping CHANGELOG.md\nKeeping README.md' ]] \
-    || fail "local did not log exactly the files a line keeps" "$tmp/unknown.out"
-grep -Eq '^/(README|CHANGELOG)\.md ' "$named_repo/.gitattributes" && fail "a named file is still export-ignored" "$named_repo/.gitattributes"
-grep -Fxq '/NOTES.md export-ignore' "$named_repo/.gitattributes" || fail "NOTES.md lost its export-ignore line" "$named_repo/.gitattributes"
-run_named_cli local --build-only || fail "a second local run failed" "$tmp/unknown.out"
-grep -Fq 'changed since PKGBUILD.0 was generated' "$tmp/unknown.out" && fail "an unchanged config regenerated the template" "$tmp/unknown.out"
-run_named_cli aur || fail "aur failed with a post_package line" "$tmp/unknown.out"
-expect_named_members "aur post_package" CHANGELOG.md README.md bin/demo
-
-# package.exclude naming the file still drops it; prepare, build and check lines count too.
-named_config '  exclude: [README.md]' '  post_package:' "$doc_line"
-run_named_cli local --build-only || fail "local failed with an excluded file" "$tmp/unknown.out"
-expect_named_members "package.exclude" CHANGELOG.md bin/demo
-# shellcheck disable=SC2016 # $srcdir is for makepkg
-printf '%s\n' 'package:' '  name: demo' '  check: test -f NOTES.md' '  prepare:' '    - test -f ./README.md' \
-    '  build:' '    - test -f "$srcdir/CHANGELOG.md"' >| "$named_repo/aur/aurgen.install.yaml"
-run_named_cli local --build-only || fail "local failed with prepare, build and check lines" "$tmp/unknown.out"
-expect_named_members "prepare, build and check" CHANGELOG.md NOTES.md README.md bin/demo
-
-# A hand-written template has no stamp; its package() names the file. Its comments do not count.
-named_config
-run_named_cli local --build-only || fail "local failed before the hand-written template" "$tmp/unknown.out"
-expect_named_members "a removed line" bin/demo
-rm -f -- "$named_repo/aur/.PKGBUILD.0.stamp"
-# shellcheck disable=SC2016 # $pkgdir and $pkgname are for makepkg
-sed -i 's|^package() {$|&\n    # NOTES.md stays out\n    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"|' "$named_repo/aur/PKGBUILD.0"
-for mode in "local --build-only" aur; do
-    # shellcheck disable=SC2086 # The row holds the mode and its option.
-    run_named_cli $mode || fail "$mode failed with a hand-written template" "$tmp/unknown.out"
-    expect_named_members "hand-written template, $mode" README.md bin/demo
-    grep -Fq 'Keeping README.md in the tarball' "$tmp/unknown.out" || fail "$mode did not log README.md" "$tmp/unknown.out"
-done
-expect_named_package "hand-written template" usr/share/doc/demo/README.md
-# So does one whose header has a space before the parentheses.
-sed -i 's|^package() {$|package () {|' "$named_repo/aur/PKGBUILD.0"
-grep -Fqx 'package () {' "$named_repo/aur/PKGBUILD.0" || fail "the spaced package () header was not written"
-run_named_cli local --build-only || fail "local failed with a package () header" "$tmp/unknown.out"
-expect_named_members "package () header" README.md bin/demo
-expect_named_package "package () header" usr/share/doc/demo/README.md
-
-# local and aur ship the data files inside a Python package directory and log each one once,
-# also one that a recipe line names.
-printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$named_repo/pyproject.toml"
-mkdir -p "$named_repo/src/pkg/templates" "$named_repo/src/pkg/data"
-touch "$named_repo/src/pkg/__init__.py" "$named_repo/src/pkg/templates/page.html" \
-    "$named_repo/src/pkg/data/rows.csv" "$named_repo/src/pkg/x.pyc"
-rm -f -- "$named_repo/aur/PKGBUILD.0"
-git -C "$named_repo" add -f pyproject.toml src
-git -C "$named_repo" commit -q -m python
+run_named_cli local --build-only || fail "local failed to generate the template" "$tmp/unknown.out"
+git -C "$named_repo" add -f aur/PKGBUILD.0
+git -C "$named_repo" commit -q -m template
 git -C "$named_repo" tag -f v1.0.0 >/dev/null
-named_config '  post_package:' "    - 'test -f src/pkg/data/rows.csv'"
+
+shipped_files=(.config/a .gitattributes README.md VERSION bin/demo build/gen.vala doc/x.1)
 for mode in "local --build-only" aur; do
     # shellcheck disable=SC2086 # The row holds the mode and its option.
-    run_named_cli $mode || fail "$mode failed with Python package data" "$tmp/unknown.out"
-    expect_named_members "Python package data, $mode" bin/demo pyproject.toml src/pkg/__init__.py \
-        src/pkg/data/rows.csv src/pkg/templates/page.html
-    [[ "$(grep -o '\[[a-z]*\] Keeping [^ ]* .*directory' "$tmp/unknown.out")" == \
-        "[${mode%% *}] Keeping src/pkg/data/rows.csv in the tarball because it is in a Python package directory
-[${mode%% *}] Keeping src/pkg/templates/page.html in the tarball because it is in a Python package directory" ]] \
-        || fail "$mode did not log each package data file once" "$tmp/unknown.out"
-    [[ "$(grep -c 'Keeping ' "$tmp/unknown.out")" == 2 ]] || fail "$mode logged a kept file twice" "$tmp/unknown.out"
+    run_named_cli $mode || fail "$mode failed with a tracked key file" "$tmp/unknown.out"
+    expect_named_members "$mode" "${shipped_files[@]}" share/web/index.html
+    [[ "$(grep -F 'server.key' "$tmp/unknown.err")" == \
+        "[${mode%% *}] Leaving server.key out of the tarball because its name matches a key or secret file pattern; list it in package.keep to ship it." ]] \
+        || fail "$mode did not name server.key once on stderr" "$tmp/unknown.err"
+    [[ "$(grep -c ' out of the tarball because ' "$tmp/unknown.out")" == 1 ]] \
+        || fail "$mode named a file that is no secret" "$tmp/unknown.out"
+    expect_named_package "$mode" usr/share/doc/demo/README.md usr/share/doc/demo/x.1 usr/share/demo/web/index.html
 done
+[[ "$(sed -n '/^# BEGIN aurgen/,/^# END aurgen/p' "$named_repo/.gitattributes")" == '# BEGIN aurgen export-ignore
+/aur/PKGBUILD.0 export-ignore
+/notes/drop.txt export-ignore
+/server.key export-ignore
+# END aurgen export-ignore' ]] || fail "the managed block does not list exactly the files left out" "$named_repo/.gitattributes"
+grep -Fxq "arch=('any')" "$named_repo/aur/PKGBUILD.0" || fail "a source under build/ changed arch" "$named_repo/aur/PKGBUILD.0"
+grep -Fq vala "$named_repo/aur/PKGBUILD.0" && fail "a source under build/ changed makedepends" "$named_repo/aur/PKGBUILD.0"
+
+named_config '  keep: [server.key]' '  exclude: [notes/drop.txt]' '  post_package:' "$doc_line"
+for mode in "local --build-only" aur; do
+    # shellcheck disable=SC2086 # The row holds the mode and its option.
+    run_named_cli $mode || fail "$mode failed with a kept key file" "$tmp/unknown.out"
+    expect_named_members "package.keep, $mode" "${shipped_files[@]}" server.key share/web/index.html
+    grep -Fq 'Leaving ' "$tmp/unknown.out" && fail "$mode still says that a kept file is left out" "$tmp/unknown.out"
+done
+grep -Fxq '/server.key export-ignore' "$named_repo/.gitattributes" \
+    && fail "a kept key file is still export-ignored" "$named_repo/.gitattributes"
+
+# A copy rule installs every file below its source, but a placeholder only creates its directory,
+# and an executable rule leaves out the dot-paths, notes and editor leftovers directly below it.
+# Usage: expect_copied <row> <file...>: the package holds exactly these files besides usr/share/doc.
+expect_copied() {
+    local row="$1" got
+    shift
+    expect_named_package "$row"
+    got="$(cd "$tmp/named-pkg" && find . -path ./usr/share/doc -prune -o ! -type d -printf '%P\n' | LC_ALL=C sort)"
+    [[ "$got" == "$(printf '%s\n' "$@")" ]] || fail "$row: package() installed: $got" "$named_repo/aur/PKGBUILD"
+}
+mkdir -p "$named_repo"/share/{.cache,empty,"it's help"} "$named_repo"/bin/{.hidden,helpers}
+extras=(share/.gitkeep share/empty/.keep share/.cache/x share/README.md share/web/page.html~ "share/it's help/a.md"
+    bin/.gitkeep bin/.hidden/x bin/README bin/README.txt bin/notes.md bin/demo~ bin/demo.bak bin/demo.orig bin/.demo.swp
+    bin/helpers/run bin/helpers/.rc bin/helpers/README.md bin/helpers/page.html~)
+for name in "${extras[@]}"; do
+    printf 'x\n' > "$named_repo/$name"
+done
+git -C "$named_repo" add -f share bin
+run_named_cli local --build-only || fail "local failed with leftovers in a copy directory" "$tmp/unknown.out"
+for name in "${extras[@]}"; do
+    tar -tzf "$named_tarball" | grep -Fx -- "$name" >/dev/null || fail "the tarball lacks $name"
+done
+expect_copied "copy rules" usr/bin/demo usr/bin/helpers/{.rc,README.md,page.html~,run} \
+    usr/share/demo/.cache/x usr/share/demo/README.md \
+    "usr/share/demo/it's help/a.md" usr/share/demo/web/index.html usr/share/demo/web/page.html~
+[[ -d "$tmp/named-pkg/usr/share/demo/empty" ]] || fail "a placeholder did not create its directory"
 
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or
@@ -1266,9 +1216,9 @@ done
     set +e
 
     # A gitlink ending in .md is a directory, not a markdown file, so *.md must not hide it.
-    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_KEEP=()
-    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_EXCLUDE=()
     if aur_create_tarball v1.0.0 "$tmp/gitlink-md.tar.gz" 2>"$tmp/gitlink-md.err"; then
         fail "gitlink named vendor/lib.md was silently excluded by *.md"
@@ -1279,7 +1229,7 @@ done
 
     # Built-in directory exclusion (doc/*) excludes gitlink doc, slash-terminated vendor/lib.md/
     # excludes gitlink vendor/lib.md, and slash-terminated src.txt/ must not exclude regular file src.txt.
-    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_EXCLUDE=("vendor/lib.md/" "src.txt/")
     aur_create_tarball v1.0.0 "$tmp/gitlink-ok.tar.gz" 2>"$tmp/gitlink-ok.err" \
         || fail "excluded gitlinks blocked release tarball" "$tmp/gitlink-ok.err"
@@ -1289,7 +1239,7 @@ done
     fi
 
     # Slash-terminated keep overrides built-in directory exclusion for gitlink doc.
-    # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+    # shellcheck disable=SC2034 # Read by filter_shipped_sources
     PKG_KEEP=("doc/")
     if aur_create_tarball v1.0.0 "$tmp/gitlink-keep-doc.tar.gz" 2>"$tmp/gitlink-keep-doc.err"; then
         fail "gitlink doc kept via doc/ was archived"
@@ -1351,9 +1301,9 @@ if [[ -f "$ROOT/doc/AUR.md" ]]; then
         # shellcheck source=../lib/project-metadata.sh
         source "$ROOT/lib/project-metadata.sh"
         set +e
-        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+        # shellcheck disable=SC2034 # Read by filter_shipped_sources
         PKG_KEEP=()
-        # shellcheck disable=SC2034 # Read by filter_pkgbuild_sources
+        # shellcheck disable=SC2034 # Read by filter_shipped_sources
         PKG_EXCLUDE=()
 
         aur_create_tarball v1.0.0 "$tmp/gitlink-doc-dirs.tar.gz" 2>"$tmp/gitlink-doc-dirs.err" \

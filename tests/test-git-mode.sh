@@ -1613,6 +1613,9 @@ grep -Fqx ./usr/lib/demo/common.sh <<<"$git_paths" || fail "the -git package doe
 grep -Fqx ./usr/share/licenses/demo-git/LICENSE <<<"$git_paths" || fail "the -git package lost its own license directory: $git_paths"
 [[ "${git_paths//licenses\/demo-git\//licenses/demo/}" == "$release_paths" ]] ||
     fail "the -git package installs '$git_paths', the release package '$release_paths'"
+touch "$tmp/copy-src/demo/bin/.gitkeep" "$tmp/copy-src/demo/bin/README.md"
+[[ "$(staged_paths "$PKGBUILD0" "$tmp/copy-src/demo")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
+[[ "$(staged_paths "$PKGBUILD" "$tmp/copy-src")" == "$git_paths" ]] || fail "the -git package installs a placeholder or a page in usr/bin"
 ! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a template without own lines got the copy destination warning"
 # A configured line that names $pkgname may use the copied files, so both stay below demo-git.
 cp "$AUR_DIR/aurgen.install.yaml" "$tmp/copy-rules.yaml"

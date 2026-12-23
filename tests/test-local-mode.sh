@@ -118,7 +118,7 @@ for modes in local "aur clean" "clean aur"; do
     done
 done
 
-filter_pkgbuild_sources() { cat; }
+filter_shipped_sources() { cat; }
 
 write_pkgbuild0() {
     local dest="$1"

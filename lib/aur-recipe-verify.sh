@@ -623,7 +623,7 @@ _aur_path_crosses_symlink() {
 # the file (or a file under the directory), 1 when every such file is left out, 2 when
 # unknown. Read the tree and attributes directly, without git archive or tar, so Git LFS
 # filters and a missing tar do not matter. A release tarball keeps the files
-# filter_pkgbuild_sources selects, and git archive and the tag archive both drop
+# filter_shipped_sources selects, and git archive and the tag archive both drop
 # export-ignore paths. signed-tag checks out the whole tag.
 _aur_path_is_shipped() {
     local path="$1" source_kind="${PKG_SOURCE:-release}" rec file ancestor gitlinks=0 i
@@ -651,7 +651,7 @@ _aur_path_is_shipped() {
         # A subshell keeps the metadata helpers out of this shell. The empty last line
         # shows that the filter ran.
         mapfile -t files < <(_aur_load_source_filter 2>>"$AURGEN_ERROR_LOG" &&
-            printf '%s\n' "${files[@]}" | filter_pkgbuild_sources && printf '\n')
+            printf '%s\n' "${files[@]}" | filter_shipped_sources && printf '\n')
         [[ ${#files[@]} -gt 0 && -z "${files[-1]}" ]] || return 2
         unset 'files[-1]'
     fi
