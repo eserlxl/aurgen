@@ -349,7 +349,7 @@ _doctor_check_config() {
         if (( lic_found )); then
             _doctor_emit PASS "License" "$lic_id ($lic_file)"
         else
-            _doctor_emit WARN "License" "no LICENSE file found (fallback: custom)"
+            _doctor_emit WARN "License" "no LICENSE file found (fallback: LicenseRef-custom)"
             _doctor_hint "Add a LICENSE file in repository root"
         fi
     fi

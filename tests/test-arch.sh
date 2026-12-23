@@ -93,6 +93,21 @@ git -C "$c_repo" commit -q -m init
 run_gen "$c_repo"
 expect_arch "$c_repo" "arch=('x86_64' 'aarch64')"
 
+# Compiled programs link the C library and the runtime library of their language; namcap calls
+# each one that depends lacks an error.
+expect_depends() {
+    grep -Fxq "depends=($2)" "$1/aur/PKGBUILD.0" || fail "$1: $(grep '^depends=' "$1/aur/PKGBUILD.0"), want ($2)"
+}
+expect_depends "$script_repo" "'bash'"
+expect_depends "$c_repo" "'glibc'"
+source=main.c
+for want in "main.go 'glibc'" "main.cpp 'glibc' 'libstdc++'" "main.rs 'glibc' 'libgcc'" "main.vala 'glib2' 'glibc'"; do
+    git -C "$c_repo" mv "$source" "${want%% *}" || fail "git mv failed"
+    source="${want%% *}"
+    run_gen "$c_repo"
+    expect_depends "$c_repo" "${want#* }"
+done
+
 override_script="$(new_repo override-script)"
 printf 'all:\n\t@true\n' > "$override_script/Makefile"
 printf '#!/bin/bash\necho hi\n' > "$override_script/hello.sh"
@@ -116,3 +131,8 @@ package:
 EOF
 run_gen "$override_c"
 expect_arch "$override_c" "arch=('riscv64')"
+expect_depends "$override_c" "'glibc'"
+printf 'package:\n  arch: [any]\n' > "$override_c/aur/aurgen.install.yaml"
+run_gen "$override_c"
+expect_arch "$override_c" "arch=('any')"
+! grep -q '^depends=' "$override_c/aur/PKGBUILD.0" || fail "a package that ships nothing compiled depends on glibc"

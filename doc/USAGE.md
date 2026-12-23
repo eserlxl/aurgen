@@ -61,7 +61,7 @@ aurgen local
 - Creates a local tarball of the tracked files as they are in the working tree, so uncommitted edits to tracked files are included and untracked files are not (non-ASCII names included; a directory prefix does not rewrite symlink targets)
 - Generates PKGBUILD and .SRCINFO
 - Builds the package locally using `makepkg`
-- When namcap is installed, checks the built package and stops the install on namcap `E:` findings
+- When namcap is installed, checks the built package (not the `-debug` package makepkg adds to it) and stops the install on namcap `E:` findings
 - Installs the package for testing, unless `--build-only` is passed or `AURGEN_CHROOT_DIR` is set: with the latter it builds in that clean chroot with `makechrootpkg -c -r` and installs nothing
 
 **Use case:** Test your package locally before releasing

@@ -1025,8 +1025,10 @@ _install_pkg_next_command() {
     fi
 }
 
-# makepkg lists <pkgbase>-debug even when stripping finds no debug symbols.
-_makepkg_is_optional_debug_package() {
+# Whether <file> is makepkg's own <pkgbase>-debug package. It is listed even when stripping finds
+# no debug symbols, and namcap calls each of its links into the main package dangling.
+# Usage: _makepkg_is_debug_package <file> [makepkg flags...]
+_makepkg_is_debug_package() {
     local filename="${1##*/}" metadata line pkgbase=""
     shift
     # The final three hyphen-separated fields are pkgver, pkgrel and arch.
@@ -1342,7 +1344,7 @@ _aurgen_build_and_check_pkgs() {
     while IFS= read -r pkg; do
         [[ -n "$pkg" ]] || continue
         if [[ ! -f "$pkg" ]]; then
-            if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_optional_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"}; then
+            if [[ ! -e "$pkg" && ! -L "$pkg" ]] && _makepkg_is_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"}; then
                 continue
             fi
             err "$tag Missing expected package file: $pkg"
@@ -1367,9 +1369,12 @@ _aurgen_build_and_check_pkgs() {
     fi
     if command -v namcap >/dev/null 2>&1; then
         for pkg in "${pkgs[@]}"; do
-            namcap_report "$pkg" || failed=1
+            _makepkg_is_debug_package "$pkg" ${list_flags[@]+"${list_flags[@]}"} || namcap_report "$pkg" || failed=1
         done
-        (( failed == 0 )) || return 1
+        if (( failed )); then
+            err "$tag namcap found errors in the built package. A package it names as \"detected and not included\" belongs in depends (package.depends in aur/aurgen.install.yaml)."
+            return 1
+        fi
     fi
 }
 

@@ -1027,6 +1027,19 @@ _detect_runtime_deps_impl() {
             detected+=("$pkg")
         fi
     fi
+    # Compiled programs link the C library and the runtime library of their language. Only the
+    # built package shows their other libraries, and namcap names those. With package.arch: [any]
+    # nothing compiled is shipped.
+    if [[ "${PKG_ARCH[*]-}" != any ]] && project_compiles "$PROJECT_ROOT"; then
+        detected+=(glibc)
+        while IFS= read -r path; do
+            case "$path" in
+                *.cc|*.cpp|*.cxx|*.c++) detected+=(libstdc++) ;;
+                *.rs) detected+=(libgcc) ;;
+                *.vala) detected+=(glib2) ;;
+            esac
+        done < <(compiled_sources "$PROJECT_ROOT")
+    fi
 
     if declare -p PKG_DEPENDS >/dev/null 2>&1; then
         for cfg in "${PKG_DEPENDS[@]}"; do

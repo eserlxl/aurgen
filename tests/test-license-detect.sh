@@ -92,7 +92,7 @@ spdx_wins="$(write_sample spdx-wins.txt 'SPDX-License-Identifier: Apache-2.0' 'M
 expect_id "$spdx_wins" Apache-2.0
 
 unknown="$(write_sample unknown.txt 'This project is free to use.')"
-expect_id "$unknown" custom
+expect_id "$unknown" LicenseRef-custom
 
 spdx_gpl="/usr/share/licenses/spdx/GPL-3.0-or-later.txt"
 if [[ -f "$spdx_gpl" ]]; then

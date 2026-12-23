@@ -103,6 +103,7 @@ fi
 [[ "$(cat "$trace")" == $'-sf\n--packagelist' ]] || fail "build-only E: case should build and list without installing"
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only E: case should check only the listed package"
 grep -F ' E: ' "$tmp/build-e.err" >/dev/null || fail "build-only E: line was not printed"
+grep -Fq 'belongs in depends (package.depends in aur/aurgen.install.yaml)' "$tmp/build-e.err" || fail "no hint for a missing dependency"
 
 cat > "$stub/namcap" <<EOF
 #!/bin/bash
@@ -139,7 +140,13 @@ grep -F ' W: ' "$tmp/build-w.out" >/dev/null || fail "build-only W: line was not
 
 : >| "$tmp/namcap-args"
 EMIT_PACKAGES="$PACKAGE_LIST" build_only=1 install_pkg local >|"$tmp/debug.out" 2>|"$tmp/debug.err" || fail "built debug package failed"
-[[ "$(cat "$tmp/namcap-args")" == "$PACKAGE_LIST" ]] || fail "namcap should check the built debug package"
+[[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "namcap checked the debug package makepkg adds"
+# A split package the recipe itself names <pkgbase>-debug is checked like any other.
+: >| "$tmp/namcap-args"
+rm -f "$built" "$debug_pkg"
+EMIT_PACKAGES="$PACKAGE_LIST" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pkgname = demo-suite-debug" \
+    build_only=1 install_pkg local >|"$tmp/debug.out" 2>|"$tmp/debug.err" || fail "explicit debug split package failed"
+[[ "$(cat "$tmp/namcap-args")" == "$PACKAGE_LIST" ]] || fail "namcap skipped a split package the recipe names"
 rm -f "$debug_pkg"
 PACKAGE_LIST="$built"
 

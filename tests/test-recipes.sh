@@ -123,7 +123,7 @@ check_pkgbuild python-pep517 'python -m installer --destdir="$pkgdir" dist/*.whl
 generate setup.py
 check_pkgbuild python 'python setup.py install --root="$pkgdir" --optimize=1 --skip-build'
 generate package.json
-check_pkgbuild node "depends=('nodejs')"
+check_pkgbuild node "depends=('glibc' 'nodejs')"
 (
     if ! command -v npm >/dev/null; then
         echo "SKIP: node build() and package() checks need npm"

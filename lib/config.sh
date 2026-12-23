@@ -1309,7 +1309,7 @@ _yaml_flow_list() {
 generate_init_config() {
     local config_file="$1"
     shift
-    local pkgname="" version="1.0.0" description="" license="custom"
+    local pkgname="" version="1.0.0" description="" license="LicenseRef-custom"
     local build_system="none" install_mode="copy-rules" arch="any"
     local check_cmd="" depends="" makedepends="" copy_dirs="" optdepends="" backup=""
 
@@ -1318,7 +1318,7 @@ generate_init_config() {
             --pkgname) pkgname="${2:-}"; shift 2 ;;
             --version) version="${2:-1.0.0}"; shift 2 ;;
             --description) description="${2:-}"; shift 2 ;;
-            --license) license="${2:-custom}"; shift 2 ;;
+            --license) license="${2:-LicenseRef-custom}"; shift 2 ;;
             --build-system) build_system="${2:-none}"; shift 2 ;;
             --install-mode) install_mode="${2:-copy-rules}"; shift 2 ;;
             --arch) arch="${2:-any}"; shift 2 ;;

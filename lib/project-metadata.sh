@@ -63,7 +63,7 @@ detect_license_spdx() {
         elif grep -qF 'Version 2.1' "$file"; then
             printf '%s\n' 'LGPL-2.1-or-later'
         else
-            printf '%s\n' 'custom'
+            printf '%s\n' 'LicenseRef-custom'
         fi
         return 0
     fi
@@ -73,7 +73,7 @@ detect_license_spdx() {
         elif grep -qF 'Version 2' "$file"; then
             printf '%s\n' 'GPL-2.0-or-later'
         else
-            printf '%s\n' 'custom'
+            printf '%s\n' 'LicenseRef-custom'
         fi
         return 0
     fi
@@ -93,7 +93,7 @@ detect_license_spdx() {
         fi
         return 0
     fi
-    printf '%s\n' 'custom'
+    printf '%s\n' 'LicenseRef-custom'
 }
 
 # Root-level license file names, in the order detection and package() try them.
@@ -630,21 +630,19 @@ _is_side_path() {
     return 1
 }
 
-# Whether the packaged tracked files include a C, C++, Rust, Go or Vala source outside such
-# side directories.
-# Usage: _has_compiled_source <root>
-_has_compiled_source() {
+# Print the C, C++, Rust, Go and Vala sources among the packaged tracked files, except those in
+# such side directories.
+# Usage: compiled_sources <root>
+compiled_sources() {
     local root="$1" tracked
-    git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 1
+    git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
     while IFS= read -r tracked; do
         case "$tracked" in
             *.c|*.cc|*.cpp|*.cxx|*.c++|*.rs|*.go|*.vala) ;;
             *) continue ;;
         esac
-        _is_side_path "$tracked" && continue
-        return 0
+        _is_side_path "$tracked" || printf '%s\n' "$tracked"
     done < <(aurgen_ls_files "$root" | filter_pkgbuild_sources)
-    return 1
 }
 
 # A Makefile can drive a shell project. arch=any unless a compiler is involved:
@@ -659,7 +657,7 @@ project_compiles() {
         cmake|rust|go|meson|autotools) return 0 ;;
         python-pep517) pyproject_is_compiled "$root/pyproject.toml" && return 0 ;;
     esac
-    _has_compiled_source "$root"
+    [[ -n "$(compiled_sources "$root")" ]]
 }
 
 # Whether a root-level lock file (or build file, such as configure) reaches the
@@ -1031,10 +1029,10 @@ _project_pattern_license_files() {
 # first recognized file in LICENSE_FILE_NAMES order (or, when none of those
 # exists, tracked root-level LICENSE-*/COPYING-*/LICENCE-* files in sorted
 # order), so package() can install that text; with none recognized, the first
-# existing file (id custom).
+# existing file (id LicenseRef-custom).
 detect_project_license() {
     local root="${1:-${PROJECT_ROOT:-}}"
-    local license="custom" found=0 found_file="" detected="" f
+    local license="LicenseRef-custom" found=0 found_file="" detected="" f
     local -a candidates=()
     for f in "${LICENSE_FILE_NAMES[@]}"; do
         [[ -f "$root/$f" ]] && candidates+=("$f")
@@ -1049,7 +1047,7 @@ detect_project_license() {
             found_file="$f"
         fi
         detected=$(detect_license_spdx "$root/$f")
-        if [[ "$detected" != custom ]]; then
+        if [[ "$detected" != LicenseRef-custom ]]; then
             license="$detected"
             found_file="$f"
             break

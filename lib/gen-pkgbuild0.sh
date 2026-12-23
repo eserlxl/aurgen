@@ -377,12 +377,11 @@ _pkgbuild0_resolve_metadata() {
 
     # Detect the license from the first recognized license file; package()
     # installs that same file (LICENSE_FILE_DETECTED).
-    LICENSE="custom"
     IFS=$'\t' read -r LICENSE_FOUND LICENSE LICENSE_FILE_DETECTED < <(detect_project_license "$PROJECT_ROOT")
     if [[ $LICENSE_FOUND -eq 1 ]]; then
         log "[gen-pkgbuild0] Detected license: $LICENSE"
     else
-        echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: No license file found in project root. Setting license to 'custom'. Please add a LICENSE file for proper packaging.${RESET:-}" >&2
+        echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: No license file found in project root. Setting license to 'LicenseRef-custom'. Please add a LICENSE file for proper packaging.${RESET:-}" >&2
     fi
     # Configured text replaces detection. The header template takes one license id.
     if [[ -n "${PKG_DESCRIPTION:-}" ]]; then
