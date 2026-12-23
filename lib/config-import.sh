@@ -886,9 +886,10 @@ _import_source_kind() {
         name="${url##*/}"
         repo=""
         case "$url" in
-            */archive/refs/tags/"$pkg_ver.tar.gz"|*/archive/refs/tags/"v$pkg_ver.tar.gz")
+            # GitHub serves the same tag tarball with and without refs/tags/.
+            */archive/refs/tags/"$pkg_ver.tar.gz"|*/archive/refs/tags/"v$pkg_ver.tar.gz"|*/archive/"$pkg_ver.tar.gz"|*/archive/"v$pkg_ver.tar.gz")
                 [[ "$item" == "$url" || "${item%%::*}" == "$tarball" || "${item%%::*}" == "$name" ]] || continue
-                repo="${url%/archive/refs/tags/*}"
+                repo="${url%/archive/*}"
                 kind=archive
                 ;;
             git+*"#tag=$pkg_ver?signed"|git+*"#tag=v$pkg_ver?signed")
@@ -937,9 +938,19 @@ _import_source_kind() {
             signature=1
             continue
         fi
-        printf '[config] Cannot import %s: package.source=%s cannot regenerate %s entry %s\n' "$pkgbuild" "$kind" "${source_keys[i]}" "$item" >&2
+        if (( primary < 0 )); then
+            printf '[config] Cannot import %s: %s entry %s is not a recognized upstream source\n' "$pkgbuild" "${source_keys[i]}" "$item" >&2
+        else
+            printf '[config] Cannot import %s: package.source=%s cannot regenerate %s entry %s\n' "$pkgbuild" "$kind" "${source_keys[i]}" "$item" >&2
+        fi
         failed=1
     done
+    if (( failed && primary < 0 )); then
+        repo="${default_gh_url:-${upstream:-<repository>}}"
+        repo="${repo%.git}"
+        printf '[config] Import accepts %s/archive/refs/tags/[v]%s.tar.gz, %s/archive/[v]%s.tar.gz, git+%s.git#tag=[v]%s?signed, the release tarball %s, or git+%s.git\n' \
+            "$repo" "$pkg_ver" "$repo" "$pkg_ver" "$repo" "$pkg_ver" "$tarball" "$repo" >&2
+    fi
     (( ! failed )) || return 1
     printf '%s\n' "$kind"
 }

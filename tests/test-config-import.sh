@@ -232,6 +232,52 @@ done
     done
 ) || exit 1
 
+# Source classification reads expanded entries, so it needs no sandbox.
+(
+    # shellcheck disable=SC2034 # _import_source_kind reads these variables
+    pkgbuild=PKGBUILD pkg_name=imp pkg_ver=1.0.0 archive_repo=imp
+    # shellcheck disable=SC2034
+    pkg_url=https://github.com/someone/imp default_gh_url=https://github.com/someone/imp
+    # shellcheck disable=SC2034
+    classify() {
+        sources=("$@")
+        source_keys=("${@/*/source}")
+        message="$(_import_source_kind 2>&1)"
+    }
+    tarball=imp-1.0.0.tar.gz
+    asset="$pkg_url/releases/download/v1.0.0/$tarball"
+    for row in "archive $tarball::$pkg_url/archive/v1.0.0.tar.gz" "archive $pkg_url/archive/v1.0.0.tar.gz" \
+        "archive $tarball::$pkg_url/archive/1.0.0.tar.gz" "archive 1.0.0.tar.gz::$pkg_url/archive/1.0.0.tar.gz" \
+        "archive $tarball::$pkg_url/archive/refs/tags/v1.0.0.tar.gz" "archive $pkg_url/archive/refs/tags/1.0.0.tar.gz" \
+        "signed-tag imp::git+$pkg_url.git#tag=v1.0.0?signed" "release $asset $asset.sig" "release $asset $asset.asc"; do
+        read -ra words <<< "$row"
+        if ! classify "${words[@]:1}" || [[ "$message" != "${words[0]}" ]]; then
+            echo "wrong source kind for $row: $message"
+            exit 1
+        fi
+    done
+    # Another repository, version or file name is no tag archive of this package. With no
+    # upstream source at all, the message names the entry and claims no package.source value.
+    for bad_source in https://github.com/someone/vendor/archive/v1.0.0.tar.gz "$pkg_url/archive/v2.0.0.tar.gz" \
+        "other.tar.gz::$pkg_url/archive/v1.0.0.tar.gz" https://example.invalid/other.zip; do
+        if classify "$bad_source"; then
+            echo "accepted the source $bad_source as $message"
+            exit 1
+        fi
+        if [[ "$message" != *"source entry $bad_source is not a recognized upstream source"* ||
+            "$message" != *"Import accepts $pkg_url/archive/refs/tags/[v]1.0.0.tar.gz"* || "$message" == *package.source=* ]]; then
+            echo "wrong message for the source $bad_source: $message"
+            exit 1
+        fi
+    done
+    # Beside a recognized upstream source, the other entry is still the one refused.
+    if classify fix.patch "$pkg_url/archive/v1.0.0.tar.gz" ||
+        [[ "$message" != '[config] Cannot import PKGBUILD: package.source=archive cannot regenerate source entry fix.patch' ]]; then
+        echo "wrong message for an extra source beside a tag archive: $message"
+        exit 1
+    fi
+) || exit 1
+
 # Every row below reads a recipe in the real bubblewrap sandbox.
 if ! fixture_bwrap_works; then
     echo "SKIP: real PKGBUILD import checks need bubblewrap (bwrap)"
@@ -2223,6 +2269,24 @@ for rel_case in 'cd "$pkgname-$pkgver"@"$pkgdir/"' 'cd "${pkgname}-${pkgver}/"@"
     fi
     if ! diff "$tmp/rel-expected.yaml" "$prep_repo/aur/aurgen.install.yaml"; then
         echo "a relative source-root cd imported another package: section: $rel_case"
+        exit 1
+    fi
+done
+# GitHub's short tag-archive URL downloads the refs/tags tarball, so it imports as the
+# same package: section and generation writes the refs/tags URL for it.
+for short_tag in 'v$pkgver' '$pkgver'; do
+    write_rel_pkgbuild 'cd "$srcdir/$pkgname-$pkgver"' '"$pkgdir"'
+    printf 'source=("$pkgname-$pkgver.tar.gz::https://github.com/example/prep-import/archive/%s.tar.gz")\n' "$short_tag" >> "$prep_repo/aur/PKGBUILD"
+    if ! (
+        export AUR_DIR="$prep_repo/aur" PROJECT_ROOT="$prep_repo"
+        mode_config import
+    ) >|"$tmp/short.out" 2>|"$tmp/short.err"; then
+        echo "a short tag-archive URL did not import: $short_tag"
+        cat "$tmp/short.out" "$tmp/short.err"
+        exit 1
+    fi
+    if ! diff "$tmp/rel-expected.yaml" "$prep_repo/aur/aurgen.install.yaml"; then
+        echo "a short tag-archive URL imported another package: section: $short_tag"
         exit 1
     fi
 done
