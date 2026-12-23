@@ -578,8 +578,8 @@ _shell_command_usage() {
                 if ($i == "--") i++
                 return query && command_name($i) ? $i : ""
             }
-            if ($1 == "type" && $i ~ /^-[afptP]+$/) i++
-            else if ($1 != "type" && $1 != "hash" && name != "which") return ""
+            if ($1 == "type") while ($i ~ /^-[afptP]+$/) i++
+            else if ($1 != "hash" && name != "which") return ""
             for (; i <= NF && command_name($i) != ""; i++)
                 names = names (names ? " " : "") $i
             return names
@@ -739,18 +739,24 @@ _shell_command_usage() {
         }
         BEGIN { depth = 0 }
         # Nothing runs after an unconditional exit; the text there may not even be shell.
-        depth == 0 && dead[0] { next }
+        depth == 0 && dead[0] && op[0] == "" { next }
         # A wrapper word stands alone on the line before the command it runs, and the
         # substitution in a command ends on the line before it.
         { was_wrapped = wrapped; was_inner = inner; wrapped = inner = 0 }
         # A function body is the next group or compound command after its header.
         $0 != ";" { opens_body = body_next; body_next = 0 }
         $0 == ";" { finish(); next }
-        $0 == "&&" || $0 == "||" { finish(); op[depth] = $0; next }
-        # The list before it ran in a subshell and leaves zero.
+        $0 == "&&" || $0 == "||" {
+            if (op[depth] == "") { before[depth] = branch[depth]; was_dead[depth] = dead[depth] }
+            finish()
+            op[depth] = $0
+            next
+        }
+        # The whole list before it ran in a subshell and leaves zero.
         $0 == "&" {
             after[depth] = ""
             ending[depth] = cond_end[depth] = 0
+            if (op[depth] != "") { branch[depth] = before[depth]; dead[depth] = was_dead[depth] }
             finish()
             known[depth] = 1
             next

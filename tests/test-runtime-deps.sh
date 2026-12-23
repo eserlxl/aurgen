@@ -571,6 +571,11 @@ if ! (
         expect_usage 'call exit;call jq;' 'coproc { exit 1; }; jq .'
         expect_usage 'call command;call exit;call jq;required jq;' 'command -v jq || exit 1 & jq .'
         expect_usage 'call command;call exit;call jq;required jq;' '{ command -v jq || exit 1; } & jq .'
+        expect_usage 'call command;call exit;call true;call ls;call jq;optional jq;' 'command -v jq || exit 0 && true || ls & jq .'
+        expect_usage 'call command;call exit;call ls;guarded jq;required jq;' 'command -v jq || exit 1; ls & jq .'
+        expect_usage 'call ls;call exit;call true;call jq;' $'{ ls; exit 1; } || true &\njq .'
+        expect_usage 'call exit;call true;' 'exit 1 || true; jq .'
+        expect_usage 'call type;call exit;required jq;' 'type -a -p jq || exit 1'
         expect_usage 'call command;call ls;call exit;optional jq;' 'command -v jq || { ls & exit; }'
         expect_usage 'call command;call tar;guarded jq;optional jq;' $'command -v jq || exec tar x\njq .'
     } || exit 1
