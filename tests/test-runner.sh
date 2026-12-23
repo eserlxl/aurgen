@@ -1082,6 +1082,45 @@ for shell_opts in +e -e; do
     done
 done
 
+# The import guide says that package() must run make install and names both ways forward for a
+# recipe that does not. The README paragraph that promises the first-run import links to it.
+import_guide="$(awk '
+/^#+ / { in_section = ($0 == "#### Import from a PKGBUILD"); next }
+in_section { print }' "$root/doc/PKGBUILD-GENERATION.md")"
+# shellcheck disable=SC2016 # literal Markdown code spans
+for phrase in '`package()` must run `make install`' 'package() has no make install line' \
+    '`aurgen config generate`' 'write it as `aur/PKGBUILD.0`, without an `aur/.PKGBUILD.0.stamp`'; do
+    if ! grep -Fq -- "$phrase" <<< "$import_guide"; then
+        printf 'The import section of doc/PKGBUILD-GENERATION.md does not say: %s\n%s\n' "$phrase" "$import_guide" >&2
+        exit 1
+    fi
+done
+# .gitattributes export-ignores README.md, so an exported source tree skips the link row.
+check_first_run_link() {
+    local tree="$1" first_run
+    if [[ ! -f "$tree/README.md" ]]; then
+        printf 'SKIP: README.md absent (exported source tree), first-run import link row not run\n'
+        return 0
+    fi
+    first_run="$(grep -F 'is imported on the first run' "$tree/README.md" || true)"
+    if ! grep -Fq '](doc/PKGBUILD-GENERATION.md#import-from-a-pkgbuild)' <<< "$first_run"; then
+        printf 'The first-run import paragraph of README.md does not link to the import guide.\n%s\n' "$first_run" >&2
+        return 1
+    fi
+}
+check_first_run_link "$root" || exit 1
+# A tree without README.md passes with the SKIP line; a README.md that lacks the link fails.
+if ! output="$(check_first_run_link "$exported" 2>&1)" ||
+    ! grep -Fq 'SKIP: README.md absent (exported source tree)' <<< "$output"; then
+    printf 'The first-run import link row did not skip an exported tree without README.md.\n%s\n' "$output" >&2
+    exit 1
+fi
+printf 'A project is imported on the first run of a mode.\n' > "$exported/README.md"
+if output="$(check_first_run_link "$exported" 2>&1)"; then
+    printf 'The first-run import link row accepted a README.md without the link.\n%s\n' "$output" >&2
+    exit 1
+fi
+
 # Nothing above may have written to the trace files the caller named.
 if ! output="$(diff -r -- "$caller_git.expected" "$caller_git" 2>&1)"; then
     printf 'test-runner.sh changed the Git traces its caller named.\n%s\n' "$output" >&2

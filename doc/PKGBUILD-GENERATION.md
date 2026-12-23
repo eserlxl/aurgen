@@ -107,17 +107,23 @@ aurgen config reset       # Reset to defaults (existing file must be tracked and
 
 When `aurgen.install.yaml` does not parse (an unknown `package:` key, for example), `config edit` and `config reset` still run, `config show` prints the file, `config help` prints its help, and `config validate` and `doctor` report the error and exit 1. Every other mode or `config` action, `config show effective` included, stops on that file so it can be repaired from config mode. `config generate` refuses to replace a file that already exists.
 
-**Import from a PKGBUILD:**
+**Get Help:**
+```bash
+aurgen config help        # Show detailed usage information
+```
+
+#### Import from a PKGBUILD
+
 ```bash
 aurgen config import [path]
 ```
 
 The command reads a PKGBUILD's fields, source kind, `install_vars`, `post_package`, `prepare`, `check`, and the first `validpgpkeys` fingerprint (written as `gpg_key`, so `aur` keeps signing with the pinned key) (default path `aur/PKGBUILD`) and appends a `package:` section to the configuration. It refuses to run when a `package:` section already exists. Generation writes no architecture-specific metadata arrays, so a recipe that sets `depends_<arch>`, `makedepends_<arch>`, `checkdepends_<arch>`, `optdepends_<arch>`, `conflicts_<arch>`, `provides_<arch>` or `replaces_<arch>` for one of its `arch` entries stops the import with a message naming each such array, and the configuration is left unchanged. A variable such as `depends_note`, whose suffix is not in `arch`, is ignored. On the first run, when `aur/aurgen.install.yaml` is missing and `aur/PKGBUILD` exists, aurgen does the same import by itself. It skips a PKGBUILD beside `aur/PKGBUILD.0` or `aur/.PKGBUILD.0.stamp`: every generation leaves those, so that PKGBUILD is aurgen's own output and the run uses the defaults. Until a `package:` section exists, `aurgen clean` keeps such a hand-written `aur/PKGBUILD`: always when no configuration file exists, and beside one only when Git cannot restore it unchanged (see [USAGE.md](USAGE.md#clean)).
 
-**Get Help:**
-```bash
-aurgen config help        # Show detailed usage information
-```
+The recipe's `package()` must run `make install`. Only a `cd` into the source root may come before that line, and the lines after it become `post_package` (a heredoc there stops the import). A recipe that installs with `install -D` lines instead is refused with `package() has no make install line`, by `config import` and by the first run alike, and the configuration is left unchanged. For such a recipe, do one of these:
+
+- Let aurgen generate its own recipe: commit `aur/PKGBUILD` and, when present, `aur/.SRCINFO` unchanged (`git add -f`), then run `aurgen config generate`. This does not adopt the old recipe; the next build replaces it, so carry over its install steps as copy rules or [`post_package`](#package-section).
+- Keep the recipe by hand: write it as `aur/PKGBUILD.0`, without an `aur/.PKGBUILD.0.stamp`. Nothing is imported then, and aurgen uses that file as the template (see [PKGBUILD.0 Template](#pkgbuild0-template) for committing it and updating its `pkgver=`).
 
 ### Default Configuration
 
