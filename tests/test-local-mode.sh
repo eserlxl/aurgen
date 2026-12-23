@@ -294,7 +294,8 @@ done
 for function_name in prepare check 'package ' package_demo 'function package'; do
     check_warning 0 "$function_name" '    cd "$srcdir/$pkgname-$pkgver"'
 done
-for body in '    make install' '    # cd "$srcdir/$pkgname-$pkgver"' '    cd "$srcdir/$_name-$pkgver"' '    cd "$srcdir"'; do
+for body in '    make install' '    # cd "$srcdir/$pkgname-$pkgver"' '    cd "$srcdir/$_name-$pkgver"' '    cd "$srcdir"' \
+    '    cd "$srcdir/build"'$'\n''    cmake "../${_name}-$pkgver"'; do
     check_warning 1 package "$body"
 done
 check_warning 1 _helper '    cd "$srcdir/$pkgname-$pkgver"'
