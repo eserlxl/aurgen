@@ -1375,6 +1375,7 @@ _aur_print_json() {
 _aur_prepare_release_sources() {
     # makepkg must use the pair selected for this release, even with a shared source cache.
     local -x SRCDEST="$out"
+    warn_dropped_sources aur "${PKGBUILD0:-}"
     update_source_array_in_pkgbuild "$PKGBUILD" "$TARBALL_URL" "${TARBALL_URL}${SIGNATURE_EXT}" || return 1
     log "[aur] Set tarball URL in source array in PKGBUILD (single authoritative update)."
     if [[ -n "${GPG_KEY_ID:-}" ]]; then

@@ -1445,6 +1445,24 @@ install_pkg() {
     esac
 }
 
+# Name the source= entries of a hand-written (stamp-less) template that the rewritten array leaves
+# out: it holds the release source and package.local_sources only.
+# Usage: warn_dropped_sources <mode> <template>
+warn_dropped_sources() {
+    local mode="$1" template="$2" entry upstream="" dropped=""
+    [[ -f "$template" && ! -f "${template%/*}/.PKGBUILD.0.stamp" ]] || return 0
+    while IFS= read -r entry; do
+        [[ "$entry" != *.@(sig|asc|sign) ]] || continue
+        if [[ -z "$upstream" && "$entry" == @(*://*|*.tar.*|*.tgz|*.zip) ]]; then
+            upstream="$entry"
+        elif [[ " ${PKG_LOCAL_SOURCES[*]-} " != *" $entry "* ]]; then
+            dropped+="${dropped:+, }$entry"
+        fi
+    done < <(cd "${template%/*}" && makepkg --printsrcinfo -p "${template##*/}" 2>/dev/null | sed -n 's/^[[:space:]]*source = //p')
+    [[ -z "$dropped" ]] ||
+        warn "[$mode] aurgen writes source= of $template anew, without: $dropped. List a file in $(dirname -- "$template") under package.local_sources to keep it."
+}
+
 # --- PKGBUILD Source Array Helper ---
 # Replace the source array with the tarball URL and, when sig_url is set, the detached
 # signature makepkg verifies. updpkgsums rewrites b2sums for both entries afterwards.

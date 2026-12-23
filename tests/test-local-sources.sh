@@ -467,6 +467,45 @@ grep -Eq "^source=\(\"git\+https://github.com/eserlxl/tmpCleaner.git(#branch=[^\
 expect_line "$pkg" 'b2sums=("SKIP" "SKIP")' "git --dry-run"
 cmp -s "$repo/aur/note.txt" "$repo/aur/dry-run/note.txt" || fail "git --dry-run did not copy note.txt" git-dry
 
+# aurgen writes source= of a hand-written template anew. An entry that the new array lacks is named
+# in every mode; the upstream source, its signature and the listed files are not.
+(
+    cp -a "$repo" "$tmp/hand-written"
+    repo="$tmp/hand-written"
+    rm -rf -- "$repo/aur/dry-run" "$repo/aur/.PKGBUILD.0.stamp"
+    printf 'u demo\n' > "$repo/aur/linux-tmpcleaner.sysusers"
+    cat >| "$repo/aur/PKGBUILD.0" <<'PKG'
+pkgname=linux-tmpcleaner
+pkgver=9.8.7
+pkgrel=1
+pkgdesc='Temporary file cleaner'
+arch=('any')
+url='https://github.com/eserlxl/tmpCleaner'
+license=('GPL-3.0-or-later')
+depends=('bash')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz"{,.sig}
+        $pkgname.sysusers
+        "https://example.com/words.txt" 'note.txt')
+b2sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm644 "$srcdir/$pkgname.sysusers" "$pkgdir/usr/lib/sysusers.d/$pkgname.conf"
+}
+PKG
+    for listed in 'note.txt' 'note.txt, linux-tmpcleaner.sysusers'; do
+        write_config "local_sources: [$listed]"
+        sed -i 's/^  source: archive$/  source: release/' "$repo/aur/aurgen.install.yaml"
+        want='linux-tmpcleaner.sysusers, https://example.com/words.txt'
+        [[ "$listed" == note.txt ]] || want='https://example.com/words.txt'
+        for mode in local git aur; do
+            run "hand-$mode" --dry-run "$mode" || fail "$mode --dry-run failed with a hand-written template" "hand-$mode"
+            got="$(sed -n "s/^\[$mode\] aurgen writes source= of .*, without: \(.*\)\. List a file in .* under package.local_sources to keep it\.\$/\1/p" "$tmp/hand-$mode.out")"
+            [[ "$got" == "$want" ]] || fail "$mode with local_sources [$listed] names the lost entries [$got], expected [$want]" "hand-$mode"
+        done
+    done
+) || exit 1
+! grep -Fq 'aurgen writes source=' "$tmp"/{local-dry,local-build,git-dry}.out || fail "a generated template got the warning about lost entries" local-dry git-dry
+
 # git --deploy --verify-build: pinned offline, staged, built and committed without extra_files.
 : > "$BUILD_LOG"
 run git-deploy --deploy --verify-build git || fail "git --deploy --verify-build with local_sources failed" git-deploy

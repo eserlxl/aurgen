@@ -161,6 +161,7 @@ mode_local() {
     # Copy PKGBUILD.0 to PKGBUILD and update it for local mode
     cp -f "$PKGBUILD0" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }
     
+    warn_dropped_sources local "$PKGBUILD0"
     # Update PKGBUILD to use the local tarball and strip any template validpgpkeys (local tarballs are unsigned)
     update_source_array_in_pkgbuild "$PKGBUILD" "$TARBALL" || { exec {lock_fd}>&-; exit 1; }
     write_validpgpkeys "$PKGBUILD" "" || { exec {lock_fd}>&-; exit 1; }

@@ -692,6 +692,7 @@ mode_git() {
             exit 1
         fi
     fi
+    warn_dropped_sources git "$PKGBUILD0"
     _git_write_pkgbuild "$PKGBUILD0" "$out/PKGBUILD.git" "$pkgname_short" "$repo_name" \
         "$default_branch" "$depends_has_git" || { exec {lock_fd}>&-; exit 1; }
     write_validpgpkeys "$out/PKGBUILD.git" "" || { exec {lock_fd}>&-; exit 1; }
