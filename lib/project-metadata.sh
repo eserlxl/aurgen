@@ -552,7 +552,8 @@ package_json_declares_commands() {
 # The build system a project's marker file names, first match wins. Prints
 # nothing when none exists; gen_pkgbuild0 then tells no-build from unknown.
 # A Makefile without an install rule holds developer shortcuts when another manifest
-# installs the project, so that manifest wins.
+# installs the project, so that manifest wins. A package.json without commands holds
+# developer tools beside the manifest of a compiled project.
 # A configured package.build or package.post_package owns the build and install steps of
 # an Autotools project (an out-of-tree build has no root Makefile), so none is named then.
 detect_buildsys() {
@@ -573,7 +574,8 @@ detect_buildsys() {
         manifest=python-pep517
     elif [[ -f "$root/setup.py" ]]; then
         manifest=python
-    elif [[ -f "$root/package.json" ]]; then
+    elif [[ -f "$root/package.json" ]] && { package_json_declares_commands "$root" ||
+        [[ ! -f "$root/Cargo.toml" && ! -f "$root/go.mod" && ! -f "$root/meson.build" ]]; }; then
         manifest=node
     elif [[ -f "$root/Cargo.toml" ]]; then
         manifest=rust

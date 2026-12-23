@@ -351,6 +351,12 @@ rm -f "$node_repo/aur/aurgen.install.yaml"
 printf 'all:\n\t@true\n' > "$node_repo/Makefile"
 run_gen "$node_repo"
 assert_array_contains "$node_pkg" depends nodejs 0
+# Beside the same Makefile a package with commands is a Node project, and needs the interpreter.
+cp "$node_repo/package.json" "$tmp/no-commands.json"
+jq '.bin = {"node-cli": "cli.js"}' "$tmp/no-commands.json" > "$node_repo/package.json"
+run_gen "$node_repo"
+assert_array_contains "$node_pkg" depends nodejs 1
+cp "$tmp/no-commands.json" "$node_repo/package.json"
 rm -f "$node_repo/Makefile"
 
 printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$node_repo/pyproject.toml"
@@ -366,12 +372,13 @@ assert_array_contains "$node_pkg" depends nodejs 0
     helper='.DEFAULT_GOAL := help\nhelp:\n\t@true\ntest:\n\t@true\nlint:\n\t@true\n'
     build='all: app\napp:\n\ttrue\n'
     install='test:\n\t@true\ninstall:\n\ttrue\n'
-    # Usage: expect_choice <expected> <Makefile text> <manifest> [text]
+    # Usage: expect_choice <expected> <Makefile text or empty> <manifest> [text] [second manifest]
     expect_choice() {
         local dir got
         dir="$(mktemp -d "$tmp/choice.XXXXXX")" || exit 1
         git -C "$dir" init -q
-        printf '%b' "$2" > "$dir/Makefile"
+        [[ -z "$2" ]] || printf '%b' "$2" > "$dir/Makefile"
+        [[ -z "${5:-}" ]] || : > "$dir/$5"
         printf '%b' "${4:-}" > "$dir/$3"
         git -C "$dir" add -A
         got="$(detect_buildsys "$dir")"
@@ -398,6 +405,16 @@ assert_array_contains "$node_pkg" depends nodejs 0
     expect_choice make "$install" Cargo.toml
     expect_choice make "$install" go.mod
     expect_choice make "$install" meson.build
+    # A package.json with developer tools alone does not hide the manifest of a compiled project.
+    tools='{"private": true, "devDependencies": {"prettier": "3"}}'
+    expect_choice node "" package.json "$tools"
+    for text in "" "$helper"; do
+        for row in 'rust|Cargo.toml' 'go|go.mod' 'meson|meson.build'; do
+            expect_choice "${row%%|*}" "$text" package.json "$tools" "${row#*|}"
+            expect_choice node "$text" package.json '{"bin": "cli.js"}' "${row#*|}"
+        done
+    done
+    expect_choice make "$install" package.json "$tools" Cargo.toml
 ) || exit 1
 
 # 5. Placeholder invalid Cargo.toml/package.json falls back cleanly without failing; tr_TR locale check when available

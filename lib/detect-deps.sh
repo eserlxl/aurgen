@@ -530,13 +530,6 @@ _python_modules() {
     done < "$file"
 }
 
-_node_is_buildsys() {
-    local root="${1:-}"
-    [[ -n "$root" && -f "$root/package.json" ]] || return 1
-    [[ ! -f "$root/CMakeLists.txt" && ! -f "$root/Makefile" && ! -f "$root/setup.py" ]] || return 1
-    ! pyproject_is_pep517 "$root/pyproject.toml"
-}
-
 _pyproject_makedepends() {
     local -x LC_ALL=C
     local file="$1" backend req norm pkg backend_found=0
@@ -1019,7 +1012,7 @@ _detect_runtime_deps_impl() {
             seen["$pkg"]=1
             detected+=("$pkg")
         done < <(_toml_extract "$PROJECT_ROOT/pyproject.toml" "project" "dependencies" "list")
-    elif _node_is_buildsys "${PROJECT_ROOT:-}"; then
+    elif [[ "$(detect_buildsys "$PROJECT_ROOT")" == node ]]; then
         pkg="$(map_tool_to_package "nodejs")"
         if [[ -n "$pkg" && -z "${seen[$pkg]:-}" ]]; then
             seen["$pkg"]=1
