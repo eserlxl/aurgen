@@ -1181,6 +1181,57 @@ check_relative_cd '    if true; then
     if true; then
         cd "$srcdir/upstream-demo"
     fi'
+# Any other phase word that names the relative release directory names the clone too.
+entry_cd='    cd "$srcdir/upstream-demo"
+'
+check_relative_cd '    cmake -B build -S "$pkgname-$pkgver" -DCMAKE_BUILD_TYPE=None
+    install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/doc/$pkgname-$pkgver/LICENSE"' "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo" -DCMAKE_BUILD_TYPE=None
+    install -Dm644 "$srcdir/upstream-demo/LICENSE" "$pkgdir/usr/share/doc/$pkgname-$pkgver/LICENSE"'
+check_relative_cd '    arch-meson "$pkgname-$pkgver" build && make -C ${pkgname}-${pkgver}/src
+    cp "$pkgname"-"$pkgver"/a "demo-$pkgver/b" .' "$entry_cd"'    arch-meson "$srcdir/upstream-demo" build && make -C "$srcdir/upstream-demo"/src
+    cp "$srcdir/upstream-demo"/a "$srcdir/upstream-demo/b" .'
+check_relative_cd '    local options=(
+        -S "$pkgname-$pkgver"
+    )
+    cmake -B build \
+        -S "$pkgname-$pkgver"
+    (cd "$pkgname-$pkgver" && make)' "$entry_cd"'    local options=(
+        -S "$srcdir/upstream-demo"
+    )
+    cmake -B build \
+        -S "$srcdir/upstream-demo"
+    (cd "$srcdir/upstream-demo" && make)'
+check_relative_cd '    test -d "$pkgname-$pkgver" || return 1
+    cd "$pkgname-$pkgver"
+    make -C "$pkgname-$pkgver"' '    test -d "$srcdir/upstream-demo" || return 1
+    cd "$srcdir/upstream-demo"
+    make -C "$pkgname-$pkgver"'
+# Text, another name and a path below another directory stay.
+kept_words='    # make -C "$pkgname-$pkgver"
+    echo building \
+        "$pkgname-$pkgver"
+    ln -s "$pkgname-$pkgver" "$pkgdir/opt/demo"
+    make -C "$pkgname_$pkgver" VERSION="$pkgname-$pkgver"
+    make -C "stage-$pkgver"
+    cat > notes <<NOTES
+make -C "$pkgname-$pkgver"
+NOTES
+    cd vendor
+    make -C "$pkgname-$pkgver"'
+check_relative_cd "$kept_words" "$entry_cd$kept_words"
+# A one-line phase gets the same words; a helper runs wherever its caller is.
+sed -i '/^prepare()/,$d' "$PKGBUILD0"
+cat >> "$PKGBUILD0" <<'PKG'
+_helper() {
+    make -C "$pkgname-$pkgver"
+}
+
+build() { make -C "$pkgname-$pkgver"; }
+PKG
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a one-line phase with a relative source word"
+bash -n "$PKGBUILD" || fail "a one-line phase with a relative source word failed bash -n"
+grep -Fqx '    make -C "$srcdir/upstream-demo"; }' "$PKGBUILD" || fail "a one-line phase kept its relative source word"
+[[ "$(fn_body _helper)" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a helper was rewritten"
 # The generated phases really run in the checkout.
 check_relative_cd '    cd "$pkgname-$pkgver" && pwd' '    cd "$srcdir/upstream-demo" && pwd'
 mkdir -p "$tmp/rel-src/upstream-demo"

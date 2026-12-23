@@ -360,6 +360,66 @@ check_relative_cd build '    # cd "$pkgname-$pkgver"
 # A helper is no phase: it runs wherever its caller is.
 check_relative_cd _helper '    cd "$pkgname-$pkgver"' ""
 
+# Without such a cd, any other phase word that names the relative release directory gives the prefix
+# too, as in the CMake and Meson forms of the Arch package guidelines.
+for function_name in prepare build check package; do
+    check_relative_cd "$function_name" '    cmake -B build -S "$pkgname-$pkgver" -DCMAKE_BUILD_TYPE=None' demo-1.0.0/
+done
+for body in '    arch-meson "$pkgname-$pkgver" build' '    CFLAGS=-O2 make -C ${pkgname}-${pkgver}/src' \
+    '    install -Dm644 "${pkgname}-${pkgver}/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"' \
+    '    "demo-$pkgver/configure" --prefix=/usr' '    (cd "$pkgname-$pkgver" && make)' \
+    '    [[ -d "$pkgname-$pkgver" ]] || return 1' '    version="$(cat "$pkgname-$pkgver/VERSION")"' \
+    '    echo building; make -C "$pkgname-$pkgver"' \
+    '    cmake -B build \
+        -S "$pkgname-$pkgver" \
+        -DCMAKE_BUILD_TYPE=None' \
+    '    local options=(
+        -B build
+        -S "$pkgname-$pkgver"
+    )
+    cmake "${options[@]}"' \
+    '    (cd vendor && make)
+    make -C "$pkgname-$pkgver"' \
+    '    cd build
+    cd "$srcdir"
+    make -C "$pkgname-$pkgver"'; do
+    check_relative_cd build "$body" demo-1.0.0/
+done
+# Text, another name and a path below another directory name no source directory.
+for body in '    install -d "$pkgdir/usr/share/doc/$pkgname-$pkgver"' '    install -d "$pkgdir"/opt/"$pkgname-$pkgver"' \
+    '    make -C "$pkgname-$pkgver-extra"' '    make -C "$pkgname_$pkgver"' '    make -C "stage-$pkgver"' \
+    '    bsdtar -xf "$pkgname-$pkgver.tar.gz"' '    # make -C "$pkgname-$pkgver"' '    make VERSION="$pkgname-$pkgver"' \
+    '    printf "%s\n" "$pkgname-$pkgver"' '    [ "$name" = "$pkgname-$pkgver" ]' '    [[ -n "$pkgname-$pkgver" ]]' \
+    '    case "$pkgname-$pkgver" in *) ;; esac' '    cat <<< "$pkgname-$pkgver"' \
+    '    ln -s "$pkgname-$pkgver" "$pkgdir/opt/demo"' \
+    '    echo building \
+        "$pkgname-$pkgver"' \
+    '    cat > notes <<NOTES
+make -C "$pkgname-$pkgver"
+NOTES' \
+    '    cd vendor
+    make -C "$pkgname-$pkgver"'; do
+    check_relative_cd build "$body" ""
+done
+check_relative_cd _helper '    make -C "$pkgname-$pkgver"' ""
+
+# The recipe really builds and installs from its own unpacked tarball.
+check_relative_cd build '    cmake -B build -S "$pkgname-$pkgver"
+}
+
+package() {
+    install -Dm644 "$pkgname-$pkgver/payload.txt" "$pkgdir/usr/share/doc/$pkgname-$pkgver/payload.txt"' demo-1.0.0/
+mkdir -p "$tmp/relative-src"
+tar -xzf "$AUR_DIR/demo-1.0.0.tar.gz" -C "$tmp/relative-src" || fail "unpacking the relative source tarball failed"
+# shellcheck disable=SC2016 # The child shell expands these.
+(cd "$tmp/relative-src" && bash --noprofile --norc -c '
+    cmake() { [[ "$1 $2 $3" == "-B build -S" && -f "$4/payload.txt" ]] && mkdir "$2"; }
+    srcdir=$PWD
+    pkgdir=$2
+    source "$1" && build && cd "$srcdir" && package
+' bash "$PKGBUILD0" "$tmp/relative-pkg") || fail "build() and package() with a relative source directory failed in the unpacked tarball"
+[[ -f "$tmp/relative-pkg/usr/share/doc/demo-1.0.0/payload.txt" ]] || fail "package() with a relative source directory installed nothing"
+
 prepare_repo "$tmp/relative-one-line" '    true'
 sed -i '/^build()/,$d' "$PKGBUILD0"
 printf '%s\n' 'build() { cd "$pkgname-$pkgver"; make; }' >> "$PKGBUILD0"
@@ -368,11 +428,13 @@ list_tar "$tmp/relative-one-line" || fail "tar -tzf failed for a one-line build(
 grep -Fqx 'demo-1.0.0/payload.txt' "$tmp/list" || fail "a one-line build() with a relative cd got no prefix"
 
 # In a generated template the same line is configured and enters a project subdirectory.
-prepare_repo "$tmp/relative-stamped" '    cd "$pkgname-$pkgver"'
-: > "$AUR_DIR/.PKGBUILD.0.stamp"
-run_local || fail "mode_local failed for a stamped template with a relative cd"
-list_tar "$tmp/relative-stamped" || fail "tar -tzf failed for a stamped template with a relative cd"
-grep -Fqx 'payload.txt' "$tmp/list" || fail "a stamped template with a relative cd should keep the tarball flat"
+for body in '    cd "$pkgname-$pkgver"' '    make -C "$pkgname-$pkgver"'; do
+    prepare_repo "$tmp/relative-stamped-${body:4:2}" "$body"
+    : > "$AUR_DIR/.PKGBUILD.0.stamp"
+    run_local || fail "mode_local failed for a stamped template with [$body]"
+    list_tar "$tmp/relative-stamped-${body:4:2}" || fail "tar -tzf failed for a stamped template with [$body]"
+    grep -Fqx 'payload.txt' "$tmp/list" || fail "a stamped template with [$body] should keep the tarball flat"
+done
 
 # $srcdir itself and its parent name no directory, so the tarball stays flat.
 for dot_dir in . ..; do

@@ -16,6 +16,17 @@ fi
 
 init_error_trap
 
+if ! declare -F aurgen_template_source_dir >/dev/null; then
+    _git_archive_dir="${LIB_INSTALL_DIR:-}"
+    if [[ -z "$_git_archive_dir" || ! -f "$_git_archive_dir/aur-archive.sh" ]]; then
+        _git_archive_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+    fi
+    # shellcheck source=../aur-archive.sh
+    # shellcheck disable=SC1091
+    . "$_git_archive_dir/aur-archive.sh" || return 1
+    unset _git_archive_dir
+fi
+
 # Shared PKGBUILD quoting and comment-stripping awk helpers (requires -v sq="'").
 _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
     function strip_comment(s,    i, n, c, out, prev) {
@@ -57,224 +68,7 @@ _GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
         }
         return s
     }
-    # Shell scope scanner: feed every physical line to scope_line(), which returns L_fn and sets
-    #   L_fn    1 when the line belongs to a function (header, body or closer)
-    #   L_hdr   1 on a function header line (its name in L_name)
-    #   L_open  1 when the function body opens on this line, L_close 1 when it closes
-    #   L_top   1 when the line starts a top-level command
-    #   L_code  1 when the line starts in shell code, not in a heredoc body or a quoted string
-    #   L_quote the single or double quote the line starts in, "" in shell code, "h" elsewhere
-    #   L_depth nesting depth at line start inside a function (1 is the body level)
-    #   L_cond  1 when the line starts inside a compound command or continues a list
-    # The context stack holds { group, ( subshell or substitution, r array, a arithmetic,
-    # c case, p parameter expansion, and the quote kinds sq, ", A (ANSI-C) and B (backquote).
-    function scope_reset() {
-        sc_stk = ""; sc_fn = 0; sc_kw = 0; sc_cont = 0; sc_hd_n = 0; sc_hd_i = 0; sc_fnkw = 0
-    }
-    function sc_top() { return substr(sc_stk, length(sc_stk)) }
-    function sc_push(c) { sc_stk = sc_stk c }
-    function sc_pop(    c) {
-        c = sc_top()
-        sc_stk = substr(sc_stk, 1, length(sc_stk) - 1)
-        if (sc_fn == 2 && length(sc_stk) == 0 && (c == "{" || c == "(")) {
-            sc_fn = 0
-            L_close = 1
-        }
-    }
-    function sc_open(c) {
-        if (sc_fn == 1 && sc_stk == "") {
-            sc_fn = 2
-            L_open = 1
-        }
-        sc_push(c)
-    }
-    # Consume a $-expansion starting at i; return the index of its last consumed character.
-    function sc_dollar(s, i,    c, n) {
-        c = substr(s, i + 1, 1)
-        if (c == "(" && substr(s, i + 2, 1) == "(") { sc_push("a"); return i + 2 }
-        if (c == "(") { sc_push("("); sc_cmd = 1; return i + 1 }
-        if (c == "{") { sc_push("p"); return i + 1 }
-        if (c == sq) { sc_push("A"); return i + 1 }
-        if (c == "\"") { sc_push("\""); return i + 1 }
-        if (c ~ /[@*#?$!0-9-]/) return i + 1
-        n = length(s)
-        while (i < n && substr(s, i + 1, 1) ~ /[A-Za-z0-9_]/) i++
-        return i
-    }
-    # Record a heredoc delimiter whose operator << starts at i; return the last consumed index.
-    function sc_heredoc(s, i,    j, n, c, d, strip) {
-        n = length(s); j = i + 2; strip = 0; d = ""
-        if (substr(s, j, 1) == "-") { strip = 1; j++ }
-        while (j <= n && substr(s, j, 1) ~ /[[:space:]]/) j++
-        for (; j <= n; j++) {
-            c = substr(s, j, 1)
-            if (c == sq) {
-                for (j++; j <= n && substr(s, j, 1) != sq; j++) d = d substr(s, j, 1)
-            } else if (c == "\"") {
-                for (j++; j <= n && substr(s, j, 1) != "\""; j++) {
-                    if (substr(s, j, 1) == "\\") j++
-                    d = d substr(s, j, 1)
-                }
-            } else if (c == "\\") {
-                j++; d = d substr(s, j, 1)
-            } else if (c ~ /[[:space:];&|()<>]/) {
-                break
-            } else {
-                d = d c
-            }
-        }
-        if (d != "") {
-            sc_hd_d[++sc_hd_n] = d
-            sc_hd_t[sc_hd_n] = strip
-        }
-        return j - 1
-    }
-    function sc_word(w) {
-        if (sc_top() == "c" && sc_casein && w == "in") { sc_casein = 0; sc_cmd = 1; return }
-        # The name after "function" is followed by a body, so a command starts after it.
-        if (sc_fnkw) { sc_fnkw = 0; sc_cmd = 1; return }
-        if (!sc_cmd) return
-        sc_cmd = 0
-        if (w == "function") sc_fnkw = 1
-        else if (w == "{") { sc_open("{"); sc_cmd = 1 }
-        else if (w == "}") { if (sc_top() == "{") sc_pop() }
-        else if (w ~ /^(if|while|until)$/) { sc_kw++; sc_cmd = 1 }
-        else if (w ~ /^(for|select)$/) sc_kw++
-        else if (w ~ /^(fi|done)$/) { if (sc_kw > 0) sc_kw-- }
-        else if (w ~ /^(then|do|else|elif|!|time)$/) sc_cmd = 1
-        else if (w == "case") { sc_push("c"); sc_casein = 1 }
-        else if (w == "esac") { if (sc_top() == "c") sc_pop() }
-    }
-    function sc_lex(s, i,    n, c, top, w, j, lastop) {
-        n = length(s); lastop = 0
-        for (; i <= n; i++) {
-            c = substr(s, i, 1)
-            top = sc_top()
-            if (top == sq) { if (c == sq) sc_pop(); continue }
-            if (top == "A" || top == "B") {
-                if (c == "\\") i++
-                else if ((top == "A" && c == sq) || (top == "B" && c == bq)) sc_pop()
-                continue
-            }
-            if (top == "\"" || top == "p") {
-                if (c == "\\") i++
-                else if (top == "\"" && c == "\"") sc_pop()
-                else if (top == "p" && c == "}") sc_pop()
-                else if (top == "p" && c == "\"") sc_push("\"")
-                else if (top == "p" && c == sq && substr(sc_stk, length(sc_stk) - 1, 1) != "\"") sc_push(sq)
-                else if (c == bq) sc_push("B")
-                # Inside double quotes, a $ before a single or double quote is a literal $.
-                else if (c == "$" && !(top == "\"" && (substr(s, i + 1, 1) == "\"" || substr(s, i + 1, 1) == sq))) i = sc_dollar(s, i)
-                continue
-            }
-            # Shell code: top-level, group, subshell, substitution, array, arithmetic or case.
-            if (c ~ /[[:space:]]/) continue
-            if (c == "\\") {
-                if (i == n) lastop = 1
-                else { i++; sc_cmd = 0; lastop = 0 }
-                continue
-            }
-            if (c == "#" && top != "a" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:];&|()]/)) break
-            lastop = 0
-            if (c == sq) { sc_push(sq); sc_cmd = 0; continue }
-            if (c == "\"") { sc_push("\""); sc_cmd = 0; continue }
-            if (c == bq) { sc_push("B"); sc_cmd = 0; continue }
-            if (c == "$") { i = sc_dollar(s, i); sc_cmd = 0; continue }
-            if (c == "(") {
-                if (i > 1 && substr(s, i - 1, 1) == "=") sc_push("r")
-                else if (top == "c" && sc_cmd) { }
-                else if (sc_cmd && substr(s, i + 1, 1) == "(") { sc_push("a"); i++ }
-                else { sc_open("("); sc_cmd = 1; continue }
-                sc_cmd = 0
-                continue
-            }
-            if (c == ")") {
-                # An empty () pair after a word is a function header; its body starts a command.
-                if (top == "(" && sc_emptypair(s, i)) { sc_pop(); sc_cmd = 1; continue }
-                if (top == "(" || top == "r") sc_pop()
-                else if (top == "a" && substr(s, i + 1, 1) == ")") { sc_pop(); i++ }
-                else if (top == "c") { sc_cmd = 1; continue }
-                sc_cmd = 0
-                continue
-            }
-            if (c == ";") {
-                if (substr(s, i + 1, 1) ~ /[;&]/) i++
-                if (substr(s, i + 1, 1) == "&") i++
-                sc_cmd = 1
-                continue
-            }
-            if (c == "&" || c == "|") {
-                if (c == "&" && substr(s, i + 1, 1) == ">") { i++; continue }
-                if (substr(s, i + 1, 1) ~ /[&|]/) i++
-                sc_cmd = 1; lastop = 1
-                continue
-            }
-            if (c == "<" || c == ">") {
-                if (substr(s, i + 1, 1) == "(") { i++; sc_push("("); sc_cmd = 1; continue }
-                if (c == "<" && substr(s, i, 3) == "<<<") { i += 2; continue }
-                if (c == "<" && substr(s, i + 1, 1) == "<" && top != "a") { i = sc_heredoc(s, i); continue }
-                continue
-            }
-            for (j = i; j <= n && substr(s, j, 1) !~ /[[:space:];&|()<>"$\\]/ && substr(s, j, 1) != sq && substr(s, j, 1) != bq; j++) { }
-            w = substr(s, i, j - i)
-            if (j > n || substr(s, j, 1) ~ /[[:space:];&|()<>]/) sc_word(w)
-            else sc_cmd = 0
-            i = j - 1
-        }
-        sc_cont = (lastop && !sc_quoted())
-    }
-    # True when the ) at i closes an empty ( pair opened by a plain word, not by $( <( or >(.
-    function sc_emptypair(s, i,    j) {
-        for (j = i - 1; j >= 1 && substr(s, j, 1) ~ /[[:space:]]/; j--) { }
-        if (j < 2 || substr(s, j, 1) != "(") return 0
-        if (substr(s, j - 1, 1) ~ /[$<>]/) return 0
-        for (j--; j >= 1 && substr(s, j, 1) ~ /[[:space:]]/; j--) { }
-        return (j >= 1 && substr(s, j, 1) !~ /[;&|()]/)
-    }
-    # True when the scanner sits inside a quoted string or a parameter expansion.
-    function sc_quoted(    t) {
-        t = sc_top()
-        return (t == sq || t == "\"" || t == "A" || t == "B" || t == "p")
-    }
-    function scope_line(s,    t, top, start, name_re) {
-        if (bq == "") bq = sprintf("%c", 96)
-        L_hdr = 0; L_open = 0; L_close = 0; L_name = ""
-        L_depth = length(sc_stk)
-        L_top = 0
-        L_cond = 1
-        if (sc_hd_i > 0) {
-            L_fn = (sc_fn > 0); L_code = 0; L_quote = "h"
-            t = s
-            if (sc_hd_t[sc_hd_i]) sub(/^\t+/, "", t)
-            if (t == sc_hd_d[sc_hd_i] && ++sc_hd_i > sc_hd_n) { sc_hd_i = 0; sc_hd_n = 0 }
-            return L_fn
-        }
-        top = sc_top()
-        L_code = (top == "" || top ~ /[{(rac]/)
-        L_quote = (L_code ? "" : ((top == sq || top == "\"") ? top : "h"))
-        L_cond = (sc_kw > 0 || sc_cont || index(sc_stk, "c") > 0)
-        L_fn = (sc_fn > 0)
-        start = 1
-        sc_cmd = (L_code && top != "r" && top != "a")
-        if (sc_fn == 0 && sc_stk == "") {
-            L_top = 1
-            name_re = "][:space:]|&;()<>$\"\\\\={}" sq bq
-            name_re = "[^" name_re "#][^" name_re "]*"
-            if (match(s, "^[[:space:]]*function[[:space:]]+" name_re "([[:space:]]*\\([[:space:]]*\\))?") ||
-                match(s, "^[[:space:]]*" name_re "[[:space:]]*\\([[:space:]]*\\)")) {
-                L_name = substr(s, RSTART, RLENGTH)
-                start = RSTART + RLENGTH
-                sub(/^[[:space:]]*(function[[:space:]]+)?/, "", L_name)
-                sub(/[[:space:]]*(\([[:space:]]*\))?$/, "", L_name)
-                L_hdr = 1; L_fn = 1; L_top = 0
-                sc_fn = 1; sc_kw = 0; sc_cmd = 1
-            }
-        }
-        sc_lex(s, start)
-        if (sc_hd_n > 0 && !sc_quoted()) sc_hd_i = 1
-        return L_fn
-    }
-'
+'"$_AURGEN_AWK_SHELL_SCANNER"
 
 # Return 0 when a top-level depends=(...) array in $1 already lists git or git[<>=]...
 _git_depends_has_git() {
@@ -418,22 +212,28 @@ _git_write_pkgbuild() {
         # Split a cd into the relative release directory, such as cd "$pkgname-$pkgver", into the
         # CD_PRE and CD_REST of the matching cd "$srcdir/<repo>". Quotes are optional, and a path
         # below the directory stays in CD_REST.
-        function rel_cd_parts(line,    i, n, c, d, inq, comp) {
+        function rel_cd_parts(line) {
             if (!match(line, /^[[:space:]]*cd[[:space:]]+/)) return 0
-            n = length(line); d = 0; inq = 0; comp = ""
-            for (i = RLENGTH + 1; i <= n; i++) {
-                c = substr(line, i, 1)
-                if (c == "\"") { inq = !inq; continue }
-                if (d == 0 && (c == "/" || (!inq && c ~ /[[:space:];&|()<>]/))) break
-                if (c == "{" && substr(line, i - 1, 1) == "$") d++
-                else if (c == "}" && d > 0) d--
-                comp = comp c
-            }
-            if (comp !~ /pkgver/ || !primary_root(comp)) return 0
+            sc_comp(line, RLENGTH + 1)
+            if (W_COMP !~ /pkgver/ || !primary_root(W_COMP)) return 0
             match(line, /^[[:space:]]*/)
             CD_PRE = substr(line, 1, RLENGTH) "cd \"$srcdir/"
-            CD_REST = (inq ? "" : "\"") substr(line, i)
+            CD_REST = (W_INQ ? "" : "\"") substr(line, W_END)
             return 1
+        }
+        # Point every other phase word that names the relative release directory, such as
+        # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word), as for
+        # aurgen_template_source_dir. A cd that starts the line is left to flush_func, and an
+        # unbraced $pkgname_ is another variable.
+        function clone_words(line,    i, pre) {
+            for (i = L_words; i >= 1; i--) {
+                pre = substr(line, 1, L_word[i] - 1)
+                if (pre ~ /^([a-z]+\(\)[[:space:]]*\{)?[[:space:]]*cd[[:space:]]+$/) continue
+                sc_comp(line, L_word[i])
+                if (W_COMP !~ /pkgver/ || W_COMP ~ /^\$(_?pkgname|pkgbase)_/ || !primary_root(W_COMP)) continue
+                line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
+            }
+            return line
         }
         # True when a path component, its expansions and globs matching anything, can name one of
         # package.local_sources. makepkg puts those in $srcdir itself, beside the clone.
@@ -656,13 +456,14 @@ _git_write_pkgbuild() {
             next
         }
         { scope_line($0) }
+        L_hdr { fphase = ($0 ~ /^(prepare|build|check|package)\(\)/) }
+        L_fn && fphase && !flat { $0 = clone_words($0) }
         # Buffer each function until its real closer. Phases enter the clone; helpers keep
         # their layout and only have their root cds translated.
         L_hdr {
             in_func = 1
             nbuf = 0
             fopen = 0
-            fphase = ($0 ~ /^(prepare|build|check|package)\(\)/)
             u = unquoted($0)
             # Buffer phase commands after the opening brace just like other body lines.
             if (fphase && match(u, /^[a-z]+\(\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
