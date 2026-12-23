@@ -445,7 +445,8 @@ _apply_expanded_mapping_locked() {
     local case_re='^[[:space:]]*case[[:space:]].*[[:space:]]in[[:space:]]*(#.*)?$'
     local esac_re='^[[:space:]]*esac([[:space:]]|;|$)'
     local skip_re='^[[:space:]]*(#.*)?$'
-    local default_re='^[[:space:]]*\*\)'
+    # shellcheck disable=SC2016 # matches the text of the arm
+    local default_re='^[[:space:]]*\*\)[[:space:]]*echo[[:space:]]+"\$(1|tool|\{1\}|\{tool\})"[[:space:]]*;;[[:space:]]*(#.*)?$'
     local in_case=0 line_no=0
     # Bash runs the first matching arm, but the rebuilt file is sorted, so a second arm for
     # one name with another package could end up first: refuse it. An exact repeat collapses.

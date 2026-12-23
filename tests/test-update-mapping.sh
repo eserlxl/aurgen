@@ -789,6 +789,8 @@ arm_live="$arm_checkout/lib/tool-mapping.sh"
 arm_rows=(
     "alternation|py|py3) echo \"python\" ;;"
     "single-quoted|py) echo 'python' ;;"
+    "changed default|*) echo \"lib\$1\" ;;"
+    "empty default|*) ;;"
 )
 for row in "${arm_rows[@]}"; do
     arm_name="${row%%|*}"
