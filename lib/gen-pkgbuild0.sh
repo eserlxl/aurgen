@@ -1228,7 +1228,7 @@ copy_tree() {
     local -a files=()
     mapfile -d '' -t files < <("${find_cmd[@]}") || return 0
 
-    local file relpath rest part cur dest link_target i last
+    local file relpath rest part cur dest link_target file_mode i last
     local -a parts=()
     for file in "${files[@]}"; do
         IFS= read -r -d '' relpath < <(realpath -sz --relative-to="$abs_src" -- "$file") || return 1
@@ -1292,7 +1292,10 @@ copy_tree() {
             IFS= read -r -d '' link_target < <(readlink -z -- "$file") || return 1
             ln -sT -- "$link_target" "$dest" || return 1
         else
-            install -m"$mode" -T -- "$file" "$dest" || return 1
+            # A read-only rule leaves a helper program executable.
+            file_mode="$mode"
+            [[ "$mode" != 644 || ! -x "$file" ]] || file_mode=755
+            install -m"$file_mode" -T -- "$file" "$dest" || return 1
         fi
     done
 }

@@ -866,7 +866,8 @@ fi
 # copy_tree recreates symlinks alongside regular files in copied directories.
 symrepo="$tmp/sym-repo"
 mkdir -p "$symrepo/bin" "$symrepo/aur" "$symrepo/share/man/man1" "$symrepo/etc/private"
-touch "$symrepo/share/man/man1/tool.1" "$symrepo/etc/private/conf"
+touch "$symrepo/share/man/man1/tool.1" "$symrepo/etc/private/"{conf,hook}
+chmod +x "$symrepo/share/man/man1/tool.1" "$symrepo/etc/private/hook"
 printf '#!/bin/bash\nexit 0\n' > "$symrepo/bin/tool"
 chmod +x "$symrepo/bin/tool"
 ln -s tool "$symrepo/bin/alias"
@@ -883,7 +884,7 @@ config:
 shared_data:
   source: share
   destination: usr/share/$pkgname
-  permissions: read-only
+  permissions: 640
 YAML
 git -C "$symrepo" init -q
 git -C "$symrepo" config user.email "t@example.com"
@@ -958,6 +959,13 @@ git -C "$litrepo" add 'bin/[draft]+1.sh' 'docs/[draft]+1.txt' docs/temp.key aur/
 git -C "$litrepo" commit -q -m "literal path test"
 if ! (
     export LIB_INSTALL_DIR="$ROOT/lib"
+# A read-only rule keeps a helper program executable; an octal mode applies to every file.
+got="$(cd "$pkgdir" && stat -c '%a %n' etc/testpkg/private/* usr/share/testpkg/man/man1/*)"
+if [[ "$got" != $'644 etc/testpkg/private/conf\n755 etc/testpkg/private/hook\n640 usr/share/testpkg/man/man1/tool.1' ]]; then
+    echo "copy_tree installed wrong file modes:"
+    printf '%s\n' "$got"
+    exit 1
+fi
     export PROJECT_ROOT="$litrepo"
     export AUR_DIR="$litrepo/aur"
     export AURGEN_ERROR_LOG="$tmp/err-literal.log"
