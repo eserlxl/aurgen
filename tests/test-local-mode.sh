@@ -245,6 +245,23 @@ for source_row in 'release|demo-1.0.0' 'archive|upstream-demo-1.0.0' 'signed-tag
     done
 done
 
+# A template that enters another directory is refused only when no variable of its own may name the
+# right one, and quotes around parts of the name do not hide it.
+# Usage: expect_source_check <ok|warn|refuse> <body of build()>
+expect_source_check() {
+    local got=ok
+    write_pkgbuild0 "$tmp/PKGBUILD.check" "$2"
+    PKGNAME=demo PKGVER=1.0.0 aurgen_check_source_dir local "$tmp/PKGBUILD.check" >|"$tmp/check.out" 2>&1 || got=refuse
+    [[ "$got" == refuse || ! -s "$tmp/check.out" ]] || got=warn
+    [[ "$got" == "$1" ]] || fail "source directory check: $got, expected $1, for: $2" "$tmp/check.out"
+}
+expect_source_check ok $'    cd "$srcdir/build"\n    cmake "$srcdir"/"$pkgname"-"$pkgver"'
+expect_source_check ok "    cd '../demo'-\${pkgver}"
+expect_source_check warn $'    cd "$srcdir/build"\n    cmake "../$name-$pkgver"'
+expect_source_check warn '    cd "$srcdir/$_name"'
+expect_source_check refuse $'    cd "$srcdir/Demo-$pkgver"\n    make DESTDIR="$pkgdir" "$(nproc)" $1 install'
+expect_source_check refuse '    cd ${srcdir}/build && make'
+
 # The local tarball leaves out what git archive leaves out: export-ignore files and everything
 # below an export-ignore directory. A signed-tag recipe checks out the whole tag.
 prepare_repo "$tmp/export-ignore" '    cd "$srcdir/$pkgname-$pkgver"'
