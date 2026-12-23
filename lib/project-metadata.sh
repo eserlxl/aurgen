@@ -700,8 +700,22 @@ generate_gitattributes_from_filter() {
     fi
 }
 
+# Whether Git tracks an Autotools input file in the project root.
+# Usage: has_autotools_input <project_root>
+has_autotools_input() {
+    local root="$1" name
+    for name in configure.ac configure.in; do
+        if [[ -f "$root/$name" ]] && project_lock_file_tracked "$root" "$name"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # The build system a project's marker file names, first match wins. Prints
 # nothing when none exists; gen_pkgbuild0 then tells no-build from unknown.
+# A configured package.build or package.post_package owns the build and install steps of
+# an Autotools project (an out-of-tree build has no root Makefile), so none is named then.
 detect_buildsys() {
     local root="$1"
     local pyproject="$root/pyproject.toml"
@@ -712,13 +726,18 @@ detect_buildsys() {
             pyproject_compiled=1
         fi
     fi
+    local autotools=0
+    if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]] && has_autotools_input "$root"; then
+        autotools=1
+    fi
     if [[ -f "$root/CMakeLists.txt" ]]; then
         if (( pyproject_compiled )); then
             echo python-pep517
         else
             echo cmake
         fi
-    elif [[ -f "$root/Makefile" ]]; then
+    # Beside configure.ac, an untracked Makefile is what a local ./configure wrote: it never ships.
+    elif [[ -f "$root/Makefile" ]] && { (( ! autotools )) || project_lock_file_tracked "$root" Makefile; }; then
         echo make
     elif (( pyproject_pep517 )); then
         echo python-pep517
@@ -732,6 +751,8 @@ detect_buildsys() {
         echo go
     elif [[ -f "$root/meson.build" ]]; then
         echo meson
+    elif (( autotools )); then
+        echo autotools
     fi
 }
 # Print "none" for a project without a build system whose files are scripts, configs, docs or
@@ -801,15 +822,16 @@ project_compiles() {
     [[ -n "$root" ]] || return 1
     buildsys="$(detect_buildsys "$root")"
     case "$buildsys" in
-        cmake|rust|go|meson) return 0 ;;
+        cmake|rust|go|meson|autotools) return 0 ;;
         python-pep517) pyproject_is_compiled "$root/pyproject.toml" && return 0 ;;
     esac
     _has_compiled_source "$root"
 }
 
-# Whether a root-level lock file reaches the build: release tarballs and tag
-# archives carry tracked files only, so in a Git work tree the file must be in
-# the index (committed or staged); a leftover ignored lock does not count.
+# Whether a root-level lock file (or build file, such as configure) reaches the
+# build: release tarballs and tag archives carry tracked files only, so in a Git
+# work tree the file must be in the index (committed or staged); a leftover
+# ignored file does not count.
 # Outside a work tree plain existence decides.
 project_lock_file_tracked() {
     local root="$1" name="$2"
@@ -847,6 +869,12 @@ default_check_command() {
             ;;
         meson)
             echo 'meson test -C build'
+            ;;
+        autotools)
+            # Automake always writes a check target; a hand-written Makefile.in may have none.
+            if [[ -f "$root/Makefile.am" || ! -f "$root/Makefile.in" ]] || grep -E -q '^check:' "$root/Makefile.in"; then
+                echo 'make check'
+            fi
             ;;
     esac
     return 0

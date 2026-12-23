@@ -380,6 +380,9 @@ _doctor_check_config() {
             # The facts pkgbuild0_refuse_placeholder decides from, read before a template exists.
             # A run keeps a stamp-less PKGBUILD.0 only when it passes check_pkgbuild0.
             local unknown_build="unknown (compiled sources found, but no build system detected)"
+            if has_autotools_input "$PROJECT_ROOT"; then
+                unknown_build="unknown (package.build or package.post_package replaces all generated Autotools steps)"
+            fi
             if [[ -f "$pkgbuild0_file" && ! -f "${pkgbuild0_file%/*}/.PKGBUILD.0.stamp" ]] &&
                 check_pkgbuild0 "$pkgbuild0_file" >/dev/null 2>&1; then
                 _doctor_emit WARN "Build system" "$unknown_build; the hand-written PKGBUILD.0 is used as it is"

@@ -1707,6 +1707,22 @@ printf '%s\n' '  post_package:' "    - 'install -Dm755 demo \"\$pkgdir/usr/bin/d
 run_cc_doctor cc-post || fail "doctor failed a compiled project with post_package" "$tmp/cc-post.out"
 grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown.*package\.post_package is the install step' "$tmp/cc-post.out" || fail "doctor did not name package.post_package as the install step" "$tmp/cc-post.out"
 if grep -Fq -- "$cc_hint" "$tmp/cc-post.out"; then fail "doctor asked for the post_package that is already set" "$tmp/cc-post.out"; fi
+# A tracked configure.ac is a build system: the generated recipe has real install steps.
+rm -rf -- "$cc_repo/aur"
+printf 'AC_INIT([demo], [1.0])\nAC_OUTPUT\n' > "$cc_repo/configure.ac"
+run_cc_doctor cc-untracked-ac || true
+grep -Eq '\[FAIL\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc-untracked-ac.out" || fail "doctor accepted an untracked configure.ac" "$tmp/cc-untracked-ac.out"
+git -C "$cc_repo" add configure.ac
+run_cc_doctor cc-autotools || fail "doctor called an Autotools project not ready" "$tmp/cc-autotools.out"
+grep -Eq '\[PASS\][[:space:]]+Build system:[[:space:]]+autotools$' "$tmp/cc-autotools.out" || fail "doctor did not detect Autotools" "$tmp/cc-autotools.out"
+# The keys that replace the Autotools steps get the verdicts of an undetected build system.
+mkdir -p "$cc_repo/aur"
+printf 'package:\n  name: compiled-demo\n  build:\n    - ./configure --prefix=/usr && make\n' > "$cc_repo/aur/aurgen.install.yaml"
+run_cc_doctor cc-ac-build || true
+grep -Eq '\[FAIL\][[:space:]]+Build system:[[:space:]]+unknown.*replaces all generated Autotools steps' "$tmp/cc-ac-build.out" || fail "doctor accepted an Autotools package.build without post_package" "$tmp/cc-ac-build.out"
+printf '%s\n' '  post_package:' "    - 'make DESTDIR=\"\$pkgdir\" install'" >> "$cc_repo/aur/aurgen.install.yaml"
+run_cc_doctor cc-ac-post || fail "doctor failed an Autotools project with its own steps" "$tmp/cc-ac-post.out"
+grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown.*package\.post_package is the install step' "$tmp/cc-ac-post.out" || fail "doctor hid that post_package replaces the Autotools steps" "$tmp/cc-ac-post.out"
 # Without compiled sources or payload files the detail still says nothing was found.
 bare_repo="$tmp/bare-repo"
 mkdir -p "$bare_repo"

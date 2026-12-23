@@ -1,6 +1,6 @@
 #!/bin/bash
 # Generate a basic PKGBUILD.0 for the current GitHub project
-# Supports CMake, Make, Python, Node.js (auto-detects)
+# Supports CMake, Make, Autotools, Python, Node.js (auto-detects)
 # Copyright © 2025 Eser KUBALI <lxldev.contact@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -455,6 +455,10 @@ _pkgbuild0_resolve_metadata() {
         fi
     else
         log "[gen-pkgbuild0] Detected build system: $BUILDSYS"
+    fi
+    # With a tracked configure.ac, detect_buildsys names no build system only for these keys.
+    if [[ "$BUILDSYS" == none || "$BUILDSYS" == unknown ]] && has_autotools_input "$PROJECT_ROOT"; then
+        echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: package.build or package.post_package replaces all generated Autotools steps; together they must build and install the project.${RESET:-}" >&2
     fi
 
     # Detect makedepends
@@ -930,6 +934,13 @@ EOB
                 done
                 printf '    %s\n    meson compile -C build\n' "$meson_setup" >> "$PKGBUILD0"
                 ;;
+            autotools)
+                # A committed configure script is used as it is.
+                if ! project_lock_file_tracked "$PROJECT_ROOT" configure; then
+                    printf '    autoreconf -fi\n' >> "$PKGBUILD0"
+                fi
+                printf '    ./configure --prefix=/usr\n    make\n' >> "$PKGBUILD0"
+                ;;
             *)
                 cat >> "$PKGBUILD0" <<'EOB'
     # Add your build steps here
@@ -1097,8 +1108,10 @@ _project_has_payload() {
 # Emit optional copy_tree() helper and package() function into PKGBUILD.0.
 _pkgbuild0_emit_package() {
     # A Makefile install target owns the layout; copy rules would install the same files twice.
+    # The Makefile that ./configure writes is taken to have one.
     local use_make_install=0
-    if [[ "$BUILDSYS" == make ]] && makefile_has_install_rule "$PROJECT_ROOT/Makefile"; then
+    if [[ "$BUILDSYS" == autotools ]] ||
+        { [[ "$BUILDSYS" == make ]] && makefile_has_install_rule "$PROJECT_ROOT/Makefile"; }; then
         use_make_install=1
     fi
 
@@ -1341,14 +1354,19 @@ EOF
     DESTDIR="$pkgdir" cmake --install build
 EOB
             ;;
-        make)
+        make|autotools)
             # Makefiles default PREFIX to /usr/local. Arch packages install under
             # /usr, with install_vars appended. No install target means the
             # copy_tree rules above are the install step; make is not run to
-            # discover the target (see makefile_has_install_rule).
+            # discover the target (see makefile_has_install_rule). An Autotools
+            # Makefile already has its prefix from ./configure.
             if (( use_make_install )); then
                 # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
                 local make_install='make install DESTDIR="$pkgdir" PREFIX=/usr'
+                if [[ "$BUILDSYS" == autotools ]]; then
+                    # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
+                    make_install='make DESTDIR="$pkgdir" install'
+                fi
                 local install_var
                 for install_var in "${PKG_INSTALL_VARS[@]}"; do
                     if [[ ! "$install_var" =~ ^[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._/+-]+$ ]]; then

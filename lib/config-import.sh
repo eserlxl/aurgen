@@ -1260,6 +1260,12 @@ config_import() {
                 P\ *) post_package+=("${line#P }") ;;
             esac
         done <<< "$output"
+        # build() matched the generated Autotools steps, which post_package would switch off.
+        if [[ -n "$build_fn" ]] && (( ${#post_package[@]} )) &&
+            [[ "$(detect_buildsys "$PROJECT_ROOT")" == autotools ]]; then
+            printf '[config] Cannot import %s: package() runs lines after make install, and package.post_package replaces all generated Autotools steps\n' "$pkgbuild" >&2
+            return 1
+        fi
     fi
 
     if [[ -n "$check_fn" ]]; then

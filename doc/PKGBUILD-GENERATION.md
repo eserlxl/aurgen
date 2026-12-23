@@ -326,7 +326,7 @@ Lists may be inline (`[a, b]`; a comma inside a quoted item, escaped quotes incl
 - `post_package` — shell lines appended at the end of `package()`.
 - `prepare` — shell lines for a `prepare()` written before `build()`. It enters the source tree the same way `build()` does, then runs the lines (for example `patch -Np1 -i ../fix.patch`). Without the key no `prepare()` is written. `aurgen config import` reads a hand-written `prepare()` into this key so that every line runs where makepkg ran it: the `cd` into the source root is dropped (also a first `cd` written as the relative `cd "$pkgname-$pkgver"`), and one deeper or plain relative `cd` after it is kept. For an archive or signed-tag source, a command before that `cd` stops the import, because the generated `prepare()` enters the tree first. A second directory change, any other `cd`, or a heredoc also stops the import.
 - `local_sources` — file names in `aur/` (patches, systemd drop-ins, helper files) that `source=` lists after the upstream source, single-quoted, for example `local_sources: [fix.patch]` together with `prepare: ['patch -Np1 -i "$srcdir/fix.patch"']`. Each name follows the `aur_integration.extra_files` rule (a plain file name matching `[A-Za-z0-9][A-Za-z0-9._+-]*`, not `PKGBUILD`); a bad name is a config error and a repeated name is listed once. Each file must resolve to a regular file inside the project, or generation stops with a message naming it and no `PKGBUILD.0` is left. `b2sums=` gets one entry per file: `local` and `aur` with a `release` or `archive` source hash it with `updpkgsums` beside the other sources, while `git` and a `signed-tag` source hash it with `b2sum` from `aur/` and keep `SKIP` for the VCS source, so nothing is cloned. Under `--dry-run` every entry is `SKIP`, and the files are copied beside the dry-run PKGBUILD in `aur/dry-run/` (`aurgen clean` removes those copies, never the files in `aur/`). `aur-deploy`, `--verify-build`, `aur-status` and `doctor` treat each name like an `aur_integration.extra_files` entry, so it is committed to the AUR clone without listing it twice (see [AUR-INTEGRATION.md](AUR-INTEGRATION.md#extra-files)). Without the key `source=` and `b2sums=` are generated as before.
-- `build` — shell lines that replace the generated `build()` body, for a build that is not one of the detected shapes (a Makefile in a subdirectory, `autoreconf && ./configure`, a build script, extra flags on a detected system). `build()` still enters the source tree first, then runs the lines as written; a line's indentation after the one space that follows `-` is kept, so nested blocks stay readable. Without the key `build()` is generated as before. `prepare()`, `check()`, `package()`, `makedepends` and `arch` are still generated from the detected build system, so the lines must leave behind what `package()` installs from: `build/` for CMake (`cmake --install build`) and Meson (`meson install -C build`), `dist/*.whl` for a PEP 517 project, and a binary named `${pkgname%-git}` in the source root for Go. `build_vars`, `cmake_args` and `meson_args` have no effect when `build` is set. A Cargo project refuses the key: generation stops with a message naming `package.build` and no `PKGBUILD.0` is left, because the generated `package()` reads the binary path only the generated `build()` records. For an undetected build system the key replaces the placeholder `build()`; `package()` keeps its placeholder install steps, so set `post_package` too ([why](#undetected-build-system)). `aurgen config import` does not read a hand-written `build()` into this key; it still refuses a `build()` that differs from the generated one.
+- `build` — shell lines that replace the generated `build()` body, for a build that is not one of the detected shapes (a Makefile in a subdirectory, an Autotools build with extra `./configure` options or out of tree, a build script, extra flags on a detected system). `build()` still enters the source tree first, then runs the lines as written; a line's indentation after the one space that follows `-` is kept, so nested blocks stay readable. Without the key `build()` is generated as before. `prepare()`, `check()`, `package()`, `makedepends` and `arch` are still generated from the detected build system, so the lines must leave behind what `package()` installs from: `build/` for CMake (`cmake --install build`) and Meson (`meson install -C build`), `dist/*.whl` for a PEP 517 project, and a binary named `${pkgname%-git}` in the source root for Go. `build_vars`, `cmake_args` and `meson_args` have no effect when `build` is set. A Cargo project refuses the key: generation stops with a message naming `package.build` and no `PKGBUILD.0` is left, because the generated `package()` reads the binary path only the generated `build()` records. For an undetected build system the key replaces the placeholder `build()`; `package()` keeps its placeholder install steps, so set `post_package` too ([why](#undetected-build-system)). The same holds for an Autotools project, where the key replaces all [generated Autotools steps](#package). `aurgen config import` does not read a hand-written `build()` into this key; it still refuses a `build()` that differs from the generated one.
 
 Any other `package:` key stops loading. The error names the key, file, line, and accepted keys.
 
@@ -394,7 +394,7 @@ Lines are literal text, printed through quoted here-documents: `$HOME`, backtick
 
 ### arch
 
-`package.arch` is written as given when the list is non-empty. Otherwise the field is `arch=('any')`, or `arch=('x86_64' 'aarch64')` when the project compiles. A project compiles when the detected build system is CMake, Rust, Go, Meson, or a compiled PEP 517 backend (`maturin`, `scikit-build-core`, `meson-python`), or when a tracked source file ends in `.c`, `.cc`, `.cpp`, `.cxx`, `.c++`, `.rs`, `.go`, or `.vala`. Sources below a test, example, sample, demo, `contrib/` or documentation directory do not count, and a Makefile alone does not count as compiled. Set `package.arch` when the package does compile such a source.
+`package.arch` is written as given when the list is non-empty. Otherwise the field is `arch=('any')`, or `arch=('x86_64' 'aarch64')` when the project compiles. A project compiles when the detected build system is CMake, Rust, Go, Meson, Autotools, or a compiled PEP 517 backend (`maturin`, `scikit-build-core`, `meson-python`), or when a tracked source file ends in `.c`, `.cc`, `.cpp`, `.cxx`, `.c++`, `.rs`, `.go`, or `.vala`. Sources below a test, example, sample, demo, `contrib/` or documentation directory do not count, and a Makefile alone does not count as compiled. Set `package.arch` when the package does compile such a source.
 
 ### depends
 
@@ -415,6 +415,7 @@ From those files it records the shebang interpreter, mapped shell commands, and 
 - Rust: `cargo test --release` (or `cargo test --release --locked` when `Cargo.lock` is tracked by Git, committed or staged)
 - Go: `go test ./...`
 - Meson: `meson test -C build`
+- Autotools: `make check`. It is left out only when a hand-written `Makefile.in` (no `Makefile.am` beside it) has no `check:` target.
 
 `check()` runs on every install through makepkg, yay, and paru. The command it runs must pass from an unpacked source tree without git, network, root, the user's home, or installed system state. yay and paru build inside a git clone of the AUR repository, so a test that asks git about the work tree sees the AUR clone, not the project. When the project's self-test suite needs any of that (lint, drift checks, slow or host-dependent tests), give the package a separate hermetic target and name it explicitly, for example `check: make check-package`.
 
@@ -426,13 +427,29 @@ From those files it records the shebang interpreter, mapped shell commands, and 
 
 When the build system is Make and the Makefile has an `install:` target, copy rules are skipped. The function runs `make install DESTDIR="$pkgdir" PREFIX=/usr` with each `install_vars` entry appended. Without that target, copy rules are the install step and `make` is not run. `build()` runs `make`, with each `build_vars` entry appended, only when the Makefile's default goal is something other than empty, `install`, `uninstall`, `test`, `check`, `clean`, `help`, or `lint`.
 
+The build system is Autotools when Git tracks `configure.ac` or `configure.in` and none of the other build files is present. A tracked `Makefile` still selects Make; an untracked one that a local `./configure` left beside `configure.ac` does not. `build()` runs `autoreconf -fi` (only when no `configure` script is tracked), `./configure --prefix=/usr` and `make`. `package()` skips the copy rules and runs `make DESTDIR="$pkgdir" install` with each `install_vars` entry appended. The release tarball leaves out `doc/`, `VERSION` and `*.md` files by default, so list the ones `configure.ac` or a `Makefile.am` needs in [`keep`](#package-section).
+
+Setting `package.build` or `package.post_package` on an Autotools project replaces all of these steps, `make check` included, and generation prints a warning. The project is then handled like one with an [undetected build system](#undetected-build-system): the copy rules run, `post_package` is the install step, and `check()` is written only for an explicit `check` command. Set both keys, for example for an out-of-tree build:
+
+```yaml
+package:
+  build:
+    - mkdir -p build && cd build
+    - ../configure --prefix=/usr
+    - make
+  post_package:
+    - make -C build DESTDIR="$pkgdir" install
+```
+
+For the same reason `aurgen config import` refuses an Autotools recipe whose `package()` runs other lines after `make install`.
+
 A Node `build()` runs `npm ci` when `package-lock.json` or `npm-shrinkwrap.json` is tracked by Git, committed or staged (else `npm install`) and then `npm run build --if-present`. A `build` script that fails stops the function. A package with no `build` script does not. A Rust `build()` runs `cargo build --release --locked` when `Cargo.lock` is tracked by Git, committed or staged (else `cargo build --release`).
 
 Every other build system keeps the copy rules and then adds its own install command (CMake `--install`, Python PEP 517 `python -m installer --destdir="$pkgdir" dist/*.whl` or legacy `setup.py install`, npm, the Rust or Go binary, or Meson `install`). `post_package` lines are appended after that command.
 
 #### Undetected build system
 
-A project with C, C++, Rust, Go or Vala sources but none of the detected build files (an Autotools project without a committed `Makefile`, for example) gets placeholder `build()` and `package()` steps and a warning. Helper scripts beside the sources, such as `autogen.sh`, do not change the verdict. A script, config or data project stays a no-build project when all its compiled sources lie below a test, example, sample, demo, `contrib/` or documentation directory (`tests/fixtures/sample.c`, for example). [`arch`](#arch) follows the same rule, so such a project gets `arch=('any')`. A placeholder template is not publishable as it is:
+A project with C, C++, Rust, Go or Vala sources but none of the detected build files (a project built only by its own `build.sh`, for example) gets placeholder `build()` and `package()` steps and a warning. Helper scripts beside the sources, such as `autogen.sh`, do not change the verdict. A script, config or data project stays a no-build project when all its compiled sources lie below a test, example, sample, demo, `contrib/` or documentation directory (`tests/fixtures/sample.c`, for example). [`arch`](#arch) follows the same rule, so such a project gets `arch=('any')`. A placeholder template is not publishable as it is:
 
 - A real `aur` or `git` run stops before any tarball, signature or upload while `post_package` is empty, also when `build` or a copy rule is set. Set `build` (how to compile) and `post_package` (how to install) in the `package:` section, or write `PKGBUILD.0` by hand and delete `aur/.PKGBUILD.0.stamp` (then update `pkgver=` by hand before each `aurgen aur`). When the copy rules already install everything `build` produces, a `post_package` with the single line `":"` confirms that.
 - `package()` fails when it installed nothing outside `usr/share/licenses/$pkgname/`, so `local`, `--build-only` and `--verify-build` never produce a license-only package.
@@ -494,7 +511,7 @@ A later `makepkg --printsrcinfo` check uses the command and the `aur/` working d
 
 If `PKGBUILD.0` doesn't exist, AURGen can automatically generate a basic template with:
 - **Metadata Extraction**: Automatically extracts package name, version, description, and license from the project
-- **Build System Detection**: Detects CMake, Make, Python setuptools, npm, Rust, Go, or Meson
+- **Build System Detection**: Detects CMake, Make, Python setuptools, npm, Rust, Go, Meson, or Autotools
 - **Dependency Detection**: Automatically populates `makedepends` based on detected build systems and project files
 - **Install Function Generation**: Creates basic install commands for common project layouts
 - **GitHub Integration**: Sets up proper source URLs and GPG key validation

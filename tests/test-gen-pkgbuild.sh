@@ -1918,6 +1918,241 @@ if [[ -e "$meson_repo/aur/PKGBUILD.0" ]] || ! grep -Fq -- "$unsafe_meson_token" 
     exit 1
 fi
 
+# A tracked configure.ac without another build file gives Autotools build(), check() and
+# package() steps, which a real run accepts. make install owns the layout, so the C sources in
+# lib/ are not copied into the package.
+autotools_repo="$tmp/autotools-repo"
+mkdir -p "$autotools_repo/aur" "$autotools_repo/src" "$autotools_repo/lib"
+printf 'AC_INIT([autopkg], [1.0.0])\nAM_INIT_AUTOMAKE([foreign])\nAC_PROG_CC\nAC_CONFIG_FILES([Makefile])\nAC_OUTPUT\n' > "$autotools_repo/configure.ac"
+printf 'bin_PROGRAMS = autopkg\nautopkg_SOURCES = src/main.c lib/util.c\n' > "$autotools_repo/Makefile.am"
+printf '#!/bin/sh\nautoreconf -fi\n' > "$autotools_repo/autogen.sh"
+chmod +x "$autotools_repo/autogen.sh"
+printf 'int main(void) { return 0; }\n' > "$autotools_repo/src/main.c"
+printf 'int util;\n' > "$autotools_repo/lib/util.c"
+git -C "$autotools_repo" init -q
+git -C "$autotools_repo" config user.email "t@example.com"
+git -C "$autotools_repo" config user.name "t"
+git -C "$autotools_repo" remote add origin "https://github.com/testuser/autopkg.git"
+git -C "$autotools_repo" add configure.ac Makefile.am autogen.sh src lib
+git -C "$autotools_repo" commit -q -m init
+git -C "$autotools_repo" tag v1.0.0
+if ! (cd "$autotools_repo" && PATH="$stub:$PATH" AURGEN_TEST_DESC="autotools project" \
+    GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN "$ROOT/bin/aurgen" -n --dry-run aur </dev/null) >"$tmp/autotools-aur.out" 2>&1; then
+    echo "a dry aur run failed for an Autotools project"
+    cat "$tmp/autotools-aur.out"
+    exit 1
+fi
+autotools_recipe="$autotools_repo/aur/dry-run/PKGBUILD"
+for line in '    autoreconf -fi' '    ./configure --prefix=/usr' '    make' '    make check' '    make DESTDIR="$pkgdir" install'; do
+    if ! grep -Fxq -- "$line" "$autotools_recipe"; then
+        echo "the dry aur PKGBUILD of an Autotools project lacks: $line"
+        cat "$tmp/autotools-aur.out" "$autotools_recipe"
+        exit 1
+    fi
+done
+# Where the tools exist, the written functions build and install the program.
+if command -v autoreconf >/dev/null 2>&1 && command -v automake >/dev/null 2>&1 &&
+    command -v make >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then
+    mkdir -p "$tmp/autotools-build" "$tmp/autotools-pkg"
+    git -C "$autotools_repo" archive HEAD | tar -x -C "$tmp/autotools-build"
+    # makepkg runs each function with errexit, which a condition would switch off.
+    (
+        set -e
+        cd "$tmp/autotools-build"
+        # shellcheck source=/dev/null
+        source "$autotools_recipe"
+        export srcdir="$tmp/autotools-build" pkgdir="$tmp/autotools-pkg"
+        build
+        check
+        package
+    ) >"$tmp/autotools-build.out" 2>&1
+    autotools_rc=$?
+    installed="$(cd "$tmp/autotools-pkg" && find . -type f)"
+    if (( autotools_rc != 0 )) || [[ "$installed" != ./usr/bin/autopkg ]]; then
+        echo "the Autotools recipe did not install exactly usr/bin/autopkg (status $autotools_rc): $installed"
+        cat "$tmp/autotools-build.out"
+        exit 1
+    fi
+fi
+if ! (
+    set -euo pipefail
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$autotools_repo" AUR_DIR="$autotools_repo/aur"
+    export PKGNAME=autopkg AURGEN_ERROR_LOG="$tmp/err-autotools.log" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
+    export AURGEN_TEST_DESC="autotools project" color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    # shellcheck source=../lib/config-import.sh
+    source "$ROOT/lib/config-import.sh"
+    template="$AUR_DIR/PKGBUILD.0"
+    # Usage: expect_body <function> <line>...; compares the whole generated function.
+    expect_body() {
+        local fn="$1" got want
+        shift
+        got="$(sed -n "/^$fn() {\$/,/^}\$/p" "$template")"
+        want="$(printf '%s\n' "$fn() {" "$@" '}')"
+        [[ "$got" == "$want" ]] || { printf '%s() is:\n%s\nexpected:\n%s\n' "$fn" "$got" "$want"; exit 1; }
+    }
+    expect_buildsys() {
+        local got
+        got="$(detect_buildsys "$PROJECT_ROOT")"
+        [[ "$got" == "$1" ]] || { echo "$2: detected [$got], expected [$1]"; exit 1; }
+    }
+
+    load_aurgen_config
+    gen_pkgbuild0
+    bash -n "$template"
+    expect_body build '    autoreconf -fi' '    ./configure --prefix=/usr' '    make'
+    expect_body check '    make check'
+    grep -Fxq '    make DESTDIR="$pkgdir" install' "$template" || { echo "package() lacks make install"; exit 1; }
+    grep -Fxq "arch=('x86_64' 'aarch64')" "$template" || { echo "arch is not compiled"; exit 1; }
+    if grep -Eq 'copy_tree|Add your (build|installation) steps' "$template"; then
+        echo "copy rules or placeholder steps beside the Autotools steps"
+        exit 1
+    fi
+    [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" ]] || { echo "the template has no stamp"; exit 1; }
+    PKGBUILD0="$template" dry_run=0 pkgbuild0_refuse_placeholder aur || { echo "aur refused the template"; exit 1; }
+
+    # The usual hand-written recipe imports: its build() matches the generated steps.
+    # shellcheck disable=SC2034 # the import functions read these
+    source_kind=release archive_repo=autopkg pkg_name=autopkg pkg_ver=1.0.0
+    imported="$(_import_build_steps "$(_import_generated_build "$AUR_DIR/PKGBUILD")")"
+    [[ "$imported" == $'autoreconf -fi\n./configure --prefix=/usr\nmake' ]] || { echo "import compares with: $imported"; exit 1; }
+
+    # package.install_vars reach the make install line.
+    printf 'package:\n  install_vars: [sysconfdir=/etc]\n' > "$AUR_DIR/aurgen.install.yaml"
+    load_aurgen_config
+    gen_pkgbuild0
+    grep -Fxq '    make DESTDIR="$pkgdir" install sysconfdir=/etc' "$template" || { echo "install_vars were dropped"; exit 1; }
+
+    # package.build and package.post_package own the recipe: no generated install or check runs
+    # beside them (this build leaves no Makefile in the root), and the copy rules still apply.
+    # Usage: expect_configured_recipe <case>
+    expect_configured_recipe() {
+        printf 'libraries:\n  source: lib\n  destination: usr/lib/autopkg\n  permissions: read-only\n' >> "$AUR_DIR/aurgen.install.yaml"
+        load_aurgen_config
+        gen_pkgbuild0 2>"$tmp/autotools-configured.err"
+        bash -n "$template"
+        grep -Fq 'replaces all generated Autotools steps' "$tmp/autotools-configured.err" || { echo "$1: no warning"; exit 1; }
+        if grep -Eq '^check\(\)|autoreconf|^    make DESTDIR=' "$template"; then
+            echo "$1: generated Autotools steps beside the configured ones"
+            exit 1
+        fi
+        grep -Eq '^    copy_tree "lib" ' "$template" || { echo "$1: the copy rules were dropped"; exit 1; }
+    }
+    own_build='mkdir build && cd build && ../configure --prefix=/usr && make'
+    own_install='make -C build DESTDIR="$pkgdir" install'
+    printf "package:\n  build: ['%s']\n  post_package: ['%s']\n" "$own_build" "$own_install" > "$AUR_DIR/aurgen.install.yaml"
+    expect_configured_recipe "build and post_package"
+    expect_body build "    $own_build"
+    grep -Fxq "    $own_install" "$template" || { echo "post_package was dropped"; exit 1; }
+    PKGBUILD0="$template" dry_run=0 pkgbuild0_refuse_placeholder aur || { echo "aur refused the configured recipe"; exit 1; }
+    printf "package:\n  post_package: ['%s']\n" "$own_install" > "$AUR_DIR/aurgen.install.yaml"
+    expect_configured_recipe "post_package alone"
+    grep -Fxq "    $own_install" "$template" || { echo "post_package alone was dropped"; exit 1; }
+    printf "package:\n  build: ['%s']\n" "$own_build" > "$AUR_DIR/aurgen.install.yaml"
+    expect_configured_recipe "build alone"
+    if PKGBUILD0="$template" dry_run=0 pkgbuild0_refuse_placeholder aur 2>/dev/null; then
+        echo "aur accepted package.build without an install step"
+        exit 1
+    fi
+    rm -f -- "$AUR_DIR/aurgen.install.yaml"
+    load_aurgen_config
+
+    # Local build output (an untracked configure and Makefile) changes nothing.
+    printf 'all:\n\ttrue\ninstall:\n\ttrue\n' > "$PROJECT_ROOT/Makefile"
+    printf '#!/bin/sh\n' > "$PROJECT_ROOT/configure"
+    expect_buildsys autotools "an untracked Makefile"
+    gen_pkgbuild0
+    expect_body build '    autoreconf -fi' '    ./configure --prefix=/usr' '    make'
+    # A tracked configure is used as it is; a tracked Makefile still selects make.
+    git -C "$PROJECT_ROOT" add configure
+    gen_pkgbuild0
+    expect_body build '    ./configure --prefix=/usr' '    make'
+    git -C "$PROJECT_ROOT" add Makefile
+    expect_buildsys make "a tracked Makefile"
+    git -C "$PROJECT_ROOT" rm -qf Makefile configure
+
+    # A hand-written Makefile.in gets check() only for a check target.
+    git -C "$PROJECT_ROOT" rm -qf Makefile.am
+    printf 'all:\n\ttrue\ninstall:\n\ttrue\n' > "$PROJECT_ROOT/Makefile.in"
+    [[ -z "$(default_check_command autotools "$PROJECT_ROOT")" ]] || { echo "check() without a check target"; exit 1; }
+    printf 'check:\n\ttrue\n' >> "$PROJECT_ROOT/Makefile.in"
+    [[ "$(default_check_command autotools "$PROJECT_ROOT")" == 'make check' ]] || { echo "the check target was missed"; exit 1; }
+
+    # configure.in counts too; an untracked one does not, and the project stays unknown.
+    git -C "$PROJECT_ROOT" mv configure.ac configure.in
+    expect_buildsys autotools "configure.in"
+    git -C "$PROJECT_ROOT" rm -q --cached configure.in
+    expect_buildsys "" "an untracked configure.in"
+    [[ "$(nobuild_kind "$PROJECT_ROOT" "$AUR_DIR")" == unknown ]] || { echo "the project is not unknown"; exit 1; }
+) >"$tmp/autotools.out" 2>"$tmp/autotools.err"; then
+    echo "Autotools generation failed"
+    cat "$tmp/autotools.out" "$tmp/autotools.err" "$autotools_repo/aur/PKGBUILD.0" 2>/dev/null
+    exit 1
+fi
+
+# A hand-written Autotools recipe imports, except when package() does more than make install:
+# post_package would switch the generated steps off. A stand-in for the bubblewrap reader
+# prints the recipe, so the import runs on every host.
+autotools_import="$tmp/autotools-import"
+mkdir -p "$autotools_import/aur"
+printf 'AC_INIT([autopkg], [1.0.0])\nAC_OUTPUT\n' > "$autotools_import/configure.ac"
+printf 'int main(void) { return 0; }\n' > "$autotools_import/main.c"
+cat > "$autotools_import/aur/PKGBUILD" <<'EOF'
+build() {
+    cd "$srcdir/autopkg-$pkgver"
+    autoreconf -fi
+    ./configure --prefix=/usr
+    make
+}
+package() {
+    cd "$srcdir/autopkg-$pkgver"
+    make DESTDIR="$pkgdir" install
+}
+EOF
+sed '$i\    install -Dm644 a.desktop "$pkgdir/usr/share/applications/a.desktop"' \
+    "$autotools_import/aur/PKGBUILD" > "$autotools_import/aur/PKGBUILD.more"
+git -C "$autotools_import" init -q
+git -C "$autotools_import" add configure.ac main.c
+# Usage: run_autotools_import <recipe name>
+run_autotools_import() (
+    set -euo pipefail
+    cd "$autotools_import"
+    export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$autotools_import" AUR_DIR="$autotools_import/aur"
+    export PKGNAME=autopkg AURGEN_ERROR_LOG="$tmp/err-autotools-import.log" AURGEN_MODE=test color_enabled=0
+    export RED="" GREEN="" YELLOW="" RESET=""
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    # shellcheck source=../lib/config-import.sh
+    source "$ROOT/lib/config-import.sh"
+    bwrap() { return 1; }
+    emit_field() { printf '%s %s %s\n' "$1" "$2" "$(printf '%s' "$3" | base64 -w0)"; }
+    # shellcheck disable=SC2329,SC1090 # config_import calls it; the recipe is the fixture above
+    _import_source_pkgbuild() {
+        source "$1"
+        emit_field s pkgname autopkg
+        emit_field s pkgver 1.0.0
+        emit_field a source 'https://github.com/testuser/autopkg/archive/refs/tags/v1.0.0.tar.gz'
+        emit_field s build_fn "$(declare -f build)"
+        emit_field s package_fn "$(declare -f package)"
+    }
+    config_import "$AUR_DIR/$1" "$AUR_DIR/aurgen.install.yaml"
+)
+if run_autotools_import PKGBUILD.more >"$tmp/autotools-import.out" 2>&1 ||
+    ! grep -Fq 'package.post_package replaces all generated Autotools steps' "$tmp/autotools-import.out" ||
+    [[ -e "$autotools_import/aur/aurgen.install.yaml" ]]; then
+    echo "an Autotools recipe with more package() lines was not refused"
+    cat "$tmp/autotools-import.out"
+    exit 1
+fi
+if ! run_autotools_import PKGBUILD >"$tmp/autotools-import.out" 2>&1 ||
+    ! grep -Eq '^  name: ' "$autotools_import/aur/aurgen.install.yaml" ||
+    grep -Eq '^  (build|post_package):' "$autotools_import/aur/aurgen.install.yaml"; then
+    echo "the plain Autotools recipe did not import cleanly"
+    cat "$tmp/autotools-import.out" "$autotools_import/aur/aurgen.install.yaml" 2>/dev/null
+    exit 1
+fi
+
 # package.build_vars appends validated NAME=value words to the Make build() line;
 # without the key the line stays a bare make, and an unsafe entry is refused.
 make_vars_repo="$tmp/make-vars-repo"
