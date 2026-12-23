@@ -440,13 +440,15 @@ package() {
 EOF
 }
 
+# The line that lets a function of the -git recipe name the release package.
+base_line='    local pkgname="${pkgname%-git}"'
 assert_repo_cd() {
     local fn="$1"
     local line
     grep -q "^${fn}()" "$PKGBUILD" || fail "${fn}() was dropped"
-    line="$(awk -v fn="$fn" '
+    line="$(awk -v fn="$fn" -v base_line="$base_line" '
         $0 ~ "^" fn "\\(\\)" { capture = 1; next }
-        capture && /^\{/ { next }
+        capture && (/^\{/ || $0 == base_line) { next }
         capture && /^}/ { exit }
         capture && /[^[:space:]]/ { print; exit }
     ' "$PKGBUILD")"
@@ -1003,7 +1005,7 @@ PKG
 REPO_NAME=upstream-demo run_git || fail "mode_git failed for a versioned install path"
 grep -Fqx '    cd "$srcdir/upstream-demo/tools"' "$PKGBUILD" || fail "package() lost the clone subdirectory"
 grep -qx '    cd "$srcdir/vendor"' "$PKGBUILD" || fail "later cd \"\$srcdir/vendor\" in package() was rewritten or dropped"
-grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
+grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-git-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
     || fail "package() changed the versioned install destination"
 grep -Fqx 'pkgdesc="Vendor files for ${pkgname%-git}-$pkgver"' "$PKGBUILD" || fail "mode_git put the clone directory into the package description"
 
@@ -1191,7 +1193,7 @@ PKG
     } >| "$PKGBUILD0"
     REPO_NAME=upstream-demo run_git || fail "mode_git failed on a relative release cd: $1"
     for fn in prepare build package; do
-        body="$(fn_body "$fn")"
+        body="$(fn_body "$fn" | grep -Fvx -- "$base_line")"
         [[ "$body" == "$2" ]] || fail "${fn}() with a relative release cd: expected '$2', got '$body'"
     done
 }
@@ -1563,7 +1565,8 @@ cp "$PKGBUILD0" "$tmp/copy-release"
 grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD0" || fail "the release template changed its copy destination"
 run_git || fail "mode_git failed on a generated template with copy rules"
 cmp -s "$PKGBUILD0" "$tmp/copy-release" || fail "mode_git changed the release template"
-grep -Fqx '    copy_tree "lib" "usr/lib/${pkgname%-git}" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the -git copy destination or exclude is wrong"
+[[ "$(fn_body package | head -n 1)" == "$base_line" ]] || fail "package() of the -git recipe does not name the release package"
+grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD" || fail "mode_git rewrote a copy rule"
 grep -Fqx '    copy_tree "bin" "usr/bin" "755"' "$PKGBUILD" || fail "a destination without \$pkgname changed"
 got="$(grep -F 'realpath -ez -- "$srcdir"' "$PKGBUILD0")" || fail "the release template has no source root check"
 grep -Fqx -- "$got" "$PKGBUILD" || fail "mode_git changed the generated source root check"
@@ -1580,88 +1583,102 @@ grep -Fqx ./usr/share/licenses/demo-git/LICENSE <<<"$git_paths" || fail "the -gi
 touch "$tmp/copy-src/demo/bin/.gitkeep" "$tmp/copy-src/demo/bin/README.md"
 [[ "$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
 [[ "$(staged_paths "$PKGBUILD" "$tmp/copy-src")" == "$git_paths" ]] || fail "the -git package installs a placeholder or a page in usr/bin"
-! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a template without own lines got the copy destination warning"
-# A configured line that names $pkgname may use the copied files, so both stay below demo-git.
+# A line of the configuration sees the same name, so it finds the copied files. The license
+# directory stays per package, whoever writes it.
 cp "$AUR_DIR/aurgen.install.yaml" "$tmp/copy-rules.yaml"
-# Usage: check_own_line <kept|base> <package key> <line>
+# Usage: check_own_line <package key> <line>
 check_own_line() {
-    local want='usr/lib/${pkgname%-git}'
-    [[ "$1" == base ]] || want='usr/lib/$pkgname'
-    { cat "$tmp/copy-rules.yaml"; printf 'package:\n  %s:\n    - %s\n' "$2" "$3"; } > "$AUR_DIR/aurgen.install.yaml"
+    local release git_pkg
+    { cat "$tmp/copy-rules.yaml"; printf 'package:\n  %s:\n    - %s\n' "$1" "$2"; } > "$AUR_DIR/aurgen.install.yaml"
     generate_copy_template demo
-    grep -Fqx "    $3" "$PKGBUILD0" || fail "the template lacks the $2 line: $3"
-    run_git || fail "mode_git failed with the $2 line: $3"
-    grep -Fqx "    $3" "$PKGBUILD" || fail "mode_git changed the $2 line: $3"
-    grep -Fq "    copy_tree \"lib\" \"$want\" \"644\"" "$PKGBUILD" || fail "expected the copy destination $want with the $2 line: $3"
-    if [[ "$1" == base ]]; then
-        ! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "unexpected copy destination warning with the $2 line: $3"
-    else
-        grep -Fq 'names $pkgname' "$tmp/git.out" || fail "missing copy destination warning with the $2 line: $3"
-    fi
+    grep -Fqx "    $2" "$PKGBUILD0" || fail "the template lacks the $1 line: $2"
+    run_git || fail "mode_git failed with the $1 line: $2"
+    [[ "$(fn_body "${1/post_/}" | head -n 1)" == "$base_line" ]] || fail "the phase of the $1 line does not name the release package: $2"
+    release="$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" || fail "package() of the release failed with the $1 line: $2"
+    git_pkg="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the -git recipe failed with the $1 line: $2"
+    [[ "$git_pkg" == *./usr/share/licenses/demo-git/LICENSE* && "${git_pkg//licenses\/demo-git\//licenses/demo/}" == "$release" ]] ||
+        fail "with the $1 line $2 the -git package installs '$git_pkg', the release package '$release'"
 }
-check_own_line kept post_package 'chmod 755 "$pkgdir/usr/lib/$pkgname/common.sh" || return 1'
-staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "a post_package chmod misses the copied file in the -git package"
-check_own_line kept post_package 'ln -s "/usr/lib/$pkgname/common.sh" "$pkgdir/usr/bin/demo-common"'
-staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "package() with a post_package symlink failed"
+check_own_line post_package 'chmod 755 "$pkgdir/usr/lib/$pkgname/common.sh" || return 1'
+check_own_line post_package 'chmod 755 "$pkgdir/usr/lib/${pkgname%-git}/common.sh" || return 1'
+check_own_line post_package 'ln -s "/usr/lib/$pkgname/common.sh" "$pkgdir/usr/bin/demo-common"'
 [[ -f "$tmp/copy-pkg$(readlink "$tmp/copy-pkg/usr/bin/demo-common")" ]] || fail "the post_package symlink dangles in the -git package"
-check_own_line kept post_package 'install -Dm755 bin/demo "$pkgdir/usr/lib/${pkgname}/demo"'
-got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() with a post_package install failed"
-[[ "$got" == *./usr/lib/demo-git/common.sh*./usr/lib/demo-git/demo* ]] || fail "the -git package splits its files: $got"
-check_own_line kept prepare 'sed -i "s|/usr/lib/demo/|/usr/lib/$pkgname/|" bin/demo'
-check_own_line kept build 'make LIBDIR="/usr/lib/$pkgname"'
-check_own_line kept post_package 'copy_tree "bin" "usr/lib/extra" "755" && chmod 755 "$pkgdir/usr/lib/$pkgname/common.sh"'
-# Lines that cannot name the directory of a copy rule keep the release paths.
-check_own_line base post_package 'chmod 755 "$pkgdir/usr/lib/${pkgname%-git}/common.sh" || return 1'
-staged_paths "$PKGBUILD" "$tmp/copy-src" >/dev/null || fail "a post_package chmod of the base path misses the copied file"
-check_own_line base post_package 'install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/EXTRA"'
-# A $pkgname in an exclude alone is no copy rule below $pkgname, so no line has to change.
+check_own_line post_package 'install -Dm755 bin/demo "$pkgdir/usr/lib/${pkgname}/demo"'
+check_own_line post_package 'install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/$pkgname.txt"'
+check_own_line post_package 'install -Dm644 notices/NOTICE "$pkgdir"/usr/share/licenses/"${pkgname}"/EXTRA'
+for fn in prepare build; do
+    check_own_line "$fn" 'test "$pkgname" = demo'
+    # shellcheck disable=SC2016 # The child shell expands these.
+    (cd "$tmp/copy-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; "$2"' bash "$PKGBUILD" "$fn") || fail "$fn() does not see the release name"
+done
+# Only the license and the source directory name the package: such a recipe needs no other name.
 cat > "$AUR_DIR/aurgen.install.yaml" <<'YAML'
 executables:
   source: bin
   destination: usr/bin
   permissions: executable
-  exclude: [$pkgname-debug]
-libraries:
-  source: lib
-  destination: usr/lib/shx
-  permissions: read-only
 package:
+  source: signed-tag
   post_package:
-    - install -Dm644 notices/NOTICE "$pkgdir/usr/share/doc/$pkgname/NOTICE"
+    - install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/EXTRA"
+    - test "${pkgname%-git}" = demo
 YAML
 generate_copy_template demo
-grep -Fqx '    copy_tree "bin" "usr/bin" "755" '"'\$pkgname-debug'" "$PKGBUILD0" || fail "the template lacks the exclude that names \$pkgname"
-run_git || fail "mode_git failed with \$pkgname in an exclude"
-! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a \$pkgname in an exclude got the copy destination warning"
-[[ "$(grep -F '    copy_tree "' "$PKGBUILD")" == "$(grep -F '    copy_tree "' "$PKGBUILD0")" ]] ||
-    fail "mode_git changed a copy_tree line whose destination does not name \$pkgname"
-# These rules leave the rewrite on, so only the missing status line keeps a copy_tree call added by hand.
-sed -i '$d' "$PKGBUILD0"
-printf '    copy_tree "lib" "srv/$pkgname" "0644"\n}\n' >> "$PKGBUILD0"
-run_git || fail "mode_git failed on a copy_tree line added by hand"
-! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "a copy_tree line added by hand got the copy destination warning"
-grep -Fqx '    copy_tree "lib" "srv/$pkgname" "0644"' "$PKGBUILD" || fail "a copy_tree line without a status line was rewritten"
-# The cd "$srcdir/$pkgname" of a signed-tag phase enters the source, so it is no own line.
-{ cat "$tmp/copy-rules.yaml"; printf 'package:\n  source: signed-tag\n'; } > "$AUR_DIR/aurgen.install.yaml"
-generate_copy_template demo
 grep -Fqx '    cd "$srcdir/$pkgname"' "$PKGBUILD0" || fail "the signed-tag template has no source cd"
-PKG_SOURCE=signed-tag run_git || fail "mode_git failed on a signed-tag template with copy rules"
-grep -Fqx '    copy_tree "lib" "usr/lib/${pkgname%-git}" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the -git copy destination of a signed-tag template is wrong"
-! grep -Fq 'names $pkgname' "$tmp/git.out" || fail "the source cd of a signed-tag template got the copy destination warning"
+PKG_SOURCE=signed-tag run_git || fail "mode_git failed on a signed-tag template"
+! grep -Fq 'local pkgname=' "$PKGBUILD" || fail "mode_git set the release name in a recipe that does not use it"
+[[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote a license directory without need"
 cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
-generate_copy_template demo
-# A copy_tree call the generator did not write, and every call of a hand-written template, stays.
-sed -i '$d' "$PKGBUILD0"
-printf '    copy_tree "lib" "srv/$pkgname" "0644"\n}\n' >> "$PKGBUILD0"
-run_git || fail "mode_git failed on a configured copy_tree line"
-grep -Fqx '    copy_tree "lib" "srv/$pkgname" "0644"' "$PKGBUILD" || fail "a configured copy_tree line was rewritten"
-rm -f "$AUR_DIR/.PKGBUILD.0.stamp"
-run_git || fail "mode_git failed on a stamp-less template with copy rules"
-grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the copy destination of a stamp-less template was rewritten"
 # A release package that is itself named demo-git has the same name, and so the same paths.
 generate_copy_template demo-git
 PKGNAME=demo-git REPO_NAME=demo run_git || fail "mode_git failed for a package named demo-git"
-grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUILD" || fail "the copy destination of a package named demo-git was rewritten"
+! grep -Fq 'local pkgname=' "$PKGBUILD" || fail "mode_git renamed a package named demo-git"
+[[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote the license directory of a package named demo-git"
+# The functions of a hand-written template see the release name too: backup= and package() name the
+# same file, and a helper, a here-document and a quoted text need no rewrite.
+generate_copy_template demo
+rm -f "$AUR_DIR/.PKGBUILD.0.stamp"
+cat > "$PKGBUILD0" <<'PKG'
+pkgname=demo
+pkgver=1.0.0
+pkgrel=1
+# $pkgname is the name of the program.
+pkgdesc='Reads $pkgname.conf' # and $pkgname
+arch=('any')
+url="https://github.com/example/it's-$pkgname"
+license=('MIT')
+backup=("etc/$pkgname/$pkgname.conf"
+        'etc/$pkgname.conf')
+_plain='one
+it is $pkgname'
+_text="one
+it's $pkgname"
+_more="\$pkgname "a#$pkgname
+source=("$pkgname-$pkgver.tar.gz")
+b2sums=('SKIP')
+
+_install_license() { install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"; }
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm644 lib/common.sh "$pkgdir/etc/$pkgname/$pkgname.conf"
+    install -Dm755 /dev/stdin "$pkgdir/usr/bin/$pkgname" <<EOF
+#!/bin/sh
+exec cat /etc/$pkgname/$pkgname.conf
+EOF
+    _install_license
+    : "$pkgdir/usr/share/licenses/$pkgname_x"
+}
+PKG
+run_git || fail "mode_git failed on a hand-written template that names \$pkgname"
+got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the hand-written -git recipe failed"
+[[ "$got" == $'./etc/demo/demo.conf\n./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the hand-written -git recipe installs: $got"
+grep -Fqx 'exec cat /etc/demo/demo.conf' "$tmp/copy-pkg/usr/bin/demo" || fail "a here-document of package() does not name the release package"
+got="$(env -i PATH="$PATH" bash --noprofile --norc -c 'source "$1"; printf "%s\n" "$pkgname" "$pkgdesc" "$url" "${backup[@]}" "$_plain" "$_text" "$_more"' bash "$PKGBUILD")"
+[[ "$got" == $'demo-git\nReads $pkgname.conf\nhttps://github.com/example/it\'s-demo\netc/demo/demo.conf\netc/$pkgname.conf\none\nit is $pkgname\none\nit\'s demo\n$pkgname a#demo' ]] || fail "wrong fields of the hand-written -git recipe: $got"
+grep -Fqx '# $pkgname is the name of the program.' "$PKGBUILD" || fail "mode_git rewrote a comment"
+grep -Fqx '    : "$pkgdir/usr/share/licenses/$pkgname_x"' "$PKGBUILD" || fail "mode_git rewrote another variable"
+grep -Fqx "pkgdesc='Reads \$pkgname.conf' # and \$pkgname" "$PKGBUILD" || fail "mode_git rewrote quoted text or a comment"
 
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a
