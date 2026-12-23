@@ -19,7 +19,7 @@ set -euo pipefail
 AURGEN_SHELL_SCAN_SH_LOADED=1
 
 # Print what the shell text in a file runs, one item per line. Usage: _shell_scan <file> [raw]
-#   ;  &&  ||  |  ;;      separators; a newline and "&" are ";", and ";;" ends a case arm
+#   ;  &&  ||  |  &  ;;   separators; a newline is ";", ";;" ends a case arm, and coproc is "|"
 #   if then { } ! done    reserved words, each alone
 #   function NAME         a function header; the body follows
 #   ( ... }  $( ... }     a subshell, and a command, process or backtick substitution
@@ -362,7 +362,7 @@ _shell_scan() {
                     text = substr(s, p, RLENGTH)
                     p += RLENGTH
                     if (stop == "case" && text ~ /^;./) { emit(";;"); return "" }
-                    emit(text == "&&" || text == "||" ? text : text ~ /^\|/ ? "|" : ";")
+                    emit(text ~ /^(&&?|\|\|)$/ ? text : text ~ /^\|/ ? "|" : ";")
                     compound = 0
                 } else if (c == "(") {
                     p++
@@ -394,7 +394,9 @@ _shell_scan() {
                         blanks()
                         if (substr(s, p, 3) ~ /^-p([ \t]|$)/) p += 2
                     } else if (text == "coproc") {
-                        # Its name stands only before a compound command.
+                        # It runs in a subshell like a pipeline stage. Its name stands only before
+                        # a compound command.
+                        emit("|")
                         blanks()
                         if (match(substr(s, p, 256), /^[A-Za-z_][A-Za-z0-9_]*[ \t]+[{(]/)) p += RLENGTH - 1
                     } else {
@@ -576,7 +578,7 @@ _shell_command_usage() {
                 if ($i == "--") i++
                 return query && command_name($i) ? $i : ""
             }
-            if ($1 == "type" && $i ~ /^-[pPa]$/) i++
+            if ($1 == "type" && $i ~ /^-[afptP]+$/) i++
             else if ($1 != "type" && $1 != "hash" && name != "which") return ""
             for (; i <= NF && command_name($i) != ""; i++)
                 names = names (names ? " " : "") $i
@@ -658,9 +660,9 @@ _shell_command_usage() {
             return !known[depth]
         }
         # A group or if just ended at this depth: code after it runs only on the paths that
-        # continue. A function body has not run yet.
+        # continue. A function body has not run yet, and a pipeline stage is a subshell.
         function leave(facts, ends) {
-            if (body[depth + 1]) return
+            if (body[depth + 1] || piped[depth]) return
             if (op[depth] == "") {
                 after[depth] = facts
                 ending[depth] = ends
@@ -745,6 +747,14 @@ _shell_command_usage() {
         $0 != ";" { opens_body = body_next; body_next = 0 }
         $0 == ";" { finish(); next }
         $0 == "&&" || $0 == "||" { finish(); op[depth] = $0; next }
+        # The list before it ran in a subshell and leaves zero.
+        $0 == "&" {
+            after[depth] = ""
+            ending[depth] = cond_end[depth] = 0
+            finish()
+            known[depth] = 1
+            next
+        }
         $0 == "|" {
             # Every stage of a pipeline runs in a subshell and its status is unknown.
             pending[depth] = known[depth] = ending[depth] = cond_end[depth] = 0

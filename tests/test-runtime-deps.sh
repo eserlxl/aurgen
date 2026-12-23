@@ -543,7 +543,7 @@ if ! (
         expect_usage 'call command;call exit;call jq;optional jq;' $'y=$(command -v jq); [ -n "$x" ] || exit 1\njq .'
         expect_usage 'call command;call echo;call exit;call jq;optional jq;' $'echo "$(command -v jq)" || exit 1\njq .'
         expect_usage 'call type;call exit;guarded jq;required jq;' $'type jq >x || exit 1\njq .'
-        expect_usage 'call type;call jq;' 'type -t jq && jq .'
+        expect_usage 'call type;guarded jq;optional jq;' 'type -ft jq && jq .'
         # Leaving with a failure means a missing tool only where nothing else decides: no tool that was
         # found, no other command, no case arm and no later call of a function.
         expect_usage 'call command;guarded curl;call exit;call command;guarded wget;call exit;anyof curl wget;call exit;optional curl;optional wget;' \
@@ -558,7 +558,7 @@ if ! (
         expect_usage 'call command;call exit;guarded jq;call jq;optional jq;' 'case $x in a) command -v jq || exit 0; jq . ;; b) jq . ;; esac'
         expect_usage 'call exit;call jq;' 'case $x in a) exit 0 ;; b) jq . ;; esac'
         # Nothing after an unconditional exit or exec runs; a function body, a stage of a
-        # pipeline and a branch end only themselves.
+        # pipeline, a background list and a branch end only themselves.
         expect_usage 'call jq;call exit;' $'jq .; exit 0\nrsync = "'
         expect_usage 'call sed;' $'exec sed p\nrsync x'
         expect_usage 'call jq;' $'exec 3>out\njq .'
@@ -566,6 +566,12 @@ if ! (
         expect_usage 'function f;call exit;call jq;' $'function f ( exit 1 )\njq .'
         expect_usage 'call tar;call exit;' $'for x in a; { tar x; }\n"if"; exit 0\nrsync x'
         expect_usage 'call ls;call exit;call jq;' $'ls |\nexit 1\njq .'
+        expect_usage 'call ls;call exit;call jq;' 'ls | { exit 1; }; jq .'
+        expect_usage 'call exit;call tar;call jq;' '{ exit 1; } & exec tar x & jq .'
+        expect_usage 'call exit;call jq;' 'coproc { exit 1; }; jq .'
+        expect_usage 'call command;call exit;call jq;required jq;' 'command -v jq || exit 1 & jq .'
+        expect_usage 'call command;call exit;call jq;required jq;' '{ command -v jq || exit 1; } & jq .'
+        expect_usage 'call command;call ls;call exit;optional jq;' 'command -v jq || { ls & exit; }'
         expect_usage 'call command;call tar;guarded jq;optional jq;' $'command -v jq || exec tar x\njq .'
     } || exit 1
     # Broken text full of "$((" does not take minutes.
