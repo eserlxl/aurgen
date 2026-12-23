@@ -462,6 +462,15 @@ check_pkgbuild go
         echo "Expected both Go command paths in the error, got: $output"
         exit 1
     fi
+    # Of several commands, the one named like the package.
+    go_packages+=("main $module/cmd/testpkg")
+    check_go_install testpkg "$module/cmd/testpkg"
+    check_go_install testpkg-git "$module/cmd/testpkg"
+    go_packages+=("main $module/doc/testpkg")
+    if output=$(build 2>&1) || [[ "$output" != *"$module/doc/testpkg"* ]]; then
+        echo "Expected an error for two Go commands named like the package, got: $output"
+        exit 1
+    fi
     go_packages=("demo $module")
     if output=$(build 2>&1) || [[ "$output" != *'No Go main package found'* ]]; then
         echo "Expected a missing Go main package error, got: $output"

@@ -896,7 +896,7 @@ EOB
             go)
                 cat >> "$PKGBUILD0" <<'EOB'
     local packages name import_path
-    local -a main_packages=()
+    local -a main_packages=() named=()
     # With -e, a module root without Go files yields an empty name.
     name=$(go list -e -f '{{.Name}}' .) || return 1
     if [[ "$name" == main ]]; then
@@ -906,7 +906,10 @@ EOB
         while IFS=' ' read -r name import_path; do
             [[ "$name" == main ]] || continue
             main_packages+=("$import_path")
+            [[ "${import_path##*/}" != "${pkgname%-git}" ]] || named+=("$import_path")
         done <<< "$packages"
+        # Of several programs, package the one named like the package.
+        (( ${#named[@]} != 1 )) || main_packages=("${named[@]}")
     fi
     if (( ${#main_packages[@]} == 0 )); then
         echo 'No Go main package found' >&2
