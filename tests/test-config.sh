@@ -1079,7 +1079,7 @@ if ! (
     # printf escapes) is added to the project root.
     build_file=""
     expect_dest() {
-        local tree="$1" want="$2" entry rule="COPY_RULES_${1^^}"
+        local tree="$1" want="$2" entry got rule="COPY_RULES_${1^^}"
         shift 2
         rm -rf "$PROJECT_ROOT"
         mkdir -p "$PROJECT_ROOT/target"
@@ -1095,11 +1095,28 @@ if ! (
             printf '%b' "${build_file#*=}" > "$PROJECT_ROOT/${build_file%%=*}"
         fi
         load_aurgen_config || exit 1
-        if [[ "${!rule}" != "$want:read-only:" ]]; then
-            echo "$tree [$*] ${build_file%%=*}: expected $want, got ${!rule}" >&2
+        # A project its build system installs has no active default rule; its sources stay
+        # listed for the dependency scan.
+        if (( installs )); then
+            if [[ -n "${!rule}" || -n "$(get_copy_directories)" ]]; then
+                echo "${build_file%%=*}: a default copy rule is active" >&2
+                exit 1
+            fi
+            got="$(get_copy_directories --scan-roots | cut -d: -f1 | tr '\n' ' ')"
+            if [[ "$got" != "bin lib etc share include local var opt " ]]; then
+                echo "${build_file%%=*}: wrong scan roots: $got" >&2
+                exit 1
+            fi
+            got="$(_default_copy_destination "$tree"):read-only:"
+        else
+            got="${!rule}"
+        fi
+        if [[ "$got" != "$want:read-only:" ]]; then
+            echo "$tree [$*] ${build_file%%=*}: expected $want, got $got" >&2
             exit 1
         fi
     }
+    installs=0
     expect_dest share 'usr/share/$pkgname'
     expect_dest share 'usr/share/$pkgname' defaults.conf
     expect_dest share 'usr/share/$pkgname' themes/ icons/
@@ -1134,10 +1151,16 @@ if ! (
     # A build system that installs the project writes the system paths itself.
     for build_file in 'pyproject.toml=[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n' \
         setup.py= CMakeLists.txt= meson.build= package.json= 'Makefile=install:\n\ttrue\n'; do
+        # npm installs only the package, so a Node project keeps its default rules.
+        installs=1
+        [[ "$build_file" != package.json= ]] || installs=0
         expect_dest share 'usr/share/$pkgname' applications/ fhsdemo/
         expect_dest lib 'usr/lib/$pkgname' systemd/
         expect_dest etc 'etc/$pkgname' fhsdemo/
     done
+    build_file=configure.ac=
+    expect_dest share usr/share applications/ fhsdemo/
+    installs=0
     for build_file in 'Makefile=all:\n\ttrue\n' Cargo.toml= go.mod=; do
         expect_dest share usr/share applications/ fhsdemo/
     done
@@ -1194,6 +1217,40 @@ if ! (
     load_aurgen_config || exit 1
     if [[ "$COPY_RULES_SHARE" != 'usr/share/$pkgname:read-only:' ]]; then
         echo "configured share destination changed: $COPY_RULES_SHARE" >&2
+        exit 1
+    fi
+
+    # Dependency detection reads the default sources of a project its build system installs
+    # whatever the configuration file lists; other projects have only the active rules.
+    # expect_scan_roots <roots> <label>
+    expect_scan_roots() {
+        local got
+        load_aurgen_config || exit 1
+        got="$(get_copy_directories --scan-roots | cut -d: -f1 | tr '\n' ' ')"
+        if [[ "$got" != "$1" ]]; then
+            echo "$2: expected scan roots '$1', got '$got'" >&2
+            exit 1
+        fi
+    }
+    cfg="$AUR_DIR/aurgen.install.yaml"
+    printf 'package:\n  name: fhsdemo\n' > "$cfg"
+    expect_scan_roots "" "package: only, no build system"
+    touch "$PROJECT_ROOT/CMakeLists.txt"
+    expect_scan_roots "bin lib etc share include local var opt " "package: only, CMake"
+    rm "$cfg"
+    YELLOW="" RESET="" generate_default_config "$cfg" >/dev/null || exit 1
+    expect_scan_roots "bin lib etc share include local var opt " "generated file"
+    printf 'package:\n  post_package: [":"]\n' >> "$cfg"
+    expect_scan_roots "bin lib etc share include local var opt " "generated file with package: keys"
+    sed -i '/^# shared_data:/,/^#   exclude/s/^# //' "$cfg"
+    expect_scan_roots "share bin lib etc include local var opt " "one section uncommented"
+    if [[ "$(get_copy_directories | cut -d: -f1)" != share ]]; then
+        echo "scan roots are copied beside the uncommented section" >&2
+        exit 1
+    fi
+    # config mode and doctor take this function for the whole loaded generator.
+    if declare -F detect_buildsys >/dev/null; then
+        echo "loading a configuration left project-metadata.sh loaded" >&2
         exit 1
     fi
 ) >|"$tmp/fhs-rule.out" 2>|"$tmp/fhs-rule.err"; then

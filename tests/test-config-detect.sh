@@ -476,6 +476,54 @@ run_aurgen "$loose_repo" "$tmp/loose.out" "$tmp/loose.err" config detect || \
 grep -Fxq "  copy_dirs: share -> usr/share/\$pkgname (644)" "$tmp/loose.out" || \
     fail_with "loose share/ files lost their package directory" "$tmp/loose.out"
 
+# 11b. detect lists the directories package() copies: none by default when the build system
+# installs the project, the configured ones for CMake, and none beside make install.
+# assert_copy_dirs LABEL EXPECTED [aurgen options]
+inst_repo="$tmp/inst-repo"
+mkdir -p "$inst_repo/bin" "$inst_repo/lib" "$inst_repo/custom"
+git -C "$inst_repo" init -q -b main
+git -C "$inst_repo" remote add origin "https://github.com/example/inst-demo.git"
+printf '#!/bin/bash\njq -n 1\n' >| "$inst_repo/bin/inst-demo"
+touch "$inst_repo/lib/demo.c"
+git -C "$inst_repo" add bin lib
+printf 'libraries:\n  source: lib\n  destination: usr/lib/x\n  permissions: read-only\n' >| "$inst_repo/custom/lib.yaml"
+assert_copy_dirs() {
+    local label="$1" expected="$2"
+    shift 2
+    run_aurgen "$inst_repo" "$tmp/inst.out" "$tmp/inst.err" "$@" config detect || \
+        fail_with "config detect failed: $label" "$tmp/inst.out" "$tmp/inst.err"
+    grep -Fxq "  copy_dirs: $expected" "$tmp/inst.out" || \
+        fail_with "expected copy_dirs: $expected ($label)" "$tmp/inst.out"
+}
+touch "$inst_repo/CMakeLists.txt"
+assert_copy_dirs "CMake" none
+grep -Eq '^  depends: bash glibc jq \(scan: copy rules\)$' "$tmp/inst.out" || \
+    fail_with "the default roots of a CMake project were not scanned" "$tmp/inst.out"
+assert_copy_dirs "CMake with a configured section" "lib -> usr/lib/x (644)" -c custom/lib.yaml
+run_aurgen "$inst_repo" "$tmp/inst-show.out" "$tmp/inst-show.err" config show || \
+    fail_with "config show failed on a CMake project" "$tmp/inst-show.out" "$tmp/inst-show.err"
+grep -Fxq "none (the build system installs the project)" "$tmp/inst-show.out" || \
+    fail_with "config show lists default copy directories for a CMake project" "$tmp/inst-show.out"
+rm "$inst_repo/CMakeLists.txt"
+printf 'install:\n\t@true\n' >| "$inst_repo/Makefile"
+assert_copy_dirs "make install" none
+assert_copy_dirs "make install with a configured section" none -c custom/lib.yaml
+rm "$inst_repo/Makefile"
+# A Python build installs its packages from anywhere, so they are scanned beside the default roots.
+mkdir -p "$inst_repo/src/demo" "$inst_repo/tests" "$inst_repo/scripts"
+printf 'import requests\n' >| "$inst_repo/src/demo/__init__.py"
+printf 'import numpy\n' >| "$inst_repo/tests/test_demo.py"
+printf '#!/bin/bash\ncurl https://example.org\n' >| "$inst_repo/scripts/ci.sh"
+touch "$inst_repo/setup.py"
+git -C "$inst_repo" add src tests scripts setup.py
+assert_copy_dirs "Python" none
+grep -Eq '^  depends: bash glibc jq python-requests \(scan: copy rules\)$' "$tmp/inst.out" || \
+    fail_with "the packages of a Python project were not scanned" "$tmp/inst.out"
+git -C "$inst_repo" rm -rqf src tests scripts setup.py
+touch "$inst_repo/Cargo.toml"
+# shellcheck disable=SC2016 # $pkgname is literal rule text
+assert_copy_dirs "Rust" 'bin -> usr/bin (755), lib -> usr/lib/$pkgname (644)'
+
 # 12. Names the runtime scan cannot map to a package are shown, so depends does not look complete.
 py_repo="$tmp/py-repo"
 mkdir -p "$py_repo/bin" "$py_repo/custom"

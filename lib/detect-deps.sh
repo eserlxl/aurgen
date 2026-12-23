@@ -748,13 +748,14 @@ _runtime_try_install() {
     return 0
 }
 
-# Copy-rule sources are what package() installs when there is no install target.
+# Copy-rule sources are what package() installs when there is no install target. The default
+# sources whose rules are off because the build system installs them are read as well.
 _runtime_fill_copy_rules() {
     local rule src excludes exclude path in_work_tree root_real real prefix
     local found=0
     local -a rules=() exclude_array=() patterns=()
     declare -F get_copy_directories >/dev/null 2>&1 || return 1
-    mapfile -t rules < <(get_copy_directories)
+    mapfile -t rules < <(get_copy_directories --scan-roots)
     (( ${#rules[@]} )) || return 1
     root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 1
     in_work_tree=$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null) || in_work_tree=false
@@ -801,10 +802,12 @@ _runtime_fill_copy_rules() {
     (( found ))
 }
 
+# Usage: _runtime_fill_tracked [suffix of the wanted files]
 _runtime_fill_tracked() {
     local file path real root_real
     root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 0
     while IFS= read -r -d '' file; do
+        [[ "$file" == *"${1:-}" ]] || continue
         # Tests, docs, generated files and CI, editor and build trees are not the program.
         if pkg_path_is_unscanned "$file"; then
             continue
@@ -832,6 +835,8 @@ _runtime_collect_files() {
     fi
     _RUNTIME_FILES=()
     if _runtime_fill_copy_rules; then
+        # A Python build installs its packages from anywhere in the tree.
+        [[ "$(detect_buildsys "$PROJECT_ROOT")" != python* ]] || _runtime_fill_tracked .py
         warn "[detect_runtime_deps] source: copy rules" >&2
         return 0
     fi

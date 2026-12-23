@@ -354,7 +354,7 @@ pkgbuild0_stamp_files() {
     local -a rules=() prefixes=() prefix_excludes=() patterns=()
     if declare -F get_copy_directories >/dev/null 2>&1 \
         && root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null); then
-        mapfile -t rules < <(get_copy_directories 2>/dev/null)
+        mapfile -t rules < <(get_copy_directories --scan-roots 2>/dev/null)
         for rule in ${rules[@]+"${rules[@]}"}; do
             IFS=':' read -r src _ _ excludes <<< "$rule"
             [[ -n "$src" ]] || continue

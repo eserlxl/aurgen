@@ -670,6 +670,16 @@ copy_stamp_moves dist-edit \
 printf 'int main(void) { return 0; }\n' > "$copy_repo/tests/probe.c"
 copy_stamp_moves tests-c \
     || fail "adding a first .c file under tests/ left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
+# The scan also reads the default directories that the build system installs without a copy rule.
+mkdir -p "$copy_repo/share/.hooks"
+printf '#!/bin/bash\necho hook\n' > "$copy_repo/share/.hooks/run.sh"
+touch "$copy_repo/CMakeLists.txt"
+"$real_git" -C "$copy_repo" add -- share CMakeLists.txt
+copy_stamp_moves cmake || fail "adding CMakeLists.txt left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
+printf 'wget https://example.com\n' >> "$copy_repo/share/.hooks/run.sh"
+"$real_git" -C "$copy_repo" add -- share
+copy_stamp_moves hook-edit \
+    || fail "editing a script that CMake installs left the archive-mode stamp unchanged" "$copy_repo/aur/.PKGBUILD.0.stamp"
 
 # A valid PKGBUILD.0 with no stamp is maintainer-owned: a hand-added line survives a new
 # version tag and reaches the PKGBUILD that a following aur dry run writes.

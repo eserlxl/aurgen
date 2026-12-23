@@ -3416,4 +3416,76 @@ if ! (
     exit 1
 fi
 
+# Without a configuration no default copy rule runs beside a build system that installs the
+# project, and the first-run configuration has no active copy section. The default roots are
+# still what the dependency scan reads: bin/ gives jq, scripts/ does not give curl.
+inst_repo="$tmp/inst-repo"
+init_nonscript_repo "$inst_repo" instpkg
+mkdir -p "$inst_repo/lib" "$inst_repo/include/demo" "$inst_repo/bin" "$inst_repo/scripts"
+printf 'int demo(void) { return 0; }\n' >| "$inst_repo/lib/demo.c"
+printf 'int demo(void);\n' >| "$inst_repo/include/demo/demo.h"
+printf '#!/bin/bash\njq -n 1\n' >| "$inst_repo/bin/demo"
+printf '#!/bin/bash\ncurl https://example.org\n' >| "$inst_repo/scripts/ci.sh"
+git -C "$inst_repo" add LICENSE lib include bin scripts
+git -C "$inst_repo" commit -q -m init
+inst_cfg="$inst_repo/aur/aurgen.install.yaml"
+for build_file in CMakeLists.txt meson.build configure.ac setup.py; do
+    want="depends=('bash' 'glibc' 'jq')"
+    # Python and Node projects here are uncompiled ones.
+    if [[ "$build_file" == setup.py ]]; then
+        git -C "$inst_repo" mv lib/demo.c lib/demo.txt
+        want="depends=('bash' 'jq')"
+    fi
+    printf '\n' >| "$inst_repo/$build_file"
+    git -C "$inst_repo" add "$build_file"
+    rm -f "$inst_cfg"
+    gen_payload_case "$inst_repo" instpkg "inst-$build_file"
+    if grep -Fq copy_tree "$inst_repo/aur/PKGBUILD.0"; then
+        echo "$build_file: default copy rules run beside the project's own install"
+        exit 1
+    fi
+    if [[ ! -f "$inst_cfg" ]] || grep -Eq '^ +source: ' "$inst_cfg"; then
+        echo "$build_file: the first run wrote no configuration, or one with an active copy section"
+        exit 1
+    fi
+    if ! grep -Fxq "$want" "$inst_repo/aur/PKGBUILD.0"; then
+        echo "$build_file: the default roots were not scanned for depends"
+        grep '^depends' "$inst_repo/aur/PKGBUILD.0"
+        exit 1
+    fi
+    # The next run loads the file the first one wrote and must give the same recipe.
+    cp "$inst_repo/aur/PKGBUILD.0" "$tmp/inst-first.PKGBUILD"
+    gen_payload_case "$inst_repo" instpkg "inst-$build_file"
+    if ! diff "$tmp/inst-first.PKGBUILD" "$inst_repo/aur/PKGBUILD.0"; then
+        echo "$build_file: a second run with the generated configuration changed PKGBUILD.0"
+        exit 1
+    fi
+    git -C "$inst_repo" rm -qf "$build_file"
+done
+# A section the configuration lists still copies.
+printf 'cmake_minimum_required(VERSION 3.20)\n' >| "$inst_repo/CMakeLists.txt"
+git -C "$inst_repo" add CMakeLists.txt
+printf 'libraries:\n  source: lib\n  destination: usr/lib/$pkgname\n  permissions: read-only\n' >| "$inst_cfg"
+gen_payload_case "$inst_repo" instpkg inst-configured
+if [[ "$(grep '^    copy_tree "' "$inst_repo/aur/PKGBUILD.0")" != '    copy_tree "lib" "usr/lib/$pkgname" "644"' ]]; then
+    echo "a configured libraries: section does not copy lib/ in a CMake project"
+    exit 1
+fi
+git -C "$inst_repo" rm -qf CMakeLists.txt
+# Rust, Go and npm install only a binary or the package, so every default rule stays.
+for build_file in Cargo.toml go.mod package.json; do
+    case "$build_file" in
+        Cargo.toml) printf '[package]\nname = "instpkg"\nversion = "1.0.0"\n' ;;
+        go.mod) printf 'module example.org/instpkg\n' ;;
+        package.json) printf '{"name": "instpkg", "version": "1.0.0"}\n' ;;
+    esac >| "$inst_repo/$build_file"
+    git -C "$inst_repo" add "$build_file"
+    rm -f "$inst_cfg"
+    gen_payload_case "$inst_repo" instpkg "inst-$build_file"
+    if [[ "$(grep -c '^    copy_tree "' "$inst_repo/aur/PKGBUILD.0")" != 8 ]]; then
+        echo "$build_file: the default copy rules were dropped"
+        exit 1
+    fi
+    git -C "$inst_repo" rm -qf "$build_file"
+done
 

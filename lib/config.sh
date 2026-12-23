@@ -464,7 +464,27 @@ _config_load_project_metadata() {
     . "$lib_dir/project-metadata.sh"
 }
 
-# Whether the detected build system installs the project itself. Its installer then writes
+# Print, on one line, the default copy sources that the project's own build system already
+# installs: all of them, or none. Rust, Go and Node install only a binary or the npm package,
+# so copy rules install the rest. Only the project decides: package.build and
+# package.post_package of the loaded configuration do not change the list.
+# A subshell, because config mode and doctor take a loaded project-metadata.sh for the whole
+# generator.
+# Usage: _buildsys_installed_sources
+_buildsys_installed_sources() (
+    [[ -n "${PROJECT_ROOT:-}" ]] || exit 0
+    # shellcheck disable=SC2030 # only detect_buildsys below may see them empty
+    PKG_BUILD=() PKG_POST_PACKAGE=()
+    _config_load_project_metadata detect_buildsys
+    case "$(detect_buildsys "$PROJECT_ROOT")" in
+        cmake|meson|autotools|python|python-pep517) ;;
+        make) makefile_has_install_rule "$PROJECT_ROOT/Makefile" || exit 0 ;;
+        *) exit 0 ;;
+    esac
+    echo "bin lib etc share include local var opt"
+)
+
+# Whether a mirrored system tree still goes below $pkgname: the build system's installer writes
 # the system paths, and python -m installer refuses a file that copy_tree wrote first.
 # Usage: _buildsys_installs_project <project_root>
 _buildsys_installs_project() {
@@ -690,6 +710,21 @@ load_aurgen_config() {
         
         # Parse YAML configuration
         parse_yaml_config "$aur_config_file" || return 1
+    else
+        # A default rule would ship raw sources beside what the build system installs.
+        # LC_ALL=C keeps the upper-cased names ASCII in a Turkish locale.
+        local installed rule source LC_ALL=C
+        local -a active_rules=()
+        installed=" $(_buildsys_installed_sources) "
+        for rule in "${COPY_RULES_ORDERED[@]}"; do
+            source="${rule%%:*}"
+            if [[ "$installed" == *" $source "* ]]; then
+                printf -v "COPY_RULES_${source^^}" '%s' ""
+            else
+                active_rules+=("$rule")
+            fi
+        done
+        COPY_RULES_ORDERED=("${active_rules[@]}")
     fi
     AURGEN_CONFIG_LOADED=1
 }
@@ -1048,8 +1083,10 @@ parse_yaml_config() {
 _write_config_template() {
     local config_file="$1"
     local mode="$2"
-    local config_dir title_suffix="" headers_note="" headers_prefix=""
+    local config_dir title_suffix="" headers_note="" copy_note="" installed="" source
     local config_note="" config_exclude="[]" custom_block=""
+    # Sources whose section is written commented out.
+    local -A off=()
     config_dir=$(dirname "$config_file")
 
     # Create directory if it doesn't exist. Callers test the status, which turns
@@ -1067,7 +1104,7 @@ _write_config_template() {
         fi
         title_suffix=" Example"
         headers_note=" (commented out - won't copy include/)"
-        headers_prefix="# "
+        off[include]=1
         # The exclusion sits on the only etc rule: a second rule with the same
         # source and destination would copy etc/ again and undo it.
         config_note=" (exclude test/ and temp/ subdirectories)"
@@ -1087,6 +1124,16 @@ _write_config_template() {
             warn "[config] Configuration file already exists: $config_file"
             warn "[config] Use 'aurgen config edit' to modify it, or 'aurgen config reset' to regenerate."
             return 1
+        fi
+        installed="$(_buildsys_installed_sources)"
+        for source in $installed; do
+            off[$source]=1
+        done
+        if [[ -n "$installed" ]]; then
+            copy_note="# The build system installs the project, so the sections for what it installs are
+# commented out. Uncomment one only for files the build system does not install.
+
+"
         fi
     fi
 
@@ -1164,61 +1211,29 @@ _write_config_template() {
 #   prepare: []
 #   build: []
 
-# Executable files
-executables:
-  source: bin
-  destination: usr/bin
-  permissions: executable
-  exclude: []
+${copy_note}# Executable files
+$(_write_init_copy_section bin "${off[bin]:-0}")
 
 # Library files
-libraries:
-  source: lib
-  destination: $(_default_copy_destination lib)
-  permissions: read-only
-  exclude: []
+$(_write_init_copy_section lib "${off[lib]:-0}")
 
 # Configuration files${config_note}
-config:
-  source: etc
-  destination: $(_default_copy_destination etc)
-  permissions: read-only
-  exclude: ${config_exclude}
+$(_write_init_copy_section etc "${off[etc]:-0}" "$config_exclude")
 
 # Shared data files
-shared_data:
-  source: share
-  destination: $(_default_copy_destination share)
-  permissions: read-only
-  exclude: []
+$(_write_init_copy_section share "${off[share]:-0}")
 
 # Header files${headers_note}
-${headers_prefix}headers:
-${headers_prefix}  source: include
-${headers_prefix}  destination: usr/include/\$pkgname
-${headers_prefix}  permissions: read-only
-${headers_prefix}  exclude: []
+$(_write_init_copy_section include "${off[include]:-0}")
 
 # Local data files
-local_data:
-  source: local
-  destination: usr/local/\$pkgname
-  permissions: read-only
-  exclude: []
+$(_write_init_copy_section local "${off[local]:-0}")
 
 # Variable data files
-variable_data:
-  source: var
-  destination: var/\$pkgname
-  permissions: read-only
-  exclude: []
+$(_write_init_copy_section var "${off[var]:-0}")
 
 # Optional data files
-optional_data:
-  source: opt
-  destination: opt/\$pkgname
-  permissions: read-only
-  exclude: []
+$(_write_init_copy_section opt "${off[opt]:-0}")
 
 # AUR Integration Configuration
 # This section controls AUR repository deployment behavior
@@ -1270,9 +1285,10 @@ generate_example_config() {
     _write_config_template "$config_file" example
 }
 
-# Emit one standard FHS copy section for config init (commented when 1).
+# Emit one standard FHS copy section for a generated configuration (commented when 1).
+# Usage: _write_init_copy_section <source> [commented] [exclude list]
 _write_init_copy_section() {
-    local source_dir="$1" commented="${2:-0}" prefix=""
+    local source_dir="$1" commented="${2:-0}" exclude="${3:-[]}" prefix=""
     local section="" dest="" perms="read-only"
     (( commented )) && prefix="# "
     case "$source_dir" in
@@ -1290,7 +1306,7 @@ _write_init_copy_section() {
     printf '%s  source: %s\n' "$prefix" "$source_dir"
     printf '%s  destination: %s\n' "$prefix" "$dest"
     printf '%s  permissions: %s\n' "$prefix" "$perms"
-    printf '%s  exclude: []\n\n' "$prefix"
+    printf '%s  exclude: %s\n\n' "$prefix" "$exclude"
 }
 
 # Print the arguments as one YAML flow list; an item with special characters is quoted.
@@ -1612,7 +1628,9 @@ validate_config() {
 }
 
 # Get copy directories for use in PKGBUILD generation
-# Usage: get_copy_directories [--install-vars]
+# --scan-roots, for a caller that reads the sources instead of copying them, also prints the
+# name of each source the build system installs that no active rule names.
+# Usage: get_copy_directories [--install-vars|--scan-roots]
 get_copy_directories() {
     # Callers read stdout as copy rules, so every diagnostic goes to stderr.
     # Load configuration if not already loaded. A loaded config with no copy
@@ -1665,4 +1683,11 @@ get_copy_directories() {
         [[ -n "$excludes" ]] && output="$output:$excludes"
         printf '%s\n' "$output"
     done
+
+    if [[ "${1:-}" == --scan-roots ]]; then
+        local active=" ${COPY_RULES_ORDERED[*]%%:*} "
+        for source_dir in $(_buildsys_installed_sources); do
+            [[ "$active" == *" $source_dir "* ]] || printf '%s\n' "$source_dir"
+        done
+    fi
 }

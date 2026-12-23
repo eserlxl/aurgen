@@ -585,7 +585,8 @@ _config_collect_detected() {
     local -a copy_rules=() copy_dir_names=() copy_dir_displays=()
     local copy_rules_output rule src dest perms
     copy_rules_output="$(get_copy_directories)" || return 1
-    if [[ -n "$copy_rules_output" ]]; then
+    # A package() that runs make install skips every copy rule.
+    if [[ -n "$copy_rules_output" && "$has_make_install" -eq 0 && "$buildsys" != autotools ]]; then
         mapfile -t copy_rules <<< "$copy_rules_output"
         for rule in "${copy_rules[@]}"; do
             [[ -n "$rule" ]] || continue
@@ -913,14 +914,15 @@ mode_config() {
             else
                 echo -e "${YELLOW}[config] No configuration file found. Using default configuration:${RESET}" >&2
                 echo "---"
-                echo "bin: usr/bin (executable)"
-                echo "lib: $(_default_copy_destination lib) (read-only)"
-                echo "etc: $(_default_copy_destination etc) (read-only)"
-                echo "share: $(_default_copy_destination share) (read-only)"
-                echo "include: usr/include/\$pkgname (read-only)"
-                echo "local: usr/local/\$pkgname (read-only)"
-                echo "var: var/\$pkgname (read-only)"
-                echo "opt: opt/\$pkgname (read-only)"
+                local rule source_dir dest_dir permissions
+                load_aurgen_config || return 1
+                if (( ${#COPY_RULES_ORDERED[@]} == 0 )); then
+                    echo "none (the build system installs the project)"
+                fi
+                for rule in "${COPY_RULES_ORDERED[@]}"; do
+                    IFS=':' read -r source_dir dest_dir permissions _ <<< "$rule"
+                    echo "$source_dir: $dest_dir ($permissions)"
+                done
             fi
             ;;
         validate|v)
