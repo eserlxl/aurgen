@@ -377,8 +377,12 @@ assert_array_contains "$node_pkg" depends nodejs 0
         local dir got file
         dir="$(mktemp -d "$tmp/choice.XXXXXX")" || exit 1
         git -C "$dir" init -q
+        echo dist/ > "$dir/.git/info/exclude"
         [[ -z "$2" ]] || printf '%b' "$2" > "$dir/Makefile"
-        for file in "${@:5}"; do : > "$dir/$file"; done
+        for file in "${@:5}"; do
+            mkdir -p "$(dirname "$dir/$file")"
+            : > "$dir/$file"
+        done
         printf '%b' "${4:-}" > "$dir/$3"
         git -C "$dir" add -A
         got="$(detect_buildsys "$dir")"
@@ -416,6 +420,11 @@ assert_array_contains "$node_pkg" depends nodejs 0
             expect_choice "${row%%|*}" "$text" package.json "$tools" "${row#*|}"
             expect_choice node "$text" package.json '{"bin": "cli.js"}' "${row#*|}"
             expect_choice node "$text" package.json '{"main": "index.js"}' "${row#*|}" index.js
+            expect_choice node "$text" package.json '{"main": "./lib/index"}' "${row#*|}" lib/index.js
+            expect_choice node "$text" package.json '{"main": "lib"}' "${row#*|}" lib/index.js
+            # Neither what a build left behind nor a directory of other files is a main.
+            expect_choice "${row%%|*}" "$text" package.json '{"main": "dist/index.js"}' "${row#*|}" dist/index.js
+            expect_choice "${row%%|*}" "$text" package.json '{"main": "src"}' "${row#*|}" src/main.rs
         done
     done
     expect_choice make "$install" package.json "$tools" Cargo.toml

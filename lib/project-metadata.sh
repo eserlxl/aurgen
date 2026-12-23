@@ -550,12 +550,17 @@ package_json_declares_commands() {
 }
 
 # Whether package.json describes the project itself and not only the tools of its developers: it
-# declares commands, or its main is a file of the project. npm init writes a main in any case.
+# declares commands, or its main is a file of the project, which Node also finds without .js or as
+# an index.js. npm init writes a main in any case, and a build may leave one behind.
 # Usage: package_json_is_project <project_root>
 package_json_is_project() {
-    local main
+    local main file
     package_json_declares_commands "$1" && return 0
-    main="$(jq -r '.main | strings' "$1/package.json" 2>/dev/null)" && [[ -f "$1/$main" ]]
+    main="$(jq -r '.main | strings' "$1/package.json" 2>/dev/null)"
+    for file in "$main" "$main.js" "$main/index.js"; do
+        [[ -n "$main" && -f "$1/$file" ]] && project_lock_file_tracked "$1" "$file" && return 0
+    done
+    return 1
 }
 
 # The build system a project's marker file names, first match wins. Prints

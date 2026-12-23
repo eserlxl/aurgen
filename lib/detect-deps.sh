@@ -231,10 +231,11 @@ detect_makedepends() {
     fi
     
     # Check for package.json (Node.js). Beside the manifest of a compiled project it may hold
-    # developer tools only; then npm counts when a build file or a configured line runs it.
+    # developer tools only; then npm counts when a build file names it or a configured line, which
+    # can run a script or make, exists.
     if [[ -f "$PROJECT_ROOT/package.json" ]] && { [[ "$(detect_buildsys "$PROJECT_ROOT")" != @(rust|go|meson) ]] ||
-        grep -qsw 'np[mx]' - "$PROJECT_ROOT/build.rs" "$PROJECT_ROOT/meson.build" \
-            <<< "${PKG_PREPARE[*]-} ${PKG_BUILD[*]-} ${PKG_CHECK-}"; }; then
+        [[ "${PKG_PREPARE[*]-}${PKG_BUILD[*]-}${PKG_POST_PACKAGE[*]-}${PKG_CHECK-}" != @(|true|false) ]] ||
+        git -C "$PROJECT_ROOT" grep -qw 'np[mx]' -- '*build.rs' '*meson.build' 2>/dev/null; }; then
         local mapped_npm
         mapped_npm=$(map_tool_to_package "npm")
         makedepends+=("$mapped_npm")

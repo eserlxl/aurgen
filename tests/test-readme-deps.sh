@@ -322,29 +322,35 @@ fi
 
 # Beside the manifest of a compiled project a package.json of developer tools gives npm only when
 # the build runs it.
-repo="$tmp/standalone-npm"
-mkdir -p "$repo"
-git -C "$repo" init -q
-printf '{"devDependencies": {"prettier": "3"}}\n' > "$repo/package.json"
-# Usage: expect_npm <lines that name npm> <case>
+# Usage: expect_npm <lines that name npm> <case> ["<file> <text>"...]
 expect_npm() {
+    local repo file
+    repo="$(mktemp -d "$tmp/npm.XXXXXX")" || exit 1
+    git -C "$repo" init -q
+    printf '{"devDependencies": {"prettier": "3"}}\n' > "$repo/package.json"
+    for file in "${@:3}"; do
+        mkdir -p "$(dirname "$repo/${file%% *}")"
+        printf '%s\n' "${file#* }" > "$repo/${file%% *}"
+    done
     git -C "$repo" add -A
     standalone_makedepends "$repo" >|"$tmp/npm.out" 2>|"$tmp/npm.err" || fail "detect_makedepends failed for $2: $(cat "$tmp/npm.err")"
     [[ "$(grep -cw npm "$tmp/npm.out")" == "$1" ]] || fail "npm for $2, expected $1: [$(cat "$tmp/npm.out")]"
 }
 expect_npm 1 "a package.json alone"
 for manifest in Cargo.toml go.mod meson.build; do
-    : > "$repo/$manifest"
-    expect_npm 0 "$manifest beside developer tools"
-    # shellcheck disable=SC2034 # detect_makedepends reads it
-    PKG_BUILD=("npx vite build" "make")
-    expect_npm 1 "$manifest and a configured npx line"
-    unset PKG_BUILD
-    rm -- "$repo/$manifest"
+    expect_npm 0 "$manifest beside developer tools" "$manifest #"
+    # A configured line may run npm itself, or a script or make that does.
+    for name in PKG_PREPARE PKG_BUILD PKG_CHECK PKG_POST_PACKAGE; do
+        declare "$name=./web.sh"
+        expect_npm 1 "$manifest and a configured $name" "$manifest #"
+        unset "$name"
+    done
+    for PKG_CHECK in true false; do expect_npm 0 "$manifest and check: $PKG_CHECK" "$manifest #"; done
+    unset PKG_CHECK
 done
-: > "$repo/Cargo.toml"
-printf 'Command::new("npm").arg("ci");\n' > "$repo/build.rs"
-expect_npm 1 "a build.rs that runs npm"
+expect_npm 0 "a build.rs that runs another tool" 'Cargo.toml #' 'crates/ui/build.rs Command::new("pnpm");'
+expect_npm 1 "a build.rs that runs npm" 'Cargo.toml #' 'crates/ui/build.rs Command::new("npm").arg("ci");'
+expect_npm 1 "a meson.build that runs npx" "meson.build subdir('ui')" "ui/meson.build find_program('npx')"
 
 # Direct unit tests for lib/exclude-words.sh (guard and stopword list invariants).
 if bash "$ROOT/lib/exclude-words.sh" >"$tmp/ew-direct.out" 2>"$tmp/ew-direct.err"; then
