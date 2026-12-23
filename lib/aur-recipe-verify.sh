@@ -8,8 +8,9 @@
 
 # Read-only recipe verification for aur mode: the check() Make target verifier and
 # the PKGBUILD source= parser and archive-tag validator. A leaf library sourced by
-# lib/modes/aur.sh; it reads the caller's dynamic scope (PKGVER, PKGNAME, GH_USER,
-# REPO_NAME, repo_name, PKGBUILD0, PROJECT_ROOT, dry_run) and never publishes anything.
+# lib/modes/aur.sh after lib/aur-archive.sh, which provides aurgen_template_source_dir; it
+# reads the caller's dynamic scope (PKGVER, PKGNAME, GH_USER, REPO_NAME, repo_name,
+# PKGBUILD0, PROJECT_ROOT, dry_run) and never publishes anything.
 
 # Prevent direct execution
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
@@ -17,21 +18,38 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     exit 1
 fi
 
-# Print a directory in the selected Git tree, rooted at /. Empty means unknown.
-# source_root is the PKGBUILD expression for the unpacked tree, set by the caller.
+# Print a directory in the selected Git tree, rooted at /. Empty means unknown, and a literal
+# $srcdir is the directory above a source root that is not flat.
+# source_root is the unpacked tree below a literal $srcdir, set by the caller.
 # shellcheck disable=SC2016 # These variables belong to makepkg.
 _aur_make_check_dir() {
-    local dir="$1" path="$2" expands="$3" part
+    local dir="$1" path="$2" expands="$3" part value
     local -a parts=()
     [[ -n "$path" && "$path" != /* && "$path" != *$'\n'* ]] || return 0
     if (( expands )); then
         path="${path//'${srcdir}'/'$srcdir'}"
-        path="${path//'${pkgname}'/'$pkgname'}"
-        path="${path//'${pkgver}'/'$pkgver'}"
-        [[ "$path/" == "$source_root/"* ]] || return 0
+        path="${path//'${pkgname}'/"$PKGNAME"}"
+        path="${path//'${pkgver}'/"$PKGVER"}/"
+        # An unbraced $pkgname_ is another variable.
+        while [[ "$path" =~ \$(pkgname|pkgver)([^A-Za-z0-9_]) ]]; do
+            value="$PKGNAME"
+            [[ "${BASH_REMATCH[1]}" == pkgname ]] || value="$PKGVER"
+            path="${path/"${BASH_REMATCH[0]}"/"$value${BASH_REMATCH[2]}"}"
+        done
+    fi
+    # A relative path in $srcdir names the source root by its directory.
+    if [[ "$dir" == '$srcdir' ]] && { (( ! expands )) || [[ "$path" != '$srcdir/'* ]]; }; then
+        path='$srcdir/'"$path"
+        expands=1
+    fi
+    if (( expands )); then
+        case "${path#'$srcdir'}" in *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) return 0 ;; esac
+        if [[ "$path/" != "$source_root/"* ]]; then
+            [[ "$path" != '$srcdir/' ]] || printf '%s\n' '$srcdir'
+            return 0
+        fi
         dir=/
         path="${path#"$source_root"}"
-        case "$path" in *'$'*|*'`'*|*'*'*|*'?'*|*'['*|*'{'*) return 0 ;; esac
     fi
     [[ -n "$dir" ]] || return 0
     IFS=/ read -ra parts <<< "$path"
@@ -192,14 +210,18 @@ _aur_close_check_group() {
     _aur_merge_check_dirs cwd "$cond_failure"
 }
 
-# shellcheck disable=SC2016 # Match the source directory as written by write_source_cd.
+# shellcheck disable=SC2016 # $srcdir stays literal in the paths _aur_make_check_dir reads.
 _aur_check_make_commands() {
-    local body="$1"$'\n' cwd=/ source_root='$srcdir'
-    # write_source_cd enters these directories in non-flat sources.
+    local body="$1"$'\n' cwd=/ source_root='$srcdir' source_dir=""
+    # write_source_cd enters these directories in non-flat sources. A hand-written release
+    # template names its own, which local and aur mode pack the tarball under.
     case "${PKG_SOURCE:-release}" in
-        archive) source_root+="/${GH_REPO:-${REPO_NAME:-${PKGNAME:-}}}"'-$pkgver'; cwd="" ;;
-        signed-tag) source_root+='/$pkgname'; cwd="" ;;
+        archive) source_dir="${GH_REPO:-${REPO_NAME:-$PKGNAME}}-$PKGVER" ;;
+        signed-tag) source_dir="$PKGNAME" ;;
+        release) source_dir=$(aurgen_template_source_dir "$PKGBUILD0") || return 1 ;;
     esac
+    # makepkg starts check() in $srcdir, above such a directory.
+    if [[ -n "$source_dir" ]]; then source_root+="/$source_dir" cwd='$srcdir'; fi
     local -a cmd_args=() cmd_expands=() closers=() outer_quotes=() heredocs=()
     # An open group records its kind, entry and list directories, skipped path, pipeline
     # flag, preceding separator and negation.
@@ -695,7 +717,7 @@ _aur_check_makefile_targets() {
     local -A defined=()
     local -a patterns=() suffix_rules=()
     [[ "${PKG_SOURCE:-release}" != archive ]] || delivery="tag archive"
-    if [[ -z "$dir" ]]; then
+    if [[ "$dir" != /* ]]; then
         warn "[aur] Cannot determine the working directory for 'make $*' in check() at ${ref}."
         return 0
     fi

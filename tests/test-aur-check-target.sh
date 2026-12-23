@@ -114,7 +114,8 @@ run_aur() {
         # shellcheck source=../lib/gen-pkgbuild0.sh
         source "$ROOT/lib/gen-pkgbuild0.sh"
         load_aurgen_config
-        gen_pkgbuild0
+        # init.sh keeps a valid template without a stamp instead of generating one.
+        (( ${hand_template:-0} )) || gen_pkgbuild0
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
         mode_aur
@@ -483,6 +484,34 @@ if check_command 'cd "${srcdir}/demo-$pkgver" && make -C tests root-only' archiv
 fi
 grep -Fq "tests/Makefile at v1.0.0 has no 'root-only' target" "$tmp/run.err" || fail "expected the archive subdirectory Makefile"
 
+# A hand-written (stamp-less) release template names its source root, and check() enters it
+# through $srcdir or relative to the $srcdir makepkg starts each phase in.
+hand_check() {
+    local root_cd='cd "$srcdir/$pkgname-$pkgver"'
+    write_pkgbuild0_with_check "$repo" \
+        $'build() {\n    '"$root_cd"$'\n    make\n}\n\ncheck() {\n    '"$1"$'\n}' \
+        $'package() {\n    '"$root_cd"$'\n    make install\n}'
+    run_check_targets "$repo"
+}
+for root_cd in 'cd "$srcdir/$pkgname-$pkgver"' 'cd "$pkgname-$pkgver"' 'cd "${pkgname}-${pkgver}"' \
+    'cd demo-$pkgver' 'cd "$srcdir"; cd "$pkgname-$pkgver"' 'cd "$srcdir/demo-1.0.0"' 'cd demo-1.0.0'; do
+    if hand_check "$root_cd"$'\n    make missing'; then
+        fail "a hand-written check() with '$root_cd' should refuse a missing target"
+    fi
+    grep -Fq "$(refuse_msg missing)" "$tmp/run.err" || fail "expected a refusal after '$root_cd'"
+    hand_check "$root_cd"$' || return 1\n    make check\n    make -C tests unit' ||
+        fail "a hand-written check() with '$root_cd' should accept defined targets"
+    [[ ! -s "$tmp/run.out" ]] || fail "defined targets after '$root_cd' should not warn"
+done
+# $srcdir itself, another directory in it, a quoted literal and another variable are not
+# the source root.
+for other_cd in ':' 'cd "$srcdir"' 'cd vendor' 'cd "$srcdir/vendor"' "cd '\$pkgname-\$pkgver'" \
+    'cd "$srcdir/$pkgname_-$pkgver"' 'cd "$_name-$pkgver"'; do
+    hand_check "$other_cd"$'\n    make missing' || fail "'$other_cd' should only warn"
+    grep -Fq "Cannot determine the working directory for 'make missing'" "$tmp/run.out" ||
+        fail "expected a working directory warning after '$other_cd'"
+done
+
 # Array words are data, a negated cd swaps its paths, and a background group is a subshell.
 for check_cmd in 'args=(make missing); make check' 'local -a args=(make "missing" $(echo x)) && make check' \
     '! cd tests && make root-only' '! cd tests || make unit' 'if ! cd tests; then make root-only; fi' \
@@ -687,6 +716,62 @@ grep -Fq "$(refuse_msg main.o)" "$tmp/run.err" || fail "expected a refusal for m
 # A rule with prerequisites is an ordinary target even when its name is a known suffix.
 check_command 'make gen' && fail "'.x: dep' is not a suffix rule for gen"
 grep -Fq "$(refuse_msg gen)" "$tmp/run.err" || fail "expected a refusal for gen"
+
+# A dry-run aur keeps a stamp-less PKGBUILD.0 and checks it in the directory it packs the
+# tarball under.
+for root_cd in 'cd "$srcdir/$pkgname-$pkgver"' 'cd "$pkgname-$pkgver"'; do
+    for goal in test check; do
+        repo="$(new_repo "hand-template-$goal-${#root_cd}")"
+        commit_makefile "$repo" $'all:\n\t@true\ncheck:\n\t@true\ninstall:\n\t@true\n'
+        git -C "$repo" tag v1.0.0
+        write_config "$repo" ""
+        cat >| "$repo/aur/PKGBUILD.0" <<EOF
+pkgname=testpkg
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='demo'
+arch=('any')
+url='https://github.com/testuser/testpkg'
+license=('GPL-3.0-or-later')
+source=("\$url/releases/download/v\$pkgver/\$pkgname-\$pkgver.tar.gz")
+b2sums=('SKIP')
+
+build() {
+    $root_cd
+    make
+}
+
+check() {
+    $root_cd
+    make $goal
+}
+
+package() {
+    $root_cd
+    make DESTDIR="\$pkgdir" install
+}
+EOF
+        hand_template=1 run_aur "$repo"
+        status=$?
+        if [[ "$goal" == test ]]; then
+            (( status == 1 )) || fail "aur should refuse the undefined make test after '$root_cd', got $status"
+            grep -Fq "$(refuse_msg test)" "$tmp/run.err" || fail "expected a refusal for make test after '$root_cd'"
+        else
+            (( status == 0 )) || fail "aur should accept make check after '$root_cd', got $status"
+            grep -Fq 'Cannot determine the working directory' "$tmp/run.out" "$tmp/run.err" &&
+                fail "make check after '$root_cd' should not warn about the working directory"
+        fi
+        # doctor reports the same verdict. Its exit status also covers unrelated checks.
+        (cd "$repo" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" doctor) >"$tmp/run.out" 2>"$tmp/run.err" </dev/null || true
+        grep -Fq 'Build system' "$tmp/run.out" || fail "doctor should finish the checks for '$root_cd'"
+        if [[ "$goal" == test ]]; then
+            grep -Eq "Check target.*'make test'" "$tmp/run.out" ||
+                fail "doctor should report the undefined make test after '$root_cd'"
+        else
+            grep -Fq 'Check target' "$tmp/run.out" && fail "doctor should accept make check after '$root_cd'"
+        fi
+    done
+done
 
 # --build-only --nocheck never runs check(), so its Make targets are not checked.
 repo="$(new_repo nocheck-build)"
