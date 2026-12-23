@@ -523,6 +523,12 @@ git -C "$inst_repo" rm -rqf src tests scripts setup.py
 touch "$inst_repo/Cargo.toml"
 # shellcheck disable=SC2016 # $pkgname is literal rule text
 assert_copy_dirs "Rust" 'bin -> usr/bin (755), lib -> usr/lib/$pkgname (644)'
+rm "$inst_repo/Cargo.toml"
+printf '{"bin": {"inst-demo": "bin/inst-demo"}}\n' >| "$inst_repo/package.json"
+assert_copy_dirs "Node with a declared command" none
+printf '{"devDependencies": {"prettier": "3"}}\n' >| "$inst_repo/package.json"
+# shellcheck disable=SC2016 # $pkgname is literal rule text
+assert_copy_dirs "Node without a declared command" 'bin -> usr/bin (755), lib -> usr/lib/$pkgname (644)'
 
 # 12. Names the runtime scan cannot map to a package are shown, so depends does not look complete.
 py_repo="$tmp/py-repo"

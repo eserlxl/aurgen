@@ -465,9 +465,10 @@ _config_load_project_metadata() {
 }
 
 # Print, on one line, the default copy sources that the project's own build system already
-# installs: all of them, or none. Rust, Go and Node install only a binary or the npm package,
-# so copy rules install the rest. Only the project decides: package.build and
-# package.post_package of the loaded configuration do not change the list.
+# installs. For a Node project that declares commands these are bin and lib: npm installs the
+# commands together with the modules they load. Rust, Go and any other Node project install
+# only a binary or the npm package, so copy rules install the rest. Only the project decides:
+# package.build and package.post_package of the loaded configuration do not change the list.
 # A subshell, because config mode and doctor take a loaded project-metadata.sh for the whole
 # generator.
 # Usage: _buildsys_installed_sources
@@ -479,6 +480,14 @@ _buildsys_installed_sources() (
     case "$(detect_buildsys "$PROJECT_ROOT")" in
         cmake|meson|autotools|python|python-pep517) ;;
         make) makefile_has_install_rule "$PROJECT_ROOT/Makefile" || exit 0 ;;
+        node)
+            # Without jq the fields are unknown, and every default rule stays.
+            if jq -e '[(.bin, .directories.bin?) | strings, arrays, objects | length > 0] | any' \
+                "$PROJECT_ROOT/package.json" >/dev/null 2>&1; then
+                echo "bin lib"
+            fi
+            exit 0
+            ;;
         *) exit 0 ;;
     esac
     echo "bin lib etc share include local var opt"

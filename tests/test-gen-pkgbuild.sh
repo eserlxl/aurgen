@@ -3433,7 +3433,8 @@ if [[ "$(grep '^    copy_tree "' "$inst_repo/aur/PKGBUILD.0")" != '    copy_tree
     exit 1
 fi
 git -C "$inst_repo" rm -qf CMakeLists.txt
-# Rust, Go and npm install only a binary or the package, so every default rule stays.
+# Rust and Go install only a binary, and npm installs no command that package.json does not
+# declare, so every default rule stays.
 for build_file in Cargo.toml go.mod package.json; do
     case "$build_file" in
         Cargo.toml) printf '[package]\nname = "instpkg"\nversion = "1.0.0"\n' ;;
@@ -3449,4 +3450,39 @@ for build_file in Cargo.toml go.mod package.json; do
     fi
     git -C "$inst_repo" rm -qf "$build_file"
 done
+
+# npm installs the commands package.json declares and the modules they load, so package() copies
+# share/ but neither bin/ nor lib/, unless the configuration lists the section.
+node_bin_repo="$tmp/node-bin-repo"
+init_nonscript_repo "$node_bin_repo" nodebin
+mkdir -p "$node_bin_repo/bin" "$node_bin_repo/lib" "$node_bin_repo/share/man/man1"
+printf '#!/usr/bin/env node\nrequire("../lib/main.js");\n' >| "$node_bin_repo/bin/cli.js"
+printf 'console.log("tool");\n' >| "$node_bin_repo/lib/main.js"
+printf '.TH TOOL 1\n' >| "$node_bin_repo/share/man/man1/tool.1"
+printf '{"name": "nodebin", "version": "1.0.0", "bin": {"tool": "bin/cli.js"}}\n' >| "$node_bin_repo/package.json"
+git -C "$node_bin_repo" add LICENSE bin lib share package.json
+git -C "$node_bin_repo" commit -q -m init
+# expect_node_copies LABEL SOURCES: generate, then compare which of bin, lib and share are copied.
+expect_node_copies() {
+    local got
+    gen_payload_case "$node_bin_repo" nodebin "$1"
+    got="$(sed -nE 's/^    copy_tree "(bin|lib|share)" .*/\1/p' "$node_bin_repo/aur/PKGBUILD.0" | tr '\n' ' ')"
+    if [[ "$got" != "$2" ]] || ! grep -Fq 'npm install -g --prefix "$pkgdir/usr"' "$node_bin_repo/aur/PKGBUILD.0"; then
+        echo "$1: expected the npm install and copies of '$2', got '$got'"
+        exit 1
+    fi
+}
+expect_node_copies node-bin "share "
+# The next run loads the file the first one wrote and must give the same recipe.
+cp "$node_bin_repo/aur/PKGBUILD.0" "$tmp/node-bin-first.PKGBUILD"
+expect_node_copies node-bin "share "
+if ! diff "$tmp/node-bin-first.PKGBUILD" "$node_bin_repo/aur/PKGBUILD.0"; then
+    echo "a second run with the generated configuration changed the Node PKGBUILD.0"
+    exit 1
+fi
+printf 'executables:\n  source: bin\n  destination: usr/bin\n  permissions: executable\n' >| "$node_bin_repo/aur/aurgen.install.yaml"
+expect_node_copies node-bin-configured "bin "
+rm "$node_bin_repo/aur/aurgen.install.yaml"
+printf '{"name": "nodebin", "version": "1.0.0"}\n' >| "$node_bin_repo/package.json"
+expect_node_copies node-no-bin "bin lib share "
 

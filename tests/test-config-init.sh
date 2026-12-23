@@ -382,7 +382,8 @@ for share_dest in usr/share 'usr/share/$pkgname'; do
 done
 
 # config generate and config reset comment every copy section out when the build system installs
-# the project, and keep them active for one that installs only a binary or nothing.
+# the project, only bin and lib when npm installs declared commands, and none for a project
+# whose build system installs only a binary or nothing.
 # The dependency scan reads the default roots in both cases: bin/ gives jq, scripts/ no curl, and
 # the C file gives glibc.
 # expect_sections COUNT LABEL: the number of active copy sections in $sec_cfg, which must load.
@@ -396,7 +397,7 @@ expect_sections() {
         fail_with "$2: config validate rejected the file" "$tmp/sec-val.err" "$sec_cfg"
     run_aurgen "$sec_repo" "$tmp/sec-det.out" "$tmp/sec-det.err" config detect || \
         fail_with "$2: config detect failed" "$tmp/sec-det.out" "$tmp/sec-det.err"
-    grep -Eq '^  depends: bash glibc jq \(scan: copy rules\)$' "$tmp/sec-det.out" || \
+    grep -Eq '^  depends: bash glibc jq( nodejs)? \(scan: copy rules\)$' "$tmp/sec-det.out" || \
         fail_with "$2: the written file changed the scanned directories" "$tmp/sec-det.out" "$sec_cfg"
 }
 sec_repo="$tmp/sec-repo"
@@ -410,9 +411,10 @@ git -C "$sec_repo" remote add origin "https://github.com/example/sec-init.git"
 touch "$sec_repo/lib/demo.c"
 printf '#!/bin/bash\njq -n 1\n' >| "$sec_repo/bin/sec-init"
 printf '#!/bin/bash\ncurl https://example.org\n' >| "$sec_repo/scripts/ci.sh"
-for sec_case in CMakeLists.txt:0 configure.ac:0 Cargo.toml:8; do
+for sec_case in CMakeLists.txt:0 configure.ac:0 package.json:6 Cargo.toml:8; do
     sec_file="${sec_case%%:*}"
     touch "$sec_repo/$sec_file"
+    [[ "$sec_file" != package.json ]] || printf '{"bin": {"sec-init": "bin/sec-init"}}\n' >| "$sec_repo/$sec_file"
     git -C "$sec_repo" add lib bin scripts "$sec_file"
     rm -f "$sec_cfg"
     run_aurgen "$sec_repo" "$tmp/sec.out" "$tmp/sec.err" config generate || \
@@ -426,6 +428,9 @@ for sec_case in CMakeLists.txt:0 configure.ac:0 Cargo.toml:8; do
     run_aurgen "$sec_repo" "$tmp/sec.out" "$tmp/sec.err" config reset || \
         fail_with "config reset failed for $sec_file" "$tmp/sec.out" "$tmp/sec.err"
     expect_sections "${sec_case#*:}" "config reset, $sec_file"
+    if [[ "$sec_file" == package.json ]] && grep -Eq '^  source: (bin|lib)$' "$sec_cfg"; then
+        fail_with "an active section repeats what npm installs" "$sec_cfg"
+    fi
     git -C "$sec_repo" rm -qf "$sec_file" aur/aurgen.install.yaml
 done
 

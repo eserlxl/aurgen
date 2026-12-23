@@ -1248,6 +1248,36 @@ if ! (
         echo "scan roots are copied beside the uncommented section" >&2
         exit 1
     fi
+
+    # npm installs the commands package.json declares and the modules they load, so only the
+    # bin and lib rules are off; without a declared command every default rule stays.
+    # expect_node_rules <active sources> <package.json>
+    expect_node_rules() {
+        local got
+        printf '%s\n' "$2" > "$PROJECT_ROOT/package.json"
+        load_aurgen_config || exit 1
+        got="$(get_copy_directories | cut -d: -f1 | tr '\n' ' ')"
+        if [[ "$got" != "$1" ]]; then
+            echo "$2: expected copy sources '$1', got '$got'" >&2
+            exit 1
+        fi
+    }
+    rm "$cfg" "$PROJECT_ROOT/CMakeLists.txt"
+    for node_json in '{"bin": {"tool": "bin/cli.js"}}' '{"bin": "cli.js"}' '{"directories": {"bin": "bin"}}'; do
+        expect_node_rules "etc share include local var opt " "$node_json"
+        if [[ -n "$COPY_RULES_BIN$COPY_RULES_LIB" ]]; then
+            echo "$node_json: the bin or lib rule is still set" >&2
+            exit 1
+        fi
+        expect_scan_roots "etc share include local var opt bin lib " "$node_json"
+    done
+    for node_json in '{"name": "tool"}' '{"bin": {}}' '{"bin": ""}' '{"bin": null, "directories": {"lib": "lib"}}' \
+        '{"directories": "bin"}' '{"bin": '; do
+        expect_node_rules "bin lib etc share include local var opt " "$node_json"
+    done
+    printf 'executables:\n  source: bin\n  destination: usr/bin\n  permissions: executable\n' > "$cfg"
+    expect_node_rules "bin " '{"bin": {"tool": "bin/cli.js"}}'
+
     # config mode and doctor take this function for the whole loaded generator.
     if declare -F detect_buildsys >/dev/null; then
         echo "loading a configuration left project-metadata.sh loaded" >&2
