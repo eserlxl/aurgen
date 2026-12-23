@@ -2046,6 +2046,22 @@ if ! (
     expect_body build "    $own_build"
     grep -Fxq "    $own_install" "$template" || { echo "post_package was dropped"; exit 1; }
     PKGBUILD0="$template" dry_run=0 pkgbuild0_refuse_placeholder aur || { echo "aur refused the configured recipe"; exit 1; }
+    # The root Makefile of a local ./configure never ships, so package() must not run it.
+    printf 'all:\n\ttrue\ninstall:\n\ttrue\n' > "$PROJECT_ROOT/Makefile"
+    gen_pkgbuild0
+    if grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr' "$template"; then
+        echo "an untracked Makefile added a make install beside the configured recipe"
+        exit 1
+    fi
+    expect_body build "    $own_build"
+    grep -Fxq "    $own_install" "$template" || { echo "an untracked Makefile dropped post_package"; exit 1; }
+    PKGBUILD0="$template" dry_run=0 pkgbuild0_refuse_placeholder aur || { echo "aur refused the recipe beside an untracked Makefile"; exit 1; }
+    # A tracked one ships and selects make, with the configured keys too.
+    git -C "$PROJECT_ROOT" add Makefile
+    gen_pkgbuild0
+    grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr' "$template" || { echo "a tracked Makefile lost its make install"; exit 1; }
+    grep -Fxq "    $own_install" "$template" || { echo "a tracked Makefile dropped post_package"; exit 1; }
+    git -C "$PROJECT_ROOT" rm -qf Makefile
     printf "package:\n  post_package: ['%s']\n" "$own_install" > "$AUR_DIR/aurgen.install.yaml"
     expect_configured_recipe "post_package alone"
     grep -Fxq "    $own_install" "$template" || { echo "post_package alone was dropped"; exit 1; }

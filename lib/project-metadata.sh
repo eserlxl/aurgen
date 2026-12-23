@@ -737,8 +737,9 @@ detect_buildsys() {
         else
             echo cmake
         fi
-    # Beside configure.ac, an untracked Makefile is what a local ./configure wrote: it never ships.
-    elif [[ -f "$root/Makefile" ]] && { (( ! autotools )) || project_lock_file_tracked "$root" Makefile; }; then
+    # Beside configure.ac, an untracked Makefile is what a local ./configure wrote: it never ships,
+    # also when a configured key keeps the autotools flag off.
+    elif [[ -f "$root/Makefile" ]] && { ! has_autotools_input "$root" || project_lock_file_tracked "$root" Makefile; }; then
         echo make
     elif (( pyproject_pep517 )); then
         echo python-pep517
