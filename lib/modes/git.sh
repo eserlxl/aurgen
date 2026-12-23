@@ -143,15 +143,18 @@ _git_own_line_names_package() {
 # makepkg clones a git source into $srcdir/<repo>, not the archive tree.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6" local_entries="" local_skips="" local_name base_dest=0
+    local depends_has_git="$6" local_entries="" local_skips="" local_name base_dest=0 base_fields=0
     # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
     for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         local_entries+=" '$local_name'"
         local_skips+=' "SKIP"'
     done
-    # The copy rules of any generated template install where the release package does. A release
-    # package that is itself named <name>-git already uses the name this recipe gets.
-    if [[ -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" && "$(_git_pkgbuild_value "$src_pkgbuild" pkgname)" != *-git ]]; then
+    if [[ "$(_git_pkgbuild_value "$src_pkgbuild" pkgname)" == *-git ]]; then
+        : # A release package named <name>-git already uses the name this recipe gets.
+    elif [[ ! -f "${src_pkgbuild%/*}/.PKGBUILD.0.stamp" ]]; then
+        base_fields=1
+    else
+        # The copy rules of any generated template install where the release package does.
         base_dest=1
         # Moving only the copied files would leave such a line with a path that does not exist.
         if _git_own_line_names_package "$src_pkgbuild"; then
@@ -162,7 +165,7 @@ _git_write_pkgbuild() {
     LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
-        -v base_dest="$base_dest" \
+        -v base_dest="$base_dest" -v base_fields="$base_fields" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
         # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
         # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
@@ -235,23 +238,28 @@ _git_write_pkgbuild() {
             }
             return line
         }
+        # The text with $pkgname replaced by the name of the release package. Before a word character
+        # it is another variable.
+        function base_name(s,    out, word) {
+            while (match(s, /\$(pkgname|\{pkgname\})/)) {
+                word = substr(s, RSTART, RLENGTH)
+                out = out substr(s, 1, RSTART - 1)
+                s = substr(s, RSTART + RLENGTH)
+                out = out ((word ~ /\}$/ || s !~ /^[A-Za-z0-9_]/) ? "${pkgname%-git}" : word)
+            }
+            return out s
+        }
         # Name the base package in the destination of a copy_tree call, so that it expands to the path
-        # of the release package. The license directory stays per package, and $pkgname before a word
-        # character is another variable.
-        function base_copy_dest(line,    out, part, dir) {
+        # of the release package. The license directory stays per package.
+        function base_copy_dest(line,    out, dest, dir) {
             if (!match(line, /^    copy_tree "[^"]*" "/)) return line
             out = substr(line, 1, RLENGTH)
             line = substr(line, RLENGTH + 1)
-            dir = "/" substr(line, 1, index(line, "\"") - 1) "/"
+            dest = substr(line, 1, index(line, "\"") - 1)
+            dir = "/" dest "/"
             while (gsub(/\/\.?\//, "/", dir)) { }
             if (dir ~ /^\/usr\/share\/licenses\//) return out line
-            while (match(line, /^[^"$]*\$(pkgname|\{pkgname\})/)) {
-                part = substr(line, 1, RLENGTH)
-                line = substr(line, RLENGTH + 1)
-                if (part ~ /\}$/ || line !~ /^[A-Za-z0-9_]/) sub(/\$\{?pkgname\}?$/, "${pkgname%-git}", part)
-                out = out part
-            }
-            return out line
+            return out base_name(dest) substr(line, length(dest) + 1)
         }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
         # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
@@ -420,6 +428,9 @@ _git_write_pkgbuild() {
             if (L_close) flush_func()
             next
         }
+        # Outside the functions of a hand-written template the name stands for the release package, as
+        # in url, install and backup.
+        base_fields && !/^pkg(name|base)=/ { $0 = base_name($0) }
         # Skip all lines of a multi-line source=(...) array until its closing ")"
         in_source && unquoted($0) ~ /\)[[:space:]]*$/ { in_source=0; next }
         in_source { next }

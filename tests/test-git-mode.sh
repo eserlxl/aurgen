@@ -566,6 +566,50 @@ if ! run_git; then
 fi
 grep -qx 'makedepends=(git)' "$AUR_DIR/PKGBUILD.git" || fail "git should not be duplicated in makedepends"
 
+# The -git recipe takes the page, hook and configuration files of the release package, so
+# $pkgname outside the functions keeps naming that one.
+write_fields_pkgbuild0() {
+    cat > "$PKGBUILD0" <<PKG
+pkgname=$1
+PKG
+    cat >> "$PKGBUILD0" <<'PKG'
+pkgbase=$pkgname
+pkgver=1.0.0
+pkgrel=1
+pkgname_x=other
+pkgdesc="The $pkgname tool"
+arch=('any')
+url="https://github.com/example/${pkgname}"
+license=('MIT')
+_name=$pkgname
+backup=("etc/$pkgname.conf"
+        "etc/$pkgname_x.conf")
+optdepends=("$pkgname-docs: manual")
+install=$pkgname.install
+source=("$pkgname-$pkgver.tar.gz")
+b2sums=('SKIP')
+
+package() {
+    cd "$srcdir/$_name-$pkgver"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+PKG
+}
+prepare_repo "$tmp/fields" master origin
+for row in 'demo|demo' 'demo-git|demo-git'; do
+    IFS='|' read -r template_name field_name <<< "$row"
+    write_fields_pkgbuild0 "$template_name"
+    run_git || fail "mode_git failed for a hand-written $template_name template: $(cat "$tmp/git.err")"
+    got="$(env -i PATH="$PATH" bash --noprofile --norc -c '
+        source "$1"
+        printf "%s\n" "$pkgname $pkgbase" "$pkgdesc" "$url" "$_name" "${backup[@]}" "${optdepends[@]}" "$install"' bash "$PKGBUILD")"
+    want="$(printf '%s\n' 'demo-git demo-git' "The $field_name tool" "https://github.com/example/$field_name" "$field_name" \
+        "etc/$field_name.conf" etc/other.conf "$field_name-docs: manual" "$field_name.install")"
+    [[ "$got" == "$want" ]] || fail "wrong fields for a hand-written $template_name template: $got"
+    [[ "$(pkgbuild_install_file "$PKGBUILD")" == "$field_name.install" ]] || fail "pkgbuild_install_file: $(pkgbuild_install_file "$PKGBUILD")"
+    grep -Fq '"$pkgdir/usr/share/licenses/$pkgname/LICENSE"' "$PKGBUILD" || fail "a line of package() was rewritten"
+done
+
 # A source array closed by an indented ")" must not swallow the functions after it.
 write_indented_source_pkgbuild0() {
     local dest="$1"
@@ -961,7 +1005,7 @@ grep -Fqx '    cd "$srcdir/upstream-demo/tools"' "$PKGBUILD" || fail "package() 
 grep -qx '    cd "$srcdir/vendor"' "$PKGBUILD" || fail "later cd \"\$srcdir/vendor\" in package() was rewritten or dropped"
 grep -Fqx '    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/${pkgname}-${pkgver}/$pkgname-$pkgver.LICENSE"' "$PKGBUILD" \
     || fail "package() changed the versioned install destination"
-grep -Fqx 'pkgdesc="Vendor files for $pkgname-$pkgver"' "$PKGBUILD" || fail "mode_git changed the package description"
+grep -Fqx 'pkgdesc="Vendor files for ${pkgname%-git}-$pkgver"' "$PKGBUILD" || fail "mode_git put the clone directory into the package description"
 
 # A comment before the source cd does not hide it: the cd is rewritten and no second cd is added.
 cat >| "$PKGBUILD0" <<'PKG'
@@ -1433,7 +1477,8 @@ done
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"
 
 # A generated (stamped) template of every source kind enters the clone by the same rewrite of its
-# source-root cd. The other lines stay as configured: $srcdir holds the local sources and the clone.
+# source-root cd. The other lines stay as configured: $srcdir holds the local sources and the clone,
+# and every value is quoted text.
 prepare_repo "$tmp/stamped-source" main origin
 : > "$AUR_DIR/.PKGBUILD.0.stamp"
 mkdir -p "$tmp/stamped-src/upstream-demo/src"
@@ -1447,10 +1492,12 @@ stamped_lines='    test -f src/Makefile
 for source_row in 'release|$pkgname-$pkgver' 'archive|upstream-demo-$pkgver' 'signed-tag|$pkgname'; do
     IFS='|' read -r source_kind source_dir <<< "$source_row"
     write_pkgbuild0 "$PKGBUILD0"
+    sed -i "s/^pkgdesc=.*/pkgdesc='Prints \$pkgname'/" "$PKGBUILD0"
     for fn in prepare build package; do
         printf '\n%s() {\n    cd "$srcdir/%s" || return 1\n%s\n}\n' "$fn" "$source_dir" "$stamped_lines" >> "$PKGBUILD0"
     done
     PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_git || fail "mode_git failed on a stamped $source_kind template"
+    grep -Fqx "pkgdesc='Prints \$pkgname'" "$PKGBUILD" || fail "the description of a stamped $source_kind template changed"
     for fn in prepare build package; do
         body="$(fn_body "$fn")"
         [[ "$body" == '    cd "$srcdir/upstream-demo" || return 1'$'\n'"$stamped_lines" ]] ||

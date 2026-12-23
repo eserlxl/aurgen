@@ -507,8 +507,8 @@ source_lists_signature() {
     done
     return 1
 }
-# The install= file a PKGBUILD names, quotes stripped and $pkgname/${pkgname}
-# replaced by its pkgname, as makepkg sees it. Prints nothing without install=.
+# The install= file a PKGBUILD names, quotes stripped and $pkgname, ${pkgname} and
+# ${pkgname%-git} replaced as makepkg does it. Prints nothing without install=.
 # Usage: pkgbuild_install_file <pkgbuild>
 _pkgbuild_trim_ws() {
     local s="${1:-}"
@@ -600,6 +600,7 @@ pkgbuild_install_file() {
     base="${base//\$\{pkgname\}/$name}"
     base="${base//\$pkgname/$name}"
     [[ -n "$base" ]] || base="$name"
+    install_file="${install_file//\$\{pkgname%-git\}/${name%-git}}"
     install_file="${install_file//\$\{pkgname\}/$name}"
     install_file="${install_file//\$pkgname/$name}"
     install_file="${install_file//\$\{pkgbase\}/$base}"
