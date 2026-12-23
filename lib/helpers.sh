@@ -317,6 +317,20 @@ _AWK_PKGBUILD_UNQUOTED='
     }
 '
 
+# Shared AWK helpers matching the header line of a makepkg function, written name() or name ().
+# RLENGTH is then the length of the header through its closing parenthesis.
+# shellcheck disable=SC2034 # Used across sourced library modules
+_AWK_PKGBUILD_HEADERS='
+    # A phase, including the package_<name>() of a split package.
+    function phase_header(s) {
+        return match(s, /^(prepare|build|check|package(_[^[:space:]()]+)?)[[:space:]]*\([[:space:]]*\)/)
+    }
+    # A phase or pkgver().
+    function makepkg_header(s) {
+        return phase_header(s) || match(s, /^pkgver[[:space:]]*\([[:space:]]*\)/)
+    }
+'
+
 set_signature_ext() {
     if [[ ${ascii_armor:-0} -eq 1 ]]; then
         SIGNATURE_EXT=".asc"
@@ -676,8 +690,9 @@ pin_local_source_sums() {
         sums+="${sums:+ }'$sum'"
     done
     # Replace the top-level b2sums= array (one or more lines) with the pinned one.
-    LC_ALL=C awk -v sums_line="b2sums=($sums)" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
-        /^(build|check|package|prepare|pkgver)\(\)/ { in_func = 1 }
+    LC_ALL=C awk -v sums_line="b2sums=($sums)" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED$_AWK_PKGBUILD_HEADERS"'
+        # A one-line function has already closed.
+        makepkg_header($0) { in_func = (unquoted($0) !~ /\{.*\}[[:space:]]*;?[[:space:]]*$/) }
         in_func {
             print
             if (/^}[[:space:]]*$/) { in_func = 0 }
@@ -772,8 +787,9 @@ update_checksums() {
             skip_line="b2sums=($(printf '"SKIP" %.0s' "${source_entries[@]}")"
             skip_line="${skip_line% })"
         fi
-        LC_ALL=C awk -v skip_line="$skip_line" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
-            /^(build|check|package|prepare|pkgver)\(\)/ { in_func = 1 }
+        LC_ALL=C awk -v skip_line="$skip_line" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED$_AWK_PKGBUILD_HEADERS"'
+            # A one-line function has already closed.
+            makepkg_header($0) { in_func = (unquoted($0) !~ /\{.*\}[[:space:]]*;?[[:space:]]*$/) }
             in_func {
                 print
                 if (/^}[[:space:]]*$/) { in_func = 0 }

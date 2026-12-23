@@ -19,6 +19,12 @@ if [[ -z "${_AWK_PKGBUILD_UNQUOTED:-}" ]]; then
         source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh" && printf '%s\n' "$_AWK_PKGBUILD_UNQUOTED"
     )
 fi
+if [[ -z "${_AWK_PKGBUILD_HEADERS:-}" ]]; then
+    _AWK_PKGBUILD_HEADERS=$(
+        # shellcheck disable=SC1091
+        source "$(dirname "${BASH_SOURCE[0]}")/helpers.sh" && printf '%s\n' "$_AWK_PKGBUILD_HEADERS"
+    )
+fi
 
 # Return 0 if top-level <field>= in <file> has a valid value (allowing an empty array only when
 # <allow_empty_array> is 1: a hand-written PKGBUILD.0 may keep source=(), since local and aur replace it),
@@ -27,7 +33,8 @@ _check_pkgbuild0_array_or_scalar() {
     local file="$1"
     local target="$2"
     local allow_empty_array="${3:-0}"
-    LC_ALL=C awk -v target="$target" -v allow_empty_arr="$allow_empty_array" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
+    LC_ALL=C awk -v target="$target" -v allow_empty_arr="$allow_empty_array" -v sq="'" \
+        "$_AWK_PKGBUILD_UNQUOTED$_AWK_PKGBUILD_HEADERS"'
         function content_chars(s,    i, n, c, out, prev) {
             out = ""; prev = ""; n = length(s)
             for (i = 1; i <= n; i++) {
@@ -65,7 +72,7 @@ _check_pkgbuild0_array_or_scalar() {
             }
             return out
         }
-        /^(build|check|package|prepare|pkgver)\(\)/ {
+        makepkg_header($0) {
             u = unquoted($0)
             if (u ~ /\{.*}[[:space:]]*;?[[:space:]]*$/) next
             in_fn = 1

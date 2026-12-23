@@ -27,8 +27,8 @@ if ! declare -F aurgen_template_source_dir >/dev/null; then
     unset _git_archive_dir
 fi
 
-# Shared PKGBUILD quoting and comment-stripping awk helpers (requires -v sq="'").
-_GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
+# Shared PKGBUILD quoting, function header and comment-stripping awk helpers (requires -v sq="'").
+_GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}${_AWK_PKGBUILD_HEADERS}"'
     function strip_comment(s,    i, n, c, out, prev) {
         out = ""; prev = ""; n = length(s)
         for (i = 1; i <= n; i++) {
@@ -228,7 +228,7 @@ _git_write_pkgbuild() {
         function clone_words(line,    i, pre) {
             for (i = L_words; i >= 1; i--) {
                 pre = substr(line, 1, L_word[i] - 1)
-                if (pre ~ /^([a-z]+\(\)[[:space:]]*\{)?[[:space:]]*cd[[:space:]]+$/) continue
+                if (pre ~ /^([a-z][^[:space:]()]*[[:space:]]*\([[:space:]]*\)[[:space:]]*\{)?[[:space:]]*cd[[:space:]]+$/) continue
                 sc_comp(line, L_word[i])
                 if (W_COMP !~ /pkgver/ || W_COMP ~ /^\$(_?pkgname|pkgbase)_/ || !primary_root(W_COMP)) continue
                 line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
@@ -456,7 +456,7 @@ _git_write_pkgbuild() {
             next
         }
         { scope_line($0) }
-        L_hdr { fphase = ($0 ~ /^(prepare|build|check|package)\(\)/) }
+        L_hdr { fphase = phase_header($0) }
         L_fn && fphase && !flat { $0 = clone_words($0) }
         # Buffer each function until its real closer. Phases enter the clone; helpers keep
         # their layout and only have their root cds translated.
@@ -466,7 +466,7 @@ _git_write_pkgbuild() {
             fopen = 0
             u = unquoted($0)
             # Buffer phase commands after the opening brace just like other body lines.
-            if (fphase && match(u, /^[a-z]+\(\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
+            if (fphase && match(u, /^[^()]*\([[:space:]]*\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
                 buffer_line(substr($0, 1, index($0, "{")), 0, 0, 1)
                 buffer_line("    " substr($0, RLENGTH + 1), 1, 1, 0)
                 fopen = 1

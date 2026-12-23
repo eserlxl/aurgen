@@ -1073,15 +1073,22 @@ other() {
 }
 function check { cat k4.md; }
 cat no4.md
-build() (
+package () {
     cat k5.md
+}
+_helper () { cat no5.md; }
+check	( ) { cat k6.md; }
+function package_demo () { cat k7.md; }
+function other () { cat no6.md; }
+build() (
+    cat k8.md
 )
 PHASES
 got="$(_recipe_shell_words < "$tmp/recipe-words" | grep -E '^(k|no)[0-9]')"
 want="$(printf 'k%s.md\n' 1 '2 b' 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)"
 [[ "$got" == "$want" ]] || fail "the recipe word scanner printed: $got"
 got="$(_recipe_shell_words phases < "$tmp/recipe-phases" | grep -E '^(k|no)[0-9]')"
-[[ "$got" == $'k1.md\nk2.md\nk3.md\nk4.md\nk5.md' ]] || fail "the recipe phase scanner printed: $got"
+[[ "$got" == $'k1.md\nk2.md\nk3.md\nk4.md\nk5.md\nk6.md\nk7.md\nk8.md' ]] || fail "the recipe phase scanner printed: $got"
 
 # A tracked file that a configured line or a hand-written template installs ships in the release
 # tarball, although the filter drops its kind. Other documentation stays out.
@@ -1202,6 +1209,12 @@ for mode in "local --build-only" aur; do
     grep -Fq 'Keeping README.md in the tarball' "$tmp/unknown.out" || fail "$mode did not log README.md" "$tmp/unknown.out"
 done
 expect_named_package "hand-written template" usr/share/doc/demo/README.md
+# So does one whose header has a space before the parentheses.
+sed -i 's|^package() {$|package () {|' "$named_repo/aur/PKGBUILD.0"
+grep -Fqx 'package () {' "$named_repo/aur/PKGBUILD.0" || fail "the spaced package () header was not written"
+run_named_cli local --build-only || fail "local failed with a package () header" "$tmp/unknown.out"
+expect_named_members "package () header" README.md bin/demo
+expect_named_package "package () header" usr/share/doc/demo/README.md
 
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or

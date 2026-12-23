@@ -575,17 +575,18 @@ aurgen_template_source_dir() {
                 return 1
             }
         '
-        cd_line=$(awk -v pkgname="$PKGNAME" "$release_awk"'
+        cd_line=$(awk -v pkgname="$PKGNAME" "$release_awk$_AWK_PKGBUILD_HEADERS"'
             function release_cd(line) {
                 sub(/^[[:space:]]*cd[[:space:]]+/, "", line)
                 gsub(/"/, "", line)
                 sub(/[\/[:space:];&|()<>].*/, "", line)
                 return release_dir(line)
             }
-            /^(prepare|build|check|package)\(\)/ {
+            phase_header($0) {
                 in_phase = 1
                 one_line = ($0 ~ /\}[[:space:]]*$/)
-                sub(/^[a-z]+\(\)[[:space:]]*\{?/, "")
+                $0 = substr($0, RLENGTH + 1)
+                sub(/^[[:space:]]*\{?/, "")
             }
             /^\}/ { in_phase = 0 }
             !in_phase { next }
@@ -601,7 +602,7 @@ aurgen_template_source_dir() {
             "$release_awk$_AURGEN_AWK_SHELL_SCANNER"'
             BEGIN { scope_reset() }
             { scope_line($0) }
-            L_hdr { in_phase = (L_name ~ /^(prepare|build|check|package)$/) }
+            L_hdr { in_phase = (L_name ~ /^(prepare|build|check|package(_.+)?)$/) }
             L_fn && in_phase {
                 for (i = 1; i <= L_words; i++) {
                     sc_comp($0, L_word[i])
@@ -611,8 +612,8 @@ aurgen_template_source_dir() {
         ' "$template") || return 1
     fi
     if [[ -z "$cd_line" ]] && (( ! stamped )); then
-        cd_line=$(awk '
-            /^build\(\)/ { in_build = 1; next }
+        cd_line=$(awk "$_AWK_PKGBUILD_HEADERS"'
+            /^build/ && phase_header($0) { in_build = 1; next }
             in_build && /^}/ { exit }
             in_build && /^[[:space:]]*(#.*)?$/ { next }
             in_build && /^[[:space:]]*\{[[:space:]]*$/ { next }

@@ -1232,6 +1232,34 @@ REPO_NAME=upstream-demo run_git || fail "mode_git failed on a one-line phase wit
 bash -n "$PKGBUILD" || fail "a one-line phase with a relative source word failed bash -n"
 grep -Fqx '    make -C "$srcdir/upstream-demo"; }' "$PKGBUILD" || fail "a one-line phase kept its relative source word"
 [[ "$(fn_body _helper)" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a helper was rewritten"
+# A space before the parentheses of the header changes nothing, on one line or several, and neither
+# does the package name in the header of a split package.
+check_relative_cd '    cd "$pkgname-$pkgver"
+    make -C "$srcdir"' '    cd "$srcdir/upstream-demo"
+    make -C "$srcdir"'
+sed -i -E 's/^(prepare|build|package)\(\)/\1 ()/' "$PKGBUILD0"
+cat >> "$PKGBUILD0" <<'PKG'
+
+package_demo-doc() {
+    cd "$pkgname-$pkgver"
+    make -C "$srcdir"
+}
+
+_helper () {
+    make -C "$pkgname-$pkgver"
+}
+
+check () { cd "$pkgname-$pkgver" && make; }
+PKG
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on spaced phase headers"
+bash -n "$PKGBUILD" || fail "spaced phase headers failed bash -n"
+for fn in 'prepare ' 'build ' 'package ' package_demo-doc; do
+    [[ "$(fn_body "$fn")" == $'    cd "$srcdir/upstream-demo"\n    make -C "$srcdir"' ]] ||
+        fail "${fn}() kept its relative release cd: $(fn_body "$fn")"
+done
+[[ "$(fn_body '_helper ')" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a spaced helper was rewritten"
+[[ "$(grep -Fx -A 1 'check () {' "$PKGBUILD")" == $'check () {\n    cd "$srcdir/upstream-demo" && make; }' ]] ||
+    fail "a one-line check () kept its relative release cd"
 # The generated phases really run in the checkout.
 check_relative_cd '    cd "$pkgname-$pkgver" && pwd' '    cd "$srcdir/upstream-demo" && pwd'
 mkdir -p "$tmp/rel-src/upstream-demo"

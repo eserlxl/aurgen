@@ -403,6 +403,39 @@ NOTES' \
 done
 check_relative_cd _helper '    make -C "$pkgname-$pkgver"' ""
 
+# The same holds for a header with a space before the parentheses and for a split package's phase.
+for function_name in 'prepare ' 'build ' 'check ' 'package ' package_demo 'package_demo-doc '; do
+    check_relative_cd "$function_name" '    cd "$pkgname-$pkgver"' demo-1.0.0/
+    check_relative_cd "$function_name" '    cmake -B build -S "$pkgname-$pkgver"' demo-1.0.0/
+done
+check_relative_cd '_helper ' '    cd "$pkgname-$pkgver"' ""
+spaced_repo="$tmp/spaced-literal-dir"
+prepare_repo "$spaced_repo" '    cd "$srcdir/mytool"'
+sed -i 's/^build() {$/build () {/' "$PKGBUILD0"
+grep -Fqx 'build () {' "$PKGBUILD0" || fail "the spaced build () header was not written"
+run_local || fail "mode_local failed for a build () header"
+list_tar "$spaced_repo" || fail "tar -tzf failed for a build () header"
+grep -qx 'mytool/payload.txt' "$tmp/list" || fail "a literal cd \"\$srcdir/mytool\" in build () should prefix the tarball with mytool/"
+
+# The checksum rewrite skips the body of such a phase and finds the array after a one-line one.
+(
+    # shellcheck disable=SC2030,SC2031 # Scoped to this row
+    export PKGBUILD="$tmp/spaced-sums" dry_run=1
+    cat > "$PKGBUILD" <<'PKG'
+source=("demo.tar.gz")
+package () {
+    cat <<NOTES
+b2sums=('text')
+NOTES
+}
+build () { :; }
+b2sums=('old')
+PKG
+    update_checksums
+) || fail "update_checksums failed for spaced headers"
+[[ "$(grep '^b2sums=' "$tmp/spaced-sums")" == $'b2sums=(\'text\')\nb2sums=("SKIP")' ]] \
+    || fail "update_checksums rewrote the wrong b2sums= line for spaced headers"
+
 # The recipe really builds and installs from its own unpacked tarball.
 check_relative_cd build '    cmake -B build -S "$pkgname-$pkgver"
 }

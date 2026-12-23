@@ -253,8 +253,9 @@ _recipe_shell_words() {
                 } else if (c == "#" && !started) {
                     i += index(substr(text, i), "\n") - 2
                 } else if (c == "(") {
-                    if (phases && depth == 0 && started && substr(text, i) ~ /^\([ \t]*\)/) {
-                        in_phase = is_phase(word)
+                    if (phases && depth == 0 && substr(text, i) ~ /^\([ \t]*\)/) {
+                        # A blank before the parentheses has already ended the name.
+                        in_phase = is_phase(started ? word : prev)
                         word = ""; started = 0
                     }
                     flush()
