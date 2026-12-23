@@ -1064,7 +1064,7 @@ grep -Fq 'must fit on one line' <<< "$split_err" || { echo "split flow list erro
 
 # lib, etc and share default to their FHS parent only when they mirror the system tree:
 # package-named or standard directories only, at least one of them the package's or
-# system-wide, and no build system that installs the project itself.
+# system-wide.
 # shellcheck disable=SC2016 # $pkgname is literal rule and YAML text
 if ! (
     export PROJECT_ROOT="$tmp/fhs-rule" AUR_DIR="$tmp/fhs-rule/aur" AURGEN_ERROR_LOG="$tmp/err-fhs.log" color_enabled=0
@@ -1148,21 +1148,18 @@ if ! (
     expect_dest lib usr/lib systemd/ modules-load.d/
     expect_dest etc etc fhsdemo/ default/
 
-    # A build system that installs the project writes the system paths itself.
+    # The build system decides whether the rule is active, not where it installs.
+    installs=1
     for build_file in 'pyproject.toml=[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n' \
-        setup.py= CMakeLists.txt= meson.build= package.json= 'Makefile=install:\n\ttrue\n'; do
-        # npm installs only the package, so a Node project keeps its default rules.
-        installs=1
-        [[ "$build_file" != package.json= ]] || installs=0
-        expect_dest share 'usr/share/$pkgname' applications/ fhsdemo/
-        expect_dest lib 'usr/lib/$pkgname' systemd/
-        expect_dest etc 'etc/$pkgname' fhsdemo/
-    done
-    build_file=configure.ac=
-    expect_dest share usr/share applications/ fhsdemo/
-    installs=0
-    for build_file in 'Makefile=all:\n\ttrue\n' Cargo.toml= go.mod=; do
+        setup.py= CMakeLists.txt= meson.build= configure.ac= 'Makefile=install:\n\ttrue\n'; do
         expect_dest share usr/share applications/ fhsdemo/
+        expect_dest lib usr/lib systemd/
+        expect_dest etc etc fhsdemo/
+    done
+    installs=0
+    # npm puts no file of the package on a system path but the declared commands.
+    for build_file in package.json= 'Makefile=all:\n\ttrue\n' Cargo.toml= go.mod=; do
+        expect_dest share usr/share man/ applications/ fhsdemo/
     done
     build_file=""
 

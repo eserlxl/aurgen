@@ -207,7 +207,6 @@ aur_integration:
 - Every top-level entry is a real directory (no loose files or symlinks).
 - At least one has the package name or a system-wide name from the table.
 - Every other one has an accompanying name from the table. `share/doc` and `share/licenses` count only when they hold nothing but a `<pkgname>/` directory.
-- The build system does not write the system paths itself. CMake, Meson, Python, Node and a Makefile with an `install` rule do.
 
 In a Git work tree every tracked file counts, except a `.gitkeep` or `.keep` placeholder. A tracked `share/README.md` therefore keeps `usr/share/$pkgname`. To get the system paths, move such a file out of `share/`, or set `destination: usr/share` yourself. An untracked editor backup or an ignored file does not change the destination. Outside a Git work tree every entry on disk counts, hidden ones included.
 

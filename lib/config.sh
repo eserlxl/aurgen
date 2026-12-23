@@ -493,20 +493,6 @@ _buildsys_installed_sources() (
     echo "bin lib etc share include local var opt"
 )
 
-# Whether a mirrored system tree still goes below $pkgname: the build system's installer writes
-# the system paths, and python -m installer refuses a file that copy_tree wrote first.
-# Usage: _buildsys_installs_project <project_root>
-_buildsys_installs_project() {
-    local root="$1"
-    _config_load_project_metadata detect_buildsys
-    case "$(detect_buildsys "$root")" in
-        cmake|meson|python|python-pep517|node) return 0 ;;
-        make) makefile_has_install_rule "$root/Makefile" ;;
-        # Rust and Go install only a binary; copy rules install the rest.
-        *) return 1 ;;
-    esac
-}
-
 # Print the paths below the project directory <tree>, relative to it, one per line; a
 # directory ends in a slash. In a Git work tree these are all tracked files, so an untracked
 # or ignored file never counts. package.exclude does not apply: it shapes only the release
@@ -544,7 +530,7 @@ _copy_source_paths() {
 # that mirrors the system tree goes to its FHS parent, so share/applications lands in
 # usr/share/applications: every top-level entry is a directory with the package name or a
 # standard name, and at least one has the package name or a system-wide name. Any other
-# layout, and a project its build system installs, keeps <tree>/$pkgname.
+# layout keeps <tree>/$pkgname.
 # Usage: _default_copy_destination <lib|etc|share>
 _default_copy_destination() {
     local tree="$1" rule="" known="" standard="" dest name paths path entry mirrors=0
@@ -594,7 +580,7 @@ _default_copy_destination() {
             break
         done <<< "$paths"
     fi
-    if (( mirrors )) && ! _buildsys_installs_project "$PROJECT_ROOT"; then
+    if (( mirrors )); then
         dest="${dest%/\$pkgname}"
     fi
     printf '%s\n' "$dest"
