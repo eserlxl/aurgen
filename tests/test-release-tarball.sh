@@ -1047,6 +1047,162 @@ run_unknown_cli git || fail "git refused a dependency-only metapackage" "$tmp/un
 grep -Fq '# Add your installation steps here' "$unknown_repo/aur/PKGBUILD.0" \
     || fail "the metapackage did not take the unknown build system path" "$unknown_repo/aur/PKGBUILD.0"
 
+# The recipe word scanner: k*.md are words that name a file, no*.md are not.
+cat > "$tmp/recipe-words" <<'WORDS'
+install -Dm644 k1.md 'k2 b.md' "./k3.md" "$srcdir/$pkgname-$pkgver/k4.md" ${srcdir}/k5.md # no1.md
+v="$(cat k6.md)"; docs=(k7.md k8.md); echo "see no2.md"; x=$(( 1 << n )); y=`cat k9.md`
+cat <<-'END' > k10.md
+	no3.md don't
+	END
+case $x in a) cat k11.md;; esac; cat k12.md>k13.md; echo "${x%"${y}"}" k14.md \
+    k15.md; echo $'it\'s' k16.md; cat <<< k17.md; echo a#b $# k18.md; echo "$pkgdir/no4.md"
+CC=cc make no5.md -f k19.md && cat k20.md; if make no6.md; then cat "$(make no7.md)" k21.md; fi
+WORDS
+cat > "$tmp/recipe-phases" <<'PHASES'
+source=(no1.md)
+_helper() { cat no2.md; }
+prepare() { cat k1.md; }
+package_demo()
+{
+    if true; then { cat k2.md; }; fi
+    find . -exec cat {} \;
+    cat k3.md
+}
+other() {
+    cat no3.md
+}
+function check { cat k4.md; }
+cat no4.md
+build() (
+    cat k5.md
+)
+PHASES
+got="$(_recipe_shell_words < "$tmp/recipe-words" | grep -E '^(k|no)[0-9]')"
+want="$(printf 'k%s.md\n' 1 '2 b' 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21)"
+[[ "$got" == "$want" ]] || fail "the recipe word scanner printed: $got"
+got="$(_recipe_shell_words phases < "$tmp/recipe-phases" | grep -E '^(k|no)[0-9]')"
+[[ "$got" == $'k1.md\nk2.md\nk3.md\nk4.md\nk5.md' ]] || fail "the recipe phase scanner printed: $got"
+
+# A tracked file that a configured line or a hand-written template installs ships in the release
+# tarball, although the filter drops its kind. Other documentation stays out.
+named_repo="$tmp/named-files"
+named_tarball="$named_repo/aur/demo-1.0.0.tar.gz"
+# Usage: run_named_cli <aurgen arguments...>
+run_named_cli() {
+    local rc=0
+    unknown_repo="$named_repo" release_stub="$tmp/named-bin" run_unknown_cli "$@" || rc=$?
+    cat -- "$tmp/unknown.err" >> "$tmp/unknown.out"
+    return "$rc"
+}
+# --build-only asks makepkg which package it writes and expects that file.
+cp -R -- "$release_stub" "$tmp/named-bin"
+cat >| "$tmp/named-bin/makepkg" <<'STUB'
+#!/bin/bash
+package="$PWD/demo-1.0.0-1-any.pkg.tar.zst"
+case " $* " in
+    *" --packagelist "*) printf '%s\n' "$package" ;;
+    *" --printsrcinfo "*) ;;
+    *) : >| "$package" ;;
+esac
+STUB
+printf '#!/bin/bash\nexit 0\n' > "$tmp/named-bin/namcap"
+chmod +x "$tmp/named-bin/namcap"
+# Usage: named_config <package lines...>
+named_config() {
+    printf '%s\n' 'package:' '  name: demo' '  check: false' "$@" >| "$named_repo/aur/aurgen.install.yaml"
+}
+# Fail unless the tarball holds exactly these files. git archive lists directories too.
+# Usage: expect_named_members <row> <file...>
+expect_named_members() {
+    local row="$1" listing
+    shift
+    listing="$(tar -tzf "$named_tarball" | grep -v '/$' | LC_ALL=C sort)" || fail "$row: no tarball" "$tmp/unknown.out"
+    [[ "$listing" == "$(printf '%s\n' "$@")" ]] || fail "$row: the tarball holds: $listing" "$tmp/unknown.out"
+}
+# Run package() of the written recipe on the unpacked tarball, as makepkg does.
+expect_named_package() {
+    local row="$1" file
+    shift
+    rm -rf -- "$tmp/named-src" "$tmp/named-pkg"
+    mkdir -p "$tmp/named-src" "$tmp/named-pkg"
+    tar -xzf "$named_tarball" -C "$tmp/named-src" || fail "$row: cannot unpack the tarball"
+    (
+        cd "$tmp/named-src" || exit 1
+        # shellcheck disable=SC2034 # Read by package()
+        srcdir="$tmp/named-src" pkgdir="$tmp/named-pkg"
+        set -e
+        # shellcheck source=/dev/null
+        source "$named_repo/aur/PKGBUILD"
+        package
+    ) > "$tmp/named-package.out" 2>&1 || fail "$row: package() failed" "$tmp/named-package.out"
+    for file in "$@"; do
+        [[ -f "$tmp/named-pkg/$file" ]] || fail "$row: the package lacks $file"
+    done
+}
+mkdir -p "$named_repo/aur" "$named_repo/bin"
+git -C "$named_repo" init -q
+git -C "$named_repo" config user.email "t@example.com"
+git -C "$named_repo" config user.name "t"
+git -C "$named_repo" config commit.gpgsign false
+git -C "$named_repo" config tag.gpgsign false
+git -C "$named_repo" remote add origin "https://github.com/testuser/demo.git"
+printf '#!/bin/sh\necho demo\n' > "$named_repo/bin/demo"
+chmod +x "$named_repo/bin/demo"
+for name in README CHANGELOG NOTES; do
+    printf '%s\n' "$name" > "$named_repo/$name.md"
+done
+printf '* text=auto\n' > "$named_repo/.gitattributes"
+git -C "$named_repo" add bin/demo README.md CHANGELOG.md NOTES.md .gitattributes
+git -C "$named_repo" commit -q -m init
+git -C "$named_repo" tag v1.0.0
+
+named_config
+run_named_cli local --build-only || fail "local failed without a post_package line" "$tmp/unknown.out"
+expect_named_members "no line names a file" bin/demo
+grep -Fq 'Keeping ' "$tmp/unknown.out" && fail "local logged a kept file although no line names one" "$tmp/unknown.out"
+grep -Fxq '/README.md export-ignore' "$named_repo/.gitattributes" || fail "README.md is not export-ignored by default" "$named_repo/.gitattributes"
+
+# The changed config regenerates the template, and the next run finds that template current.
+doc_line="    - 'install -Dm644 README.md \"CHANGELOG.md\" -t \"\$pkgdir/usr/share/doc/\$pkgname/\"'"
+named_config '  post_package:' "$doc_line"
+run_named_cli local --build-only || fail "local failed with a post_package line" "$tmp/unknown.out"
+grep -Fq 'changed since PKGBUILD.0 was generated' "$tmp/unknown.out" || fail "a new post_package line did not regenerate the template" "$tmp/unknown.out"
+expect_named_members "post_package" CHANGELOG.md README.md bin/demo
+expect_named_package "post_package" usr/share/doc/demo/README.md usr/share/doc/demo/CHANGELOG.md
+[[ "$(grep -o 'Keeping [^ ]*' "$tmp/unknown.out")" == $'Keeping CHANGELOG.md\nKeeping README.md' ]] \
+    || fail "local did not log exactly the files a line keeps" "$tmp/unknown.out"
+grep -Eq '^/(README|CHANGELOG)\.md ' "$named_repo/.gitattributes" && fail "a named file is still export-ignored" "$named_repo/.gitattributes"
+grep -Fxq '/NOTES.md export-ignore' "$named_repo/.gitattributes" || fail "NOTES.md lost its export-ignore line" "$named_repo/.gitattributes"
+run_named_cli local --build-only || fail "a second local run failed" "$tmp/unknown.out"
+grep -Fq 'changed since PKGBUILD.0 was generated' "$tmp/unknown.out" && fail "an unchanged config regenerated the template" "$tmp/unknown.out"
+run_named_cli aur || fail "aur failed with a post_package line" "$tmp/unknown.out"
+expect_named_members "aur post_package" CHANGELOG.md README.md bin/demo
+
+# package.exclude naming the file still drops it; prepare, build and check lines count too.
+named_config '  exclude: [README.md]' '  post_package:' "$doc_line"
+run_named_cli local --build-only || fail "local failed with an excluded file" "$tmp/unknown.out"
+expect_named_members "package.exclude" CHANGELOG.md bin/demo
+# shellcheck disable=SC2016 # $srcdir is for makepkg
+printf '%s\n' 'package:' '  name: demo' '  check: test -f NOTES.md' '  prepare:' '    - test -f ./README.md' \
+    '  build:' '    - test -f "$srcdir/CHANGELOG.md"' >| "$named_repo/aur/aurgen.install.yaml"
+run_named_cli local --build-only || fail "local failed with prepare, build and check lines" "$tmp/unknown.out"
+expect_named_members "prepare, build and check" CHANGELOG.md NOTES.md README.md bin/demo
+
+# A hand-written template has no stamp; its package() names the file. Its comments do not count.
+named_config
+run_named_cli local --build-only || fail "local failed before the hand-written template" "$tmp/unknown.out"
+expect_named_members "a removed line" bin/demo
+rm -f -- "$named_repo/aur/.PKGBUILD.0.stamp"
+# shellcheck disable=SC2016 # $pkgdir and $pkgname are for makepkg
+sed -i 's|^package() {$|&\n    # NOTES.md stays out\n    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"|' "$named_repo/aur/PKGBUILD.0"
+for mode in "local --build-only" aur; do
+    # shellcheck disable=SC2086 # The row holds the mode and its option.
+    run_named_cli $mode || fail "$mode failed with a hand-written template" "$tmp/unknown.out"
+    expect_named_members "hand-written template, $mode" README.md bin/demo
+    grep -Fq 'Keeping README.md in the tarball' "$tmp/unknown.out" || fail "$mode did not log README.md" "$tmp/unknown.out"
+done
+expect_named_package "hand-written template" usr/share/doc/demo/README.md
+
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or
 # slash-terminated rules to regular files.

@@ -124,11 +124,213 @@ pkg_path_is_excluded() {
     return 1
 }
 
+# Print the shell words on stdin, one per line with their quotes removed. Comments and
+# here-document bodies are skipped; commands in $(...) and backticks are scanned too.
+# A leading ./, $srcdir/ or source directory named after $pkgname or $pkgver is dropped, so
+# a word that names a project file is its repo-relative path. The words of a make command are
+# goals, not files (aur_check_make_targets refuses a goal the tarball lacks), except after -f.
+# With phases, only words in the prepare(), build(), check() and package() (also
+# package_<name>()) functions are printed.
+# Usage: _recipe_shell_words [phases]
+_recipe_shell_words() {
+    LC_ALL=C awk -v phases="${1:+1}" -v sq="'" '
+        function add(s) { word = word s; started = 1 }
+        function is_phase(name) { return name ~ /^(prepare|build|check|package(_.*)?)$/ }
+        function flush(    w) {
+            if (!started) return
+            w = word
+            # Assignments and these keywords come before the command name.
+            if (cmd == "" && w !~ /^([A-Za-z_][A-Za-z0-9_]*=|(if|then|elif|else|while|until|do|!|time|[{}])$)/) cmd = w
+            if (!quoted && w == "{") { depth++; cmd = "" }
+            else if (!quoted && w == "}") {
+                if (depth > 0) depth--
+                if (depth == 0) in_phase = 0
+            }
+            else if (phases && depth == 0 && prev == "function") in_phase = is_phase(w)
+            else if ((!phases || in_phase) && w !~ /\n/ && (cmd != "make" || prev ~ /^(-f|--file|--makefile)$/)) {
+                while (sub(/^\.\//, "", w)) continue
+                sub(/^\$(srcdir|[{]srcdir[}])\//, "", w)
+                sub(/^[^\/]*\$[{]?pkg(name|ver)[^\/]*\//, "", w)
+                if (w != "") print w
+            }
+            prev = word; word = ""; started = 0; quoted = 0
+        }
+        # A nested command suspends the word around it.
+        function push(k) {
+            top++
+            kind[top] = k; outer[top] = word; outer_started[top] = started; outer_cmd[top] = cmd
+            arith[top] = arith[top - 1]
+            word = ""; started = 0; quoted = 0; cmd = ""
+        }
+        function pop() {
+            flush()
+            word = outer[top]; started = outer_started[top]; cmd = outer_cmd[top]
+            top--
+        }
+        # Position of the brace that closes the parameter expansion at i.
+        function expansion_end(i,    d, two) {
+            for (; i <= n; i++) {
+                two = substr(text, i, 2)
+                if (two == "${") { d++; i++ }
+                else if (substr(two, 1, 1) == "\\") i++
+                else if (substr(two, 1, 1) == "}") { d--; if (d == 0) return i }
+            }
+            return n
+        }
+        # Queue the here-document whose << is at i; return the last position read.
+        function heredoc(i,    ch, d) {
+            i += 2
+            pending++
+            strip[pending] = (substr(text, i, 1) == "-")
+            if (strip[pending]) i++
+            while (substr(text, i, 1) ~ /[ \t]/) i++
+            for (; i <= n; i++) {
+                ch = substr(text, i, 1)
+                if (ch ~ /[ \t\n;&|<>()]/) break
+                if (ch != sq && ch != "\"" && ch != "\\") d = d ch
+            }
+            delim[pending] = d
+            return i - 1
+        }
+        # Skip the queued bodies after the newline at i; return the newline ending the last one.
+        function skip_bodies(i,    h, e, line) {
+            for (h = 1; h <= pending; h++) {
+                while ((e = index(substr(text, i + 1), "\n")) > 0) {
+                    line = substr(text, i + 1, e - 1)
+                    i += e
+                    if (strip[h]) sub(/^\t+/, "", line)
+                    if (line == delim[h]) break
+                }
+            }
+            pending = 0
+            return i
+        }
+        { text = text $0 "\n" }
+        END {
+            n = length(text)
+            for (i = 1; i <= n; i++) {
+                c = substr(text, i, 1)
+                after = substr(text, i + 1, 1)
+                in_dq = (kind[top] == "\"")
+                if (c == "\\") {
+                    i++
+                    if (after != "\n") {
+                        # Inside double quotes a backslash escapes only these characters.
+                        if (in_dq && index("\"$`\\", after) == 0) add(c)
+                        add(after)
+                        quoted = 1
+                    }
+                } else if (c == "$" && after == "{") {
+                    j = expansion_end(i)
+                    add(substr(text, i, j - i + 1))
+                    i = j
+                } else if (c == "$" && after == "(") {
+                    add("$()")
+                    push("(")
+                    i++
+                } else if (c == "`") {
+                    if (kind[top] == "`") pop()
+                    else { add("$()"); push("`") }
+                } else if (in_dq) {
+                    if (c == "\"") top--
+                    else add(c)
+                } else if (c == "\"") {
+                    add("")
+                    quoted = 1
+                    top++
+                    kind[top] = c; arith[top] = arith[top - 1]
+                } else if (c == sq || (c == "$" && after == sq)) {
+                    ansi = (c == "$")
+                    if (ansi) i++
+                    add("")
+                    quoted = 1
+                    for (i++; i <= n; i++) {
+                        c = substr(text, i, 1)
+                        if (c == sq) break
+                        if (ansi && c == "\\") { i++; c = c substr(text, i, 1) }
+                        add(c)
+                    }
+                } else if (c == "#" && !started) {
+                    i += index(substr(text, i), "\n") - 2
+                } else if (c == "(") {
+                    if (phases && depth == 0 && started && substr(text, i) ~ /^\([ \t]*\)/) {
+                        in_phase = is_phase(word)
+                        word = ""; started = 0
+                    }
+                    flush()
+                    push(c)
+                    # << is a shift inside (( )) and $(( )).
+                    if (substr(text, i - 1, 1) == "(") arith[top] = 1
+                } else if (c == ")") {
+                    flush()
+                    # An unmatched ) ends a case pattern.
+                    if (kind[top] == "(") pop()
+                    else cmd = ""
+                } else if (c == "<" && after == "<" && !arith[top]) {
+                    flush()
+                    if (substr(text, i + 2, 1) == "<") i += 2
+                    else i = heredoc(i)
+                } else if (c == "\n") {
+                    flush()
+                    prev = ""; cmd = ""
+                    if (pending) i = skip_bodies(i)
+                } else if (c ~ /[ \t;&|<>]/) {
+                    flush()
+                    if (c ~ /[;&|]/) cmd = ""
+                } else {
+                    add(c)
+                }
+            }
+        }'
+}
+
+# Print the words of the recipe lines that can name project files: package.prepare, build,
+# check and post_package, and the phase functions of a hand-written (stamp-less) PKGBUILD.0.
+# pkg_recipe_scan=config leaves the template out, pkg_recipe_scan=none prints nothing.
+_pkg_recipe_words() {
+    local template="${PKGBUILD0:-${AUR_DIR:+$AUR_DIR/PKGBUILD.0}}" scan="${pkg_recipe_scan:-all}"
+    local -a lines=(
+        ${PKG_PREPARE[@]+"${PKG_PREPARE[@]}"} ${PKG_BUILD[@]+"${PKG_BUILD[@]}"}
+        ${PKG_CHECK:+"$PKG_CHECK"} ${PKG_POST_PACKAGE[@]+"${PKG_POST_PACKAGE[@]}"}
+    )
+    [[ "$scan" != none ]] || return 0
+    if (( ${#lines[@]} )); then
+        printf '%s\n' "${lines[@]}" | _recipe_shell_words
+    fi
+    if [[ "$scan" == all && -f "$template" && ! -f "$(dirname -- "$template")/.PKGBUILD.0.stamp" ]]; then
+        _recipe_shell_words phases < "$template"
+    fi
+}
+
+# Print the paths on stdin that filter_pkgbuild_sources keeps only because a recipe line
+# names them. Usage: pkg_recipe_kept_files [gitlinks-file]
+pkg_recipe_kept_files() {
+    local name
+    local -A named=()
+    local -a paths=()
+    while IFS= read -r name; do
+        named["$name"]=1
+    done < <(_pkg_recipe_words)
+    while IFS= read -r name; do
+        if [[ -n "$name" && -n "${named[$name]+x}" ]]; then
+            paths+=("$name")
+        fi
+    done
+    (( ${#paths[@]} )) || return 0
+    named=()
+    while IFS= read -r name; do
+        named["$name"]=1
+    done < <(printf '%s\n' "${paths[@]}" | pkg_recipe_scan=none filter_pkgbuild_sources "${1:-}")
+    for name in "${paths[@]}"; do
+        [[ -n "${named[$name]+x}" ]] || printf '%s\n' "$name"
+    done
+}
+
 # Filter files for PKGBUILD source array, applying all recommended exclusions
 # shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_pkgbuild_sources() {
     local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path=""
-    local -A gitlinks=() readme_paths=()
+    local -A gitlinks=() readme_paths=() recipe_paths=()
     # The readmes a PEP 517 manifest names ship unless package.exclude names them:
     # the build backend aborts without them. Only when the generated build runs
     # that backend; a Makefile or CMake build never reads the manifest.
@@ -139,6 +341,11 @@ filter_pkgbuild_sources() {
             fi
         done < <(pyproject_readme_path "${PROJECT_ROOT:-.}")
     fi
+    # So do the files a configured line or a hand-written template names: the recipe
+    # fails without them.
+    while IFS= read -r name; do
+        recipe_paths["$name"]=1
+    done < <(_pkg_recipe_words)
     # Git lists gitlinks (mode 160000) without a trailing slash; match them as
     # directories against slash-terminated keep/exclude and built-in directory
     # rules without applying directory rules to regular files or file-only rules
@@ -185,7 +392,7 @@ filter_pkgbuild_sources() {
         if pkg_path_is_excluded "$file" || { (( is_gitlink )) && pkg_path_is_excluded "$dir_path"; }; then
             continue
         fi
-        if (( ! is_gitlink )) && [[ -n "$file" && -n "${readme_paths[$file]+x}" ]]; then
+        if (( ! is_gitlink )) && [[ -n "$file" && -n "${readme_paths[$file]+x}${recipe_paths[$file]+x}" ]]; then
             printf '%s\n' "$file"
             continue
         fi
@@ -676,6 +883,10 @@ pkgbuild0_input_stamp() {
         fi
     fi
     local file sum scanned="" gitlinks_file=""
+    # Only a generated template has a stamp, and its text is output, not input. Otherwise
+    # its first stamp, written before the stamp file exists, would scan it as hand-written.
+    # shellcheck disable=SC2034 # Read by _pkg_recipe_words
+    local pkg_recipe_scan=config
     for file in "$config_file" "$header_file" "$PROJECT_ROOT/VERSION" "$PROJECT_ROOT/Makefile" "$PROJECT_ROOT/README.md"; do
         if [[ -f "$file" ]]; then
             sum=$(sha256sum -- "$file")

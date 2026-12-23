@@ -371,7 +371,7 @@ _aur_load_source_filter() {
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" scratch submodules
+    local mode="$1" selected="$2" scratch submodules file
     shift 2
     _aur_load_source_filter || exit 1
     scratch=$(mktemp -d) || exit 1
@@ -391,6 +391,13 @@ aurgen_select_archive_files() (
         ! filter_pkgbuild_sources "$submodules" < "$scratch/paths" >| "$selected"; then
         err "[$mode] Failed to list project files"
         exit 1
+    fi
+    # An archive or signed-tag aur run only checks the selection; it builds no tarball from it.
+    if [[ "$mode" == local || "${PKG_SOURCE:-release}" == release ]] &&
+        declare -F pkg_recipe_kept_files >/dev/null 2>&1; then
+        while IFS= read -r file; do
+            log "[$mode] Keeping $file in the tarball because a recipe line names it; list it in package.exclude to drop it."
+        done < <(pkg_recipe_kept_files "$submodules" < "$selected")
     fi
 
     [[ -s "$submodules" ]] || exit 0
