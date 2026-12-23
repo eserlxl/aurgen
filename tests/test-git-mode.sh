@@ -1090,7 +1090,7 @@ bash -n "$PKGBUILD" || fail "braced srcdir PKGBUILD failed bash -n"
 # Print a function body without its header and closer; functions here end at a blank line.
 fn_body() {
     awk -v fn="$1" '
-        index($0, fn "()") == 1 { f = 1; next }
+        index($0, fn "()") == 1 || $0 == fn " {" { f = 1; next }
         f && /^$/ { exit }
         f { print }
     ' "$PKGBUILD" | sed '$d'
@@ -1260,6 +1260,74 @@ done
 [[ "$(fn_body '_helper ')" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a spaced helper was rewritten"
 [[ "$(grep -Fx -A 1 'check () {' "$PKGBUILD")" == $'check () {\n    cd "$srcdir/upstream-demo" && make; }' ]] ||
     fail "a one-line check () kept its relative release cd"
+# The function keyword makes the same phases, with or without the parentheses.
+check_relative_cd '    cmake -B build -S "$pkgname-$pkgver"' "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo"'
+sed -i -E 's/^(prepare|package)\(\)/function \1/; s/^build\(\)/function build()/' "$PKGBUILD0"
+cat >> "$PKGBUILD0" <<'PKG'
+
+function package_demo-doc {
+    cd "$pkgname-$pkgver"
+    make -C "$srcdir"
+}
+
+function _helper {
+    make -C "$pkgname-$pkgver"
+}
+
+function check { cd "$pkgname-$pkgver" && make; }
+
+function package_demo-one { make -C "$pkgname-$pkgver"; }
+PKG
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on function keyword phases"
+bash -n "$PKGBUILD" || fail "function keyword phases failed bash -n"
+for fn in 'function prepare' 'function build' 'function package'; do
+    [[ "$(fn_body "$fn")" == "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo"' ]] ||
+        fail "${fn} kept its relative source word: $(fn_body "$fn")"
+done
+[[ "$(fn_body 'function package_demo-doc')" == $'    cd "$srcdir/upstream-demo"\n    make -C "$srcdir"' ]] ||
+    fail "function package_demo-doc kept its relative release cd"
+[[ "$(fn_body 'function _helper')" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a function keyword helper was rewritten"
+[[ "$(grep -Fx -A 1 'function check {' "$PKGBUILD")" == $'function check {\n    cd "$srcdir/upstream-demo" && make; }' ]] ||
+    fail "a one-line function check kept its relative release cd"
+[[ "$(grep -Fx -A 2 'function package_demo-one {' "$PKGBUILD")" == $'function package_demo-one {\n'"$entry_cd"'    make -C "$srcdir/upstream-demo"; }' ]] ||
+    fail "a one-line function package_demo-one kept its relative source word"
+# A cd in a subshell ends with it, so the release cd after it is still the source cd. Inside the
+# subshell, a cd after another one is relative to that directory.
+check_relative_cd '    (
+        cd "$pkgname-$pkgver/vendor"
+        make
+        cd "$pkgname-$pkgver"
+    )
+    (
+        (
+            cd vendor
+        )
+        cd "$pkgname-$pkgver/tools" && make
+    )
+    cd "$pkgname-$pkgver"
+    make
+    cd "$pkgname-$pkgver"' '    (
+        cd "$srcdir/upstream-demo/vendor"
+        make
+        cd "$pkgname-$pkgver"
+    )
+    (
+        (
+            cd vendor
+        )
+        cd "$srcdir/upstream-demo/tools" && make
+    )
+    cd "$srcdir/upstream-demo"
+    make
+    cd "$pkgname-$pkgver"'
+# A subshell cd does not stand for the entry cd.
+check_relative_cd '    (
+        cd "$pkgname-$pkgver/vendor" && make
+    )
+    make -C "$pkgname-$pkgver"' "$entry_cd"'    (
+        cd "$srcdir/upstream-demo/vendor" && make
+    )
+    make -C "$srcdir/upstream-demo"'
 # The generated phases really run in the checkout.
 check_relative_cd '    cd "$pkgname-$pkgver" && pwd' '    cd "$srcdir/upstream-demo" && pwd'
 mkdir -p "$tmp/rel-src/upstream-demo"

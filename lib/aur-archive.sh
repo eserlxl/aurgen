@@ -241,6 +241,10 @@ _AURGEN_AWK_SHELL_SCANNER='
         for (j--; j >= 1 && substr(s, j, 1) ~ /[[:space:]]/; j--) { }
         return (j >= 1 && substr(s, j, 1) !~ /[;&|()]/)
     }
+    # True when a function name (L_name) is a phase, including the package_<name> of a split package.
+    function phase_name(name) {
+        return (name ~ /^(prepare|build|check|package(_.+)?)$/)
+    }
     # True when the scanner sits inside a quoted string or a parameter expansion.
     function sc_quoted(    t) {
         t = sc_top()
@@ -602,7 +606,7 @@ aurgen_template_source_dir() {
             "$release_awk$_AURGEN_AWK_SHELL_SCANNER"'
             BEGIN { scope_reset() }
             { scope_line($0) }
-            L_hdr { in_phase = (L_name ~ /^(prepare|build|check|package(_.+)?)$/) }
+            L_hdr { in_phase = phase_name(L_name) }
             L_fn && in_phase {
                 for (i = 1; i <= L_words; i++) {
                     sc_comp($0, L_word[i])

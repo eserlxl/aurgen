@@ -27,8 +27,8 @@ if ! declare -F aurgen_template_source_dir >/dev/null; then
     unset _git_archive_dir
 fi
 
-# Shared PKGBUILD quoting, function header and comment-stripping awk helpers (requires -v sq="'").
-_GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}${_AWK_PKGBUILD_HEADERS}"'
+# Shared PKGBUILD quoting, comment-stripping and shell scanner awk helpers (requires -v sq="'").
+_GIT_AWK_PKGBUILD_HELPERS="${_AWK_PKGBUILD_UNQUOTED}"'
     function strip_comment(s,    i, n, c, out, prev) {
         out = ""; prev = ""; n = length(s)
         for (i = 1; i <= n; i++) {
@@ -221,14 +221,21 @@ _git_write_pkgbuild() {
             CD_REST = (W_INQ ? "" : "\"") substr(line, W_END)
             return 1
         }
+        # Length of a function header through its opening brace and the space after it, written
+        # name() { or function name {. 0 when the brace is not on the header line.
+        function header_open(line) {
+            if (match(unquoted(line), /^([^(){]*\([[:space:]]*\)[[:space:]]*|[[:space:]]*function[[:space:]]+[^[:space:](){]+[[:space:]]+)\{[[:space:]]*/)) return RLENGTH
+            return 0
+        }
         # Point every other phase word that names the relative release directory, such as
         # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word), as for
-        # aurgen_template_source_dir. A cd that starts the line is left to flush_func, and an
-        # unbraced $pkgname_ is another variable.
-        function clone_words(line,    i, pre) {
+        # aurgen_template_source_dir. A cd that starts the line or the body after a header is left
+        # to flush_func, and an unbraced $pkgname_ is another variable.
+        function clone_words(line,    i, pre, body) {
+            body = (L_hdr ? header_open(line) : 0) + 1
             for (i = L_words; i >= 1; i--) {
                 pre = substr(line, 1, L_word[i] - 1)
-                if (pre ~ /^([a-z][^[:space:]()]*[[:space:]]*\([[:space:]]*\)[[:space:]]*\{)?[[:space:]]*cd[[:space:]]+$/) continue
+                if (substr(pre, body) ~ /^[[:space:]]*cd[[:space:]]+$/) continue
                 sc_comp(line, L_word[i])
                 if (W_COMP !~ /pkgver/ || W_COMP ~ /^\$(_?pkgname|pkgbase)_/ || !primary_root(W_COMP)) continue
                 line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
@@ -321,11 +328,12 @@ _git_write_pkgbuild() {
         # template (its first command) is the source cd; a later one is left alone. A braced
         # root cd only stands for the entry cd when it runs unconditionally at body level. The
         # same holds for a relative release cd, which is a root cd only as the first cd of a
-        # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names.
+        # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names. A cd
+        # in a subshell or another nested block does so only until that block ends.
         # Helpers only get their root cds rewritten. A flat release template has no source cd: each
         # phase gets the entry cd, and the configured lines keep their path below the source root.
-        function flush_func(    i, has_cd, insert_at, line, rw) {
-            has_cd = 0
+        function flush_func(    i, has_cd, insert_at, line, rw, moved) {
+            has_cd = 0; moved = 0
             for (i = 1; !flat && i <= nbuf; i++) {
                 if (bcode[i] && is_root_cd(buf[i], fphase)) {
                     rw[i] = 1
@@ -333,13 +341,15 @@ _git_write_pkgbuild() {
                 }
             }
             for (i = 1; !flat && fphase && i <= nbuf; i++) {
-                if (!bcode[i] || buf[i] !~ /^[[:space:]]*cd([[:space:];&|]|$)/) continue
+                # moved is the depth of an earlier cd that still applies at that depth and below it.
+                if (bdepth[i] < moved) moved = 0
+                if (moved || !bcode[i] || buf[i] !~ /^[[:space:]]*cd([[:space:];&|]|$)/) continue
                 if (buf[i] ~ /^[[:space:]]*cd[[:space:]]+"?\$(srcdir|\{srcdir\})"?\/?"?[[:space:]]*([;&|#]|$)/) continue
                 if (rel_cd_parts(buf[i])) {
                     rw[i] = 1
                     if (bdepth[i] == 1 && !bcond[i]) has_cd = 1
                 }
-                break
+                moved = bdepth[i]
             }
             if (!flat && fphase && !has_cd) {
                 for (i = (fopen ? fopen + 1 : 2); i <= nbuf; i++) {
@@ -456,7 +466,7 @@ _git_write_pkgbuild() {
             next
         }
         { scope_line($0) }
-        L_hdr { fphase = phase_header($0) }
+        L_hdr { fphase = phase_name(L_name) }
         L_fn && fphase && !flat { $0 = clone_words($0) }
         # Buffer each function until its real closer. Phases enter the clone; helpers keep
         # their layout and only have their root cds translated.
@@ -464,11 +474,11 @@ _git_write_pkgbuild() {
             in_func = 1
             nbuf = 0
             fopen = 0
-            u = unquoted($0)
+            hlen = (fphase ? header_open($0) : 0)
             # Buffer phase commands after the opening brace just like other body lines.
-            if (fphase && match(u, /^[^()]*\([[:space:]]*\)[[:space:]]*\{[[:space:]]*/) && RLENGTH < length(u)) {
+            if (hlen && hlen < length(unquoted($0))) {
                 buffer_line(substr($0, 1, index($0, "{")), 0, 0, 1)
-                buffer_line("    " substr($0, RLENGTH + 1), 1, 1, 0)
+                buffer_line("    " substr($0, hlen + 1), 1, 1, 0)
                 fopen = 1
             } else {
                 buffer_line($0, 0, 0, 1)
