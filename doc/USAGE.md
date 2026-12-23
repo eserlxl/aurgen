@@ -732,7 +732,7 @@ aurgen --usage
 
 The fixed sources are `bin`, `lib`, `etc`, `share`, `include`, `local`, `var`, and `opt`. A section may also name any other repository-relative directory. Each path component uses ASCII letters, digits, `.`, `_`, or `-`. Components are separated by `/`. No component is `.` or `..`. Sources such as `data` and `scripts/hooks` are copied with the section's destination and permissions. A source that leaves the repository (`../x`) or an absolute source (`/abs`) is rejected, and loading stops.
 
-Without a configuration file the fixed sources are copied by default, except when CMake, Meson, Autotools, Python or a Makefile `install` rule installs the project: then nothing is copied, and a generated configuration has its copy sections commented out (see [Default Configuration](PKGBUILD-GENERATION.md#default-configuration)).
+Without a configuration file the fixed sources are copied by default, except when CMake, Meson, Autotools, Python or a Makefile `install` rule installs the project: then nothing is copied, and a generated configuration has its copy sections commented out (see [Default Configuration](PKGBUILD-GENERATION.md#default-configuration)). Once a configuration file exists, only the copy sections in it count: a file that holds nothing but `package:` copies nothing. `aurgen config init` writes the file with the default sections in place.
 
 ```yaml
 project_data:
