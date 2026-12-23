@@ -1637,7 +1637,9 @@ PKGNAME=demo-git REPO_NAME=demo run_git || fail "mode_git failed for a package n
 ! grep -Fq 'local pkgname=' "$PKGBUILD" || fail "mode_git renamed a package named demo-git"
 [[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote the license directory of a package named demo-git"
 # The functions of a hand-written template see the release name too: backup= and package() name the
-# same file, and a helper, a here-document and a quoted text need no rewrite.
+# same file, and a helper, a here-document and a quoted text need no rewrite. Only the clone exists
+# from here on.
+rm "$tmp"/copy-src/demo-*
 generate_copy_template demo
 rm -f "$AUR_DIR/.PKGBUILD.0.stamp"
 cat > "$PKGBUILD0" <<'PKG'
@@ -1656,7 +1658,7 @@ it is $pkgname'
 _text="one
 it's $pkgname"
 _more="\$pkgname "a#$pkgname
-_derived=${pkgname#de}-"${pkgname/mo/x}"-'${pkgname#de}'
+_derived=${pkgname#de}-"${pkgname/mo/x}"-${#pkgname}-'${pkgname#de}'
 source=("$pkgname-$pkgver.tar.gz")
 b2sums=('SKIP')
 
@@ -1679,19 +1681,67 @@ got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the hand
 [[ "$got" == $'./etc/demo/demo.conf\n./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the hand-written -git recipe installs: $got"
 grep -Fqx 'exec cat /etc/demo/demo.conf' "$tmp/copy-pkg/usr/bin/demo" || fail "a here-document of package() does not name the release package"
 got="$(env -i PATH="$PATH" bash --noprofile --norc -c 'source "$1"; printf "%s\n" "$pkgname" "$pkgdesc" "$url" "${backup[@]}" "$_plain" "$_text" "$_more" "$_derived"' bash "$PKGBUILD")"
-[[ "$got" == $'demo-git\nReads $pkgname.conf\nhttps://github.com/example/it\'s-demo\netc/demo/demo.conf\netc/$pkgname.conf\none\nit is $pkgname\none\nit\'s demo\n$pkgname a#demo\nmo-dex-${pkgname#de}' ]] || fail "wrong fields of the hand-written -git recipe: $got"
+[[ "$got" == $'demo-git\nReads $pkgname.conf\nhttps://github.com/example/it\'s-demo\netc/demo/demo.conf\netc/$pkgname.conf\none\nit is $pkgname\none\nit\'s demo\n$pkgname a#demo\nmo-dex-4-${pkgname#de}' ]] || fail "wrong fields of the hand-written -git recipe: $got"
 grep -Fqx '# $pkgname is the name of the program.' "$PKGBUILD" || fail "mode_git rewrote a comment"
+grep -Fqx "$(grep '^_install_license()' "$PKGBUILD0")" "$PKGBUILD" || fail "mode_git rewrote a helper without need"
 grep -Fqx '    : "$pkgdir/usr/share/licenses/$pkgname_x"' "$PKGBUILD" || fail "mode_git rewrote another variable"
 grep -Fqx "pkgdesc='Reads \$pkgname.conf' # and \$pkgname" "$PKGBUILD" || fail "mode_git rewrote quoted text or a comment"
 # A package() on one line installs the same way.
 sed '/^package() {$/,$d' "$PKGBUILD0" > "$tmp/one-line"
 text='cd "$srcdir/$pkgname-$pkgver"; install -Dm755 bin/demo "$pkgdir/usr/bin/$pkgname"; _install_license'
-for fn in "package() { $text; } # {}" "package() ( $text )" "function package { $text; }"; do
+relative='install -Dm755 "$pkgname-$pkgver/bin/demo" "$pkgdir/usr/bin/$pkgname"; cd "$srcdir/$pkgname-$pkgver"; _install_license'
+for fn in "package() { $text; } # {}" "package() ( $text )" "function package { $text; }" "package() { $relative; }" \
+    $'package()\n{ '"$text"$'\n}' $'function package ()\n{\n'"$text"$'\n} > >(cat >&2)' \
+    $'_enter() { cd "$srcdir/$pkgname-$pkgver"; }\npackage() { _enter || return; '"${text#*; }; }"; do
     { cat "$tmp/one-line"; printf '%s\n' "$fn"; } > "$PKGBUILD0"
     run_git || fail "mode_git failed on: $fn"
     got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe failed for: $fn"
     [[ "$got" == $'./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs '$got' for: $fn"
 done
+# Every path through the release directory leads to the clone, wherever the function is. Files beside
+# it, comments and quoted text keep their names.
+sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
+cat > "$tmp/paths" <<'PKG'
+_doc() { install -Dm644 "$srcdir/$pkgname-$pkgver/notices/NOTICE" "$pkgdir/usr/share/doc/$pkgname/NOTICE"; }
+package() {
+    cd "$pkgdir"
+    # from $srcdir/$pkgname-$pkgver/bin
+    install -Dm755 $srcdir/$pkgname-$pkgver/bin/demo usr/bin/demo
+    cp -r $srcdir/$pkgname-$pkgver usr/src
+    install -Dm644 "${srcdir}/${pkgname}-${pkgver//-/_}/LICENSE" "usr/share/licenses/$pkgname/LICENSE"
+    : "$srcdir/$pkgname" "$srcdir/$pkgname-$pkgver.conf" "$srcdir/$_other-$pkgver/x" '
+    $srcdir/$pkgname-$pkgver/x'
+    _doc
+    cd $srcdir/$pkgname-$pkgver && install -Dm644 lib/common.sh "$pkgdir/usr/lib/$pkgname/common.sh"
+}
+PKG
+cat "$tmp/paths" >> "$PKGBUILD0"
+run_git || fail "mode_git failed on paths through the release directory"
+got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe does not find its files: $(sed -n '/^_doc()/,$p' "$PKGBUILD")"
+[[ "$(grep -v ^./usr/src/ <<<"$got")" == $'./usr/bin/demo\n./usr/lib/demo/common.sh\n./usr/share/doc/demo/NOTICE\n./usr/share/licenses/demo-git/LICENSE' && "$got" == *./usr/src/bin/demo* ]] ||
+    fail "the -git recipe installs: $got"
+[[ "$(grep -c -Fx -f <(sed -n '/#/p; /: "/p; /^    \$srcdir/p' "$tmp/paths") "$PKGBUILD")" == 3 ]] || fail "mode_git rewrote a path that does not lead through the release directory"
+# A license directory with a written name, or named at the top level, is the one of the release package.
+for text in '$_dest' 'usr/share/licenses/demo' 'usr/share/licenses/$_pkgname'; do
+    sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
+    echo '_pkgname=demo' >> "$PKGBUILD0"
+    [[ "$text" != '$_dest' ]] || echo '_dest="usr/share/licenses/$pkgname"' >> "$PKGBUILD0"
+    printf 'package() {\n    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$pkgdir/%s/LICENSE"\n}\n' "$text" >> "$PKGBUILD0"
+    run_git || fail "mode_git failed on a license directory named $text"
+    got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe failed for a license directory named $text"
+    [[ "$got" == ./usr/share/licenses/demo-git/LICENSE ]] || fail "the -git recipe installs '$got' for a license directory named $text"
+done
+sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
+printf '# See licenses.\npackage() { # installs\n    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"\n}\n' >> "$PKGBUILD0"
+run_git || fail "mode_git failed on the usual license directory"
+! grep -Eq 'local pkgname=|mv -T' "$PKGBUILD" || fail "mode_git renamed the usual license directory"
+grep -Fqx 'package() { # installs' "$PKGBUILD" || fail "mode_git split a header with a comment"
+# A local source named after the package keeps the release name.
+touch "$tmp/copy-src/demo.desktop"
+sed -i '/^package()/a\    install -Dm644 "$srcdir/$pkgname.desktop" -t "$pkgdir/usr/share/applications"' "$PKGBUILD0"
+run_git || fail "mode_git failed on a local source named after the package"
+got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe does not find a local source named after the package"
+[[ "$got" == $'./usr/share/applications/demo.desktop\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs '$got' with a local source"
 
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a

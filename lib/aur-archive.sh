@@ -26,7 +26,8 @@ _AURGEN_AWK_SHELL_SCANNER='
     # Shell scope scanner: feed every physical line to scope_line(), which returns L_fn and sets
     #   L_fn    1 when the line belongs to a function (header, body or closer)
     #   L_hdr   1 on a function header line (its name in L_name)
-    #   L_open  1 when the function body opens on this line, L_close 1 when it closes
+    #   L_open  position of the brace or parenthesis that opens the function body on this line,
+    #           L_close of the one that closes it, else 0
     #   L_top   1 when the line starts a top-level command
     #   L_code  1 when the line starts in shell code, not in a heredoc body or a quoted string
     #   L_depth nesting depth at line start inside a function (1 is the body level)
@@ -54,13 +55,13 @@ _AURGEN_AWK_SHELL_SCANNER='
         sc_stk = substr(sc_stk, 1, length(sc_stk) - 1)
         if (sc_fn == 2 && length(sc_stk) == 0 && (c == "{" || c == "(")) {
             sc_fn = 0
-            L_close = 1
+            L_close = sc_at
         }
     }
     function sc_open(c) {
         if (sc_fn == 1 && sc_stk == "") {
             sc_fn = 2
-            L_open = 1
+            L_open = sc_at
         }
         sc_push(c)
     }
@@ -157,6 +158,7 @@ _AURGEN_AWK_SHELL_SCANNER='
         n = length(s); lastop = 0; sc_bs = 0
         for (; i <= n; i++) {
             c = substr(s, i, 1)
+            sc_at = i
             top = sc_top()
             if (top == sq) { if (c == sq) sc_pop(); continue }
             if (top == "A" || top == "B") {

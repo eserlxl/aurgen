@@ -125,23 +125,27 @@ _git_write_pkgbuild() {
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
         -v base="$base" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
-        # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
-        # the slash after srcdir), CD_COMP (its first component, expansions kept whole) and CD_REST.
-        function cd_parts(line,    p, i, n, c, d) {
-            if (match(line, /^[[:space:]]*cd "\$srcdir\//)) CD_BRACED = 0
-            else if (match(line, /^[[:space:]]*cd "\$\{srcdir\}\//)) CD_BRACED = 1
-            else return 0
-            p = RLENGTH
-            CD_PRE = substr(line, 1, p)
+        # Index after the path component at i. It ends at a character of <stop> outside an expansion.
+        function comp_end(line, i, stop,    n, c, d) {
             n = length(line); d = 0
-            for (i = p + 1; i <= n; i++) {
+            for (; i <= n; i++) {
                 c = substr(line, i, 1)
                 if (c == "\\") { i++; continue }
-                if (d == 0 && (c == "/" || c == "\"")) break
+                if (d == 0 && c ~ stop) break
                 if (c == "{" && substr(line, i - 1, 1) == "$") d++
                 else if (c == "}" && d > 0) d--
             }
-            CD_COMP = substr(line, p + 1, i - p - 1)
+            return i
+        }
+        # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
+        # the slash after srcdir), CD_COMP (its first component) and CD_REST.
+        function cd_parts(line,    i) {
+            if (match(line, /^[[:space:]]*cd "\$srcdir\//)) CD_BRACED = 0
+            else if (match(line, /^[[:space:]]*cd "\$\{srcdir\}\//)) CD_BRACED = 1
+            else return 0
+            CD_PRE = substr(line, 1, RLENGTH)
+            i = comp_end(line, RLENGTH + 1, "[/\"]")
+            CD_COMP = substr(line, RLENGTH + 1, i - RLENGTH - 1)
             CD_REST = substr(line, i)
             return 1
         }
@@ -175,24 +179,34 @@ _git_write_pkgbuild() {
             CD_REST = (W_INQ ? "" : "\"") substr(line, W_END)
             return 1
         }
-        # Length of a function header through its opening brace or parenthesis and the space after
-        # it, written name() { or function name {. 0 when the body does not open on the header line.
-        function header_open(line) {
-            if (match(unquoted(line), /^([^(){]*\([[:space:]]*\)[[:space:]]*|[[:space:]]*function[[:space:]]+[^[:space:](){]+[[:space:]]+)[{(][[:space:]]*/)) return RLENGTH
-            return 0
-        }
         # Point every other phase word that names the relative release directory, such as
         # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word). A cd that
-        # starts the line or the body after a header is left to flush_func, and an unbraced
-        # $pkgname_ is another variable.
-        function clone_words(line,    i, pre, body) {
-            body = (L_hdr ? header_open(line) : 0) + 1
+        # starts the line is left to flush_func, and an unbraced $pkgname_ is another variable.
+        function clone_words(line,    i, pre, n) {
             for (i = L_words; i >= 1; i--) {
                 pre = substr(line, 1, L_word[i] - 1)
-                if (substr(pre, body) ~ /^[[:space:]]*cd[[:space:]]+$/) continue
+                if (pre ~ /^[[:space:]]*cd[[:space:]]+$/) continue
                 sc_comp(line, L_word[i])
                 if (W_COMP !~ /pkgver/ || W_COMP ~ /^\$(_?pkgname|pkgbase)_/ || !primary_root(W_COMP)) continue
+                n = length(line)
                 line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
+                if (L_word[i] < L_close) L_close += length(line) - n
+            }
+            return line
+        }
+        # Point every path through the release directory, such as "$srcdir/$pkgname-$pkgver/LICENSE",
+        # at the clone. A cd "$srcdir/..." that starts the line is left to flush_func.
+        function clone_paths(line,    i, end, comp) {
+            i = 1
+            while (match(substr(line, i), /\$(srcdir|\{srcdir\})"?\/"?/)) {
+                comp = substr(line, 1, i + RSTART - 2)
+                i += RSTART + RLENGTH - 1
+                if (comp ~ /^[[:space:]]*cd "$/) continue
+                end = comp_end(line, i, "[/\"[:space:];&|()<>]")
+                comp = substr(line, i, end - i)
+                if (comp !~ /pkgver/ || !primary_root(comp)) continue
+                line = substr(line, 1, i - 1) repo_name substr(line, end)
+                if (i < L_close) L_close += length(repo_name) - length(comp)
             }
             return line
         }
@@ -216,23 +230,25 @@ _git_write_pkgbuild() {
                     word = substr(s, i, RLENGTH)
                     i += RLENGTH - 1
                     c = ((word ~ /\}$/ || substr(s, i + 1, 1) !~ /[A-Za-z0-9_]/) ? "${pkgname%-git}" : word)
-                } else if (top != sq && substr(s, i) ~ operator_form) {
-                    i += 8
-                    c = "${_release_name"
+                } else if (top != sq && substr(s, i) ~ "^" operator_form) {
+                    c = (substr(s, i + 2, 1) == "#" ? "${#" : "${")
+                    i += length(c) + 6
+                    c = c "_release_name"
                 }
                 out = out c
             }
             return out
         }
-        # True when a function line uses $pkgname as the name of the project. The license directory
-        # and the source directory do not.
+        # True when a function line uses $pkgname as the name of the project, or spells the license
+        # directory in a way of its own. "licenses/$pkgname" and a source directory that will be the
+        # clone do not count.
         function names_project(s) {
             if (s ~ /^[[:space:]]*#/) return 0
             gsub(/\$\{pkgname%-git\}/, "", s)
             gsub(license_dir, "", s)
-            gsub(/\$(srcdir|\{srcdir\})\/\$(pkgname|\{pkgname\})/, "", s)
-            gsub(/(^|[[:space:]])"?\$(pkgname|\{pkgname\})[-_]v?\$(pkgver|\{pkgver\})/, "", s)
-            return (s ~ /\$\{?[!#]?pkgname([^A-Za-z0-9_]|$)/)
+            gsub(/(^|[[:space:]]|\$(srcdir|\{srcdir\})\/)"?\$(pkgname|\{pkgname\})[-_]v?\$(pkgver|\{pkgver\})/, "", s)
+            sub(/^[[:space:]]*cd "\$(srcdir|\{srcdir\})\/\$(pkgname|\{pkgname\})/, "", s)
+            return (s ~ /licenses\/"?[$A-Za-z0-9_]|\$\{?[!#]?pkgname([^A-Za-z0-9_]|$)/)
         }
         # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
         # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
@@ -241,8 +257,8 @@ _git_write_pkgbuild() {
         # same holds for a relative release cd, which is a root cd only as the first cd of a
         # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names. A cd
         # in a subshell or another nested block does so only until that block ends.
-        # Helpers only get their root cds rewritten.
-        function flush_func(    i, has_cd, insert_at, line, rw, moved) {
+        # Helpers only get their root cds rewritten. <closer> is the text from the closing brace on.
+        function flush_func(closer,    i, has_cd, insert_at, line, rw, moved) {
             has_cd = 0; moved = 0
             for (i = 1; i <= nbuf; i++) {
                 if (bcode[i] && is_root_cd(buf[i], fphase)) {
@@ -277,11 +293,11 @@ _git_write_pkgbuild() {
                 if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
                 # However the lines of package() spell the license directory, it is renamed at the end.
                 if (named && licensed && fpackage && i == nbuf) {
-                    match(strip_comment(line), /[})][^})]*$/)
-                    if (substr(line, 1, RSTART - 1) ~ /[^[:space:]]/) print substr(line, 1, RSTART - 1)
+                    line = substr(line, 1, length(line) - length(closer))
+                    if (line ~ /[^[:space:]]/) print line
                     print "    # The license directory has the name of this package."
                     print "    [[ ! -d \"$pkgdir/usr/share/licenses/$pkgname\" ]] || mv -T \"$pkgdir/usr/share/licenses/$pkgname\"{,-git}"
-                    line = substr(line, RSTART)
+                    line = closer
                 }
                 print line
                 if (i == insert_at) {
@@ -290,7 +306,6 @@ _git_write_pkgbuild() {
                 }
             }
             nbuf = 0
-            in_func = 0
             fopen = 0
             delete buf
             delete bcode
@@ -369,7 +384,7 @@ _git_write_pkgbuild() {
         BEGIN {
             sums = "b2sums=(\"SKIP\"" local_skips ")"
             license_dir = "usr/share/licenses(/\"?|[$][{]pkgname:[+]/)[$](pkgname|[{]pkgname[}])"
-            operator_form = "^[$][{]pkgname[^A-Za-z0-9_}]"
+            operator_form = "[$][{](pkgname[^A-Za-z0-9_}]|#pkgname[}])"
         }
         # Recognize function scope on both passes.
         FNR == 1 { scope_reset() }
@@ -380,7 +395,9 @@ _git_write_pkgbuild() {
                 if (base && names_project($0)) named = 1
                 next
             }
-            if (base && $0 ~ substr(operator_form, 2)) derived = 1
+            # A license directory that is named here stands for the release package.
+            if (base && /^[^#]*licenses/) named = 1
+            if (base && $0 ~ operator_form) derived = 1
             if (!L_top) next
             u = unquoted($0)
             if (u ~ /^[[:space:]]*(provides|conflicts|makedepends|source_[a-zA-Z0-9_]+\+?)[[:space:]]*=[[:space:]]*\(/) {
@@ -392,31 +409,22 @@ _git_write_pkgbuild() {
         { open_quote = sc_top(); scope_line($0) }
         L_hdr { fphase = phase_name(L_name); fpackage = (L_name == "package") }
         L_fn && fphase { $0 = clone_words($0) }
-        # Buffer each function until its real closer. Phases enter the clone; helpers keep
+        L_fn && L_code && !/^[[:space:]]*#/ { $0 = clone_paths($0) }
+        # Buffer each function until its real closer. Phases enter the clone, and commands after
+        # their opening brace become a line of their own, like the rest of the body. Helpers keep
         # their layout and only have their root cds translated.
-        L_hdr {
-            in_func = 1
-            nbuf = 0
-            fopen = 0
-            hlen = (fphase ? header_open($0) : 0)
-            # Buffer phase commands after the opening brace just like other body lines.
-            if (hlen && hlen < length(unquoted($0))) {
-                line = substr($0, 1, hlen)
-                sub(/[[:space:]]+$/, "", line)
-                buffer_line(line, 0, 0, 1)
-                buffer_line("    " substr($0, hlen + 1), 1, 1, 0)
-                fopen = 1
+        L_fn {
+            line = substr($0, L_open + 1)
+            if (L_open && fphase && line ~ /^[[:space:]]*[^[:space:]#]/) {
+                buffer_line(substr($0, 1, L_open), 0, 0, 1)
+                fopen = nbuf
+                sub(/^[[:space:]]+/, "", line)
+                buffer_line("    " line, 1, 1, 0)
             } else {
-                buffer_line($0, 0, 0, 1)
+                buffer_line($0, L_code && !L_hdr, L_depth, L_cond)
                 if (L_open) fopen = nbuf
             }
-            if (L_close) flush_func()
-            next
-        }
-        in_func {
-            buffer_line($0, L_code, L_depth, L_cond)
-            if (L_open) fopen = nbuf
-            if (L_close) flush_func()
+            if (L_close) flush_func(substr($0, L_close))
             next
         }
         # Outside the functions the name stands for the release package too, as in url and install.
@@ -486,7 +494,7 @@ _git_write_pkgbuild() {
         { print }
         END {
             if (in_arr) flush_arr()
-            if (in_func) flush_func()
+            if (nbuf) flush_func("")
         }
     ' "$src_pkgbuild" "$src_pkgbuild" >| "$dest"
 }
