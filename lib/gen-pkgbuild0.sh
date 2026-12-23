@@ -1375,11 +1375,9 @@ EOB
             # Makefile already has its prefix from ./configure.
             if (( use_make_install )); then
                 # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
-                local make_install='make install DESTDIR="$pkgdir"'
-                make_install+=" $(makefile_prefix_vars "$PROJECT_ROOT/Makefile")"
-                if [[ "$BUILDSYS" == autotools ]]; then
-                    # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
-                    make_install='make DESTDIR="$pkgdir" install'
+                local make_install='make DESTDIR="$pkgdir" install'
+                if [[ "$BUILDSYS" == make ]]; then
+                    make_install="make install DESTDIR=\"\$pkgdir\" $(makefile_prefix_vars "$PROJECT_ROOT/Makefile")"
                 fi
                 local install_var
                 for install_var in "${PKG_INSTALL_VARS[@]}"; do

@@ -2174,6 +2174,11 @@ if ! (
     cat "$tmp/autotools.out" "$tmp/autotools.err" "$autotools_repo/aur/PKGBUILD.0" 2>/dev/null
     exit 1
 fi
+# ./configure writes the Makefile during the build, so generation must not look for it.
+if grep -F 'No such file' "$tmp/autotools.err"; then
+    echo "Autotools generation reads a file that does not exist"
+    exit 1
+fi
 
 # A hand-written Autotools recipe imports, except when package() does more than make install:
 # post_package would switch the generated steps off. A stand-in for the bubblewrap reader
