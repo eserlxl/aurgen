@@ -1142,6 +1142,17 @@ fi
 grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" \
     || fail "missing mismatch error when local v1.0.0 exists on dry run" "$tmp/run.err"
 
+# An archive with its signature, "<url>"{,.sig}, is checked by the archive.
+for text in 'v$pkgver' '$pkgver'; do
+    sed "s|^source=.*|source=(\"\$url/archive/refs/tags/$text.tar.gz\"{,.sig})|; s|^b2sums=.*|b2sums=('SKIP' 'SKIP')|" \
+        "$tmp/tagless-bare-pkgbuild0" >| "$repo/aur/PKGBUILD.0"
+    rc=0
+    (cd "$repo" && PATH="$test_stub:$stub:$PATH" "$ROOT/bin/aurgen" --dry-run aur </dev/null) >"$tmp/run.out" 2>"$tmp/run.err" || rc=$?
+    [[ "$rc" == 0 ]] || [[ "$text" == '$pkgver' ]] || fail "--dry-run aur refused an archive with its signature" "$tmp/run.err"
+done
+grep -F -q 'fetches tag 1.0.0, which disagrees with release tag v1.0.0' "$tmp/run.err" ||
+    fail "--dry-run aur accepted an archive of another tag with its signature" "$tmp/run.err"
+
 # 6) Archive mode rejects a selected submodule present only in the tag before
 # checksumming, tag push, or deployment, and permits it when vendor/lib/ is excluded.
 repo="$(new_repo archive-submodule)"

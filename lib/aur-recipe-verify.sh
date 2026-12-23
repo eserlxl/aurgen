@@ -1458,6 +1458,8 @@ _aur_validate_recipe_source_tag() {
     while IFS=$'\t' read -r varname entry; do
         [[ -n "$varname" ]] || continue
         url="${entry#*::}"
+        # "<url>"{,.sig} names the file itself and its signature.
+        url="${url%\{,*\}}"
         is_proj=0
         check_archive=0
         entry_err=""
