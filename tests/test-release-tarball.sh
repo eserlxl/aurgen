@@ -1216,6 +1216,29 @@ run_named_cli local --build-only || fail "local failed with a package () header"
 expect_named_members "package () header" README.md bin/demo
 expect_named_package "package () header" usr/share/doc/demo/README.md
 
+# local and aur ship the data files inside a Python package directory and log each one once,
+# also one that a recipe line names.
+printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$named_repo/pyproject.toml"
+mkdir -p "$named_repo/src/pkg/templates" "$named_repo/src/pkg/data"
+touch "$named_repo/src/pkg/__init__.py" "$named_repo/src/pkg/templates/page.html" \
+    "$named_repo/src/pkg/data/rows.csv" "$named_repo/src/pkg/x.pyc"
+rm -f -- "$named_repo/aur/PKGBUILD.0"
+git -C "$named_repo" add -f pyproject.toml src
+git -C "$named_repo" commit -q -m python
+git -C "$named_repo" tag -f v1.0.0 >/dev/null
+named_config '  post_package:' "    - 'test -f src/pkg/data/rows.csv'"
+for mode in "local --build-only" aur; do
+    # shellcheck disable=SC2086 # The row holds the mode and its option.
+    run_named_cli $mode || fail "$mode failed with Python package data" "$tmp/unknown.out"
+    expect_named_members "Python package data, $mode" bin/demo pyproject.toml src/pkg/__init__.py \
+        src/pkg/data/rows.csv src/pkg/templates/page.html
+    [[ "$(grep -o '\[[a-z]*\] Keeping [^ ]* .*directory' "$tmp/unknown.out")" == \
+        "[${mode%% *}] Keeping src/pkg/data/rows.csv in the tarball because it is in a Python package directory
+[${mode%% *}] Keeping src/pkg/templates/page.html in the tarball because it is in a Python package directory" ]] \
+        || fail "$mode did not log each package data file once" "$tmp/unknown.out"
+    [[ "$(grep -c 'Keeping ' "$tmp/unknown.out")" == 2 ]] || fail "$mode logged a kept file twice" "$tmp/unknown.out"
+done
+
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or
 # slash-terminated rules to regular files.

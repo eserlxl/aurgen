@@ -304,15 +304,21 @@ _pkg_recipe_words() {
 }
 
 # Print the paths on stdin that filter_pkgbuild_sources keeps only because a recipe line
-# names them. Usage: pkg_recipe_kept_files [gitlinks-file]
+# names them. The archive selection calls this once per tarball, so it also logs to stderr
+# the files the filter keeps as Python package data.
+# Usage: pkg_recipe_kept_files [gitlinks-file]
 pkg_recipe_kept_files() {
     local name
     local -A named=()
-    local -a paths=()
+    local -a paths=() selected=()
+    mapfile -t selected
+    (( ${#selected[@]} )) || return 0
+    printf '%s\n' "${selected[@]}" \
+        | pkg_recipe_scan=none pkg_log_package_data=1 filter_pkgbuild_sources "${1:-}" >/dev/null || true
     while IFS= read -r name; do
         named["$name"]=1
     done < <(_pkg_recipe_words)
-    while IFS= read -r name; do
+    for name in "${selected[@]}"; do
         if [[ -n "$name" && -n "${named[$name]+x}" ]]; then
             paths+=("$name")
         fi
@@ -327,15 +333,28 @@ pkg_recipe_kept_files() {
     done
 }
 
+# Whether <path> lies in or below a directory filter_pkgbuild_sources put in package_dirs.
+_pkg_in_python_package() {
+    local dir="$1"
+    while [[ "$dir" == */* ]]; do
+        dir="${dir%/*}"
+        [[ -z "${package_dirs[$dir]+x}" ]] || return 0
+    done
+    return 1
+}
+
 # Filter files for PKGBUILD source array, applying all recommended exclusions
 # shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_pkgbuild_sources() {
-    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path=""
-    local -A gitlinks=() readme_paths=() recipe_paths=()
+    local name file="" pattern_licenses=1 gitlinks_file="${1:-}" has_gitlinks=0 is_gitlink=0 dir_path="" buildsys
+    local -a files=()
+    local -A gitlinks=() readme_paths=() recipe_paths=() package_dirs=()
+    mapfile -t files
+    buildsys="$(detect_buildsys "${PROJECT_ROOT:-.}")"
     # The readmes a PEP 517 manifest names ship unless package.exclude names them:
     # the build backend aborts without them. Only when the generated build runs
     # that backend; a Makefile or CMake build never reads the manifest.
-    if [[ "$(detect_buildsys "${PROJECT_ROOT:-.}")" == python-pep517 ]]; then
+    if [[ "$buildsys" == python-pep517 ]]; then
         while IFS= read -r name; do
             if [[ -n "$name" ]]; then
                 readme_paths["$name"]=1
@@ -347,6 +366,19 @@ filter_pkgbuild_sources() {
     while IFS= read -r name; do
         recipe_paths["$name"]=1
     done < <(_pkg_recipe_words)
+    # A Python build can install the data files inside a package directory (one holding a
+    # tracked __init__.py, below the root), and the program fails at run time without them.
+    # The input may be a few paths only, so the index names package directories too.
+    if [[ "$buildsys" == python-pep517 || "$buildsys" == python ]]; then
+        while IFS= read -r name; do
+            if [[ "$name" == */__init__.py ]]; then
+                package_dirs["${name%/*}"]=1
+            fi
+        done < <(
+            printf '%s\n' ${files[@]+"${files[@]}"}
+            aurgen_ls_files "${PROJECT_ROOT:-.}" ':(glob)**/__init__.py' 2>/dev/null || true
+        )
+    fi
     # Git lists gitlinks (mode 160000) without a trailing slash; match them as
     # directories against slash-terminated keep/exclude and built-in directory
     # rules without applying directory rules to regular files or file-only rules
@@ -366,7 +398,7 @@ filter_pkgbuild_sources() {
             break
         fi
     done
-    while IFS= read -r file; do
+    for file in ${files[@]+"${files[@]}"}; do
         is_gitlink=0
         dir_path="$file"
         if (( has_gitlinks )) && [[ -n "$file" && -n "${gitlinks[$file]+x}" ]]; then
@@ -406,10 +438,9 @@ filter_pkgbuild_sources() {
             continue
         fi
         if (( ! is_gitlink )); then
-            # Exclude file patterns
+            # Exclude compiled artifacts and private keys
             case "$file" in
-                go.mod|*/go.mod) ;;
-                *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.bin|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.dSYM|*.key|*.pem|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz) continue ;;
+                *.o|*.so|*.so.*|*.a|*.dll|*.exe|*.out|*.class|*.jar|*.war|*.ear|*.pyo|*.pyc|*.pyd|*.egg-info|*.dist-info|*.dSYM|*.key|*.pem) continue ;;
             esac
             # Exclude secret/config files
             case "$file" in
@@ -418,6 +449,18 @@ filter_pkgbuild_sources() {
             # Exclude version files
             case "$file" in
                 VERSION|version|VERSION.txt|version.txt) continue ;;
+            esac
+            # Exclude the other file patterns, except data files of a Python package
+            case "$file" in
+                go.mod|*/go.mod) ;;
+                *.bin|*.log|*.tmp|*.temp|*~|*.bak|*.orig|*.sublime-*|*.iml|*.DS_Store|*.swo|*.mod|*.cmd|*.pdf|*.html|*.project|*.classpath|*.swp|*.md|*.csv|*.tsv|*.xlsx|*.xls|*.doc|*.docx|*.ppt|*.pptx|*.rtf|*.dmg|*.iso|*.img|*.zip|*.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz|*.7z|*.rar|*.gz|*.bz2|*.xz|*.lz|*.lzma|*.zst|*.rpm|*.deb|*.apk|*.app|*.msi|*.cab|*.psd|*.xcf|*.svgz)
+                    _pkg_in_python_package "$file" || continue
+                    if [[ -n "${pkg_log_package_data:-}" ]]; then
+                        # mode is the caller's (aurgen_select_archive_files).
+                        printf '%sKeeping %s in the tarball because it is in a Python package directory; list it in package.exclude to drop it.\n' \
+                            "${mode:+[$mode] }" "$file" >&2
+                    fi
+                    ;;
             esac
         fi
         printf '%s\n' "$file"

@@ -557,6 +557,63 @@ for marker in Makefile CMakeLists.txt; do
     ! selection_has "$sel" README.md || fail "release selection kept README.md for a $marker build"
 done
 
+# Data files inside a package directory (one with a tracked __init__.py) ship for a PEP 517
+# or setup.py build. Compiled files, secrets, dotfiles, excluded files and directories, and
+# files outside a package stay out, and a Makefile or CMake build keeps the usual rules.
+pkgdata_repo() {
+    local name="$1" repo file
+    repo="$(new_repo "$name")"
+    for file in src/pkg/__init__.py src/pkg/templates/page.html src/pkg/data/deep/rows.csv src/pkg/data/a.zip \
+        "src/pkg/data/two words.md" src/pkg/x.pyc src/pkg/x.so src/pkg/tls.key src/pkg/tls.crt src/pkg/.hidden.html \
+        src/pkgs/page.html build/lib/__init__.py build/lib/page.html __init__.py notes.md web/page.html; do
+        mkdir -p "$repo/$(dirname "$file")"
+        printf 'x\n' > "$repo/$file"
+    done
+    printf '%s\n' "$repo"
+}
+commit_all() {
+    git -C "$1" add -A -f && git -C "$1" commit -q -m data
+}
+pkgdata_want='src/pkg/data/a.zip
+src/pkg/data/deep/rows.csv
+src/pkg/data/two words.md
+src/pkg/templates/page.html'
+pkgdata_kept() {
+    grep -E '\.(html|csv|zip|md|pyc|so|key|crt)$' <<< "$1"
+}
+
+repo_pd="$(pkgdata_repo pkgdata-pep517)"
+printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$repo_pd/pyproject.toml"
+commit_all "$repo_pd"
+sel="$(release_files "$repo_pd")" || fail "release selection failed for package data"
+[[ "$(pkgdata_kept "$sel")" == "$pkgdata_want" ]] || fail "PEP 517 release selection kept the wrong data files: $sel"
+sel="$(release_files "$repo_pd" src/pkg/data/)" || fail "release selection failed for excluded package data"
+[[ "$(pkgdata_kept "$sel")" == src/pkg/templates/page.html ]] || fail "package.exclude did not drop package data: $sel"
+# A caller may ask about one path only; the index still names the package directory.
+sel="$(
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo_pd"
+    # shellcheck source=../lib/project-metadata.sh
+    # shellcheck disable=SC1091
+    source "$ROOT/lib/project-metadata.sh" || exit 1
+    printf 'src/pkg/templates/page.html\n' | filter_pkgbuild_sources
+)" || fail "release selection failed for a single path"
+[[ "$sel" == src/pkg/templates/page.html ]] || fail "a single package data path was dropped"
+
+repo_pd="$(pkgdata_repo pkgdata-setup)"
+printf 'from setuptools import setup\nsetup()\n' > "$repo_pd/setup.py"
+commit_all "$repo_pd"
+sel="$(release_files "$repo_pd")" || fail "release selection failed for setup.py package data"
+[[ "$(pkgdata_kept "$sel")" == "$pkgdata_want" ]] || fail "setup.py release selection kept the wrong data files: $sel"
+
+for marker in Makefile CMakeLists.txt; do
+    repo_pd="$(pkgdata_repo "pkgdata-$marker")"
+    printf '[build-system]\nrequires = ["setuptools"]\n' > "$repo_pd/pyproject.toml"
+    printf '# build\n' > "$repo_pd/$marker"
+    commit_all "$repo_pd"
+    sel="$(release_files "$repo_pd")" || fail "release selection failed for package data with $marker"
+    [[ -z "$(pkgdata_kept "$sel")" ]] || fail "a $marker build kept Python package data: $sel"
+done
+
 # 7. The manifest readers live in lib/manifest-read.sh, a leaf library. Sourcing
 # lib/project-metadata.sh alone gives the readers and the source filter without the
 # detect functions, and the compiled-backend check still reaches its private
