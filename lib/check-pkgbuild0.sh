@@ -121,6 +121,8 @@ check_pkgbuild0() {
 
     local valid=1
     local field rc scalar_re
+    # Characters that end or change an unquoted word, and what may follow such a word.
+    local word_stop="[:space:]\"'();&|<>\`\\" word_end='([[:space:]]+(#.*)?)?$'
     scalar_re='([^[:space:]"'\''()#]+|"[^"]*[^"[:space:]][^"]*"|'\''[^'\'']*[^'\''[:space:]][^'\'']*'\'')([[:space:]]*(#.*)?)?$'
 
     # Check existence
@@ -140,16 +142,16 @@ check_pkgbuild0() {
         return 1
     fi
 
-    local url_re="^url=(\"https://github\\.com/[^/\"[:space:]]+/[^/\"[:space:]]+\"|'https://github\\.com/[^/'[:space:]]+/[^/'[:space:]]+')([[:space:]]*(#.*)?)?$"
+    local url_re="^url=(\"https://github\\.com/[^/\"[:space:]]+/[^/\"[:space:]]+\"|'https://github\\.com/[^/'[:space:]]+/[^/'[:space:]]+')([[:space:]]*(#.*)?)?$|^url=https://github\\.com/[^/$word_stop]+/[^/$word_stop]+$word_end"
     if [[ -n "${PKG_URL:-}" ]]; then
-        url_re="^url=(\"[[:alpha:]][[:alnum:]+.-]*://[^\"[:space:]]+\"|'[[:alpha:]][[:alnum:]+.-]*://[^'[:space:]]+')([[:space:]]*(#.*)?)?$"
+        url_re="^url=(\"[[:alpha:]][[:alnum:]+.-]*://[^\"[:space:]]+\"|'[[:alpha:]][[:alnum:]+.-]*://[^'[:space:]]+')([[:space:]]*(#.*)?)?$|^url=[[:alpha:]][[:alnum:]+.-]*://[^$word_stop]+$word_end"
     fi
     local -A scalar_fields=(
         [pkgname]="^pkgname=${scalar_re}"
         [pkgver]="^pkgver=${scalar_re}"
         [pkgrel]="^pkgrel=${scalar_re}"
         # pkgbuild_squote writes an embedded quote as '\'', even as the first character.
-        [pkgdesc]="^pkgdesc=(\"[^\"]*[^\"[:space:]][^\"]*\"|'([^']|'\\\\'')+')([[:space:]]*(#.*)?)?$"
+        [pkgdesc]="^pkgdesc=(\"[^\"]*[^\"[:space:]][^\"]*\"|'([^']|'\\\\'')+')([[:space:]]*(#.*)?)?$|^pkgdesc=[^$word_stop]+$word_end"
         [url]="$url_re"
     )
 

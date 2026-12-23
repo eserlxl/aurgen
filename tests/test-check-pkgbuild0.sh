@@ -186,6 +186,34 @@ if PKG_URL="https://example.org/demo" check_pkgbuild0 2>"$tmp/bad-scheme.err"; t
 fi
 grep -Fq 'missing or invalid url field' "$tmp/bad-scheme.err" || fail "expected url error for schemeless url" "$tmp/bad-scheme.err"
 
+# An unquoted url or one-word pkgdesc is valid shell; only a comment may follow the word.
+check_unquoted() {
+    local want="$1" line="$2" got=refused
+    write_valid_pkgbuild0
+    grep -v "^${line%%=*}=" "$AUR_DIR/PKGBUILD.0" >| "$tmp/mod"
+    printf '%s\n' "$line" >> "$tmp/mod"
+    mv -f "$tmp/mod" "$AUR_DIR/PKGBUILD.0"
+    check_pkgbuild0 2>"$tmp/unquoted.err" && got=accepted
+    [[ "$got" == "$want" ]] || fail "check_pkgbuild0 $got $line (PKG_URL=${PKG_URL:-})" "$tmp/unquoted.err"
+    [[ "$want" == accepted ]] || grep -Fq "missing or invalid ${line%%=*} field" "$tmp/unquoted.err" ||
+        fail "expected ${line%%=*} error for $line" "$tmp/unquoted.err"
+}
+for line in 'url=https://github.com/owner/repo' 'pkgdesc=Tool'; do
+    check_unquoted accepted "$line"
+    check_unquoted accepted "$line # comment"
+    for tail in ';x=1' '#a;x=1' '&x=1' ' true' "\\"; do
+        check_unquoted refused "$line$tail"
+    done
+done
+for line in 'url=' 'url= # comment' 'url=https://github.com/owner' 'url=https://github.com/a/b/c' \
+    'url=https://example.org/demo' 'pkgdesc=' 'pkgdesc= # comment'; do
+    check_unquoted refused "$line"
+done
+PKG_URL="https://example.org/demo" check_unquoted accepted 'url=https://example.org/demo # comment'
+for line in 'url=' 'url=example.org/demo' 'url=https://example.org/demo;x=1'; do
+    PKG_URL="https://example.org/demo" check_unquoted refused "$line"
+done
+
 # 6. One-line and multi-line functions before license and source.
 cat >| "$AUR_DIR/PKGBUILD.0" <<'EOF'
 pkgname=demo
