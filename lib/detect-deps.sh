@@ -720,7 +720,8 @@ _runtime_try_install() {
     _RUNTIME_COPY="$(mktemp -d -t aurgen-rtdep-copy.XXXXXX)"
     _RUNTIME_DEST="$(mktemp -d -t aurgen-rtdep-dest.XXXXXX)"
     _runtime_project_copy "$_RUNTIME_COPY" || return 1
-    make_args=(install "DESTDIR=$_RUNTIME_DEST" PREFIX=/usr)
+    read -ra make_args < <(makefile_prefix_vars "$makefile")
+    make_args=(install "DESTDIR=$_RUNTIME_DEST" "${make_args[@]}")
     if declare -p PKG_INSTALL_VARS >/dev/null 2>&1; then
         for install_var in "${PKG_INSTALL_VARS[@]}"; do
             [[ -z "$install_var" ]] && continue

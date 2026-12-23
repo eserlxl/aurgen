@@ -107,6 +107,31 @@ if ! grep -F -x -q -- "$expected" "$pkgbuild"; then
     cat "$pkgbuild"
     exit 1
 fi
+# A Makefile that reads the lowercase GNU variable gets that one too, unless it builds the
+# value from PREFIX or DESTDIR itself.
+(
+    # shellcheck source=../lib/project-metadata.sh
+    source "$ROOT/lib/project-metadata.sh"
+    while IFS='|' read -r text want; do
+        printf '%b\n' "$text" > "$tmp/prefix.mk"
+        got="$(makefile_prefix_vars "$tmp/prefix.mk")"
+        [[ "$got" == "$want" ]] || { echo "Makefile [$text]: expected $want, got $got"; exit 1; }
+    done <<'ROWS'
+PREFIX ?= /usr/local|PREFIX=/usr
+prefix ?= /usr/local|PREFIX=/usr prefix=/usr
+export prefix := /usr/local\nbindir = $(prefix)/bin|PREFIX=/usr prefix=/usr
+prefix = $(PREFIX)|PREFIX=/usr
+prefix = /usr/local\nifdef PREFIX\nprefix = $(PREFIX)\nendif|PREFIX=/usr
+prefix = $(DESTDIR)/usr/local|PREFIX=/usr
+#prefix = /usr/local\nexec_prefix = /usr/local|PREFIX=/usr
+ROWS
+) || exit 1
+cp "$repo/Makefile" "$tmp/Makefile.orig"
+printf 'prefix = /usr/local\n' >> "$repo/Makefile"
+run_gen "$repo" || { cat "$tmp/gen.err"; fail "gen_pkgbuild0 failed for a lowercase prefix"; }
+grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr prefix=/usr UNITDIR=/usr/lib/systemd/system' "$pkgbuild" ||
+    fail "install line without the lowercase prefix: $(grep 'make install' "$pkgbuild")"
+cp "$tmp/Makefile.orig" "$repo/Makefile"
 if grep -E -q '^    copy_tree "' "$pkgbuild"; then
     echo "copy rules must not run next to make install"
     cat "$pkgbuild"

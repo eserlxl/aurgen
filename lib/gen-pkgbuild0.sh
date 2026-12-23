@@ -1375,7 +1375,8 @@ EOB
             # Makefile already has its prefix from ./configure.
             if (( use_make_install )); then
                 # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
-                local make_install='make install DESTDIR="$pkgdir" PREFIX=/usr'
+                local make_install='make install DESTDIR="$pkgdir"'
+                make_install+=" $(makefile_prefix_vars "$PROJECT_ROOT/Makefile")"
                 if [[ "$BUILDSYS" == autotools ]]; then
                     # shellcheck disable=SC2016 # $pkgdir is for makepkg, not this shell
                     make_install='make DESTDIR="$pkgdir" install'
@@ -1387,7 +1388,7 @@ EOB
                         rm -f "$PKGBUILD0"
                         return 1
                     fi
-                    make_install+=" $install_var"
+                    [[ " $make_install " == *" $install_var "* ]] || make_install+=" $install_var"
                 done
                 printf '    # Install Make build artifacts\n    %s\n' "$make_install" >> "$PKGBUILD0"
             fi

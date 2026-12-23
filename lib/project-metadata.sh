@@ -855,6 +855,21 @@ makefile_has_install_rule() {
     (( found ))
 }
 
+# Print the prefix variables for `make install`. A Makefile that follows the GNU convention
+# reads prefix instead of PREFIX; one that builds it from PREFIX or DESTDIR needs no other value.
+# Usage: makefile_prefix_vars <file>
+makefile_prefix_vars() {
+    local LC_ALL=C line vars="PREFIX=/usr"
+    local prefix_re='^((export|override)[[:space:]]+)*prefix[[:space:]]*(:{0,3}|[?+!])=(.*)$'
+    while IFS= read -r line; do
+        [[ "$line" =~ $prefix_re ]] || continue
+        vars="PREFIX=/usr"
+        [[ "${BASH_REMATCH[4]}" == *@(PREFIX|DESTDIR)* ]] && break
+        vars+=" prefix=/usr"
+    done < <(_makefile_statements "$1")
+    printf '%s\n' "$vars"
+}
+
 # Goal a bare `make` would run. .DEFAULT_GOAL wins; otherwise the first rule
 # target that does not start with "." and contains neither % nor =.
 # Make is not executed: an install-only Makefile must not be run in build().
