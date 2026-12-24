@@ -21,6 +21,7 @@ AURGen is a Bash utility that builds Arch Linux AUR packaging files for any GitH
 ## Quick start
 
 ```sh
+yay -S aurgen    # Arch Linux, from the AUR; or: paru -S aurgen
 aurgen doctor
 aurgen config detect
 aurgen config init
