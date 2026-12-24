@@ -355,7 +355,8 @@ fi
         || fail "direct failed refresh changed file permissions ($(stat -c %a "$PKGBUILD") / $(stat -c %a "$PWD/aur/.SRCINFO"))"
 ) || exit 1
 
-# Each inline function must enter the checkout when invoked.
+# The checkout takes the place of the release directory in inline functions. A phase that does not
+# name it starts in $srcdir, as in the release recipe.
 cat >> "$PKGBUILD0" <<'PKG'
 prepare() { pwd; }
 build() { cd "$srcdir/demo-$pkgver" && pwd; }
@@ -369,8 +370,9 @@ run_git || fail "mode_git failed for inline functions"
     # shellcheck disable=SC1090
     source "$PKGBUILD" || fail "sourcing the inline functions failed"
     [[ "$PWD" == "$srcdir" ]] || fail "sourcing the inline functions changed the working directory"
-    for fn in prepare build check package; do
-        [[ "$("$fn")" == "$srcdir/demo" ]] || fail "inline $fn() did not run in the checkout"
+    [[ "$(build)" == "$srcdir/demo" ]] || fail "inline build() did not run in the checkout"
+    for fn in prepare check package; do
+        [[ "$("$fn")" == "$srcdir" ]] || fail "inline $fn() did not start in \$srcdir"
     done
     [[ ! -v sha256sums ]] || fail "the checksum after inline package() survived conversion"
 ) || exit 1
@@ -432,6 +434,7 @@ build() {
 }
 
 check() {
+    cd "$srcdir/demo-$pkgver"
     ctest --test-dir build
 }
 
@@ -583,7 +586,7 @@ pkgrel=1
 pkgname_x=other
 pkgdesc="The $pkgname tool"
 arch=('any')
-url="https://github.com/example/${pkgname}"
+url="https://github.com/example/${pkgbase}"
 license=('MIT')
 _name=$pkgname
 backup=("etc/$pkgname.conf"
@@ -613,6 +616,17 @@ for row in 'demo|demo' 'demo-git|demo-git'; do
     [[ "$(pkgbuild_install_file "$PKGBUILD")" == "$field_name.install" ]] || fail "pkgbuild_install_file: $(pkgbuild_install_file "$PKGBUILD")"
     grep -Fq '"$pkgdir/usr/share/licenses/$pkgname/LICENSE"' "$PKGBUILD" || fail "a line of package() was rewritten"
 done
+
+# A pkgbase that the template sets is that of the -git package, too.
+write_fields_pkgbuild0 demo
+sed -i 's/^pkgbase=.*/pkgbase=demo-suite\n_title="${pkgbase^} ${pkgname^}"/' "$PKGBUILD0"
+run_git || fail "mode_git failed for a template with a pkgbase of its own: $(cat "$tmp/git.err")"
+grep -Fxq '_title="${pkgbase^} ${_release_name^}"' "$PKGBUILD" || fail "the pkgbase of a template: $(grep '^_title=' "$PKGBUILD")"
+# Without one it is unset when makepkg reads the release recipe, and set in a later reading of the -git recipe.
+write_fields_pkgbuild0 demo
+sed -i 's/^pkgbase=.*/_title="${pkgbase:-suite} ${#pkgbase} ${pkgname^}"/' "$PKGBUILD0"
+run_git || fail "mode_git failed for a template that asks for a pkgbase: $(cat "$tmp/git.err")"
+[[ "$(pkgbase=demo-git _release_base=x bash -c 'source "$1"; echo "$_title"' bash "$PKGBUILD")" == 'suite 0 Demo' ]] || fail "a pkgbase that the template does not set: $(grep '^_title=' "$PKGBUILD")"
 
 # A source array closed by an indented ")" must not swallow the functions after it.
 write_indented_source_pkgbuild0() {
@@ -959,31 +973,6 @@ grep -qx "    provides=('in-build')" "$PKGBUILD" || fail "build() local provides
 [[ "$(grep -cF '    cd "$srcdir/demo/sub/dir"' "$PKGBUILD")" -eq 2 ]] || fail "prepare() and build() lost /sub/dir suffix"
 assert_repo_cd package
 
-# prepare() without cd must receive cd "$srcdir/<repo>".
-cat >| "$PKGBUILD0" <<'PKG'
-pkgname=demo
-pkgver=1.0.0
-pkgrel=1
-pkgdesc='demo'
-arch=('x86_64')
-url='https://github.com/example/demo'
-license=('GPL-3.0-or-later')
-depends=()
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-b2sums=('SKIP')
-
-prepare() {
-    echo prep
-}
-
-package() {
-    true
-}
-PKG
-run_git || fail "mode_git failed on cd-less prepare()"
-assert_repo_cd prepare
-assert_repo_cd package
-
 # Only the archive root of the source cd changes in package().
 cat >| "$PKGBUILD0" <<'PKG'
 pkgname=demo
@@ -1052,33 +1041,18 @@ pv_out="$(
 )" || fail "generated pkgver() failed"
 [[ "$pv_out" == 1.9.0.r1.g* ]] || fail "pkgver() should skip the nightly tag, got: $pv_out"
 
-# A hand-written template whose package() starts with a literal source cd: that cd is
-# rewritten to the clone and no second cd is added.
-cat >| "$PKGBUILD0" <<'PKG'
-pkgname=demo
-pkgver=1.0.0
-pkgrel=1
-pkgdesc='demo'
-arch=('x86_64')
-url='https://github.com/example/demo'
-license=('GPL-3.0-or-later')
-depends=()
-source=("git+https://github.com/example/demo.git#tag=v$pkgver?signed")
-b2sums=('SKIP')
-
-package() {
-    cd "$srcdir/mytool"
-    make DESTDIR="$pkgdir" install
+# Print a function body without its header and closer; functions here end at a blank line.
+# Usage: fn_body <function> [recipe]
+fn_body() {
+    awk -v fn="$1" '
+        index($0, fn "()") == 1 || $0 == fn " {" { f = 1; next }
+        f && /^$/ { exit }
+        f { print }
+    ' "${2:-$PKGBUILD}" | sed '$d'
 }
-PKG
-run_git || fail "mode_git failed on a literal source cd"
-assert_repo_cd package
-pkg_cds="$(awk '/^package\(\)/ { f = 1; next } f && /^}/ { exit } f && /^[[:space:]]*cd / { n++ } END { print n + 0 }' "$PKGBUILD")"
-[[ "$pkg_cds" == 1 ]] || fail "a literal source cd left $pkg_cds cd lines in package()"
 
-# Braced ${srcdir} archive paths enter the clone in phases and hyphenated helpers, keeping
-# their subdirectory. Helper scope ends only at the real closer, so a helper-local
-# source_x86_64 does not keep an orphan checksum, and heredoc or string text stays literal.
+# Function scope ends only at the real closer, so a helper-local source_x86_64 does not keep an orphan checksum.
+# The text of the here-document and of the string names the release directory, so every function stays as it is.
 cat >| "$PKGBUILD0" <<'PKG'
 pkgname=demo
 pkgver=1.0.0
@@ -1093,6 +1067,7 @@ source_aarch64=('arm.patch')
 b2sums=('SKIP')
 sha256sums_x86_64=('orphan')
 sha256sums_aarch64=('armsum')
+_pkgver=${pkgver//_/-}
 
 _demo-helper() {
     source_x86_64=('helper-only.patch')
@@ -1108,7 +1083,8 @@ EOF
 }
 
 build() {
-    cd "${srcdir}/${pkgname}-${pkgver%.*}/sub"
+    local kind=$(case "$CARCH" in x86_64) { echo 64; } ;; esac)
+    cd "${srcdir}/${pkgname}-${pkgver/_/-}/sub"
     msg="text
 }
 cd \"$srcdir/$pkgname-$pkgver\""
@@ -1116,14 +1092,14 @@ cd \"$srcdir/$pkgname-$pkgver\""
 }
 
 check() (
-    cd "$srcdir/$pkgname-${pkgver//./_}/t"
+    cd "$srcdir/$pkgname-${pkgver%%-*}/t"
     case "$CARCH" in
         x86_64) echo x86 ;;
     esac
 )
 
 prepare() {
-    if [[ -d "${srcdir}/${pkgname}-${pkgver}" ]]; then
+    if [[ -d "${srcdir}/${pkgname}-${pkgver}/x" ]]; then
         cd "${srcdir}/${pkgname}-${pkgver}"
     fi
 }
@@ -1135,256 +1111,536 @@ package() {
 PKG
 REPO_NAME=upstream-demo run_git || fail "mode_git failed on braced srcdir paths and a hyphenated helper"
 bash -n "$PKGBUILD" || fail "braced srcdir PKGBUILD failed bash -n"
-# Print a function body without its header and closer; functions here end at a blank line.
-fn_body() {
-    awk -v fn="$1" '
-        index($0, fn "()") == 1 || $0 == fn " {" { f = 1; next }
-        f && /^$/ { exit }
-        f { print }
-    ' "$PKGBUILD" | sed '$d'
-}
-helper_body="$(fn_body _demo-helper)"
-grep -Fqx '    cd "${srcdir}/upstream-demo/tools"' <<<"$helper_body" || fail "hyphenated helper did not enter the clone subdirectory"
-grep -Fqx '    cd "${srcdir}/stage-$pkgver"' <<<"$helper_body" || fail "helper rewrote a staging cd"
-grep -Fqx '    cd "$srcdir/upstream-demo/doc"' <<<"$helper_body" || fail "helper did not translate a \$_pkgver archive cd"
-grep -Fqx 'cd "${srcdir}/${pkgname}-${pkgver}"' <<<"$helper_body" || fail "helper heredoc text was rewritten"
-grep -Fqx '    make -j${JOBS:-$(nproc)}' <<<"$helper_body" || fail "helper body lost a nested expansion"
-grep -Fqx '    depends=(git)' <<<"$helper_body" || fail "helper scope ended at a heredoc closer"
+[[ "$(fn_body _demo-helper)" == "$(fn_body _demo-helper "$PKGBUILD0")" ]] || fail "the hyphenated helper changed: $(fn_body _demo-helper)"
+for fn in build check prepare package; do
+    [[ "$(fn_body "$fn")" == *$'\n    _name_clone\n'"$(fn_body "$fn" "$PKGBUILD0")" ]] || fail "$fn() changed: $(fn_body "$fn")"
+done
 grep -Fqx 'makedepends=(git)' "$PKGBUILD" || fail "helper-local depends=(git) counted as a top-level dependency"
-[[ "$(grep -c '^    cd ' <<<"$helper_body")" == 3 ]] || fail "helper received an entry cd"
-build_body="$(fn_body build)"
-[[ "$(sed -n '1p' <<<"$build_body")" == '    cd "${srcdir}/upstream-demo/sub"' ]] || fail "build() braced archive cd did not enter the clone subdirectory"
-[[ "$(grep -c '^    cd ' <<<"$build_body")" == 1 ]] || fail "build() received a second entry cd"
-grep -Fqx 'cd \"$srcdir/$pkgname-$pkgver\""' <<<"$build_body" || fail "build() string text was rewritten"
-check_body="$(fn_body check)"
-[[ "$(sed -n '1p' <<<"$check_body")" == '    cd "$srcdir/upstream-demo/t"' ]] || fail "subshell check() lost the clone subdirectory"
-prepare_body="$(fn_body prepare)"
-[[ "$(sed -n '1p' <<<"$prepare_body")" == '    cd "$srcdir/upstream-demo"' ]] || fail "a conditional braced cd suppressed the prepare() entry cd"
-grep -Fqx '        cd "${srcdir}/upstream-demo"' <<<"$prepare_body" || fail "prepare() conditional braced cd was not rewritten"
-package_body="$(fn_body package)"
-[[ "$(sed -n '1p' <<<"$package_body")" == '    cd "$srcdir/upstream-demo"' ]] || fail "package() did not receive an entry cd"
-grep -Fqx '    cd "${srcdir}/build"' <<<"$package_body" || fail "unrelated braced cd in package() was rewritten"
 braced_sourced=$(bash --noprofile --norc -c '
     source "$1" || exit 1
     declare -p sha256sums_x86_64 >/dev/null 2>&1 && { echo "orphan sha256sums_x86_64 survived"; exit 1; }
     printf "%s %s\n" "${source_aarch64[*]}" "${sha256sums_aarch64[*]}"
 ' bash "$PKGBUILD") || fail "braced srcdir PKGBUILD: ${braced_sourced}"
 [[ "$braced_sourced" == "arm.patch armsum" ]] || fail "real aarch64 source and checksum pair was lost: ${braced_sourced}"
+# Without these texts, the phases and the helper enter the clone, and nothing else of them changes.
+sed -i '/^    cat > notes/,/^EOF$/d; /^    msg=/,/^cd /d' "$PKGBUILD0"
+sed -E '/^_demo/,$s/\$\{?pkgname\}?-\$(_pkgver|\{pkgver[^}]*\})/upstream-demo/' "$PKGBUILD0" > "$tmp/want-phases"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on braced srcdir paths"
+for fn in _demo-helper build check prepare package; do
+    [[ $'\n'"$(fn_body "$fn")" == *$'\n'"$(fn_body "$fn" "$tmp/want-phases")" ]] || fail "$fn() does not enter the clone: $(fn_body "$fn")"
+done
 
-# A phase that enters the release directory by its relative name runs in the clone instead, with or
-# without braces, quotes, a trailing slash or a subdirectory. Only the first cd is the source cd.
-# Usage: check_relative_cd <phase body> <expected body>
-check_relative_cd() {
-    local fn body
+# Usage: write_phases <phase body> [top-level lines]; a hand-written template with that body in three phases.
+write_phases() {
+    local fn
     {
         cat <<'PKG'
 pkgname=demo
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='demo'
+pkgdesc="The demo of $pkgname-$pkgver"
 arch=('x86_64')
 url='https://github.com/example/demo'
 license=('GPL-3.0-or-later')
 depends=()
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 b2sums=('SKIP')
+_dir="$pkgname-$pkgver"
+_ver=${pkgver//_/-}
 PKG
+        [[ -z "${2:-}" ]] || printf '%s\n' "$2"
         for fn in prepare build package; do
             printf '\n%s() {\n%s\n}\n' "$fn" "$1"
         done
     } >| "$PKGBUILD0"
-    REPO_NAME=upstream-demo run_git || fail "mode_git failed on a relative release cd: $1"
+}
+# Where the functions only enter the release directory or name a path below $srcdir/$pkgname-$pkgver, they get the
+# name of the clone, however the template spells and quotes it. Nothing else of them changes.
+# Usage: check_plain <phase body> <expected body> [repository] [top-level lines]
+check_plain() {
+    local fn
+    write_phases "$1" "${4:-}"
+    REPO_NAME="${3:-upstream-demo}" run_git || fail "mode_git failed on: $1"
     for fn in prepare build package; do
-        body="$(fn_body "$fn" | grep -Fvx -- "$base_line")"
-        [[ "$body" == "$2" ]] || fail "${fn}() with a relative release cd: expected '$2', got '$body'"
+        [[ $'\n'"$(fn_body "$fn")" == *$'\n'"$2" ]] || fail "$fn(): expected '$2', got '$(fn_body "$fn")'"
+    done
+    ! grep -Fq _name_clone "$PKGBUILD" || fail "the recipe renames the clone for: $1"
+}
+check_plain '    # cp -r "$pkgname-$pkgver" _dir
+    cd "$srcdir/$pkgname-$pkgver"
+    cd -- "$srcdir/"$pkgname-$pkgver && make
+    cd "${srcdir}"/"${pkgname}"-"${pkgver}"/ || return 1
+    (cd ${srcdir:?}/demo-1.0.0; make)
+    pushd "$srcdir/demo-$pkgver" >/dev/null
+    cd "$srcdir/$_dir/src"; cd $srcdir/$pkgname-$_ver; cd "$srcdir/build"
+    cd "$srcdir/${pkgname#$_ver}-$pkgver"; cd "$srcdir/${pkgname#${_ver}}-$pkgver"
+    cmake -B build -S "$srcdir/$pkgname-$pkgver" -DVERSION=$pkgver && make -C "$srcdir/$pkgname-$pkgver" install
+    git -C "$srcdir/$_dir" log; bsdtar -C "$srcdir/$_dir" -cf x .; ninja -C "$srcdir/$_dir"; samu -C "$srcdir/$_dir"
+    meson compile -C "$srcdir/$_dir"; go -C "$srcdir/$_dir" build; env -C "$srcdir/$_dir" ls
+    cd "$srcdir/$pkgname-"*; cd "$srcdir/$pkgname-"*/ || cd $srcdir/$pkgname-1.*/src; cat "$srcdir/$_dir"*/x
+    cat "$srcdir/$pkgname-1."?.0/x "$srcdir/$pkgname-"*.0/x "$srcdir/$pkgname-1"[.]0.0/x "$srcdir/$pkgname-"[0-9]*/x "$srcdir/$pkgname-"[[:digit:]].*/x "$srcdir/$pkgname-"[!a-z]*/x "$srcdir/$pkgname-"[^a-z]*/x
+    cat man/$pkgname-*.1 $pkgname-*.service "$srcdir/$pkgname-"*.jar "$srcdir/$pkgname-$pkgver"*.jar $pkgname-*[/x "$srcdir/$pkgname-"[0-9]/x "$srcdir/$pkgname-".*/x "$srcdir/$pkgname-"*.*.*.*/x "$srcdir/$pkgname-"[[:alpha:]]*/x "$srcdir/$pkgname-"[!0-9]*/x
+    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$srcdir"/demo-1.0.0/doc/*.txt -t "$pkgdir/usr/share/doc/$pkgname-$pkgver"
+    for f in "${srcdir}/${pkgname}-${pkgver}/"*.txt; do install "$f" "${pkgdir}/opt/$pkgname-$pkgver/${f##*/}"; done
+    cp "$srcdir/stage-$pkgver/x" "$srcdir/$pkgname-docs-$pkgver/x" "$srcdir/$pkgname/x" "$srcdir/demo-1.0" .
+    bash -c "cd $srcdir/$pkgname-$pkgver && make"; cd "$srcdir/"demo'\''-1.0.0/src'\' '    # cp -r "$pkgname-$pkgver" _dir
+    cd "$srcdir/upstream-demo"
+    cd -- "$srcdir/"upstream-demo && make
+    cd "${srcdir}"/"upstream-demo"/ || return 1
+    (cd ${srcdir:?}/upstream-demo; make)
+    pushd "$srcdir/upstream-demo" >/dev/null
+    cd "$srcdir/upstream-demo/src"; cd $srcdir/upstream-demo; cd "$srcdir/build"
+    cd "$srcdir/upstream-demo"; cd "$srcdir/upstream-demo"
+    cmake -B build -S "$srcdir/upstream-demo" -DVERSION=$pkgver && make -C "$srcdir/upstream-demo" install
+    git -C "$srcdir/upstream-demo" log; bsdtar -C "$srcdir/upstream-demo" -cf x .; ninja -C "$srcdir/upstream-demo"; samu -C "$srcdir/upstream-demo"
+    meson compile -C "$srcdir/upstream-demo"; go -C "$srcdir/upstream-demo" build; env -C "$srcdir/upstream-demo" ls
+    cd "$srcdir/upstream-demo"; cd "$srcdir/upstream-demo"/ || cd $srcdir/upstream-demo/src; cat "$srcdir/upstream-demo"/x
+    cat "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x
+    cat man/$pkgname-*.1 $pkgname-*.service "$srcdir/$pkgname-"*.jar "$srcdir/$pkgname-$pkgver"*.jar $pkgname-*[/x "$srcdir/$pkgname-"[0-9]/x "$srcdir/$pkgname-".*/x "$srcdir/$pkgname-"*.*.*.*/x "$srcdir/$pkgname-"[[:alpha:]]*/x "$srcdir/$pkgname-"[!0-9]*/x
+    install -Dm644 "$srcdir/upstream-demo/LICENSE" "$srcdir"/upstream-demo/doc/*.txt -t "$pkgdir/usr/share/doc/$pkgname-$pkgver"
+    for f in "${srcdir}/upstream-demo/"*.txt; do install "$f" "${pkgdir}/opt/$pkgname-$pkgver/${f##*/}"; done
+    cp "$srcdir/stage-$pkgver/x" "$srcdir/$pkgname-docs-$pkgver/x" "$srcdir/$pkgname/x" "$srcdir/demo-1.0" .
+    bash -c "cd $srcdir/upstream-demo && make"; cd "$srcdir/"upstream-demo'\''/src'\'
+# The first command of a phase runs in $srcdir, so it can name the directory without it.
+check_plain $'    \n    # The first command follows.\n    cd "$pkgname-$pkgver"\n    make' $'    \n    # The first command follows.\n    cd "upstream-demo"\n    make'
+check_plain '    cd "$pkgname"-"$pkgver"/src || return 1' '    cd "upstream-demo"/src || return 1'
+check_plain '    cd $_dir' '    cd upstream-demo'
+check_plain '    cmake -B build -S "$pkgname-$pkgver" \
+        -DCMAKE_BUILD_TYPE=None' '    cmake -B build -S "upstream-demo" \
+        -DCMAKE_BUILD_TYPE=None'
+check_plain '    arch-meson "$pkgname-$pkgver" build' '    arch-meson "upstream-demo" build'
+check_plain '    cd "demo-$pkgver"' '    cd "demo@c++"' demo@c++
+# These name no directory of the source, so the clone keeps its name.
+text='    local d=x v=1; cd "$srcdir/$d"; cd "$pkgdir"; cd "$OLDPWD"; cd "$startdir"; echo "$d.$v" "$PWD" --x=$pkgver "x-$d" "$srcdir"'
+check_plain "$text" "$text"
+# With any other use each function stays as it is, and the clone gets the name of the release directory when a
+# phase begins. The rows differ in what gives the name away.
+# Usage: check_verbatim <phase body> [top-level lines] [expected body]
+check_verbatim() {
+    local fn want="${3:-$1}"
+    write_phases "$1" "${2:-}"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on: $1"
+    for fn in prepare build package; do
+        [[ "$(fn_body "$fn")" == *"$base_line"$'\n    _name_clone\n'"$want" ]] || fail "$fn() does not name the clone and then go on with '$want': $(fn_body "$fn")"
     done
 }
-for rel_dir in '"$pkgname-$pkgver"' '"${pkgname}-${pkgver}"' '$pkgname-$pkgver' '"$pkgname"-"$pkgver"'; do
-    check_relative_cd "    cd $rel_dir" '    cd "$srcdir/upstream-demo"'
+for text in 'cp -r "$pkgname-$pkgver" x' 'cp -r "$srcdir/$pkgname-$pkgver" x' 'cp -r "$srcdir/$pkgname-$pkgver/" x' 'cp -r "$srcdir/$pkgname-$pkgver"/ x' \
+    'cd "$srcdir/$pkgname-$pkgver"; cd "$srcdir/$pkgname-$pkgver-qt"' 'local f=x; echo "${f#$pkgname-$pkgver/}"' 'make; cd "$pkgname-$pkgver"' 'true
+    cd "$pkgname-$pkgver"' '(cd "$pkgname-$pkgver")' 'true; cd "src/$pkgname-$pkgver"' 'cat "$pkgname-$pkgver/LICENSE"' 'cat <<END
+cd "$srcdir/$pkgname-$pkgver"
+END' 'bash -c '\''cd "$srcdir/$pkgname-$pkgver"'\' 'echo "cd \$srcdir/$pkgname-$pkgver"' 'echo "cd \${srcdir}/$pkgname-$pkgver/x"' \
+    'local n=demo; cat "$srcdir/$n-$pkgver/x"' 'local n=demo; cat "$srcdir/${n}-$pkgver/x"' 'local n=demo; n+="-$pkgver"' 'cat "$srcdir/"*"-$pkgver/x"' \
+    'ls "$srcdir/$pkgname-"*/' 'ls "$srcdir/$pkgname-"*' 'make all; rsync -a -C "$srcdir/$pkgname-$pkgver" x' 'rsync -a -S "$srcdir/$pkgname-$pkgver" x' 'cat "$srcdir/$pkgname-1"{.0.0,}/x' \
+    'local v=0; cat "$srcdir/$pkgname-1.0.$v/x"' 'cat $srcdir/$pkgname-1\.0.0/x' 'cat $srcdir/$pkgname-1.`echo 0.0`/x' 'local n="$pkgname-"; n+=$pkgver' \
+    'local n=demo v=1.0.0; cat "$n-$v/x"' 'local n=demo v=1.0.0; cat "${n}-${v}/x"' 'cat "$(printf %s-%s "$pkgname" "$pkgver")/x"' \
+    'set -- x; cat "$srcdir/${pkgname#$1}-$pkgver/x"' 'local d=x; cd "$d"' 'local d=x; cd -- "$d"' 'local d=x; true && pushd ${d}/x' 'echo "$(basename "$PWD")"' 'echo "$(basename -- "$(pwd)")"' 'echo "${PWD##*/}"' 'echo "${OLDPWD##*/}"' \
+    'local f=x; echo "${f#"$srcdir"/}"' 'local f=x; echo "${f%"$srcdir/x"}"' 'sed "s|$srcdir/||" x' 'grep "^${srcdir}/x" x' \
+    'local _ver=2; echo "$_ver"'; do
+    check_verbatim "    $text"
 done
-check_relative_cd '    cd "$pkgname-$pkgver/"' '    cd "$srcdir/upstream-demo/"'
-check_relative_cd '    cd ${pkgname}-${pkgver}/ || return 1' '    cd "$srcdir/upstream-demo"/ || return 1'
-check_relative_cd '    cd "$pkgname-$pkgver/src/lib" && make' '    cd "$srcdir/upstream-demo/src/lib" && make'
-check_relative_cd '    cd "$pkgname-$pkgver"/src' '    cd "$srcdir/upstream-demo"/src'
-# Text outside the cd stays, and so does a cd that is relative to another directory.
-check_relative_cd '    # cd "$pkgname-$pkgver"
-    echo "$pkgname-$pkgver"
+check_verbatim '    for d in "${_dirs[@]}"; do ls "$d"; done' '_dirs=(doc "$pkgname-$pkgver/src")'
+check_verbatim '    for i in 0 1; do ls "${_dirs[i]}"; done' '_dirs=(doc "$pkgname-$pkgver/src")'
+check_verbatim '    for d in "${_dirs[@]}"; do ls "$d"; done' '_dirs+=("$pkgname-$pkgver")'
+check_verbatim '    cat $_files' '_files="$pkgname-$pkgver/a $pkgname-$pkgver/b"'
+check_verbatim '    cd "$srcdir/$_sub"' '_sub=$pkgname-$pkgver/src'
+check_verbatim '    cd "$srcdir$_sub"' '_sub=/$pkgname-$pkgver'
+check_verbatim '    local _name=demo; cat "$srcdir/$_name-$pkgver/x"' '_name=demo'
+check_verbatim '    local _prefix=; cat "$srcdir/${pkgname#$_prefix}-$pkgver/x"' '_prefix=x-'
+# The archive of a tag that is not the version.
+check_verbatim '    cd "$srcdir/$pkgname-$_tag"; local n=demo; cat "$srcdir/$n-$_tag/x"' $'_tag=1.0.0-rc1\nsource=("$url/archive/refs/tags/v$_tag.tar.gz")'
+# A glob finds a link at the name of an earlier build as well, so there is none. A directory of a local archive can
+# have such a name, too.
+for text in '*' '[0-9]*' '?.*'; do
+    check_verbatim '    for d in "$srcdir/$pkgname-"'"$text"'/; do ls "$d"; done'
+    ! grep -Fq '"$old"$' <<<"$(sed '1,/^_name_clone()/d; s/$/$/' "$PKGBUILD")" || fail "a link for the glob $text: $(sed '1,/^_name_clone()/d' "$PKGBUILD")"
+done
+write_phases '    cat "$srcdir/$pkgname-"*/x "$srcdir/$pkgname-$pkgver"*/x'
+sed -i 's/^pkgver=.*/pkgver=1.0+b1/' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a version with a plus sign"
+[[ "$(fn_body build)" == '    cat "$srcdir/upstream-demo"/x "$srcdir/upstream-demo"/x' ]] || fail "globs for a version with a plus sign: $(fn_body build)"
+# A glob for other files does not find it.
+check_verbatim '    cp -r "$pkgname-$pkgver" x; ls man/$pkgname-* man/$pkgname-*.1 $pkgname-*.service'
+grep -Fq '"$old"$' <<<"$(sed '1,/^_name_clone()/d; s/$/$/' "$PKGBUILD")" || fail "no link at the name of an earlier build: $(sed '1,/^_name_clone()/d' "$PKGBUILD")"
+check_beside() {
+    # shellcheck disable=SC2034 # mode_git reads it
+    local -a PKG_LOCAL_SOURCES=(demo.conf my-demo-l10n.zip)
+    check_plain '    cat "$srcdir/$pkgname-"*/x' '    cat "$srcdir/upstream-demo"/x'
+    PKG_LOCAL_SOURCES=("demo-it's.zip")
+    check_verbatim '    cat "$srcdir/$pkgname-"*/x'
+    PKG_LOCAL_SOURCES=(demo-l10n.zip)
+    check_verbatim '    cat "$srcdir/$pkgname-"*/x'
+    check_plain '    cat "$srcdir/$pkgname-1"*/x' '    cat "$srcdir/upstream-demo"/x'
+    # Only the whole name is that of such a file. Below $pkgdir, $pkgname-$pkgver is what the package installs.
+    PKG_LOCAL_SOURCES=(docs-1.0.0.zip demo-1.0.0.zip fix-1.0.0.patch)
+    # demo-1.0.0 is the directory of an archive, so the release directory is the other one.
+    write_phases '    cd "$srcdir/upstream-$pkgname-$pkgver"; patch -i "$srcdir/fix-$pkgver.patch"; patch -ifix-$pkgver.patch; cp "$srcdir/docs-$pkgver/a" "$pkgdir/usr/share/doc/$pkgname-docs-$pkgver/"
+    cp -r "$srcdir/$pkgname-$pkgver/"* "$pkgdir/usr/src/$pkgname-$pkgver/"; ln -s fix-$pkgver.patch "$pkgdir/usr/share/docs-$pkgver/fix-$pkgver.patch"
+    cp x "$pkgdir/usr/share/my-ifix-$pkgver.patch"; cat > series <<X
+fix-$pkgver.patch
+X'
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on archives beside the source"
+    [[ "$(fn_body build)" == *'    cd "$srcdir/upstream-demo"; patch -i "$srcdir/fix-1.0.0.patch"; patch -ifix-1.0.0.patch; cp "$srcdir/docs-1.0.0/a" "$pkgdir/usr/share/doc/$pkgname-docs-$pkgver/"
+    cp -r "$srcdir/$pkgname-1.0.0/"* "$pkgdir/usr/src/$pkgname-$pkgver/"; ln -s fix-1.0.0.patch "$pkgdir/usr/share/docs-1.0.0/fix-1.0.0.patch"
+    cp x "$pkgdir/usr/share/my-ifix-$pkgver.patch"; cat > series <<X
+fix-1.0.0.patch
+X' ]] || fail "the names of files beside the source: $(fn_body build)"
+}
+check_beside
+# What a function sets is not known by its value.
+check_verbatim '    _dir=x; cat "$srcdir/$_dir/x"'
+check_plain '    sed "s/_dir/x/; _dir=1" _dir; make _dir=$_ver; cat "$srcdir/$_dir/x" # _dir=x' \
+    '    sed "s/_dir/x/; _dir=1" _dir; make _dir=$_ver; cat "$srcdir/upstream-demo/x" # _dir=x'
+# A function can set a variable in many ways (@), and in the words of another command its name is a text. The name of
+# a file beside the source tells whether the value is known: then the version is written out.
+# Usage: check_set <value of the version in the file name, @ when it is not known> <line of a function>...
+check_set() {
+    # shellcheck disable=SC2034 # mode_git reads it
+    local -a PKG_LOCAL_SOURCES=(fix-1.0.0.patch)
+    local n=0 way text="" top="" files="" want="" version="$1"
+    for way in "${@:2}"; do
+        n=$((n + 1))
+        top+="_v${n}_=\$pkgver"$'\n'
+        text+="    ${way//@/_v${n}_}"$'\n'
+        files+=" fix-\${_v${n}_}.patch"
+        want+=" fix-${version/@/\$\{_v${n}_\}}.patch"
+    done
+    write_phases "$text    cp$files x" "$top"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on the ways to set a variable"
+    [[ "$(fn_body build)" == *$'\n'"    cp$want x" ]] || fail "what sets a variable: expected '$want', got '$(fn_body build)'"
+}
+check_set @ '@=x' 'make && @=x' 'make || @=x' 'make; @=x' '(@=x)' '{ @=x; }' '@+=x' '@[0]=x' 'n=1 @=x' ': ${n}; @=x' 'local n @' 'declare n @' \
+    'typeset n @' 'export n @' 'readonly n @' 'unset n @' 'read -r n @ <x' 'if IFS=: read -r n @; then make; fi' 'mapfile -t @ <x' 'readarray -t @ <x' \
+    'for @ in a b; do make; done' 'select @ in a b; do make; done' 'while getopts ab @; do make; done' 'printf -v @ x' '(( n = 1, @ = 1 ))' 'let n=1 @=1' \
+    'eval n=1 @=1' 'case $n in a) @=x ;; esac' 'if @=x; then make; fi' 'if make; then @=x; fi' 'if make; then make; else @=x; fi' \
+    'if make; then make; elif @=x; then make; fi' 'while @=x; do make; done' 'until @=x; do make; done' 'while make; do @=x; done' '! @=x' 'time @=x' \
+    'command export n @' 'builtin read -r @ <x'
+check_set 1.0.0 'make @=x' 'echo @' 'printf @=%s @' 'sed "s/@/x/; @=1" x' 'make # x; @=x' 'echo local @' 'cat <<END
+@=x
+END'
+# The release directory is named after the package or after the repository: the name that is below $srcdir or behind cd
+# counts first, then one at the start of a path.
+check_plain '    cd "$srcdir/upstream-$pkgname-$pkgver" && ./configure --docdir=/usr/share/doc/$pkgname-$pkgver
+    mkdir -p "$pkgdir/usr/src/$pkgname-$pkgver"; echo "$pkgname-$pkgver" > x' '    cd "$srcdir/upstream-demo" && ./configure --docdir=/usr/share/doc/$pkgname-$pkgver
+    mkdir -p "$pkgdir/usr/src/$pkgname-$pkgver"; echo "$pkgname-$pkgver" > x'
+check_plain '    cd "$srcdir/upstream-$pkgname-"*/ && ./configure --docdir=/usr/share/doc/$pkgname-$pkgver' \
+    '    cd "$srcdir/upstream-demo"/ && ./configure --docdir=/usr/share/doc/$pkgname-$pkgver'
+check_plain '    cd "$srcdir/upstream-$pkgname-$pkgver"; cp "$srcdir/$pkgname-$pkgver"*.jar "$srcdir/$pkgname-"*.txt x' \
+    '    cd "$srcdir/upstream-demo"; cp "$srcdir/$pkgname-$pkgver"*.jar "$srcdir/$pkgname-"*.txt x'
+for text in '*' '1.*' '[0-9]*' '[[:digit:]]*' '?.?.?'; do
+    check_verbatim '    cat "upstream-$pkgname-"'"$text"'/x "$pkgname-"1.*.jar "$pkgname-$pkgver.txt"; echo "$pkgname-$pkgver"'
+    grep -Fq '    new="upstream-demo-$pkgver" old=' "$PKGBUILD" || fail "the clone gets another name for the glob $text: $(grep new= "$PKGBUILD")"
+done
+for text in 'make; cd "upstream-$pkgname-$pkgver"; echo "$pkgname-$pkgver" > x' 'make; pushd -- ./upstream-$pkgname-$pkgver; echo "$pkgname-$pkgver" > x' 'cat ./upstream-$pkgname-$pkgver/x "/usr/share/doc/$pkgname-$pkgver"' \
+    'cat "upstream-$pkgname-$pkgver/x" # "$srcdir/$pkgname-$pkgver/x"' 'ls "upstream-$pkgname-$pkgver/x"; make "$pkgname-$pkgver" /x' '[[ -d "$srcdir/upstream-$pkgname-$pkgver" ]] && ls "$pkgname-$pkgver/x"' \
+    'ls upstream-$pkgname-$pkgver; cat "/usr/share/doc/$pkgname-$pkgver/x"' 'cp * x; ls upstream-$pkgname-$pkgver'; do
+    check_verbatim "    $text"
+    grep -Fq '    new="upstream-$pkgname-$pkgver" old=' "$PKGBUILD" || fail "the clone gets another name for '$text': $(grep new= "$PKGBUILD")"
+done
+for text in 'cat "$PWD/upstream-$pkgname-$pkgver/x"' 'make -C$srcdir/upstream-$pkgname-$pkgver' $'ls upstream-$pkgname-$pkgver\nmake'; do
+    check_verbatim "    $text"
+    grep -Eq '^    new="upstream-(demo|[$]pkgname)-[$]pkgver" old=' "$PKGBUILD" || fail "the clone gets another name for '$text': $(grep new= "$PKGBUILD")"
+done
+# So does the spelling of the version.
+for text in '"$PWD/$pkgname-1.0.0/x"' '"$(pwd)/$pkgname-$_tag/x"' '"$PWD/$_tagged/x" "/usr/share/doc/$pkgname-$pkgver.txt"'; do
+    check_verbatim "    cat $text" $'_tag=1.0.0\n_tagged=$pkgname-1.0.0'
+    grep -Eq '^    new="([$]pkgname-(1.0.0|[$]_tag)|[$]_tagged)" old=' "$PKGBUILD" || fail "the clone gets another name for $text: $(grep new= "$PKGBUILD")"
+done
+# The source can have a name of its own, as a Python sdist or an npm package has. The surest use of a name in the functions
+# tells it. Each row is followed by what is expected.
+other_source=$'_commit=abc1234\nsource=("https://files.example.org/$pkgver.tar.gz")'
+while IFS= read -r text && IFS= read -r want; do
+    check_plain "    $text" "    $want" '' "$other_source"
+done <<'ROWS'
+cd "$srcdir/demo_x-$pkgver"; ls "/usr/share/doc/$pkgname-$pkgver"
+cd "$srcdir/upstream-demo"; ls "/usr/share/doc/$pkgname-$pkgver"
+cd "demo_x-$pkgver"
+cd "upstream-demo"
+cd "$srcdir/demo_x-"*
+cd "$srcdir/upstream-demo"
+cd "$srcdir/demo_x-"[[:digit:]]*-src
+cd "$srcdir/upstream-demo"
+echo "Building $pkgname-$pkgver"; cd "$srcdir/demo_x-$pkgver"
+echo "Building $pkgname-$pkgver"; cd "$srcdir/upstream-demo"
+echo $pkgname-$pkgver; ls "$srcdir/demo_x-$pkgver/x"
+echo $pkgname-$pkgver; ls "$srcdir/upstream-demo/x"
+cmake -B build -S "demo_x-$pkgver" -DP="/opt/$pkgname-$pkgver"
+cmake -B build -S "upstream-demo" -DP="/opt/$pkgname-$pkgver"
+patch -d "$srcdir/demo_x-$pkgver" -i x; cd "$srcdir/demo_x-$pkgver/src"
+patch -d "$srcdir/upstream-demo" -i x; cd "$srcdir/upstream-demo/src"
+cp "$srcdir/docs/a" x; cd "$srcdir/demo_x-$pkgver"
+cp "$srcdir/docs/a" x; cd "$srcdir/upstream-demo"
+cp "$srcdir/docs/a" "$srcdir/x.so.$pkgver" x; cd "$srcdir/package"
+cp "$srcdir/docs/a" "$srcdir/x.so.$pkgver" x; cd "$srcdir/upstream-demo"
+cd package; echo --with-foo-$pkgver
+cd upstream-demo; echo --with-foo-$pkgver
+true; cd "$srcdir/demo_x-$pkgver"; cat $pkgname-$pkgver/x
+true; cd "$srcdir/upstream-demo"; cat $pkgname-$pkgver/x
+make -C package; echo $pkgname-$pkgver
+make -C upstream-demo; echo $pkgname-$pkgver
+install -dm755 "$srcdir/x/y"; tar -C "$srcdir/x/y" -xf z; cd "$srcdir/package"
+install -dm755 "$srcdir/x/y"; tar -C "$srcdir/x/y" -xf z; cd "$srcdir/upstream-demo"
+mkdir x; ls "$srcdir/package/x"
+mkdir x; ls "$srcdir/upstream-demo/x"
+cd "$srcdir/demo_x-$pkgver"; cd "$srcdir/demo_y-$pkgver"
+cd "$srcdir/upstream-demo"; cd "$srcdir/demo_y-$pkgver"
+cp "$srcdir/x-$pkgver.jar" "$srcdir/x.so.$pkgver" y; ls "$srcdir/package/x"
+cp "$srcdir/x-$pkgver.jar" "$srcdir/x.so.$pkgver" y; ls "$srcdir/upstream-demo/x"
+cd "$srcdir/demo_x-$pkgver"; ls "$srcdir/$pkgname-$pkgver/x"
+cd "$srcdir/demo_x-$pkgver"; ls "$srcdir/upstream-demo/x"
+cd "$srcdir/vendor"; cd "$srcdir/demo_x-$pkgver"
+cd "$srcdir/vendor"; cd "$srcdir/upstream-demo"
+cat $pkgname-$pkgver/x; cd "$srcdir/$pkgname-$_commit"
+cat $pkgname-$pkgver/x; cd "$srcdir/upstream-demo"
+cd "$srcdir/demo_x-"*; cd "$srcdir/demo_x-${pkgver//./_}"
+cd "$srcdir/demo_x-"*; cd "$srcdir/upstream-demo"
+ls "$srcdir/vendor/x"; cd "$srcdir/$pkgname-qt"
+ls "$srcdir/vendor/x"; cd "$srcdir/upstream-demo"
+cp foo-$pkgver x; ls "$srcdir/vendor/x"
+cp foo-$pkgver x; ls "$srcdir/upstream-demo/x"
+cd "$srcdir/demo_x-1."*/; ls "$srcdir/demo_x-$pkgver/x"
+cd "$srcdir/upstream-demo"/; ls "$srcdir/upstream-demo/x"
+ls "$srcdir/package/x"; echo --with-foo-$pkgver
+ls "$srcdir/upstream-demo/x"; echo --with-foo-$pkgver
+ROWS
+while IFS= read -r text && IFS= read -r want; do
+    check_verbatim "    $text" "$other_source"
+    grep -Fq "    new=\"$want\" old=" "$PKGBUILD" || fail "the name of the clone for '$text' is not $want: $(grep new= "$PKGBUILD")"
+done <<'ROWS'
+cat demo_x-$pkgver/x; echo --with-foo-$pkgver
+demo_x-$pkgver
+mkdir -p x; cd package
+package
+ls x/package; cd "$srcdir/package"
+package
+cd "../demo_x-$pkgver/src"
+demo_x-$pkgver
+cp -r demo_x-$pkgver build; cd "$srcdir/build"; rm x-$pkgver.log
+demo_x-$pkgver
+cp -r "$srcdir/demo_x-$pkgver" x; ls "$srcdir/vendor/x"
+demo_x-$pkgver
+echo --with-foo-$pkgver v$pkgver $pkgver-x x-$pkgver.tar foo-* /foo-$pkgver/x; cp -r demo_x-$pkgver x
+demo_x-$pkgver
+abcd vendor; cat demo_x-$pkgver/x
+demo_x-$pkgver
+local x="$srcdir/demo_x-$pkgver"; cat $pkgname-$pkgver/x; cd "$srcdir/demo_x-$pkgver"
+demo_x-$pkgver
+tar -c --exclude=package/x package; cd "$srcdir/package"
+package
+cp -r $pkgname-$pkgver x; find "$srcdir" -path "$srcdir/*/x"
+$pkgname-$pkgver
+cat demo_x-$pkgver/x; cd "$srcdir"/demo_x-*/; cd dist
+demo_x-$pkgver
+mkdir -p "$srcdir/build"; cd "$srcdir/build"; ls "../$pkgname-$pkgver"
+$pkgname-$pkgver
+cp -r $pkgname-$pkgver x; cp "$srcdir/data-1.0/x" x
+$pkgname-$pkgver
+cp -r $pkgname-$pkgver "$srcdir/x-$pkgver"; cd "$srcdir/x-$pkgver"
+$pkgname-$pkgver
+cp -r $pkgname-$pkgver py$n-$pkgname-$pkgver; cd "$srcdir/py3-$pkgname-$pkgver"
+$pkgname-$pkgver
+cp -r py-$pkgname-$pkgver x; ls "/usr/share/doc/$pkgname-$pkgver"
+py-$pkgname-$pkgver
+cp -r $pkgname-$pkgver $pkgname-py3; cd "$srcdir/$pkgname-py3"
+$pkgname-$pkgver
+cp -r $pkgname-$pkgver x; cat demo_x-$pkgver/x
+$pkgname-$pkgver
+cp -r demo_x-$pkgver x; ls "/usr/share/doc/$pkgname-$pkgver"
+demo_x-$pkgver
+cat demo_x-$pkgver/a; cp -r demo_x-$pkgver x; cat $pkgname-$pkgver/x; cd "$srcdir/demo_x-$pkgver"
+demo_x-$pkgver
+mkdir -p "$srcdir/build/x"; cd "$srcdir/build/x"; ls "../../$pkgname-$pkgver"
+$pkgname-$pkgver
+ROWS
+check_verbatim '    cat demo_x-$pkgver/x' "$other_source"$'\n_in() {\n    cd vendor\n}'
+grep -Fq '    new="demo_x-$pkgver" old=' "$PKGBUILD" || fail "a directory that a helper enters: $(grep new= "$PKGBUILD")"
+# A phase runs in $srcdir up to its first cd.
+check_verbatim $'    mkdir -p x\n    cd package' "$other_source"
+grep -Fq '    new="package" old=' "$PKGBUILD" || fail "the first cd of a phase: $(grep new= "$PKGBUILD")"
+check_verbatim $'    tar -xf x -C "$pkgdir"\n    cd package' "$other_source"
+grep -Fq '    new="package" old=' "$PKGBUILD" || fail "the first cd behind another command: $(grep new= "$PKGBUILD")"
+check_verbatim $'    mkdir -p x\n    cd x\n    cd package; ls "../../demo_x-$pkgver/x"' "$other_source"
+grep -Fq '    new="demo_x-$pkgver" old=' "$PKGBUILD" || fail "the second cd of a phase: $(grep new= "$PKGBUILD")"
+text=$'cd "$srcdir"/*/\n    cd dist'
+check_plain "    $text" "    $text"
+write_phases '    cd "$srcdir/package"' "$other_source"
+sed -i '/^prepare()/,/^}/d; /^build()/,/^}/d; s/^package() {/package()\n{/' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a directory that is named like the function"
+grep -Fxq '    cd "$srcdir/upstream-demo"' "$PKGBUILD" || fail "a directory that is named like the function: $(cat "$PKGBUILD")"
+sed -i '/^package()/,$d' "$PKGBUILD0"
+echo 'package() { cd "$srcdir/package"; }' >> "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a phase on one line"
+grep -Fxq 'package() { cd "$srcdir/upstream-demo"; }' "$PKGBUILD" || fail "a phase on one line: $(cat "$PKGBUILD")"
+# Directories that the functions make or that are in the source, and those of the other sources, are something else.
+for text in 'mkdir "$srcdir/build"; cd "$srcdir"/*/; cd "$srcdir/build"' 'cd "$srcdir"/*/; cmake -B build -S .; cd build' 'cd "$srcdir"/*/; make; cd dist'; do
+    check_plain "    $text" "    $text"
+done
+check_other_sources() {
+    local -a PKG_LOCAL_SOURCES=(docs-1.0.0.zip)
+    check_plain '    cd "$srcdir/docs-$pkgver"; cd "$srcdir"/*/' '    cd "$srcdir/docs-1.0.0"; cd "$srcdir"/*/'
+}
+check_other_sources
+# A glob that finds the clone under its own name would find a link beside it, too, so the clone keeps that name.
+check_plain '    echo "Building $pkgname-$pkgver"; cd "$srcdir"/*/; cat "$srcdir/$pkgname-$pkgver/x" $pkgname-$pkgver/y /opt/$pkgname-$pkgver/z' \
+    '    echo "Building $pkgname-$pkgver"; cd "$srcdir"/*/; cat "$srcdir/upstream-demo/x" upstream-demo/y /opt/$pkgname-$pkgver/z'
+check_plain '    cp -r "$srcdir/$pkgname-$pkgver" x; ls "$srcdir/$pkgname"*/x' '    cp -r "$srcdir/demo" x; ls "$srcdir/$pkgname"*/x' demo
+check_plain '    cd "$srcdir"/*/; ln -s $pkgname-$pkgver/x y; ln -s "$srcdir/$pkgname-$pkgver/x" y' '    cd "$srcdir"/*/; ln -s $pkgname-$pkgver/x y; ln -s "$srcdir/upstream-demo/x" y'
+check_verbatim '    cp -r "$srcdir/$pkgname-$pkgver" x; cd "$srcdir/$pkgname-$pkgver"; cd */'
+check_verbatim '    cp -r "$srcdir/$pkgname-$pkgver" x; ls "$srcdir/$pkgname"*/x'
+! grep -q 'ln -sfnT "$new" "$old"$' "$PKGBUILD" || fail "a glob finds the link at the old name: $(sed '1,/^_name_clone()/d' "$PKGBUILD")"
+check_verbatim '    cp -r $pkgname-$pkgver x; ls "$srcdir"/*'
+check_verbatim '    cp -r "$srcdir/$pkgname-$pkgver" x; cd "$srcdir/vendor-"*/'
+grep -q 'ln -sfnT "$new" "$old"$' "$PKGBUILD" || fail "a glob of something else: $(sed '1,/^_name_clone()/d' "$PKGBUILD")"
+check_plain '    cd "$srcdir/vendor"' '    cd "$srcdir/vendor"' '' 'source=("$pkgname::git+$url.git#tag=v$pkgver")'
+# An archive from GitHub tells the name of its directory, so another directory of a like name does not count.
+text='    cd "$srcdir/upstream-$pkgname-$_tag"; cp x "$srcdir/$pkgname-$pkgver/"'
+for source_entry in '"demo.conf" "demo.patch" "https://github.com/example/upstream-demo/archive/v$_tag.tar.gz" "$pkgname-x::git+$url.git"' '"https://codeload.github.com/example/upstream-demo/tar.gz/v$_tag"'; do
+    write_phases "$text" $'_tag=1.0.0-rc1\nsource=('"$source_entry)"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on the source $source_entry"
+    [[ "$(fn_body build)" == *"${text/'$pkgname-$_tag'/demo}" ]] || fail "the directory of the source $source_entry: $(fn_body build)"
+done
+# aur mode puts the release tarball in the place of the archive, and its directory is named after the package.
+write_phases '    cd "$srcdir/$pkgname-$pkgver"' 'source=("https://github.com/example/other/archive/v$pkgver.tar.gz")'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on the archive of another repository"
+[[ "$(fn_body build)" == '    cd "$srcdir/upstream-demo"' ]] || fail "the release directory of a template with an archive: $(fn_body build)"
+check_verbatim '    ls "$pkgname-$pkgver"' 'source=("$pkgname-$pkgver.tar.gz")'
+check_verbatim '    ls "upstream-$pkgname-$pkgver" "$pkgname-$pkgver"' 'source=("$url/archive/$pkgver.tar.gz")'
+grep -Fq '    new="$pkgname-$pkgver" old=' "$PKGBUILD" || fail "the clone gets another name than the archive: $(grep new= "$PKGBUILD")"
+# prepare() works with the version and the names that the later functions have.
+version_lines='    # makepkg sets the new pkgver only after prepare().
+    local pkgver; pkgver=$(pkgver)'
+write_phases '    cp -r "$pkgname-$pkgver" x' 'url+="/$pkgver"
+_plain=x'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a copy of the source directory"
+[[ "$(fn_body prepare)" == "$version_lines"$'\n'"$base_line"$'\n    _name_clone\n    cp -r "$pkgname-$pkgver" x' ]] || fail "prepare() of a verbatim recipe: $(fn_body prepare)"
+[[ "$(fn_body build)" == "$base_line"$'\n    _name_clone\n    cp -r "$pkgname-$pkgver" x' ]] || fail "build() of a verbatim recipe: $(fn_body build)"
+[[ "$(sed '1,/^# The functions above/d' "$PKGBUILD")" == '# The clone gets that name, and links stay in place of the old one for makepkg and pkgver().
+_name_clone() (
     cd "$srcdir"
-    cd "$pkgname-$pkgver"
-    install -Dm644 x "$pkgdir/usr/share/$pkgname-$pkgver/x"' '    # cd "$pkgname-$pkgver"
-    echo "$pkgname-$pkgver"
-    cd "$srcdir"
-    cd "$srcdir/upstream-demo"
-    install -Dm644 x "$pkgdir/usr/share/$pkgname-$pkgver/x"'
-check_relative_cd '    cd "$pkgdir/opt"
-    cd "$pkgname-$pkgver"' '    cd "$srcdir/upstream-demo"
-    cd "$pkgdir/opt"
-    cd "$pkgname-$pkgver"'
-check_relative_cd '    cd "stage-$pkgver"' '    cd "$srcdir/upstream-demo"
-    cd "stage-$pkgver"'
-# A conditional cd does not stand for the entry cd.
-check_relative_cd '    if true; then
-        cd "$pkgname-$pkgver"
-    fi' '    cd "$srcdir/upstream-demo"
-    if true; then
-        cd "$srcdir/upstream-demo"
+    new="$pkgname-$pkgver" old=$(readlink upstream-demo || echo upstream-demo)
+    new=${new%%/*}
+    if [[ "$old" != "$new" && -d "$old" ]]; then
+        [[ ! -L "$new" ]] || rm "$new"
+        mv -T "$old" "$new"
+        ln -sfnT "$new" "$old"
+        ln -sfnT "$new" upstream-demo
+    fi
+)' ]] || fail "the end of a verbatim recipe: $(sed '1,/^# The functions above/d' "$PKGBUILD")"
+# Where it uses pkgrel or a variable that the top-level lines make from pkgver, in whatever way, it reads the recipe
+# again, as makepkg does behind it.
+reread_lines='    # makepkg sets the new pkgver, and reads this file again with it, only after prepare().
+    local pkgver=$pkgver pkgrel=$pkgrel _new_pkgver; _new_pkgver=$(pkgver)
+    if [[ "$_new_pkgver" != "$pkgver" ]]; then
+        _read_again() { eval "$(sed "s/^pkgver=[^ ]*/pkgver=$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/" "${BASH_SOURCE[0]}")"; }
+        cd "${BASH_SOURCE[0]%/*}"; shopt -u extglob; _read_again || :; shopt -s extglob; cd "$srcdir"
     fi'
-# Any other phase word that names the relative release directory names the clone too.
-entry_cd='    cd "$srcdir/upstream-demo"
-'
-check_relative_cd '    cmake -B build -S "$pkgname-$pkgver" -DCMAKE_BUILD_TYPE=None
-    install -Dm644 "$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/doc/$pkgname-$pkgver/LICENSE"' "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo" -DCMAKE_BUILD_TYPE=None
-    install -Dm644 "$srcdir/upstream-demo/LICENSE" "$pkgdir/usr/share/doc/$pkgname-$pkgver/LICENSE"'
-check_relative_cd '    arch-meson "$pkgname-$pkgver" build && make -C ${pkgname}-${pkgver}/src
-    cp "$pkgname"-"$pkgver"/a "demo-$pkgver/b" .' "$entry_cd"'    arch-meson "$srcdir/upstream-demo" build && make -C "$srcdir/upstream-demo"/src
-    cp "$srcdir/upstream-demo"/a "$srcdir/upstream-demo/b" .'
-check_relative_cd '    local options=(
-        -S "$pkgname-$pkgver"
-    )
-    cmake -B build \
-        -S "$pkgname-$pkgver"
-    (cd "$pkgname-$pkgver" && make)' "$entry_cd"'    local options=(
-        -S "$srcdir/upstream-demo"
-    )
-    cmake -B build \
-        -S "$srcdir/upstream-demo"
-    (cd "$srcdir/upstream-demo" && make)'
-check_relative_cd '    test -d "$pkgname-$pkgver" || return 1
-    cd "$pkgname-$pkgver"
-    make -C "$pkgname-$pkgver"' '    test -d "$srcdir/upstream-demo" || return 1
-    cd "$srcdir/upstream-demo"
-    make -C "$pkgname-$pkgver"'
-# Text, another name and a path below another directory stay.
-kept_words='    # make -C "$pkgname-$pkgver"
-    echo building \
-        "$pkgname-$pkgver"
-    ln -s "$pkgname-$pkgver" "$pkgdir/opt/demo"
-    make -C "$pkgname_$pkgver" VERSION="$pkgname-$pkgver"
-    make -C "stage-$pkgver"
-    cat > notes <<NOTES
-make -C "$pkgname-$pkgver"
-NOTES
-    cd vendor
-    make -C "$pkgname-$pkgver"'
-check_relative_cd "$kept_words" "$entry_cd$kept_words"
-# A one-line phase gets the same words; a helper runs wherever its caller is.
-sed -i '/^prepare()/,$d' "$PKGBUILD0"
-cat >> "$PKGBUILD0" <<'PKG'
-_helper() {
-    make -C "$pkgname-$pkgver"
+# Usage: check_reread <top-level line> <command of the phases> [first lines of prepare()]
+check_reread() {
+    write_phases '    cd "$srcdir/$pkgname-$pkgver"; '"$2" "$1"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on: $1"
+    [[ "$(fn_body prepare)" == "${3-$reread_lines$'\n'}    cd \"\$srcdir/upstream-demo\"; $2" ]] || fail "prepare() with '$1' and '$2': $(fn_body prepare)"
 }
-
-build() { make -C "$pkgname-$pkgver"; }
-PKG
-REPO_NAME=upstream-demo run_git || fail "mode_git failed on a one-line phase with a relative source word"
-bash -n "$PKGBUILD" || fail "a one-line phase with a relative source word failed bash -n"
-grep -Fqx '    make -C "$srcdir/upstream-demo"; }' "$PKGBUILD" || fail "a one-line phase kept its relative source word"
-[[ "$(fn_body _helper)" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a helper was rewritten"
-# A space before the parentheses of the header changes nothing, on one line or several, and neither
-# does the package name in the header of a split package.
-check_relative_cd '    cd "$pkgname-$pkgver"
-    make -C "$srcdir"' '    cd "$srcdir/upstream-demo"
-    make -C "$srcdir"'
-sed -i -E 's/^(prepare|build|package)\(\)/\1 ()/' "$PKGBUILD0"
-cat >> "$PKGBUILD0" <<'PKG'
-
-package_demo-doc() {
-    cd "$pkgname-$pkgver"
-    make -C "$srcdir"
-}
-
-_helper () {
-    make -C "$pkgname-$pkgver"
-}
-
-check () { cd "$pkgname-$pkgver" && make; }
-PKG
-REPO_NAME=upstream-demo run_git || fail "mode_git failed on spaced phase headers"
-bash -n "$PKGBUILD" || fail "spaced phase headers failed bash -n"
-for fn in 'prepare ' 'build ' 'package ' package_demo-doc; do
-    [[ "$(fn_body "$fn")" == $'    cd "$srcdir/upstream-demo"\n    make -C "$srcdir"' ]] ||
-        fail "${fn}() kept its relative release cd: $(fn_body "$fn")"
+for text in '_late=$pkgver' '_late=x$_ver' '_late+=$pkgver' $'_late=(a\n"$pkgver")' $'_late="a\n$pkgver"' 'x= _late=$pkgver' '_late=${pkgver%%.*}' 'if [[ -n "$_ver" ]]; then _late=$pkgver; fi' \
+    $'for x in $pkgver; do\n_late=$x\ndone' '[[ -n "$x" ]] || _late=$pkgver' '(( ${pkgver%%.*} < 2 )) || _late=2' '(( ${pkgver%%.*} > 1 )) || _late=2' 'export _late=$pkgver' 'readonly _late=$pkgver' ': "${_late:=$pkgver}"' \
+    'IFS=. read -r _late x <<< "$pkgver"' $'read -r -d "" _late <<X\nof $pkgver\nX' 'printf -v _late %s "$pkgver"' 'mapfile -t _late <<< "$pkgver"' 'declare -A _late=([x]=$pkgver)' '_late=$pkgrel' $'pkgrel=3\n(( pkgrel > 1 )) && _late=x' $'pkgrel=1.1\n[[ $pkgrel != *.* ]] || _late=x' '[[ ! -f "${BASH_SOURCE[0]%/*}/PKGBUILD.0" ]] || _late=$pkgver' \
+    '[[ -n "$CARCH" && -f "$startdir/PKGBUILD.0" ]] || exit 1; _late=$pkgver'; do
+    check_reread "$text" 'echo "${_late[@]}"'
 done
-[[ "$(fn_body '_helper ')" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a spaced helper was rewritten"
-[[ "$(grep -Fx -A 1 'check () {' "$PKGBUILD")" == $'check () {\n    cd "$srcdir/upstream-demo" && make; }' ]] ||
-    fail "a one-line check () kept its relative release cd"
-# The function keyword makes the same phases, with or without the parentheses.
-check_relative_cd '    cmake -B build -S "$pkgname-$pkgver"' "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo"'
-sed -i -E 's/^(prepare|package)\(\)/function \1/; s/^build\(\)/function build()/' "$PKGBUILD0"
-cat >> "$PKGBUILD0" <<'PKG'
-
-function package_demo-doc {
-    cd "$pkgname-$pkgver"
-    make -C "$srcdir"
-}
-
-function _helper {
-    make -C "$pkgname-$pkgver"
-}
-
-function check { cd "$pkgname-$pkgver" && make; }
-
-function package_demo-one { make -C "$pkgname-$pkgver"; }
-PKG
-REPO_NAME=upstream-demo run_git || fail "mode_git failed on function keyword phases"
-bash -n "$PKGBUILD" || fail "function keyword phases failed bash -n"
-for fn in 'function prepare' 'function build' 'function package'; do
-    [[ "$(fn_body "$fn")" == "$entry_cd"'    cmake -B build -S "$srcdir/upstream-demo"' ]] ||
-        fail "${fn} kept its relative source word: $(fn_body "$fn")"
+for text in 'echo ${#_late}' '(( _late > 1 ))' 'echo "${_late[$x]}"' 'echo ${!_late@}' 'echo "$pkgver-$pkgrel"'; do
+    check_reread '_late=$pkgver' "$text"
 done
-[[ "$(fn_body 'function package_demo-doc')" == $'    cd "$srcdir/upstream-demo"\n    make -C "$srcdir"' ]] ||
-    fail "function package_demo-doc kept its relative release cd"
-[[ "$(fn_body 'function _helper')" == '    make -C "$pkgname-$pkgver"' ]] || fail "a word of a function keyword helper was rewritten"
-[[ "$(grep -Fx -A 1 'function check {' "$PKGBUILD")" == $'function check {\n    cd "$srcdir/upstream-demo" && make; }' ]] ||
-    fail "a one-line function check kept its relative release cd"
-[[ "$(grep -Fx -A 2 'function package_demo-one {' "$PKGBUILD")" == $'function package_demo-one {\n'"$entry_cd"'    make -C "$srcdir/upstream-demo"; }' ]] ||
-    fail "a one-line function package_demo-one kept its relative source word"
-# A cd in a subshell ends with it, so the release cd after it is still the source cd. Inside the
-# subshell, a cd after another one is relative to that directory.
-check_relative_cd '    (
-        cd "$pkgname-$pkgver/vendor"
-        make
-        cd "$pkgname-$pkgver"
-    )
-    (
-        (
-            cd vendor
-        )
-        cd "$pkgname-$pkgver/tools" && make
-    )
-    cd "$pkgname-$pkgver"
-    make
-    cd "$pkgname-$pkgver"' '    (
-        cd "$srcdir/upstream-demo/vendor"
-        make
-        cd "$pkgname-$pkgver"
-    )
-    (
-        (
-            cd vendor
-        )
-        cd "$srcdir/upstream-demo/tools" && make
-    )
-    cd "$srcdir/upstream-demo"
-    make
-    cd "$pkgname-$pkgver"'
-# A subshell cd does not stand for the entry cd.
-check_relative_cd '    (
-        cd "$pkgname-$pkgver/vendor" && make
-    )
-    make -C "$pkgname-$pkgver"' "$entry_cd"'    (
-        cd "$srcdir/upstream-demo/vendor" && make
-    )
-    make -C "$srcdir/upstream-demo"'
-# The generated phases really run in the checkout.
-check_relative_cd '    cd "$pkgname-$pkgver" && pwd' '    cd "$srcdir/upstream-demo" && pwd'
-mkdir -p "$tmp/rel-src/upstream-demo"
-for fn in prepare build package; do
-    # shellcheck disable=SC2016 # The child shell expands these.
-    got=$(cd "$tmp/rel-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1" && "$2"' bash "$PKGBUILD" "$fn") ||
-        fail "${fn}() with a relative release cd failed"
-    [[ "$got" == "$tmp/rel-src/upstream-demo" ]] || fail "${fn}() with a relative release cd ran in ${got}"
+for text in '_late=x' '_late=$pkgname' '_late=$pkgver; _late=x' '_late_=$pkgver' $'pkgdesc="$pkgver\n_late=$pkgver"' 'sed "s/_late=$pkgver//" <<< x' 'echo "declare -- _late=$pkgver"' '_pkgver=1; _late=$_pkgver'; do
+    check_reread "$text" 'echo "$_late" _ver_ x_ver' ''
 done
+check_reread ': "$pkgver"' 'read -r _ x < x; source x "$EUID"' ''
+# A function from another file can use both, one of the template itself is read here.
+printf '_configure() { echo "$pkgver"; }\n' > "${PKGBUILD0%/*}/common.sh"
+own_name="$base_line"$' pkgbase="${pkgbase%-git}"\n'
+check_reread '. "$startdir/common.sh"' _configure "$reread_lines"$'\n'"$own_name"
+check_reread $'. "$startdir/common.sh"\n_own() {\n    :\n}' _own "$own_name"
+rm "${PKGBUILD0%/*}/common.sh"
+check_reread '' 'echo ${pkgver//_/-}' "$version_lines"$'\n'
+check_reread '' $'echo "$_ver"\n    echo "$pkgver"'
+# Any command can use an exported one. makepkg exports the flags only behind prepare().
+for text in 'export _late=$pkgver' 'export pkgver' 'export CFLAGS+=" -DV=$pkgver"'; do
+    check_reread "$text" ./configure
+done
+check_reread $'export _late=x\nCFLAGS+=" -DV=$pkgver"' ./configure ''
+for text in $'echo "$_ver"\n    echo "$pkgver"|' './configure|export _late=$pkgver'; do
+    write_phases '    cp -r "$pkgname-$pkgver" x; '"${text%|*}" "${text##*|}"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on: $text"
+    [[ "$(fn_body prepare)" == "$reread_lines"$'\n'"$base_line"$'\n    _name_clone\n'* ]] || fail "prepare() of a verbatim recipe with '$text': $(fn_body prepare)"
+done
+# The clone can get its name from another function. What else that function uses does not matter.
+for text in 'cp -r "$_dir" x' 'cp -r "$pkgname-$pkgver" x; echo "$_ver"'; do
+    write_phases "    $text"
+    sed -i '/^prepare()/,/^}/s/cp .*/make/' "$PKGBUILD0"
+    REPO_NAME=upstream-demo run_git || fail "mode_git failed on: $text"
+    want="$reread_lines"
+    [[ "$text" == *_dir* ]] || want="$version_lines"
+    [[ "$(fn_body prepare)" == "$want"$'\n'"$base_line"$'\n    _name_clone\n    make' ]] || fail "prepare() before '$text': $(fn_body prepare)"
+    grep -Eq '^    new="([$]_dir|[$]pkgname-[$]pkgver)" old=' "$PKGBUILD" || fail "the clone gets another name before '$text': $(grep new= "$PKGBUILD")"
+done
+write_phases '    cd "$srcdir/$pkgname-$pkgver"'
+sed -i '/^prepare()/,/^}/c\prepare() { cd "$srcdir/$pkgname-$pkgver"; echo "$pkgver" > x; }' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a prepare() on one line"
+[[ "$(sed -n '/^prepare()/,/}$/p' "$PKGBUILD")" == 'prepare() {'$'\n'"$version_lines"$'\n    cd "$srcdir/upstream-demo"; echo "$pkgver" > x; }' ]] || fail "prepare() on one line: $(sed -n '/^prepare()/,/}$/p' "$PKGBUILD")"
+write_phases '    echo "${PWD##*/}"'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on the name of the current directory"
+[[ "$(fn_body prepare)" == "$version_lines"$'\n'"$base_line"$'\n    _name_clone\n    echo "${PWD##*/}"' ]] || fail "prepare() names the clone after the old version: $(fn_body prepare)"
+write_phases '    cd "$srcdir/$pkgname-$pkgver"; echo "$_ver" > version'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a use of the version"
+[[ "$(fn_body prepare)" == "$reread_lines"$'\n    cd "$srcdir/upstream-demo"; echo "$_ver" > version' ]] || fail "prepare() does not get the new version: $(fn_body prepare)"
+[[ "$(fn_body build)" == '    cd "$srcdir/upstream-demo"; echo "$_ver" > version' ]] || fail "build() has a needless line: $(fn_body build)"
+# A helper can be one that prepare() calls. A line of a later function does not matter.
+write_phases '    cd "$pkgname-$pkgver"'
+printf '\n_helper() {\n    echo "$pkgver" "$pkgver_x"\n}\n' >> "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a helper"
+[[ "$(fn_body prepare)" == "$version_lines"$'\n    cd "upstream-demo"' ]] || fail "prepare() does not get the new version for a helper: $(fn_body prepare)"
+sed -i 's/^_helper()/check()/' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a version in check()"
+[[ "$(fn_body prepare)" == '    cd "upstream-demo"' ]] || fail "prepare() has a needless line: $(fn_body prepare)"
+sed -i 's/^check()/_helper()/; s/"$pkgver" "$pkgver_x"/"$pkgver_x"/' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on another variable"
+[[ "$(fn_body prepare)" == '    cd "upstream-demo"' ]] || fail "prepare() has a line for another variable: $(fn_body prepare)"
+{ sed '/^prepare()/,$d' "$PKGBUILD0"; echo 'build() { cd "$pkgname-$pkgver"; make; }'; } > "$tmp/one-line"
+cp "$tmp/one-line" "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a function on one line"
+grep -Fqx 'build() { cd "upstream-demo"; make; }' "$PKGBUILD" || fail "a function on one line: $(grep '^build' "$PKGBUILD")"
+{ sed '/^build()/,$d' "$tmp/one-line"; printf 'build()\n{\n    cd "$pkgname-$pkgver"\n}\n'; } > "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a brace on the next line"
+grep -Fqx '    cd "upstream-demo"' "$PKGBUILD" || fail "the first command below a brace: $(sed -n '/^build/,$p' "$PKGBUILD")"
+# makepkg gives a template with a pkgver() of its own the version that it prints, so prepare() keeps the written one.
+write_phases '    cd "$srcdir/$pkgname-$pkgver"; echo "$_ver" > version'
+printf '\npkgver() {\n    cd "$pkgname-$pkgver"\n    cat version\n}\n' >> "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a template with a pkgver()"
+[[ "$(fn_body prepare)" == '    cd "$srcdir/upstream-demo"; echo "$_ver" > version' ]] || fail "prepare() before a pkgver() of the template: $(fn_body prepare)"
+[[ "$(fn_body pkgver)" == $'    cd "upstream-demo"\n    cat version' ]] || fail "pkgver() of the template: $(fn_body pkgver)"
+sed -i 's/^    cat version$/    cat "..\/$pkgname-$pkgver\/version"/; s/^pkgver()/pkgver ()/' "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a template with a verbatim pkgver()"
+[[ "$(fn_body 'pkgver ')" == "$base_line"$'\n    _name_clone\n    cd "$pkgname-$pkgver"\n    cat "../$pkgname-$pkgver/version"' ]] || fail "a verbatim pkgver() of the template: $(fn_body 'pkgver ')"
+[[ "$(grep -c '^pkgver *()' "$PKGBUILD")" == 1 ]] || fail "the recipe has a second pkgver()"
+# The directory can have two spellings, one with $pkgver. The other one is a link, and a warning says so.
+write_phases '    cat "$srcdir/$pkgname-$pkgver/a" demo-1.0.0/b; cp -r "$pkgname-$pkgver" x'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a directory with two spellings"
+grep -Fqx '    ln -sfnT "$new" "demo-1.0.0"' "$PKGBUILD" || fail "the other spelling is no link"
+grep -Fq 'with and without $pkgver, as $pkgname-$pkgver and demo-1.0.0.' "$tmp/git.out" "$tmp/git.err" || fail "no warning about two spellings"
+write_phases '    cd "$srcdir/demo-1.0.0"; cat "../$pkgname-$pkgver/a"; cp -r demo-1.0.0 x; echo "$pkgname-$pkgver" /opt/demo-1.0.0/x'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a directory that is entered without \$pkgver"
+grep -Fq '    new="demo-1.0.0" old=' "$PKGBUILD" || fail "the surest spelling does not name the clone"
+grep -Fqx '    ln -sfnT "$new" "$pkgname-$pkgver"' "$PKGBUILD" || fail "the spelling with \$pkgver is no link"
+write_phases '    cp -r "$srcdir/demo-1.0.0" x; echo "$pkgname-$pkgver/a"'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a name below \$srcdir and a text with a slash"
+grep -Fq '    new="demo-1.0.0" old=' "$PKGBUILD" || fail "a text with a slash names the clone"
+write_phases '    cd "$srcdir/$pkgname-$pkgver"; cp -r "../$pkgname-$pkgver" x; echo demo-1.0.0 > /opt/demo-1.0.0/x'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a text without \$pkgver"
+! grep -Fq 'demo-1.0.0"' <<<"$(sed '1,/^_name_clone()/d' "$PKGBUILD")" || fail "a text counts as a spelling of the directory"
+! grep -Fq 'with and without $pkgver' "$tmp/git.out" "$tmp/git.err" || fail "a warning about a text"
+write_phases '    cp -r "$pkgname-$pkgver" x; echo demo-1.0.0'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a bare name and a text"
+grep -Fq '    new="$pkgname-$pkgver" old=' "$PKGBUILD" || fail "a text names the clone"
+write_phases '    cp -r "$_only" x; ls "$pkgname-$pkgver.jar"' '_only=./demo-1.0.0'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a directory without \$pkgver"
+grep -Fq '    new="demo-1.0.0" old=' "$PKGBUILD" || fail "the clone does not get the name without \$pkgver"
 
 # A double-quoted string ending in $ holds a literal $, not a $" locale string, so each phase
 # still closes at its own } and every later phase archive cd enters the clone.
@@ -1480,37 +1736,51 @@ for sub in build-sub check-sub package-sub; do
 done
 [[ "$(grep -c 'demo-\$pkgver' "$PKGBUILD")" == 0 ]] || fail "a phase with a nested helper kept an archive cd"
 
-# A generated (stamped) template of every source kind enters the clone by the same rewrite of its
-# source-root cd. The other lines stay as configured: $srcdir holds the local sources and the clone,
-# and every value is quoted text.
+# A template of every source kind enters the clone. The other lines stay as configured: $srcdir holds the
+# local sources and the clone, and every value is quoted text. The source of a signed-tag template is a
+# clone already, so it keeps the name it has there.
 prepare_repo "$tmp/stamped-source" main origin
 : > "$AUR_DIR/.PKGBUILD.0.stamp"
-mkdir -p "$tmp/stamped-src/upstream-demo/src"
-: > "$tmp/stamped-src/upstream-demo/src/Makefile"
-: > "$tmp/stamped-src/fix.patch"
+mkdir -p "$tmp"/stamped-src/{upstream-demo,demo,Tool}/src
+touch "$tmp"/stamped-src/{{upstream-demo,demo,Tool}/src/Makefile,fix.patch}
 stamped_lines='    test -f src/Makefile
     test -f "$srcdir/fix.patch"
     (cd "$srcdir" && test -f fix.patch)
     cd src
     test -f Makefile'
-for source_row in 'release|$pkgname-$pkgver' 'archive|upstream-demo-$pkgver' 'signed-tag|$pkgname'; do
-    IFS='|' read -r source_kind source_dir <<< "$source_row"
+# The source entry of an archive or a signed tag can give the release directory another name.
+for source_row in 'release|$pkgname-$pkgver|upstream-demo||x.tar.gz' 'archive|upstream-demo-$pkgver|upstream-demo||$url/archive/refs/tags/v$pkgver.tar.gz' \
+    'signed-tag|$pkgname|demo|demo::|$pkgname::git+$url.git#tag=v$pkgver?signed' \
+    'archive|TestPkg-$_tag|upstream-demo||https://github.com/example/TestPkg/archive/v$_tag/$pkgname-$_tag.tar.gz' \
+    'archive|TestPkg-$_tag|upstream-demo||demo.conf" "https://github.com/example/TestPkg/archive/refs/tags/v$_tag.zip' \
+    'archive|TestPkg-$_tag|upstream-demo||https://codeload.github.com/example/TestPkg/tar.gz/v$_tag' \
+    'archive|demo-0a1b2c3|upstream-demo||$url/archive/0a1b2c3.tar.gz' \
+    'signed-tag|Tool|Tool|Tool::|git+https://github.com/example/Tool.git#tag=v$pkgver" "git+https://github.com/example/sub.git' \
+    'release|demo-$_tag|upstream-demo||$url/archive/refs/tags/v$_tag.tar.gz' \
+    'signed-tag|Tool|Tool|Tool::|git+https://github.com/example/Tool.git#tag=v$pkgver'; do
+    IFS='|' read -r source_kind source_dir clone_dir clone_name source_entry <<< "$source_row"
     write_pkgbuild0 "$PKGBUILD0"
-    sed -i "s/^pkgdesc=.*/pkgdesc='Prints \$pkgname'/" "$PKGBUILD0"
+    sed -i "s/^pkgdesc=.*/pkgdesc='Prints \$pkgname'\n_tag=1.0.0-rc1/; s|^  \"https:.*|  \"$source_entry\"|" "$PKGBUILD0"
     for fn in prepare build package; do
         printf '\n%s() {\n    cd "$srcdir/%s" || return 1\n%s\n}\n' "$fn" "$source_dir" "$stamped_lines" >> "$PKGBUILD0"
     done
     PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_git || fail "mode_git failed on a stamped $source_kind template"
     grep -Fqx "pkgdesc='Prints \$pkgname'" "$PKGBUILD" || fail "the description of a stamped $source_kind template changed"
+    grep -Fqx "source=(\"${clone_name}git+https://github.com/example/upstream-demo.git#branch=main\")" "$PKGBUILD" ||
+        fail "the -git recipe of a stamped $source_kind template has another source"
+    [[ "$(fn_body pkgver | head -n 1)" == "    cd \"\$srcdir/$clone_dir\"" ]] || fail "pkgver() of a stamped $source_kind template does not enter the clone"
+    want="    cd \"\$srcdir/$clone_dir\" || return 1"$'\n'"$stamped_lines"
     for fn in prepare build package; do
-        body="$(fn_body "$fn")"
-        [[ "$body" == '    cd "$srcdir/upstream-demo" || return 1'$'\n'"$stamped_lines" ]] ||
-            fail "${fn}() of a stamped $source_kind template should only have its source-root cd rewritten, got '$body'"
+        [[ "$(fn_body "$fn")" == "$want" ]] || fail "${fn}() of a stamped $source_kind template should only enter the clone, got '$(fn_body "$fn")'"
         # shellcheck disable=SC2016 # The child shell expands these.
         (cd "$tmp/stamped-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; set -e; "$2"' bash "$PKGBUILD" "$fn") ||
             fail "${fn}() of a stamped $source_kind template failed in the checkout"
     done
 done
+# The recipe holds the name of the clone in double quotes, so one with an expansion is refused.
+sed -i "s|^  \"git+|  '\$(id)::git+|; s|^\(  '.*\)\"$|\1'|" "$PKGBUILD0"
+! PKG_SOURCE=signed-tag run_git || fail "mode_git took a clone name that holds an expansion"
+grep -Fq "clone '\$(id)'" "$tmp/git.err" || fail "mode_git does not name the refused clone: $(cat "$tmp/git.err")"
 
 # The copy rules of a generated template install to the paths of the release package in the -git
 # package too. The license directory stays per package.
@@ -1554,13 +1824,32 @@ generate_copy_template() {
     ) >"$tmp/gen.out" 2>"$tmp/gen.err" || { cat "$tmp/gen.err"; fail "gen_pkgbuild0 failed for $1"; }
     [[ -f "$AUR_DIR/.PKGBUILD.0.stamp" ]] || fail "the generated template of $1 has no stamp"
 }
-# Usage: staged_paths <recipe> <srcdir>; runs package() and lists the files it installs.
+# Usage: staged_paths <recipe> <srcdir>; runs the functions as makepkg does and lists the files package()
+# installs. After prepare() the recipe gets the version that its pkgver() prints, which the list leaves out.
 staged_paths() {
     rm -rf "$tmp/copy-pkg"
     mkdir -p "$tmp/copy-pkg"
     # shellcheck disable=SC2016 # The child shell expands these.
-    (cd "$2" && bash --noprofile --norc -c 'srcdir=$PWD pkgdir=$2; source "$1" && package' bash "$1" "$tmp/copy-pkg") >&2 || return 1
-    (cd "$tmp/copy-pkg" && find . -type f | LC_ALL=C sort)
+    (cd "$2" && bash --noprofile --norc -c '
+        srcdir=$PWD pkgdir=$2 CARCH=x86_64
+        cd "${1%/*}"
+        source "$1"
+        shopt -s extglob
+        : "${pkgbase:=$pkgname}"
+        set -e
+        for fn in prepare pkgver build check package; do
+            declare -F "$fn" >/dev/null || continue
+            cd "$srcdir"
+            if [[ "$fn" == pkgver ]]; then
+                version=$(pkgver)
+                shopt -u extglob
+                source <(sed "s/^pkgver=.*/pkgver=$version/; s/^pkgrel=.*/pkgrel=1/" "$1") || :
+                shopt -s extglob
+            else
+                "$fn"
+            fi
+        done' bash "$1" "$tmp/copy-pkg") >&2 || return 1
+    (cd "$tmp/copy-pkg" && find . -name .git -prune -o -type f -print | sed 's/\.r[0-9]*\.g[0-9a-f]*//g' | LC_ALL=C sort)
 }
 generate_copy_template demo
 cp "$PKGBUILD0" "$tmp/copy-release"
@@ -1572,19 +1861,26 @@ grep -Fqx '    copy_tree "lib" "usr/lib/$pkgname" "644" '"'\$pkgname'" "$PKGBUIL
 grep -Fqx '    copy_tree "bin" "usr/bin" "755"' "$PKGBUILD" || fail "a destination without \$pkgname changed"
 got="$(grep -F 'realpath -ez -- "$srcdir"' "$PKGBUILD0")" || fail "the release template has no source root check"
 grep -Fqx -- "$got" "$PKGBUILD" || fail "mode_git changed the generated source root check"
-mkdir -p "$tmp/copy-src/demo"
-cp -R "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices" "$PROJECT_ROOT/LICENSE" "$tmp/copy-src/demo/"
-# The release recipe enters its versioned directory: the same tree under the other name.
-ln -s demo "$tmp/copy-src/demo-$(sed -n 's/^pkgver=//p' "$PKGBUILD0")"
-release_paths="$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" || fail "package() of the release template failed"
-git_paths="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the -git recipe failed"
+# The release recipe has the tree in its versioned directory and the -git recipe has a clone, one commit later.
+mkdir -p "$tmp/release-src/demo-1.0.0" "$tmp/git-src"
+cp -R "$PROJECT_ROOT/lib" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/notices" "$PROJECT_ROOT/LICENSE" "$tmp/release-src/demo-1.0.0/"
+cp -R "$tmp/release-src/demo-1.0.0" "$tmp/git-src/demo"
+clone_git() { git -C "$tmp/git-src/demo" -c user.name=t -c user.email=t@example.com "$@" || exit 1; }
+clone_git init -q
+clone_git add .
+clone_git commit -q -m init
+clone_git tag v1.0.0
+clone_git commit -q --allow-empty -m next
+release_paths="$(staged_paths "$PKGBUILD0" "$tmp/release-src")" || fail "package() of the release template failed"
+git_paths="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "package() of the -git recipe failed"
 grep -Fqx ./usr/lib/demo/common.sh <<<"$git_paths" || fail "the -git package does not install usr/lib/demo/common.sh: $git_paths"
 grep -Fqx ./usr/share/licenses/demo-git/LICENSE <<<"$git_paths" || fail "the -git package lost its own license directory: $git_paths"
 [[ "${git_paths//licenses\/demo-git\//licenses/demo/}" == "$release_paths" ]] ||
     fail "the -git package installs '$git_paths', the release package '$release_paths'"
-touch "$tmp/copy-src/demo/bin/.gitkeep" "$tmp/copy-src/demo/bin/README.md"
-[[ "$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
-[[ "$(staged_paths "$PKGBUILD" "$tmp/copy-src")" == "$git_paths" ]] || fail "the -git package installs a placeholder or a page in usr/bin"
+touch "$tmp"/{release-src/demo-1.0.0,git-src/demo}/bin/{.gitkeep,README.md}
+cp -R "$tmp/git-src/demo" "$tmp/fresh-clone"
+[[ "$(staged_paths "$PKGBUILD0" "$tmp/release-src")" == "$release_paths" ]] || fail "the release package installs a placeholder or a page in usr/bin"
+[[ "$(staged_paths "$PKGBUILD" "$tmp/git-src")" == "$git_paths" ]] || fail "the -git package installs a placeholder or a page in usr/bin"
 # A line of the configuration sees the same name, so it finds the copied files. The license
 # directory stays per package, whoever writes it.
 cp "$AUR_DIR/aurgen.install.yaml" "$tmp/copy-rules.yaml"
@@ -1596,8 +1892,8 @@ check_own_line() {
     grep -Fqx "    $2" "$PKGBUILD0" || fail "the template lacks the $1 line: $2"
     run_git || fail "mode_git failed with the $1 line: $2"
     [[ "$(fn_body "${1/post_/}" | head -n 1)" == "$base_line" ]] || fail "the phase of the $1 line does not name the release package: $2"
-    release="$(staged_paths "$PKGBUILD0" "$tmp/copy-src")" || fail "package() of the release failed with the $1 line: $2"
-    git_pkg="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the -git recipe failed with the $1 line: $2"
+    release="$(staged_paths "$PKGBUILD0" "$tmp/release-src")" || fail "package() of the release failed with the $1 line: $2"
+    git_pkg="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "package() of the -git recipe failed with the $1 line: $2"
     [[ "$git_pkg" == *./usr/share/licenses/demo-git/LICENSE* && "${git_pkg//licenses\/demo-git\//licenses/demo/}" == "$release" ]] ||
         fail "with the $1 line $2 the -git package installs '$git_pkg', the release package '$release'"
 }
@@ -1612,8 +1908,6 @@ check_own_line post_package 'install -d "$pkgdir"/usr/share/{doc,licenses}/$pkgn
 check_own_line post_package 'dir="$pkgdir/usr/share/licenses"; install -Dm644 notices/NOTICE "$dir/$pkgname/EXTRA"'
 for fn in prepare build; do
     check_own_line "$fn" 'test "$pkgname" = demo'
-    # shellcheck disable=SC2016 # The child shell expands these.
-    (cd "$tmp/copy-src" && bash --noprofile --norc -c 'srcdir=$PWD; source "$1"; "$2"' bash "$PKGBUILD" "$fn") || fail "$fn() does not see the release name"
 done
 # Only the license and the source directory name the package: such a recipe needs no other name.
 cat > "$AUR_DIR/aurgen.install.yaml" <<'YAML'
@@ -1622,14 +1916,12 @@ executables:
   destination: usr/bin
   permissions: executable
 package:
-  source: signed-tag
   post_package:
     - install -Dm644 notices/NOTICE "$pkgdir/usr/share/licenses/$pkgname/EXTRA"
     - test "${pkgname%-git}" = demo
 YAML
 generate_copy_template demo
-grep -Fqx '    cd "$srcdir/$pkgname"' "$PKGBUILD0" || fail "the signed-tag template has no source cd"
-PKG_SOURCE=signed-tag run_git || fail "mode_git failed on a signed-tag template"
+run_git || fail "mode_git failed on a template that names the package in the license directory only"
 ! grep -Eq 'local pkgname=|_release_name=' "$PKGBUILD" || fail "mode_git set the release name in a recipe that does not use it"
 [[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote a license directory without need"
 cp "$tmp/copy-rules.yaml" "$AUR_DIR/aurgen.install.yaml"
@@ -1639,9 +1931,7 @@ PKGNAME=demo-git REPO_NAME=demo run_git || fail "mode_git failed for a package n
 ! grep -Fq 'local pkgname=' "$PKGBUILD" || fail "mode_git renamed a package named demo-git"
 [[ "$(grep -F usr/share/licenses "$PKGBUILD")" == "$(grep -F usr/share/licenses "$PKGBUILD0")" ]] || fail "mode_git rewrote the license directory of a package named demo-git"
 # The functions of a hand-written template see the release name too: backup= and package() name the
-# same file, and a helper, a here-document and a quoted text need no rewrite. Only the clone exists
-# from here on.
-rm "$tmp"/copy-src/demo-*
+# same file, and a helper, a here-document and a quoted text need no rewrite.
 generate_copy_template demo
 rm -f "$AUR_DIR/.PKGBUILD.0.stamp"
 cat > "$PKGBUILD0" <<'PKG'
@@ -1679,7 +1969,7 @@ EOF
 }
 PKG
 run_git || fail "mode_git failed on a hand-written template that names \$pkgname"
-got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "package() of the hand-written -git recipe failed"
+got="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "package() of the hand-written -git recipe failed"
 [[ "$got" == $'./etc/demo/demo.conf\n./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the hand-written -git recipe installs: $got"
 grep -Fqx 'exec cat /etc/demo/demo.conf' "$tmp/copy-pkg/usr/bin/demo" || fail "a here-document of package() does not name the release package"
 got="$(env -i PATH="$PATH" bash --noprofile --norc -c 'source "$1"; printf "%s\n" "$pkgname" "$pkgdesc" "$url" "${backup[@]}" "$_plain" "$_text" "$_more" "$_derived"' bash "$PKGBUILD")"
@@ -1697,11 +1987,11 @@ for fn in "package() { $text; } # {}" "package() ( $text )" "function package { 
     $'_enter() { cd "$srcdir/$pkgname-$pkgver"; }\npackage() { _enter || return; '"${text#*; }; }"; do
     { cat "$tmp/one-line"; printf '%s\n' "$fn"; } > "$PKGBUILD0"
     run_git || fail "mode_git failed on: $fn"
-    got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe failed for: $fn"
+    got="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "the -git recipe failed for: $fn"
     [[ "$got" == $'./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs '$got' for: $fn"
 done
-# Every path through the release directory leads to the clone, wherever the function is. Files beside
-# it, comments and quoted text keep their names.
+# Every path below the release directory leads to the clone, wherever the function is. Files beside it
+# and comments keep their names.
 sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
 cat > "$tmp/paths" <<'PKG'
 _doc() { install -Dm644 "$srcdir/$pkgname-$pkgver/notices/NOTICE" "$pkgdir/usr/share/doc/$pkgname/NOTICE"; }
@@ -1709,20 +1999,19 @@ package() {
     cd "$pkgdir"
     # from $srcdir/$pkgname-$pkgver/bin
     install -Dm755 $srcdir/$pkgname-$pkgver/bin/demo usr/bin/demo
-    cp -r $srcdir/$pkgname-$pkgver usr/src
     install -Dm644 "${srcdir}/${pkgname}-${pkgver//-/_}/LICENSE" "usr/share/licenses/$pkgname/LICENSE"
-    : "$srcdir/$pkgname" "$srcdir/$pkgname-$pkgver.conf" "$srcdir/$_other-$pkgver/x" '
-    $srcdir/$pkgname-$pkgver/x'
+    : "$srcdir/$pkgname" "$srcdir/$pkgname-docs-$pkgver"
     _doc
+    mkdir $pkgname && cd $pkgname && cd ../$pkgname && cd .. # stays
     cd $srcdir/$pkgname-$pkgver && install -Dm644 lib/common.sh "$pkgdir/usr/lib/$pkgname/common.sh"
 }
 PKG
 cat "$tmp/paths" >> "$PKGBUILD0"
 run_git || fail "mode_git failed on paths through the release directory"
-got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe does not find its files: $(sed -n '/^_doc()/,$p' "$PKGBUILD")"
-[[ "$(grep -v ^./usr/src/ <<<"$got")" == $'./usr/bin/demo\n./usr/lib/demo/common.sh\n./usr/share/doc/demo/NOTICE\n./usr/share/licenses/demo-git/LICENSE' && "$got" == *./usr/src/bin/demo* ]] ||
-    fail "the -git recipe installs: $got"
-[[ "$(grep -c -Fx -f <(sed -n '/#/p; /: "/p; /^    \$srcdir/p' "$tmp/paths") "$PKGBUILD")" == 3 ]] || fail "mode_git rewrote a path that does not lead through the release directory"
+got="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "the -git recipe does not find its files: $(sed -n '/^_doc()/,$p' "$PKGBUILD")"
+[[ "$got" == $'./usr/bin/demo\n./usr/lib/demo/common.sh\n./usr/share/doc/demo/NOTICE\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs: $got"
+[[ "$(grep -c -Fx -f <(sed -n '/#/p; /: "/p' "$tmp/paths") "$PKGBUILD")" == 3 ]] || fail "mode_git rewrote a path that does not lead through the release directory"
+! grep -Fq _name_clone "$PKGBUILD" || fail "the recipe renames the clone for paths below the release directory"
 # A license directory with a written name, or named at the top level, is the one of the release package.
 for text in '$_dest' 'usr/share/licenses/demo' 'usr/share/licenses/$_pkgname'; do
     sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
@@ -1730,20 +2019,235 @@ for text in '$_dest' 'usr/share/licenses/demo' 'usr/share/licenses/$_pkgname'; d
     [[ "$text" != '$_dest' ]] || echo '_dest="usr/share/licenses/$pkgname"' >> "$PKGBUILD0"
     printf 'package() {\n    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$pkgdir/%s/LICENSE"\n}\n' "$text" >> "$PKGBUILD0"
     run_git || fail "mode_git failed on a license directory named $text"
-    got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe failed for a license directory named $text"
+    got="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "the -git recipe failed for a license directory named $text"
     [[ "$got" == ./usr/share/licenses/demo-git/LICENSE ]] || fail "the -git recipe installs '$got' for a license directory named $text"
 done
 sed '/^_ldir=/,$d' "$tmp/one-line" > "$PKGBUILD0"
-printf '# See licenses.\npackage() { # installs\n    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"\n}\n' >> "$PKGBUILD0"
+printf '_text="https://www.gnu.org/licenses/gpl-3.0.txt" # share/licenses\npackage() { # installs\n    : licenses/MIT.txt\n    install -Dm644 "$srcdir/$pkgname-$pkgver/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"\n    install -Dm644 "$srcdir/$pkgname-$pkgver/notices/NOTICE" "$pkgdir/usr/share/licenses/$pkgbase/NOTICE"\n}\n' >> "$PKGBUILD0"
 run_git || fail "mode_git failed on the usual license directory"
 ! grep -Eq 'local pkgname=|mv -T' "$PKGBUILD" || fail "mode_git renamed the usual license directory"
 grep -Fqx 'package() { # installs' "$PKGBUILD" || fail "mode_git split a header with a comment"
 # A local source named after the package keeps the release name.
-touch "$tmp/copy-src/demo.desktop"
+touch "$tmp/git-src/demo.desktop"
 sed -i '/^package()/a\    install -Dm644 "$srcdir/$pkgname.desktop" -t "$pkgdir/usr/share/applications"' "$PKGBUILD0"
 run_git || fail "mode_git failed on a local source named after the package"
-got="$(staged_paths "$PKGBUILD" "$tmp/copy-src")" || fail "the -git recipe does not find a local source named after the package"
-[[ "$got" == $'./usr/share/applications/demo.desktop\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the -git recipe installs '$got' with a local source"
+got="$(staged_paths "$PKGBUILD" "$tmp/git-src")" || fail "the -git recipe does not find a local source named after the package"
+[[ "$got" == $'./usr/share/applications/demo.desktop\n./usr/share/licenses/demo-git/LICENSE\n./usr/share/licenses/demo-git/NOTICE' ]] || fail "the -git recipe installs '$got' with a local source"
+# The version of the -git package changes after prepare(), so the recipe names a versioned file as it is written.
+check_local_file() {
+    # shellcheck disable=SC2034 # mode_git reads it
+    local -a PKG_LOCAL_SOURCES=(demo demo.desktop "demo-$(uname -m).conf" demo-1.0.0-fix.patch fix-1.0.0.patch more-1.0.0-1.patch demo-1.0.0-l10n.tar.gz demo-1.0.0.zip po-1.0.0.txz db-1.0.0.tbz2 lib-1.0.0.tar one.conf two.conf)
+    local text='    cp "$srcdir/$pkgname.desktop" "$srcdir/$pkgname-$CARCH.conf" "../${pkgname}-$pkgver-fix.patch" "$srcdir/"fix-$pkgver.patch "$pkgname-$pkgver-l10n/"*.po "$srcdir/po-$pkgver/x" "$srcdir/db-$pkgver/x" "$srcdir/lib-$pkgver/x" "$srcdir/more-$pkgver-$pkgrel.patch" .
+    (cd "$srcdir"; patch -p1 -ifix-$pkgver.patch)
+    for _f in one.conf two.conf; do install "$srcdir/$_f" x; done'
+    local want='    cp "$srcdir/$pkgname.desktop" "$srcdir/$pkgname-$CARCH.conf" "../${pkgname}-1.0.0-fix.patch" "$srcdir/"fix-1.0.0.patch "$pkgname-1.0.0-l10n/"*.po "$srcdir/po-1.0.0/x" "$srcdir/db-1.0.0/x" "$srcdir/lib-1.0.0/x" "$srcdir/more-1.0.0-1.patch" .
+    (cd "$srcdir"; patch -p1 -ifix-1.0.0.patch)
+    for _f in one.conf two.conf; do install "$srcdir/$_f" x; done'
+    check_plain '    cd "$pkgname-$pkgver"'$'\n'"$text" '    cd "upstream-demo"'$'\n'"$want"
+    check_verbatim '    ls "$pkgname-$pkgver"'$'\n'"$text" "" '    ls "$pkgname-$pkgver"'$'\n'"$want"
+}
+check_local_file
+# So is the version in the names of the files that a source_<arch> array takes, wherever they stand, and in
+# the addresses, because a second build has the version of the first one.
+write_phases '    cp "$srcdir/model-$pkgver.bin" "$srcdir/$pkgname-$_ver.dat" "$srcdir/$pkgname-$pkgver-data/x" "$srcdir/$pkgname-$pkgver/x-$pkgver" "$srcdir/more-$pkgver.bin" y-$pkgver "${_extra[@]}" .' 'export _ver
+_extra=("model-$pkgver.bin" "x-$pkgver")
+_model=model-$pkgver.bin
+noextract=("$pkgname-$pkgver-data.zip")
+source_x86_64=("model-$pkgver.bin::https://example.org/$_ver/latest" # not y-$pkgver
+    "https://example.org/v$pkgver/$pkgname-$_ver.dat" $pkgname-"$pkgver"-data.zip)
+_after=(y-$pkgver)
+if true; then
+    source_x86_64+=("more-$pkgver.bin::https://example.org/more")
+fi'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a source_x86_64 array"
+want='_extra=("model-1.0.0.bin" "x-$pkgver")
+_model=model-1.0.0.bin
+noextract=("${pkgname%-git}-1.0.0-data.zip")
+source_x86_64=("model-1.0.0.bin::https://example.org/1.0.0/latest" # not y-$pkgver
+    "https://example.org/v1.0.0/${pkgname%-git}-1.0.0.dat" ${pkgname%-git}-"1.0.0"-data.zip)
+_after=(y-$pkgver)
+if true; then
+    source_x86_64+=("more-1.0.0.bin::https://example.org/more")
+fi'
+[[ "$(sed -n '/^_extra=/,/^$/p' "$PKGBUILD")" == "$want" ]] || fail "the files of a source_x86_64 array: $(sed -n '/^_extra=/,/^$/p' "$PKGBUILD")"
+want='    cp "$srcdir/model-1.0.0.bin" "$srcdir/$pkgname-1.0.0.dat" "$srcdir/$pkgname-1.0.0-data/x" "$srcdir/upstream-demo/x-$pkgver" "$srcdir/more-1.0.0.bin" y-$pkgver "${_extra[@]}" .'
+[[ "$(fn_body prepare)" == "$reread_lines"$'\n'*"$want" ]] || fail "prepare() with a source_x86_64 array: $(fn_body prepare)"
+[[ "$(fn_body build)" == *$'\n'"$want" ]] || fail "build() with a source_x86_64 array: $(fn_body build)"
+# A template can have a clone as its source already, without package.source. The clone keeps its name, unless the version is in it.
+for source_row in '$pkgname|$pkgname|demo|cd "$srcdir/$pkgname"|cd "$srcdir/demo"' '$pkgname|$pkgname-x|demo-x|cp -r $pkgname-x x' '$pkgname-git|$pkgname|demo-git|cp -r "$srcdir/$pkgname" x' '$pkgname|$pkgname-$pkgver||cp -r $pkgname-$pkgver x'; do
+    IFS='|' read -r text source_dir clone_name got want <<< "$source_row"
+    write_phases "    $got"
+    sed -i "s|^pkgname=.*|pkgname=${text/'$pkgname'/demo}|; s|^source=.*|source=(\"$source_dir::git+\$url.git#tag=v\$pkgver?signed\")|" "$PKGBUILD0"
+    for source_kind in '' signed-tag; do
+        PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_git || fail "mode_git failed on the source $source_dir::git+"
+        grep -Fq "source=(\"${clone_name:+$clone_name::}git+https://github.com/example/upstream-demo.git#" "$PKGBUILD" || fail "the clone of $source_dir::git+ has another name: $(grep ^source= "$PKGBUILD")"
+        [[ "$(fn_body build)" == *"    ${want:-$got}" && "$(grep -c '^_name_clone()' "$PKGBUILD")" == "$((${#clone_name} == 0))" ]] || fail "the functions of a template with the source $source_dir::git+: $(cat "$PKGBUILD")"
+    done
+done
+write_phases '    cd "$srcdir/demo"' 'source=("git+$url.git#tag=v$pkgver")'
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on the source git+"
+grep -Fq 'source=("demo::git+https://github.com/example/upstream-demo.git#' "$PKGBUILD" || fail "the clone of git+ has another name: $(grep ^source= "$PKGBUILD")"
+# However a template usually names the release directory, its -git recipe installs what the release
+# recipe does. The rows without $pkgver are of a signed tag, whose directory has no version.
+license='install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"'
+files='install -Dm755 bin/demo "$pkgdir/usr/bin/demo"; '"$license"
+for text in '_archive="$pkgname-$pkgver" # the release directory
+package() { cd "$_archive"; FILES; }' "_name='demo'"'
+package() { cd "$_name-$pkgver"; FILES; }' '_name=${pkgname#x-}
+_dir=${_name}-$pkgver/bin
+package() { cd "$srcdir"; cd $_dir && test -f demo; cd ..; install -Dm755 "$srcdir/$_name-$pkgver/bin/demo" "$pkgdir/usr/bin/demo"; LICENSE_LINE; }' '_name=demo
+_ver=${pkgver//_/-}
+package() { test -f ./$_name-$_ver/LICENSE; cd "$srcdir/$_name-$_ver"; FILES; }' '_pkgver=1.0.0
+package() { cd "$pkgname-$_pkgver"; FILES; }' '_prefix=x-
+[[ -n "${CARCH-}" ]] || exit 1
+package() { cd "${pkgname#$_prefix}-$pkgver"; test -d "$srcdir/${pkgname#${_prefix}}-$pkgver/bin"; FILES; }' '
+package() { cd "$pkgbase-$pkgver"; install -Dm755 bin/demo "$pkgdir/usr/bin/$pkgbase"; LICENSE_LINE; }' '
+package() { local dir="$pkgname-$pkgver" name='"'demo'"'; cd "$dir"; test -f LICENSE; cd "$srcdir/$name-$pkgver"; FILES; }' '
+_jar() { cp "$pkgname-$pkgver/bin/demo" "$pkgname-$pkgver.jar"; }
+build() { _jar; test -f "$pkgname-$pkgver-prepare.log"; }
+package() { test -f "$pkgname-$pkgver"*.jar; install -Dm755 "$(cat <<<"$pkgname-$pkgver").jar" "$pkgdir/usr/bin/demo"; cd "$pkgname-$pkgver"; LICENSE_LINE; }
+prepare() { rm -f "$pkgname-$pkgver"*.jar; echo x > "$pkgname-$pkgver-prepare.log"; test -f "$pkgname-$pkgver-prepare.log"; }' '
+_copy() { cp -r "$pkgname-$pkgver" "$pkgname-$pkgver-$1"; }
+_copies() { _copy qt; }
+prepare() { _copies; mv "$pkgname-$pkgver-qt/bin/demo" x; }
+package() { cd "$srcdir/$pkgname-$pkgver-qt"; install -Dm755 ../x "$pkgdir/usr/bin/demo"; LICENSE_LINE; }' '
+prepare() { cp -r "$pkgname-$pkgver" "$pkgname-$pkgver-qt"; }
+package() { for kind in qt; do cd "$srcdir/$pkgname-$pkgver-$kind"; done; FILES; }' '
+build() { cp -r "$pkgname-$pkgver"{,-qt}; }
+package() { cd "$srcdir/$pkgname-$pkgver-qt"; FILES; }' '
+prepare() { echo demo-x > "$pkgname-$pkgver/name"; grep -rl demo-x --include=name "$pkgname-$pkgver" | xargs -r sed -i "s/-x//"; }
+package() { cd "$pkgname-$pkgver"; install -Dm755 bin/demo "$pkgdir/usr/bin/$(<name)"; LICENSE_LINE; }' '
+prepare() { cd "$pkgname-$pkgver"; echo "$pkgname-$pkgver" > name; sed -i "s/$pkgname-$pkgver/demo/" name; }
+package() { cd "$pkgname-$pkgver"; install -Dm755 bin/demo "$pkgdir/usr/bin/$(<name)"; LICENSE_LINE; }' '
+build() { cd "$pkgname-$pkgver"; mkdir "$PWD/$pkgname-$pkgver"; cp bin/demo "$PWD/$pkgname-$pkgver/$pkgname-$pkgver"; }
+package() { cd "$pkgname-$pkgver"; for f in "$pkgname-$pkgver"/*; do f=${f##*/}; install -Dm755 bin/demo "$pkgdir/usr/bin/${f/$pkgname-$pkgver/$pkgname}"; done; LICENSE_LINE; }' '
+package() { for f in `find "$pkgname-$pkgver/bin" -name demo`; do install -Dm755 "$f" -t "$pkgdir/usr/bin"; done; cd "$pkgname-$pkgver"; LICENSE_LINE; }' '
+for _dir in x "$pkgname-$pkgver"; do :; done
+_bin() { install -Dm755 "$_dir/demo" "$pkgdir/usr/bin/demo"; }
+prepare() { mv "$pkgname-$pkgver/bin" .; }
+package() { for _dir in bin; do _bin; done; cd "$pkgname-$pkgver"; LICENSE_LINE; }' '
+prepare() { mkdir -p build/x; }
+build() { cd build/x; cp ../../$pkgname-$pkgver/bin/demo ../out; }
+package() { cd build; install -Dm755 out "$pkgdir/usr/bin/demo"; cd "../$pkgname-$pkgver"; LICENSE_LINE; }' '
+build() { mkdir -p build && cd build; cp "$srcdir/$pkgname-$pkgver/bin/demo" out; }
+package() { install -Dm755 build/out "$pkgdir/usr/bin/demo"; cd "$srcdir/$pkgname-$pkgver"; LICENSE_LINE; }' '
+build() { cd "$srcdir/"$pkgname-$pkgver; test -f LICENSE; cd "${srcdir}"/"${pkgname}-${pkgver}"; test -f LICENSE; }
+package() { cd "$srcdir"/$pkgname-$pkgver; FILES; test -f "$srcdir"/"$pkgname"-"$pkgver"/LICENSE; }' '
+package() { test -f "$srcdir/${pkgname%-git}-$pkgver/LICENSE"; cd "${pkgname%-bin}-$pkgver"; FILES; }' '
+check() {
+    for dir in $(tr : " " <<<"$srcdir/$pkgname-$pkgver/bin:$srcdir/$pkgname-$pkgver:"); do test -d "$dir"; done
+    test -d "$(sed "s#.*#$srcdir/$pkgname-$pkgver#" <<<x)"
+    test -d "$(cut -d= -f2 <<<"map=$srcdir/$pkgname-$pkgver=/usr/src")"
+}
+package() { cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+prepare() { cp -r "$pkgname-$pkgver"{,-qt}; mv "$pkgname-$pkgver-qt/bin/demo" "$srcdir/$pkgname-$pkgver-qt/bin/qt"; }
+package() { cd "$srcdir/$pkgname-$pkgver-qt"; install -Dm755 bin/qt "$pkgdir/usr/bin/demo"; LICENSE_LINE; }' '
+prepare() { mkdir "$pkgname-$pkgver/$pkgname"; mv "$pkgname-$pkgver/bin/demo" "$pkgname-$pkgver/$pkgname/x"; }
+_bin() { cd "$pkgname"; install -Dm755 x "$pkgdir/usr/bin/demo"; }
+package() { cd "$srcdir/$pkgname-$pkgver"; LICENSE_LINE; _bin; }' '
+prepare() { pushd "$pkgname-$pkgver" >/dev/null; mv LICENSE COPYING; popd >/dev/null; mv "$pkgname-$pkgver/COPYING" x; }
+build() { cd "$pkgname-$pkgver"; mv bin ..; cd ..; mv x "$pkgname-$pkgver/LICENSE"; cd "$pkgname-$pkgver"; cd - >/dev/null; mv bin "$pkgname-$pkgver"; }
+package() { cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+prepare() { echo x > "$pkgname-$pkgver/VERSION"; mkdir -p go/src; ln -rTsf "$pkgname-$pkgver" go/src/demo; }
+package() { cd go/src/demo; test -f VERSION; FILES; }' 'srcname="$pkgname-$pkgver"
+prepare() { test -d "$srcdir/$pkgname-$pkgver"; }
+package() { cd "$srcdir/$srcname"; FILES; }' '
+package() { cd "$srcdir/$pkgname-$pkgver"; FILES; cd "$pkgdir"; mkdir "$pkgname-$pkgver"; [[ "$(echo demo-1*)" == "demo-$pkgver" ]]; }' 'url="https://example.org/$pkgname"
+_repo=$(basename "$url")
+package() { cd "$_repo-$pkgver"; FILES; }' '_name=Demo
+_tag=v$pkgver
+package() { cd "$srcdir/${_name,,}-${_tag#v}"; FILES; }' '
+package() { find "$pkgname-$pkgver/bin" -name demo | while read -r f; do install -Dm755 "$f" "$pkgdir/usr/${f#$pkgname-$pkgver/}"; done; cd "$pkgname-$pkgver"; LICENSE_LINE; }' '
+prepare() { mv "$pkgname-$pkgver/bin" .; ln -s "$srcdir/bin" "$pkgname-$pkgver/bin"; }
+package() { case "$pkgname" in x) cd "$pkgname-$pkgver/x" ;; *) cd "$pkgname-$pkgver" ;; esac; FILES; }' '
+prepare() { for dir in a b; do mkdir $dir; cd $dir; touch x; cd ..; done; touch "$pkgname-$pkgver/LICENSE"; }
+package() { cd "$pkgname-$pkgver"; FILES; }' '
+_enter() { cd "$srcdir/$1"; }
+package() { for dir in "$pkgname-$pkgver"; do _enter "$dir"; done; _enter "$pkgname-$pkgver"; FILES; }' '
+_files() { cd "$pkgname-$pkgver"; FILES; }
+package() { _files; }' '
+package() { cd "$pkgname"; FILES; }' '
+package() { local names=("$pkgname"); install -Dm755 "$pkgname/bin/$names" "$pkgdir/usr/bin/demo"; install -Dm644 "$srcdir/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"; }' '
+package() { find $pkgname -name demo -type f -exec install -Dm755 {} -t "$pkgdir/usr/bin" ";"; cp -a "$pkgname" build; cd build; LICENSE_LINE; }' '
+package() { install -d "$pkgdir/usr/src"; cp -r "$pkgname-$pkgver" "$pkgdir/usr/src/"; cd "$pkgname-$pkgver"; FILES; }' '
+package() { cd "$pkgname-$pkgver"; install -d "$pkgdir/usr/src/$pkgname-$pkgver"; cp -r . "$pkgdir/usr/src/$pkgname-$pkgver/"; FILES; }' '
+build() { cd "$pkgname-$pkgver"; [[ "$(basename "$PWD")" == "$pkgname-$pkgver" && "${PWD##*/}" == "demo-$pkgver" ]]; }
+package() { cd "$pkgname-$pkgver"; FILES; }' '_rc=
+_ver=$pkgver
+[[ -z "$_rc" ]] || _ver=$pkgver-$_rc
+if !(( ${_ver%%.*} >= 2 )); then _low=$_ver; fi
+IFS=. read -r _major _rest <<< "$_ver"
+_opts=(--v=$_ver)
+_opts+=(--b)
+CFLAGS+=" -DV=$_rest"
+_here=${BASH_SOURCE[0]%/*}
+_beside=$(ls -d PKGBUILD.0 2>/dev/null)$PWD
+_base=${pkgbase:-$pkgname}
+prepare() { mkdir "stage-$_low"; echo "$pkgname $_major" "${_opts[@]}" > "stage-$_ver/x"; [[ "$CFLAGS" == *"$_rest" && x == @(x|y) && "$_beside" == "PKGBUILD.0$_here" && $_base == demo ]]; }
+package() { [[ "$(cat "stage-$pkgver/x")" == "demo 1 --v=$pkgver --b" ]]; cd "$srcdir/$pkgname-$pkgver"; FILES; }
+return 0' '_ver=${pkgver//_/-}
+_stages=("stage-$_ver" "$pkgname-$pkgver-old")
+prepare() { mkdir "${_stages[@]}"; echo "$_ver" > version; }
+package() { cd "stage-$pkgver"; [[ -d "../$pkgname-$pkgver-old" && "$(<../version)" == "$pkgver" ]]; cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+pkgver ()
+{
+    cd "$pkgname-$pkgver"
+    test ! -d .git || git log -1 --format=1.0.0.r1.g%h
+    test -d .git || echo 1.0.0
+}
+package() { cd "$pkgname-$pkgver"; FILES; }' '
+package() { cd demo-*/; [[ "$PWD" == *"-$pkgver" ]]; FILES; }' '
+_conf() { cd "$pkgname-$pkgver"; echo x > dkms.conf; }
+package() { install -d "$pkgdir/usr/src/$pkgname-$pkgver"; cd "$pkgdir/usr/src"; _conf; cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+prepare() { cd "$srcdir/$pkgname-$pkgver"; echo "$pkgver" > ../version; }
+package() { [[ "$(<version)" == "$pkgver" ]]; cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+pkgver() { [[ "$pkgname" == demo ]]; cd "$srcdir/$pkgname-$pkgver"; echo 1.0.0; }
+package() { cd "$srcdir/$pkgname-$pkgver"; FILES; }' '
+function pkgver { grep -q "" "$pkgname-$pkgver/LICENSE" && echo 1.0.0; }
+package() { cd "$pkgname-$pkgver"; FILES; }'; do
+    { sed '/^_ldir=/,$d' "$tmp/one-line"; printf '%s\n' "$text"; } > "$PKGBUILD0"
+    sed -i "s|FILES|$files|; s|LICENSE_LINE|$license|" "$PKGBUILD0"
+    row="$(mktemp -d "$tmp/row.XXXXXX")" || exit 1
+    mkdir "$row/git" || exit 1
+    cp -R "$tmp/release-src" "$row/release" || exit 1
+    cp -R "$tmp/release-src/demo-1.0.0" "$row/release/demo" || exit 1
+    kind=release clone_dir=upstream-demo
+    [[ "$text" == *pkgver* ]] || kind=signed-tag clone_dir=demo
+    cp -R "$tmp/fresh-clone" "$row/git/$clone_dir" || exit 1
+    PKG_SOURCE="$kind" REPO_NAME=upstream-demo run_git || fail "mode_git failed on: $text"
+    want="$(staged_paths "$PKGBUILD0" "$row/release")" || fail "the release recipe failed for: $text"
+    [[ "$want" == *./usr/bin/demo$'\n'*./usr/share/licenses/demo/LICENSE* ]] || fail "the release recipe installs '$want' for: $text"
+    got="$(staged_paths "$PKGBUILD" "$row/git")" || fail "the -git recipe failed for: $text"
+    [[ "$got" == "${want/licenses\/demo/licenses\/demo-git}" ]] || fail "the -git recipe installs '$got' for: $text"
+done
+! grep -q '^pkgver()' "$PKGBUILD" || fail "the recipe has a second pkgver()"
+# makepkg keeps $srcdir. A later build finds the clone under the name of the last version, and a path from then,
+# as in the cache of CMake, still leads to it.
+{
+    sed '/^_ldir=/,$d' "$tmp/one-line"
+    printf 'build() { cd "$pkgname-$pkgver"; [[ -f cache ]] || echo "$PWD" > cache; [[ "$(<cache)" -ef . ]]; cd ..; cp -r "$pkgname-$pkgver" "copy-$pkgver"; }\n'
+    printf 'package() { cd "copy-$pkgver"; %s; }\n' "$files"
+} > "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a copy of the source directory"
+mkdir "$tmp/again"
+cp -R "$tmp/fresh-clone" "$tmp/again/upstream-demo"
+for run in first second third fourth; do
+    got="$(staged_paths "$PKGBUILD" "$tmp/again")" || fail "the $run build failed"
+    [[ "$got" == $'./usr/bin/demo\n./usr/share/licenses/demo-git/LICENSE' ]] || fail "the $run build installs: $got"
+    [[ "$run" != second ]] || (cd "$tmp/again/upstream-demo" && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m later) || exit 1
+done
+for text in 'd demo-1.0.0.r2.g*' 'l demo-1.0.0.r1.g*' 'l upstream-demo'; do
+    [[ -d "$(find "$tmp/again" -maxdepth 1 -type "${text%% *}" -name "${text#* }")" ]] || fail "the clone and its links have other names: $(ls -l "$tmp/again")"
+done
+# The version can be computed, and a template whose top-level lines fail is refused.
+prepare_repo "$tmp/computed-version" main origin
+sed -i 's|^pkgver=.*|_pkgver=1.0.0-1\npkgver=${_pkgver//-/_}|' "$PKGBUILD0"
+printf '\nbuild() {\n    cd "$srcdir/$pkgname-$pkgver"\n}\n' >> "$PKGBUILD0"
+REPO_NAME=upstream-demo run_git || fail "mode_git failed on a computed version"
+[[ "$(fn_body build)" == '    cd "$srcdir/upstream-demo"' ]] || fail "build() does not enter the clone with a computed version: $(fn_body build)"
+sed -i '1i exit 1' "$PKGBUILD0"
+! run_git || fail "mode_git took a template whose top-level lines fail"
+grep -Fq 'gives no pkgver' "$tmp/git.err" || fail "wrong refusal of a failing template: $(cat "$tmp/git.err")"
 
 # pkgrel comes from the published <name>-git AUR clone, as in aur mode: an unchanged recipe keeps
 # the published pkgrel, a changed one gets the next, another pkgver starts at 1, and without a

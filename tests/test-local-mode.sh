@@ -245,13 +245,29 @@ for source_row in 'release|demo-1.0.0' 'archive|upstream-demo-1.0.0' 'signed-tag
     done
 done
 
-# A template that enters another directory is refused only when no variable of its own may name the
-# right one, and quotes around parts of the name do not hide it.
-# Usage: expect_source_check <ok|warn|refuse> <body of build()>
+# The source entry of an archive or a signed tag, which the published recipe keeps, can name another directory.
+for source_row in 'archive|TestPkg-1.0.0-rc1|https://github.com/example/TestPkg/archive/refs/tags/v${pkgver}-rc1.tar.gz' \
+    'archive|TestPkg-version-1.0.0|https://github.com/example/TestPkg/archive/version-$pkgver/$pkgname.tar.gz' \
+    'archive|TestPkg-1.0.0-rc2|demo.conf" "https://github.com/example/TestPkg/archive/v$pkgver-rc2.zip' \
+    'archive|TestPkg-1.0.0-rc3|https://codeload.github.com/example/TestPkg/tar.gz/refs/tags/v$pkgver-rc3' 'signed-tag|Tool|git+https://github.com/example/Tool.git#tag=v$pkgver' \
+    'signed-tag|src|src::git+$url.git#tag=v$pkgver?signed'; do
+    IFS='|' read -r source_kind source_dir entry <<< "$source_row"
+    sed -i "s|^  \"[^\"]*\"|  \"$entry\"|" "$PKGBUILD0"
+    sed -i "s|^    cd .*|    cd \"\$srcdir/$source_dir\"|" "$PKGBUILD0"
+    PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_local || fail "mode_local failed for $entry"
+    ! grep -F 'the directory that holds the source' "$tmp/local.out" || fail "mode_local does not know the directory of $entry"
+    list_tar "$PROJECT_ROOT" || fail "tar -tzf failed for $entry"
+    grep -Fxq "$source_dir/payload.txt" "$tmp/list" || fail "the tarball for $entry should unpack into $source_dir"
+done
+
+# A template that enters another directory is refused only when a function sets a variable that may
+# name the right one, and quotes around parts of the name do not hide it.
+# Usage: expect_source_check <ok|warn|refuse> <body of build()> [top-level lines]
 expect_source_check() {
     local got=ok
     write_pkgbuild0 "$tmp/PKGBUILD.check" "$2"
-    PKGNAME=demo PKGVER=1.0.0 aurgen_check_source_dir local "$tmp/PKGBUILD.check" >|"$tmp/check.out" 2>&1 || got=refuse
+    printf '%s\n' "${3-}" >> "$tmp/PKGBUILD.check"
+    PKGVER=1.0.0 aurgen_check_source_dir local "$tmp/PKGBUILD.check" demo-1.0.0 >|"$tmp/check.out" 2>&1 || got=refuse
     [[ "$got" == refuse || ! -s "$tmp/check.out" ]] || got=warn
     [[ "$got" == "$1" ]] || fail "source directory check: $got, expected $1, for: $2" "$tmp/check.out"
 }
@@ -261,6 +277,15 @@ expect_source_check warn $'    cd "$srcdir/build"\n    cmake "../$name-$pkgver"'
 expect_source_check warn '    cd "$srcdir/$_name"'
 expect_source_check refuse $'    cd "$srcdir/Demo-$pkgver"\n    make DESTDIR="$pkgdir" "$(nproc)" $1 install'
 expect_source_check refuse '    cd ${srcdir}/build && make'
+expect_source_check ok '    cd "$_archive"' $'_name=demo\n_archive="${_name}-$pkgver" # the release directory'
+expect_source_check ok '    cd "$srcdir/$srcname"' 'srcname=$pkgname-$pkgver'
+expect_source_check refuse '    cd "$srcdir/$_name-$pkgver"' '_name=tool'
+expect_source_check ok '    cd "$srcdir/$_name-$pkgver"' '_name=$(basename /tmp/demo)'
+expect_source_check ok '    cd "$srcdir/${_name,,}-${_tag#v}"' $'_name=Demo\n_tag=v$pkgver'
+# The template is read in its own directory, as makepkg does.
+printf 'demo-1.0.0\n' > "$tmp/dir.txt"
+expect_source_check ok '    cd "$srcdir/$_dir"' '_dir=$(<dir.txt)'
+expect_source_check ok '    cd "$srcdir/$_dir"' '_dir=$(<"$startdir/dir.txt")'
 
 # The local tarball leaves out what git archive leaves out: export-ignore files and everything
 # below an export-ignore directory. A signed-tag recipe checks out the whole tag.

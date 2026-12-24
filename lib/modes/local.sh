@@ -116,8 +116,8 @@ mode_local() {
     
     # The published source unpacks into the same directory, so this build tests its layout.
     local source_dir
-    source_dir=$(aurgen_source_dir)
-    aurgen_check_source_dir local "$PKGBUILD0" || exit 1
+    source_dir=$(aurgen_source_dir "$PKGBUILD0")
+    aurgen_check_source_dir local "$PKGBUILD0" "$source_dir" || exit 1
 
     local list_file=""
     local tar_status=0

@@ -106,114 +106,210 @@ _git_depends_has_git() {
     ' "$src_pkgbuild"
 }
 
-# Rewrite PKGBUILD.0 into a VCS (-git) PKGBUILD at $2.
-# makepkg clones a git source into $srcdir/<repo>, not the archive tree.
+# Print the names of what the top-level lines of a template make from pkgver and pkgrel, separated by | and an exported
+# variable with a = behind it. These lines run in a shell of their own, as makepkg runs them: as they are, with another
+# pkgrel, and with another pkgver and the pkgrel=1 that makepkg sets with it. A function from another file can use both;
+# it has a ! before its name.
+_git_pkgver_names() {
+    local values
+    for values in '' pkgrel=94 'pkgver=99.98.97.r96.g95 pkgrel=1'; do
+        # The template cannot set a readonly variable; its next lines run all the same.
+        # shellcheck disable=SC2016 # the inner shell expands them
+        env -i PATH="$PATH" CARCH="$(uname -m)" bash --noprofile --norc -c '
+            cd -- "$(dirname -- "$0")" && startdir=$PWD
+            [[ -z "$1" ]] || readonly $1
+            . "./${0##*/}" &>/dev/null </dev/null
+            declare -p
+            shopt -s extdebug # declare -F names the file, too
+            for name in $(compgen -A function); do
+                [[ "$(declare -F "$name")" == *" ./${0##*/}" ]] || echo "declare -- !$name=$pkgver"
+            done
+        ' "$1" "$values"
+    done | LC_ALL=C sort | uniq -c |
+        sed -nE '/^ *3 /d; s/^ *[0-9]+ declare -[^ ]*x[^ ]* ([^=]+=).*/\1/p; s/^ *[0-9]+ declare -[^ ]+ ([^=]+)=.*/\1/p' |
+        grep -vxE 'pkgver|source' | paste -sd '|'
+}
+
+# Rewrite PKGBUILD.0 into a VCS (-git) PKGBUILD at $2: a clone of the repo, in $srcdir/$7, takes the
+# place of the release directory, which has one of the names in $8. $9 is the version in that name.
+# Where the functions only enter the directory or name a path below "$srcdir/$pkgname-$pkgver", they
+# get the name of the clone. Any other use, such as cp -r "$pkgname-$pkgver", leaves them all as they
+# are, and the clone gets the name of the release directory when the package is built.
 # $pkgname keeps naming the release package, so that both packages install the same paths; only the
 # license directory is per package.
 _git_write_pkgbuild() {
     local src_pkgbuild="$1" dest="$2" pkgname_short="$3" repo_name="$4" default_branch="$5"
-    local depends_has_git="$6" local_entries="" local_skips="" local_name base=1
+    local depends_has_git="$6" clone="$7" release_dirs="$8" version="$9" local_entries="" local_skips="" local_name local_names="" base=1 warning
     # package.local_sources follow the git source; their b2sums stay SKIP until pinned.
     for local_name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
         local_entries+=" '$local_name'"
         local_skips+=' "SKIP"'
+        local_names+=" $local_name"
     done
     # A release package named <name>-git already uses the name this recipe gets.
     [[ "$(_git_pkgbuild_value "$src_pkgbuild" pkgname)" != *-git ]] || base=0
-    LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
+    warning=$(AURGEN_VALUES="$(aurgen_template_values "$src_pkgbuild")" LC_ALL=C awk -v gh_user="$GH_USER" -v pkgname_short="$pkgname_short" -v repo_name="$repo_name" \
         -v branch="$default_branch" -v depends_has_git="$depends_has_git" -v sq="'" \
         -v local_entries="$local_entries" -v local_skips="$local_skips" \
-        -v base="$base" \
+        -v base="$base" -v clone="$clone" -v release_dirs="$release_dirs" -v version="$version" -v local_names="$local_names" \
+        -v pkgver_names="$(_git_pkgver_names "$src_pkgbuild")" \
         "${_GIT_AWK_PKGBUILD_HELPERS}"'
-        # Index after the path component at i. It ends at a character of <stop> outside an expansion.
-        function comp_end(line, i, stop,    n, c, d) {
-            n = length(line); d = 0
-            for (; i <= n; i++) {
-                c = substr(line, i, 1)
-                if (c == "\\") { i++; continue }
-                if (d == 0 && c ~ stop) break
-                if (c == "{" && substr(line, i - 1, 1) == "$") d++
-                else if (c == "}" && d > 0) d--
+        # Find what needs another spelling in a line: M places, from M_FROM[i] up to M_TO[i], and M_NEW[i] takes
+        # their place. In the name of a file beside the source the version is written out. In a function the
+        # clone takes the place of the release directory (dir), or plain becomes 0. <first> is 1 on the first
+        # command of a phase, which runs in $srcdir. Returns 1 when there is more than a header, blanks and a comment.
+        function find_names(line, first,    text, i, j, k, n, name, found, before, rest, sure, word, globbed, starts) {
+            M = 0
+            if (L_open) line = sprintf("%" L_open "s", "") substr(line, L_open + 1)
+            if (L_code) line = strip_comment(line)
+            text = expand(line)
+            for (i = 1; i <= length(text); i = n) {
+                n = i + 1
+                before = substr(text, 1, i - 1)
+                rest = substr(text, i)
+                found = ""
+                # After an option letter, too, as in patch -ifix-$pkgver.patch.
+                for (name in local_file)
+                    if (index(rest, name) == 1 && substr(rest, length(name) + 1) !~ /^[A-Za-z0-9_.@+-]/ &&
+                        before ~ /(^|[^A-Za-z0-9_.@+-]|[[:space:]]-[A-Za-z])$/ && !(name == pkgname_short "-" version && before ~ below_pkgdir)) found = name
+                if (found != "") {
+                    n = i + length(found)
+                    for (j = i; j < n; j = k) {
+                        for (k = j + 1; k < n && X_AT[k] == X_AT[j]; ) k++
+                        if (uses_pkgver(substr(line, X_AT[j], X_AT[k] - X_AT[j]))) add_name(j, k, substr(text, j, k - j))
+                    }
+                    continue
+                }
+                if (!L_fn) continue
+                # Only the shell knows the name before this version, or the version behind this name.
+                if (base_dir != dir && index(rest, substr(dir, length(base_dir))) == 1 && before ~ /(^|[$][A-Za-z0-9_]+|[^A-Za-z0-9_.@+-])$/) plain = 0
+                # In a path below $pkgdir it is what the package installs.
+                if (index(rest, base_dir) != 1 || before ~ below_pkgdir) continue
+                for (k = length(base_dir) + 1; k <= length(dir) && substr(rest, k, 1) == substr(dir, k, 1); ) k++
+                starts = (before ~ (srcdir "$") || before ~ /(^|[^]A-Za-z0-9_.@+}\/-])(\.\.?\/+)*$/)
+                globbed = (substr(rest, k, 1) ~ /[][*?]/)
+                if (globbed) {
+                    # "$srcdir/$pkgname-"*/ is the release directory, man/$pkgname-*.1 is something else.
+                    match(rest, /^[][A-Za-z0-9_.@+*?!^:-]+/)
+                    word = substr(rest, 1, RLENGTH)
+                    k = RLENGTH + 1
+                    if (!is_name(word, dir)) continue
+                    if (starts) glob = 1
+                    for (name in local_file) if (is_name(word, name)) plain = 0
+                } else if (k <= length(dir)) {
+                    if (index("{$\\" bq, substr(rest, k, 1)) || (k == length(base_dir) + 1 && substr(rest, k, 1) !~ /[A-Za-z0-9_.@+-]/)) plain = 0
+                    continue
+                }
+                n = i + k - 1
+                rest = substr(text, n)
+                # In a here-document or single quotes and behind a backslash it is text.
+                word = substr(line, 1, X_AT[i] - 1)
+                sure = (L_code && gsub(sq, "", word) % 2 == 0 && before !~ /\\[$][{]?srcdir[^\/]*\/+$/ &&
+                    (rest ~ /^\/+[^\/[:space:];&|()<>]/ && before ~ (srcdir "$") ||
+                    rest ~ /^([\/[:space:];&|)<>]|$)/ && (before ~ ("(^|[;&|({[:space:]])" enter srcdir "$") || first && before ~ ("^[[:space:]]*" enter "$"))))
+                if (!(sure || keeps && (rest ~ /^\// && starts && before !~ /(^|[^A-Za-z0-9_])ln[[:space:]]/ || before ~ (srcdir "$"))) || !add_name(i, n, clone)) plain = 0
+                # How the template spells the name, with pkgver (1) or without it (0), best at the start of a path.
+                if (globbed || rest !~ /^([\/[:space:];&|)<>]|$)/) continue
+                for (k = n; X_AT[k] == X_AT[n - 1]; ) k++
+                word = substr(line, X_AT[i], X_AT[k] - X_AT[i])
+                gsub("[\"" sq "]", "", word)
+                k = (uses_pkgver(word) > 0)
+                if (X_AT[i] == X_AT[i - 1]) word = (k ? base_dir "$pkgver" : dir)
+                sure = (sure || before ~ (srcdir "$") ? 3 : !starts ? .5 : rest ~ /^\// ? 2 : 1)
+                if (sure > spelled[k] + 0) {
+                    spelling[k] = word
+                    spelled[k] = sure
+                }
             }
-            return i
+            # A directory or a name that only the shell knows.
+            line = text
+            gsub(/[$](srcdir|pkgdir|startdir|OLDPWD|[{]((srcdir|pkgdir|startdir)[^{}]*|OLDPWD)[}])/, "", line)
+            if (L_fn && (text ~ /[#%|^][$][{]?srcdir/ ||
+                line ~ ("(^|[;&|({[:space:]])" cd "[$]|[$}][A-Za-z0-9_]*-[$]|%s-%s|basename[^;|&]*(PWD|pwd)|[{](OLD)?PWD[^}]"))) plain = 0
+            return line ~ /[^[:space:]]/
         }
-        # Split a cd into "$srcdir/..." or "${srcdir}/..." at the start of line into CD_PRE (through
-        # the slash after srcdir), CD_COMP (its first component) and CD_REST.
-        function cd_parts(line,    i) {
-            if (match(line, /^[[:space:]]*cd "\$srcdir\//)) CD_BRACED = 0
-            else if (match(line, /^[[:space:]]*cd "\$\{srcdir\}\//)) CD_BRACED = 1
-            else return 0
-            CD_PRE = substr(line, 1, RLENGTH)
-            i = comp_end(line, RLENGTH + 1, "[/\"]")
-            CD_COMP = substr(line, RLENGTH + 1, i - RLENGTH - 1)
-            CD_REST = substr(line, i)
+        # Note that <new> takes the place of the characters <i> to <n> - 1 of the expanded line. Returns 0 when
+        # they begin or end within an expansion.
+        function add_name(i, n, new) {
+            if (X_AT[i] == X_AT[i - 1] || X_AT[n] == X_AT[n - 1]) return 0
+            M_FROM[++M] = X_AT[i]
+            M_TO[M] = X_AT[n]
+            M_NEW[M] = new
             return 1
         }
-        # A primary archive root: the package or repo name, optionally followed by its version.
-        function primary_root(comp,    t) {
-            t = comp
-            gsub(/\$\{_?pkgver[^}]*\}/, "$pkgver", t)
-            gsub(/\$_pkgver/, "$pkgver", t)
-            gsub(/\$\{(_?pkgname|pkgbase)\}/, "$pkgname", t)
-            gsub(/\$(_pkgname|pkgbase)/, "$pkgname", t)
-            if (match(t, /[-_]v?\$pkgver$/)) t = substr(t, 1, RSTART - 1)
-            return (t == "$pkgname" || t == pkgname_short || t == repo_name)
-        }
-        # A cd into the source root. In a phase its first component names the version or the
-        # package, as write_source_cd writes it; cd "$srcdir/vendor" is not one. A helper only
-        # enters the primary package root, never a staging tree such as stage-$pkgver.
-        function is_root_cd(line, phase) {
-            if (!cd_parts(line)) return 0
-            if (!phase) return primary_root(CD_COMP)
-            return (CD_COMP ~ /pkgver/ || CD_COMP == "$pkgname" || CD_COMP == "${pkgname}")
-        }
-        # Split a cd into the relative release directory, such as cd "$pkgname-$pkgver", into the
-        # CD_PRE and CD_REST of the matching cd "$srcdir/<repo>". Quotes are optional, and a path
-        # below the directory stays in CD_REST.
-        function rel_cd_parts(line) {
-            if (!match(line, /^[[:space:]]*cd[[:space:]]+/)) return 0
-            sc_comp(line, RLENGTH + 1)
-            if (W_COMP !~ /pkgver/ || !primary_root(W_COMP)) return 0
-            match(line, /^[[:space:]]*/)
-            CD_PRE = substr(line, 1, RLENGTH) "cd \"$srcdir/"
-            CD_REST = (W_INQ ? "" : "\"") substr(line, W_END)
-            return 1
-        }
-        # Point every other phase word that names the relative release directory, such as
-        # cmake -S "$pkgname-$pkgver", at the clone. The scanner picks the words (L_word). A cd that
-        # starts the line is left to flush_func, and an unbraced $pkgname_ is another variable.
-        function clone_words(line,    i, pre, n) {
-            for (i = L_words; i >= 1; i--) {
-                pre = substr(line, 1, L_word[i] - 1)
-                if (pre ~ /^[[:space:]]*cd[[:space:]]+$/) continue
-                sc_comp(line, L_word[i])
-                if (W_COMP !~ /pkgver/ || W_COMP ~ /^\$(_?pkgname|pkgbase)_/ || !primary_root(W_COMP)) continue
-                n = length(line)
-                line = pre "\"$srcdir/" repo_name (W_INQ ? "" : "\"") substr(line, W_END)
-                if (L_word[i] < L_close) L_close += length(line) - n
+        # The line with what find_names() found, or without the name of the clone.
+        function swap_names(line, all,    i, old) {
+            for (i = M; i >= 1; i--) {
+                if (!all && M_NEW[i] == clone) continue
+                old = substr(line, M_FROM[i], M_TO[i] - M_FROM[i])
+                # Keep the quotes balanced.
+                line = substr(line, 1, M_FROM[i] - 1) M_NEW[i] ((gsub(/"/, "", old) % 2) ? "\"" : (gsub(sq, "", old) % 2) ? sq : "") substr(line, M_TO[i])
             }
             return line
         }
-        # Point every path through the release directory, such as "$srcdir/$pkgname-$pkgver/LICENSE",
-        # at the clone. A cd "$srcdir/..." that starts the line is left to flush_func.
-        function clone_paths(line,    i, end, comp) {
-            i = 1
-            while (match(substr(line, i), /\$(srcdir|\{srcdir\})"?\/"?/)) {
-                comp = substr(line, 1, i + RSTART - 2)
-                i += RSTART + RLENGTH - 1
-                if (comp ~ /^[[:space:]]*cd "$/) continue
-                end = comp_end(line, i, "[/\"[:space:];&|()<>]")
-                comp = substr(line, i, end - i)
-                if (comp !~ /pkgver/ || !primary_root(comp)) continue
-                line = substr(line, 1, i - 1) repo_name substr(line, end)
-                if (i < L_close) L_close += length(repo_name) - length(comp)
-            }
-            return line
+        # The name of a release directory up to the version. The tag in the name of an archive, as in
+        # demo-1.0.0-rc1, can differ from the version.
+        function before_version(name,    i) {
+            i = length(name) - length(version)
+            if (substr(name, i + 1) != version) i = index(name, "-" substr(version, 1, 2))
+            return i ? substr(name, 1, i) : name
         }
-        # A top-level line with $pkgname replaced by the name of the release package. In single quotes
-        # and comments it is plain text, and before a word character it is another variable. An
-        # expansion with an operator reads the name from a variable. <top> is the quote that is open
-        # where the line starts.
+        # Whether <word>, which can be a glob, stands for <name>. A glob holds no other special character.
+        function is_name(word, name) {
+            if (word !~ /[][*?]/) return word == name
+            gsub(sq, sq "\\" sq sq, name)
+            return !system("case " sq name sq " in " word ") ;; *) exit 1 ;; esac")
+        }
+        # A file beside the source. An archive unpacks into a directory of its name.
+        function add_file(name) {
+            local_file[name]
+            if (sub(/[.](tar([.][a-z0-9]+)?|t[a-z]z[0-9]?|zip)$/, "", name)) local_file[name]
+        }
+        # Note what a line of a function sets: the words with a = before a command, and those after local, read, for and
+        # the like.
+        function note_set(line,    c, i, n, all, cmd, word) {
+            for (c = split(unquoted(line), cmd, /[;&|(){]+/); c > 0; c--) {
+                all = index(line, "((")
+                n = split(cmd[c], word, /[[:space:]]+/)
+                for (i = 1; i <= n; i++) {
+                    if (all || word[i] ~ /^[A-Za-z_][A-Za-z0-9_]*([[][^]]*[]])?[+]?=/) {
+                        if (match(word[i], /^[A-Za-z_][A-Za-z0-9_]*/)) set_in_fn[substr(word[i], 1, RLENGTH)]
+                    } else if (word[i] ~ /^(local|declare|typeset|export|readonly|read|mapfile|readarray|for|select|getopts|unset|let|eval)$/ || word[i] word[i + 1] == "printf-v") all = 1
+                    else if (word[i] != "" && word[i] !~ /^(if|while|until|then|do|else|elif|!|time|command|builtin)$/) break
+                }
+            }
+        }
+        # 2 when <text> uses pkgrel or a variable that a top-level line makes from pkgver, 1 when it uses pkgver itself.
+        function uses_pkgver(text) {
+            return (pkgver_names != "" && text ~ "(^|[^A-Za-z0-9_])(" pkgver_names ")([^A-Za-z0-9_]|$)") ? 2 : text ~ /[$][{]?pkgver([^A-Za-z0-9_]|$)/
+        }
+        # The function that gives the clone the name of the release directory.
+        function print_name_clone(    k) {
+            # The spelling that is the surest to name the directory, on a tie the one with pkgver.
+            k = (spelled[1] + 0 >= spelled[0] + 0)
+            print "\n# The functions above are those of the release package and use the name of its source directory."
+            print "# The clone gets that name, and links stay in place of the old one for makepkg and pkgver()."
+            print "_name_clone() ("
+            print "    cd \"$srcdir\""
+            print "    new=\"" ((k in spelling) ? spelling[k] : base_dir "$pkgver") "\" old=$(readlink " clone " || echo " clone ")"
+            print "    new=${new%%/*}"
+            print "    if [[ \"$old\" != \"$new\" && -d \"$old\" ]]; then"
+            print "        [[ ! -L \"$new\" ]] || rm \"$new\""
+            print "        mv -T \"$old\" \"$new\""
+            # A build directory in the clone can hold its old path. A glob would find that link, too.
+            if (!glob) print "        ln -sfnT \"$new\" \"$old\""
+            print "        ln -sfnT \"$new\" " clone
+            print "    fi"
+            if (spelled[!k] > 1) {
+                print "    ln -sfnT \"$new\" \"" spelling[!k] "\""
+                print "names its source directory with and without $pkgver, as " spelling[1] " and " spelling[0] ". Those are two names in the -git package, and " spelling[!k] " is only a link there: use $pkgver in both." > "/dev/stderr"
+            }
+            print ")"
+        }
+        # A top-level line with $pkgname and $pkgbase replaced by the name of the release package. In
+        # single quotes and comments it is plain text, and before a word character it is another
+        # variable. An expansion of one of them with an operator reads the name from a variable. <top> is
+        # the quote that is open where the line starts.
         function base_name(s, top,    out, i, n, c, word) {
             if (top != sq && top != "\"") top = ""
             n = length(s)
@@ -226,71 +322,31 @@ _git_write_pkgbuild() {
                 if (c == top) top = ""
                 else if (top == "" && (c == sq || c == "\"")) top = c
                 else if (top == "" && c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/)) return out substr(s, i)
-                else if (top != sq && match(substr(s, i), /^\$(pkgname|\{pkgname\})/)) {
+                else if (top != sq && match(substr(s, i), /^\$(pkg(name|base)|\{pkg(name|base)\})/)) {
                     word = substr(s, i, RLENGTH)
                     i += RLENGTH - 1
-                    c = ((word ~ /\}$/ || substr(s, i + 1, 1) !~ /[A-Za-z0-9_]/) ? "${pkgname%-git}" : word)
+                    c = ((word ~ /\}$/ || substr(s, i + 1, 1) !~ /[A-Za-z0-9_]/) ? "${pkg" (word ~ /name/ ? "name" : "base") "%-git}" : word)
                 } else if (top != sq && substr(s, i) ~ "^" operator_form) {
                     c = (substr(s, i + 2, 1) == "#" ? "${#" : "${")
                     i += length(c) + 6
-                    c = c "_release_name"
+                    c = c "_release_" substr(s, i - 3, 4)
                 }
                 out = out c
             }
             return out
         }
         # True when a function line uses $pkgname as the name of the project, or spells the license
-        # directory in a way of its own. "licenses/$pkgname" and a source directory that will be the
-        # clone do not count.
+        # directory in a way of its own. "licenses/$pkgname" does not count.
         function names_project(s) {
             if (s ~ /^[[:space:]]*#/) return 0
-            gsub(/\$\{pkgname%-git\}/, "", s)
+            gsub(/\$\{pkg(name|base)%-git\}/, "", s)
             gsub(license_dir, "", s)
-            gsub(/(^|[[:space:]]|\$(srcdir|\{srcdir\})\/)"?\$(pkgname|\{pkgname\})[-_]v?\$(pkgver|\{pkgver\})/, "", s)
-            sub(/^[[:space:]]*cd "\$(srcdir|\{srcdir\})\/\$(pkgname|\{pkgname\})/, "", s)
-            return (s ~ /licenses\/"?[$A-Za-z0-9_]|\$\{?[!#]?pkgname([^A-Za-z0-9_]|$)/)
+            return (s ~ /share\/licenses\/"?[$A-Za-z0-9_]|\$\{?[!#]?pkg(name|base)([^A-Za-z0-9_]|$)/)
         }
-        # Archive and release PKGBUILDs cd elsewhere, or not at all. The clone is $srcdir/<repo>.
-        # In a phase without a root-named cd, the leading cd "$srcdir/<dir>" of a hand-written
-        # template (its first command) is the source cd; a later one is left alone. A braced
-        # root cd only stands for the entry cd when it runs unconditionally at body level. The
-        # same holds for a relative release cd, which is a root cd only as the first cd of a
-        # phase: a bare cd "$srcdir" may precede it, but any other cd changes what it names. A cd
-        # in a subshell or another nested block does so only until that block ends.
-        # Helpers only get their root cds rewritten. <closer> is the text from the closing brace on.
-        function flush_func(closer,    i, has_cd, insert_at, line, rw, moved) {
-            has_cd = 0; moved = 0
-            for (i = 1; i <= nbuf; i++) {
-                if (bcode[i] && is_root_cd(buf[i], fphase)) {
-                    rw[i] = 1
-                    if (!CD_BRACED || (bdepth[i] == 1 && !bcond[i])) has_cd = 1
-                }
-            }
-            for (i = 1; fphase && i <= nbuf; i++) {
-                # moved is the depth of an earlier cd that still applies at that depth and below it.
-                if (bdepth[i] < moved) moved = 0
-                if (moved || !bcode[i] || buf[i] !~ /^[[:space:]]*cd([[:space:];&|]|$)/) continue
-                if (buf[i] ~ /^[[:space:]]*cd[[:space:]]+"?\$(srcdir|\{srcdir\})"?\/?"?[[:space:]]*([;&|#]|$)/) continue
-                if (rel_cd_parts(buf[i])) {
-                    rw[i] = 1
-                    if (bdepth[i] == 1 && !bcond[i]) has_cd = 1
-                }
-                moved = bdepth[i]
-            }
-            if (fphase && !has_cd) {
-                for (i = (fopen ? fopen + 1 : 2); i <= nbuf; i++) {
-                    if (buf[i] ~ /^[[:space:]]*(#.*)?$/) continue
-                    if (bcode[i] && buf[i] ~ /^[[:space:]]*cd "\$srcdir\// && cd_parts(buf[i])) {
-                        has_cd = 1
-                        rw[i] = 1
-                    }
-                    break
-                }
-            }
-            insert_at = (fphase ? (fopen ? fopen : 1) : 0)
+        # Print a function. <closer> is the text from the closing brace on.
+        function flush_func(closer,    i, line) {
             for (i = 1; i <= nbuf; i++) {
                 line = buf[i]
-                if (rw[i] && (cd_parts(line) || rel_cd_parts(line))) line = CD_PRE repo_name CD_REST
                 # However the lines of package() spell the license directory, it is renamed at the end.
                 if (named && licensed && fpackage && i == nbuf) {
                     line = substr(line, 1, length(line) - length(closer))
@@ -300,24 +356,26 @@ _git_write_pkgbuild() {
                     line = closer
                 }
                 print line
-                if (i == insert_at) {
-                    if (named) print "    local pkgname=\"${pkgname%-git}\""
-                    if (!has_cd) print "    cd \"$srcdir/" repo_name "\""
+                # prepare() works with the values that the later functions see.
+                if (i == fopen && fname == "prepare" && early[plain] && !own_pkgver) {
+                    if (early[plain] == 1) {
+                        print "    # makepkg sets the new pkgver only after prepare()."
+                        print "    local pkgver; pkgver=$(pkgver)"
+                    } else {
+                        print "    # makepkg sets the new pkgver, and reads this file again with it, only after prepare()."
+                        print "    local pkgver=$pkgver pkgrel=$pkgrel _new_pkgver; _new_pkgver=$(pkgver)"
+                        print "    if [[ \"$_new_pkgver\" != \"$pkgver\" ]]; then"
+                        print "        _read_again() { eval \"$(sed \"s/^pkgver=[^ ]*/pkgver=$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/\" \"${BASH_SOURCE[0]}\")\"; }"
+                        print "        cd \"${BASH_SOURCE[0]%/*}\"; shopt -u extglob; _read_again || :; shopt -s extglob; cd \"$srcdir\""
+                        print "    fi"
+                    }
                 }
+                if (i == fopen && fphase && named) print "    local pkgname=\"${pkgname%-git}\"" based
+                if (i == fopen && fphase && !plain) print "    _name_clone"
             }
             nbuf = 0
             fopen = 0
             delete buf
-            delete bcode
-            delete bdepth
-            delete bcond
-        }
-        # Buffer one function line with its scanner state.
-        function buffer_line(line, code, depth, cond) {
-            buf[++nbuf] = line
-            bcode[nbuf] = code
-            bdepth[nbuf] = depth
-            bcond[nbuf] = cond
         }
         function arr_has_pkg(name,    i, body, n, k, tok, val) {
             for (i = 1; i <= nabuf; i++) {
@@ -383,21 +441,149 @@ _git_write_pkgbuild() {
         }
         BEGIN {
             sums = "b2sums=(\"SKIP\"" local_skips ")"
-            license_dir = "usr/share/licenses(/\"?|[$][{]pkgname:[+]/)[$](pkgname|[{]pkgname[}])"
-            operator_form = "[$][{](pkgname[^A-Za-z0-9_}]|#pkgname[}])"
+            license_dir = "usr/share/licenses(/\"?|[$][{]pkgname:[+]/)[$](pkg(name|base)|[{]pkg(name|base)[}])"
+            operator_form = "[$][{](pkg(name|base)[^A-Za-z0-9_}]|#pkg(name|base)[}])"
+            srcdir = "[$](srcdir|[{]srcdir[^{}]*[}])/+"
+            below_pkgdir = "[$](pkgdir|[{]pkgdir[^{}]*[}])[^[:space:]]*/$"
+            cd = "(cd|pushd)[[:space:]]+(--[[:space:]]+)?"
+            enter = "(" cd "|(arch-meson|(make|git|[a-z]*tar|ninja|samu|meson|go|env)[[:space:]]([^;&|]*[[:space:]])?-C|cmake[[:space:]]([^;&|]*[[:space:]])?-S|patch[[:space:]]([^;&|]*[[:space:]])?-d)[[:space:]]+)"
+            plain = 1
+            # What prepare() needs in the verbatim form (0) and in the plain one (1). _name_clone uses pkgver, and any
+            # command can use an exported variable.
+            early[0] = 1
+            if (gsub(/=/, "", pkgver_names)) early[0] = early[1] = 2
+            foreign = gsub(/!/, "", pkgver_names)
+            for (i = split(local_names, tok, " "); i > 0; i--) add_file(tok[i])
         }
-        # Recognize function scope on both passes.
-        FNR == 1 { scope_reset() }
-        # Index top-level arrays first. A checksum can precede its matching source.
-        NR == FNR {
-            if (/licenses/) licensed = 1
+        # Recognize function scope on every pass.
+        FNR == 1 { pass++; scope_reset() }
+        # What a function may set is not known by its value, and a name with such a part is not either.
+        pass == 1 {
             if (scope_line($0)) {
-                if (base && names_project($0)) named = 1
+                if (L_name == "pkgver") own_pkgver = 1
+                if (L_code) $0 = strip_comment($0)
+                if (L_code) note_set($0)
+                if (L_hdr) first = phase_name(L_name)
+                # Mark the start of a path: two newlines behind a command that enters it, one below $srcdir, else a blank.
+                # A phase runs in $srcdir up to its first cd. A pattern of find is no path.
+                line = expand(L_hdr ? substr($0, L_open ? L_open + 1 : length($0) + 1) : $0)
+                gsub(/ -i?(path|wholename)[[:space:]]+[^[:space:]]+/, "", line)
+                gsub("(^|[;&|({[:space:]])" enter "([.][.]?/+)*", "& \n\n", line)
+                if (first) sub(/\n\n/, "& \n", line)
+                if (line ~ ("(^|[;&|({[:space:]])" cd)) first = 0
+                gsub("( \n)?" srcdir, " \n", line)
+                gsub(/[.][.]?\/+/, " ", line)
+                # What mkdir or install -d makes stands alone.
+                if (match(line, /(mkdir|install -[a-z]*d[a-z0-9]*)[[:space:]][^;&|]*/)) {
+                    word = substr(line, RSTART, RLENGTH)
+                    gsub(/\//, " ", word)
+                    line = substr(line, 1, RSTART - 1) word substr(line, RSTART + RLENGTH)
+                }
+                used = used " " line
                 next
             }
+            # A pkgbase that the template sets is that of the -git package as well.
+            if (/^[[:space:]]*pkgbase=/) gsub(/[(]name[|]base[)]/, "name", operator_form)
+            # The files of a source_<arch> array stay beside the source, and their addresses are those of this version.
+            if (/^[[:space:]]*source_[A-Za-z0-9_]+[+]?=[(]/) in_arch = 1
+            if (in_arch) {
+                for (i = split(expand(strip_comment($0)), tok, /[[:space:]()]+/); i > 0; i--) {
+                    add_file(tok[i])
+                    if (!sub(/::.*/, "", tok[i])) sub(/.*\//, "", tok[i])
+                    add_file(tok[i])
+                }
+                if (unquoted($0) ~ /\)[[:space:]]*$/) in_arch = 0
+            }
+            next
+        }
+        pass == 2 && FNR == 1 {
+            # The surest use of a name in the functions tells the source directory, on a tie the first one:
+            # 1 one of the usual names: entered, or below $srcdir
+            # 2 another name with the version, as of a Python sdist: entered, or gone through below $srcdir
+            # 3 one without the version, as of an npm package: entered below $srcdir
+            # 4 a usual name before a slash, 5 alone
+            # 6 another name with the version: before a slash, or below $srcdir
+            # 7 one like 3, but gone through, and one like 2 with a usual name in it, which can be a copy of that directory
+            # 8 another name with the version: alone
+            # 9 a usual name in a path, as in /usr/share/doc/$pkgname-$pkgver
+            # A usual name that an archive beside the source has comes behind them.
+            gsub(/[^][A-Za-z0-9_.@+*?!^:=\n\/-]+/, " ", used)
+            gsub(/[=\/]/, "& ", used)
+            n = split(release_dirs, tok, " ")
+            m = split(used, use, / +/)
+            dir = tok[1]
+            for (i = 1; i <= m; i++) {
+                word = use[i]
+                below = (word ~ /^\n[^\n]/)
+                entered = (word ~ /^\n\n/ || below && use[i - 1] == "\n\n")
+                starts = (sub(/^\n+/, "", word) || use[i - 1] !~ /\/$/)
+                through = sub(/\/$/, "", word)
+                name = word
+                gsub(/([[][^]]*[]]+|[*?])+/, version, name)
+                if (word != name && below && through) globs[word]
+                versioned = index(name, version)
+                copy = rank = 0
+                for (k = n; k > 0; k--) {
+                    if (index(name, tok[k])) copy = 1
+                    if (index(word, before_version(tok[k])) != 1 || !is_name(word, tok[k])) continue
+                    name = tok[k]
+                    rank = (entered || below ? 1 : !starts ? 9 : through ? 4 : 5) + (name in local_file) * 20 + k / 10
+                }
+                # Where a name stands alone the first time, and not behind a =, a command can make it.
+                if (!rank && n > 1 && starts && word ~ /^[A-Za-z0-9_]/ && (!(word in found) || found[word]) && !(name in local_file)) {
+                    k = (word == name && name !~ /^v?[0-9]|[.][A-Za-z][A-Za-z0-9]*([.]|$)/)
+                    if (entered || below && through) rank = (!versioned && !below ? 0 : copy || !versioned && !entered ? 7 : versioned ? 2 : 3)
+                    else if (versioned) rank = (through || below && k ? 6 : k ? 8 : 0)
+                    # The name that a glob stands for is a guess.
+                    if (rank && word != name) rank += 1.5
+                }
+                k = (entered || through)
+                if (starts && !(word in found) && (k || use[i - 1] !~ /=$/)) found[word] = k
+                if (rank && (!best || rank < best)) {
+                    best = rank
+                    dir = name
+                }
+            }
+            # A glob that the functions go through finds the links to the clone, too. Where it finds its name, the clone keeps it.
+            for (word in globs)
+                if (is_name(word, dir)) {
+                    glob = 1
+                    if (is_name(word, clone)) keeps = 1
+                }
+            delete local_file[dir]
+            base_dir = before_version(dir)
+            for (word in x_value)
+                for (i = split(word, tok, /[$][{]?[!#]?/); i > 1; i--)
+                    if (match(tok[i], /^[A-Za-z0-9_]+/) && substr(tok[i], 1, RLENGTH) in set_in_fn) {
+                        if (index(x_value[word], version)) plain = 0
+                        delete x_value[word]
+                        break
+                    }
+        }
+        # Index top-level arrays first. A checksum can precede its matching source.
+        pass == 2 {
+            if (/licenses/) licensed = 1
+            if (scope_line($0)) {
+                if (L_hdr) {
+                    first = (phase_name(L_name) || L_name == "pkgver")
+                    late = (first && L_name != "prepare")
+                }
+                if (find_names($0, first) && (L_open || !L_hdr)) first = 0
+                fn_plain[FNR] = swap_names($0, 1)
+                fn_line[FNR] = swap_names($0, 0)
+                # prepare() and what it can call.
+                if (!late && (k = uses_pkgver(fn_line[FNR])) > early[0]) early[0] = k
+                if (!late && (k = uses_pkgver(fn_plain[FNR])) > early[1]) early[1] = k
+                if (foreign || /[$][{]?[!#]?pkgbase([^A-Za-z0-9_]|$)/) based = " pkgbase=\"${pkgbase%-git}\""
+                next
+            }
+            find_names($0, 0)
+            fn_line[FNR] = swap_names($0, 0)
             # A license directory that is named here stands for the release package.
-            if (base && /^[^#]*licenses/) named = 1
-            if (base && $0 ~ operator_form) derived = 1
+            if (base && /^[^#]*share\/licenses/) named = 1
+            if (base) for (line = $0; match(line, operator_form); line = substr(line, RSTART + 1)) derived[substr(line, RSTART + RLENGTH - 5, 4)]
+            # A list of directories.
+            if (!/^[A-Za-z0-9_]+=[^(]/ && (i = index(line = expand($0), dir)) && substr(line, i + length(dir)) ~ /^([\/[:space:])]|$)/) plain = 0
             if (!L_top) next
             u = unquoted($0)
             if (u ~ /^[[:space:]]*(provides|conflicts|makedepends|source_[a-zA-Z0-9_]+\+?)[[:space:]]*=[[:space:]]*\(/) {
@@ -406,27 +592,38 @@ _git_write_pkgbuild() {
             }
             next
         }
+        FNR == 1 {
+            # The clone has that name already, or keeps its own.
+            if (dir == clone || keeps) plain = 1
+            if (!plain || foreign) named = base
+            for (k in spelling) if (uses_pkgver(spelling[k]) > 1) early[0] = 2
+            if (base) for (i in fn_plain) if (names_project(fn_plain[i])) named = 1
+        }
         { open_quote = sc_top(); scope_line($0) }
-        L_hdr { fphase = phase_name(L_name); fpackage = (L_name == "package") }
-        L_fn && fphase { $0 = clone_words($0) }
-        L_fn && L_code && !/^[[:space:]]*#/ { $0 = clone_paths($0) }
-        # Buffer each function until its real closer. Phases enter the clone, and commands after
-        # their opening brace become a line of their own, like the rest of the body. Helpers keep
-        # their layout and only have their root cds translated.
+        L_hdr {
+            fname = L_name
+            fphase = (phase_name(fname) || fname == "pkgver")
+            fpackage = (fname == "package")
+        }
+        # Buffer each function until its real closer. Where a line follows the opening brace of a phase,
+        # the commands behind the brace become a line of their own.
         L_fn {
+            closer = substr($0, L_close)
+            $0 = plain ? fn_plain[FNR] : fn_line[FNR]
             line = substr($0, L_open + 1)
-            if (L_open && fphase && line ~ /^[[:space:]]*[^[:space:]#]/) {
-                buffer_line(substr($0, 1, L_open), 0, 0, 1)
+            if (L_open && fphase && (named || early[plain] || !plain) && line ~ /^[[:space:]]*[^[:space:]#]/) {
+                buf[++nbuf] = substr($0, 1, L_open)
                 fopen = nbuf
                 sub(/^[[:space:]]+/, "", line)
-                buffer_line("    " line, 1, 1, 0)
+                buf[++nbuf] = "    " line
             } else {
-                buffer_line($0, L_code && !L_hdr, L_depth, L_cond)
+                buf[++nbuf] = $0
                 if (L_open) fopen = nbuf
             }
-            if (L_close) flush_func(substr($0, L_close))
+            if (L_close) flush_func(closer)
             next
         }
+        { $0 = fn_line[FNR] }
         # Outside the functions the name stands for the release package too, as in url and install.
         base && !/^pkg(name|base)=/ { $0 = base_name($0, open_quote) }
         # Skip all lines of a multi-line source=(...) array until its closing ")"
@@ -448,7 +645,8 @@ _git_write_pkgbuild() {
         }
         /^pkgname=/ {
             print "pkgname=" pkgname_short "-git"
-            if (derived) print "_release_name=" pkgname_short
+            if ("name" in derived) print "_release_name=" pkgname_short
+            if ("base" in derived) print "unset _release_base # like pkgbase when makepkg reads the release recipe"
             if (!("provides" in top_arrays)) {
                 print "provides=(" pkgname_short ")"
             }
@@ -463,7 +661,7 @@ _git_write_pkgbuild() {
         # A one-line source=(...) already closed the array; skipping until ")" drops every function.
         /^source=\(/ {
             branch_spec = (branch != "" && branch != "HEAD") ? "#branch=" branch : ""
-            print "source=(\"git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\"" local_entries ")";
+            print "source=(\"" (clone != repo_name ? clone "::" : "") "git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\"" local_entries ")";
             print sums;
             in_source=1;
             if (unquoted($0) ~ /\)[[:space:]]*$/) {
@@ -495,22 +693,24 @@ _git_write_pkgbuild() {
         END {
             if (in_arr) flush_arr()
             if (nbuf) flush_func("")
+            if (!plain) print_name_clone()
         }
-    ' "$src_pkgbuild" "$src_pkgbuild" >| "$dest"
+    ' "$src_pkgbuild" "$src_pkgbuild" "$src_pkgbuild" 2>&1 >| "$dest") || { err "[git] $warning"; return 1; }
+    [[ -z "$warning" ]] || warn "[git] $src_pkgbuild $warning"
 }
 
 # Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them.
 _git_insert_pkgver() {
-    local pkgbuild_git="$1" repo_name="$2"
+    local pkgbuild_git="$1" clone="$2"
     local pkgver_inserted=0 line
-    grep -q '^pkgver()' "$pkgbuild_git" && return 0
+    grep -qE '^(function[[:space:]]+)?pkgver[[:space:]]*(\([[:space:]]*\)|\{)' "$pkgbuild_git" && return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         printf '%s\n' "$line"
         if [[ "$pkgver_inserted" -eq 0 && "$line" == source=* ]]; then
             printf '\n'
             printf 'pkgver() {\n'
             # shellcheck disable=SC2016 # $srcdir is for makepkg, not this shell
-            printf '    cd "$srcdir/%s"\n' "$repo_name"
+            printf '    cd "$srcdir/%s"\n' "$clone"
             cat <<'EOF'
     if ver=$(git describe --long --tags --match 'v[0-9]*' --match '[0-9]*' --exclude '*-*' 2>/dev/null); then
         printf '%s\n' "$ver" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
@@ -527,7 +727,7 @@ EOF
 
 _git_safe_url_parts() {
     local LC_ALL=C
-    [[ "$1" =~ ^[A-Za-z0-9._/+-]*$ && "$2" =~ ^[A-Za-z0-9._-]+$ && "$3" =~ ^[a-z0-9@._+-]+$ && "$4" =~ ^[A-Za-z0-9@._+-]+$ ]]
+    [[ "$1" =~ ^[A-Za-z0-9._/+-]*$ && "$2" =~ ^[A-Za-z0-9._-]+$ && "$3" =~ ^[a-z0-9@._+-]+$ && "$4" =~ ^[A-Za-z0-9@._+-]+$ && "$5" =~ ^[A-Za-z0-9@._+-]+$ ]]
 }
 
 _git_generate_srcinfo() {
@@ -651,12 +851,34 @@ mode_git() {
         pkgbuild0_refuse_placeholder git || exit 1
     fi
     # origin/HEAD is the clone default; a local checkout may be on another branch.
-    local default_branch pkgname_short repo_name
+    local default_branch pkgname_short repo_name clone release_dirs version source_kind
     local depends_has_git=0
     local out="${OUT_DIR:-$AUR_DIR}"
     pkgname_short="${PKGNAME%-git}"
-    # Clone directory follows the remote repo, which may differ from pkgname.
+    # git names the clone after the remote repo, which may differ from pkgname.
     repo_name="${REPO_NAME:-$pkgname_short}"
+    clone="$repo_name"
+    # shellcheck disable=SC2016 # an expansion of the template
+    version=$(aurgen_template_values "$PKGBUILD0" '$pkgver')
+    version="${version#*$'\t'}"
+    if [[ -z "$version" ]]; then
+        err "[git] $PKGBUILD0 gives no pkgver: its top-level lines fail."
+        exit 1
+    fi
+    source_kind="${PKG_SOURCE:-}"
+    # The first address of a hand-written template tells what it takes, also without package.source.
+    # shellcheck disable=SC2016 # expansions of the template
+    case "$(aurgen_template_values "$PKGBUILD0" '${source['{0..9}']}' | grep -m1 :// || :)" in
+        *$'\t'git+* | *::git+*) source_kind=signed-tag ;;
+        *github.com/*/archive/* | *codeload.github.com/*) source_kind=archive ;;
+    esac
+    release_dirs=$(PKGVER="$version" PKG_SOURCE="$source_kind" aurgen_source_dir "$PKGBUILD0")
+    if [[ "$source_kind" == signed-tag && "$release_dirs" != *"$version"* ]]; then
+        # Its source is a clone already, so the name stays.
+        clone="$release_dirs"
+    else
+        release_dirs+=" $PKGNAME-$version $repo_name-$version"
+    fi
     if [[ -n "${PKG_GIT_BRANCH:-}" ]]; then
         # package.git_branch overrides origin/HEAD; the remote is never contacted here.
         default_branch="$PKG_GIT_BRANCH"
@@ -673,8 +895,8 @@ mode_git() {
         fi
     fi
     # These land inside source=("...") in a file makepkg sources; git allows $() in ref names.
-    if ! _git_safe_url_parts "$default_branch" "$GH_USER" "$pkgname_short" "$repo_name"; then
-        err "[git] Refusing unsafe source URL parts: user '$GH_USER', repo '$repo_name', branch '$default_branch'"
+    if ! _git_safe_url_parts "$default_branch" "$GH_USER" "$pkgname_short" "$repo_name" "$clone"; then
+        err "[git] Refusing unsafe source URL parts: user '$GH_USER', repo '$repo_name', clone '$clone', branch '$default_branch'"
         exit 1
     fi
     if _git_depends_has_git "$PKGBUILD0"; then
@@ -693,13 +915,13 @@ mode_git() {
     fi
     warn_dropped_sources git "$PKGBUILD0"
     _git_write_pkgbuild "$PKGBUILD0" "$out/PKGBUILD.git" "$pkgname_short" "$repo_name" \
-        "$default_branch" "$depends_has_git" || { exec {lock_fd}>&-; exit 1; }
+        "$default_branch" "$depends_has_git" "$clone" "$release_dirs" "$version" || { exec {lock_fd}>&-; exit 1; }
     write_validpgpkeys "$out/PKGBUILD.git" "" || { exec {lock_fd}>&-; exit 1; }
     if (( ! ${dry_run:-0} )); then
         # Hash package.local_sources from aur/ without cloning the git source.
         pin_local_source_sums "$out/PKGBUILD.git" || { exec {lock_fd}>&-; exit 1; }
     fi
-    _git_insert_pkgver "$out/PKGBUILD.git" "$repo_name" || { exec {lock_fd}>&-; exit 1; }
+    _git_insert_pkgver "$out/PKGBUILD.git" "$clone" || { exec {lock_fd}>&-; exit 1; }
     _git_reconcile_pkgrel "$out/PKGBUILD.git" || { exec {lock_fd}>&-; exit 1; }
     PKGBUILD_TEMPLATE="$out/PKGBUILD.git"
     cp -f "$PKGBUILD_TEMPLATE" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }

@@ -121,12 +121,15 @@ $got"
 }
 
 # mode_git rewrites PKGBUILD.0 into the -git package. Release checks above never see it.
-# $5... are configured conflicts entries (none of these fixtures configure provides).
+# $4 is the package.source of the fixture. The clone of a signed-tag template keeps the name it has
+# there, that of the release package. $6... are configured conflicts entries (none of these fixtures
+# configure provides).
 check_git_pkg() {
-    local repo="$1" name="$2" gh_repo="$3" with_check="$4"
-    shift 4
+    local repo="$1" name="$2" gh_repo="$3" kind="$4" with_check="$5"
+    shift 5
     local -a conflicts_extra=("$@")
-    local branch pkg
+    local branch pkg clone="$gh_repo" clone_name=""
+    [[ "$kind" != signed-tag ]] || clone="$name" clone_name="$name::"
     if branch=$(git -C "$repo" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null); then
         branch="${branch#refs/remotes/origin/}"
     else
@@ -144,6 +147,8 @@ check_git_pkg() {
         export PKGNAME="$name"
         # shellcheck disable=SC2034 # mode_git reads these
         export REPO_NAME="$gh_repo"
+        # shellcheck disable=SC2034 # mode_git reads these
+        export PKG_SOURCE="$kind"
         # shellcheck disable=SC2034 # mode_git reads these
         export GH_USER=eserlxl
         export dry_run=1
@@ -179,14 +184,14 @@ check_git_pkg() {
         for extra in "${conflicts_extra[@]}"; do
             contains "$extra" "${conflicts[@]}" || { echo "$name git conflicts missing $extra: ${conflicts[*]}"; exit 1; }
         done
-        [[ "${source[0]}" == "git+https://github.com/eserlxl/${gh_repo}.git#branch=${branch}" ]] || { echo "$name git source=[${source[0]}]"; exit 1; }
+        [[ "${source[0]}" == "${clone_name}git+https://github.com/eserlxl/${gh_repo}.git#branch=${branch}" ]] || { echo "$name git source=[${source[0]}]"; exit 1; }
         for item in build package; do
             body="$(declare -f "$item")" || { echo "$name git ${item}() missing"; exit 1; }
-            [[ "$body" == *'cd "$srcdir/'"$gh_repo"'"'* ]] || { echo "$name git ${item} cd missing"; exit 1; }
+            [[ "$body" == *'cd "$srcdir/'"$clone"'"'* ]] || { echo "$name git ${item} cd missing"; exit 1; }
         done
         if [[ "$with_check" == 1 ]]; then
             body="$(declare -f check)" || { echo "$name git check() missing"; exit 1; }
-            [[ "$body" == *'cd "$srcdir/'"$gh_repo"'"'* ]] || { echo "$name git check cd missing"; exit 1; }
+            [[ "$body" == *'cd "$srcdir/'"$clone"'"'* ]] || { echo "$name git check cd missing"; exit 1; }
         fi
     ); then
         echo "$name git parity failed"
@@ -230,7 +235,7 @@ if ! (
     exit 1
 fi
 check_install_parity "$repo/aur/linux-tmpcleaner.install" "$ROOT/tests/fixtures/tmpcleaner/hand/tmpcleaner.install"
-check_git_pkg "$repo" linux-tmpcleaner tmpCleaner 1 tmpcleaner
+check_git_pkg "$repo" linux-tmpcleaner tmpCleaner archive 1 tmpcleaner
 
 repo="$(new_repo cleaner "https://github.com/eserlxl/cleaner.git")"
 generate "$repo" linux-cleaner
@@ -271,7 +276,7 @@ if ! (
     exit 1
 fi
 check_install_parity "$repo/aur/linux-cleaner.install" "$ROOT/tests/fixtures/cleaner/hand/linux-cleaner.install"
-check_git_pkg "$repo" linux-cleaner cleaner 0
+check_git_pkg "$repo" linux-cleaner cleaner archive 0
 
 repo="$(new_repo ramcleaner "https://github.com/eserlxl/ramCleaner.git")"
 generate "$repo" ramcleaner
@@ -310,7 +315,7 @@ if ! (
     exit 1
 fi
 check_install_parity "$repo/aur/ramcleaner.install" "$ROOT/tests/fixtures/ramcleaner/hand/ramcleaner.install"
-check_git_pkg "$repo" ramcleaner ramCleaner 1
+check_git_pkg "$repo" ramcleaner ramCleaner signed-tag 1
 
 # A Makefile whose first target builds (all:) still runs make in build().
 repo="$(new_repo tmpcleaner "https://github.com/eserlxl/tmpCleaner.git" make-all)"

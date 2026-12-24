@@ -30,26 +30,13 @@ _AURGEN_AWK_SHELL_SCANNER='
     #           L_close of the one that closes it, else 0
     #   L_top   1 when the line starts a top-level command
     #   L_code  1 when the line starts in shell code, not in a heredoc body or a quoted string
-    #   L_depth nesting depth at line start inside a function (1 is the body level)
-    #   L_cond  1 when the line starts inside a compound command or continues a list
-    #   L_words number of words on the line that can name a path relative to $srcdir, with the
-    #           start of each in L_word[1..L_words] (see sc_start)
     # The context stack holds { group, ( subshell or substitution, r array, a arithmetic,
     # c case, p parameter expansion, and the quote kinds sq, ", A (ANSI-C) and B (backquote).
     function scope_reset() {
-        sc_stk = ""; sc_fn = 0; sc_kw = 0; sc_cont = 0; sc_hd_n = 0; sc_hd_i = 0; sc_fnkw = 0
-        sc_bs = 0; L_words = 0
+        sc_stk = ""; sc_fn = 0; sc_hd_n = 0; sc_hd_i = 0; sc_fnkw = 0; sc_bs = 0
     }
     function sc_top() { return substr(sc_stk, length(sc_stk)) }
-    function sc_push(c,    d) {
-        d = sc_subshells()
-        sc_stk = sc_stk c
-        # A subshell starts in the directory of its parent, and its own cd ends with it.
-        if (c == "(") sc_moved[d + 1] = sc_moved[d]
-        sc_name[length(sc_stk)] = ""
-        sc_prev[length(sc_stk)] = ""
-    }
-    function sc_subshells(    t) { t = sc_stk; return gsub(/\(/, "", t) }
+    function sc_push(c) { sc_stk = sc_stk c }
     function sc_pop(    c) {
         c = sc_top()
         sc_stk = substr(sc_stk, 1, length(sc_stk) - 1)
@@ -115,47 +102,12 @@ _AURGEN_AWK_SHELL_SCANNER='
         if (w == "function") sc_fnkw = 1
         else if (w == "{") { sc_open("{"); sc_cmd = 1 }
         else if (w == "}") { if (sc_top() == "{") sc_pop() }
-        else if (w ~ /^(if|while|until)$/) { sc_kw++; sc_cmd = 1 }
-        else if (w ~ /^(for|select)$/) sc_kw++
-        else if (w ~ /^(fi|done)$/) { if (sc_kw > 0) sc_kw-- }
-        else if (w ~ /^(then|do|else|elif|!|time)$/) sc_cmd = 1
+        else if (w ~ /^(if|while|until|then|do|else|elif|!|time)$/) sc_cmd = 1
         else if (w == "case") { sc_push("c"); sc_casein = 1 }
         else if (w == "esac") { if (sc_top() == "c") sc_pop() }
     }
-    # Read the first path component of the word at i, without its quotes and with expansions kept
-    # whole, into W_COMP. W_END is the index after it; W_INQ is 1 when a double quote is open there.
-    function sc_comp(s, i,    n, c, d) {
-        n = length(s); d = 0; W_INQ = 0; W_COMP = ""
-        for (; i <= n; i++) {
-            c = substr(s, i, 1)
-            if (c == "\"") { W_INQ = !W_INQ; continue }
-            if (d == 0 && (c == "/" || (!W_INQ && c ~ /[[:space:];&|()<>]/))) break
-            if (c == "{" && substr(s, i - 1, 1) == "$") d++
-            else if (c == "}" && d > 0) d--
-            W_COMP = W_COMP c
-        }
-        W_END = i
-    }
-    # Record the word at i in L_word when it can be a path relative to $srcdir, where makepkg starts
-    # each phase: no cd to another directory ran before it, and it is not mere text (a printed
-    # message, a link target, a case word, a here-string or a compared string).
-    function sc_start(s, i,    k, d, name, prev) {
-        k = length(sc_stk); d = sc_subshells()
-        sc_comp(s, i)
-        # The first word names the command, after any VAR=value prefix.
-        if (sc_cmd || sc_name[k] ~ /^[A-Za-z_][A-Za-z0-9_]*\+?=/) { sc_name[k] = W_COMP; sc_prev[k] = "" }
-        name = sc_name[k]; prev = sc_prev[k]
-        sc_prev[k] = W_COMP
-        if (!sc_moved[d] && !(sc_top() == "c" && sc_casein) &&
-            name !~ /^(echo|printf|msg2?|plain|plainerr|warning|error|ln)$/ &&
-            (name !~ /^(test|\[|\[\[)$/ || prev ~ /^-[^nz]$/) && prev !~ /^(=|==|!=|=~)$/ &&
-            substr(s, 1, i - 1) !~ /<<<[[:space:]]*$/) L_word[++L_words] = i
-        # After a cd, only a bare $srcdir is the directory the phase started in.
-        if (name ~ /^(cd|pushd)$/ && prev == name)
-            sc_moved[d] = !(W_COMP ~ /^\$(srcdir|\{srcdir\})$/ && substr(s, W_END) ~ /^\/?"?([[:space:];&|)]|$)/)
-    }
-    function sc_lex(s, i,    n, c, top, w, j, lastop) {
-        n = length(s); lastop = 0; sc_bs = 0
+    function sc_lex(s, i,    n, c, top, w, j) {
+        n = length(s); sc_bs = 0
         for (; i <= n; i++) {
             c = substr(s, i, 1)
             sc_at = i
@@ -179,18 +131,16 @@ _AURGEN_AWK_SHELL_SCANNER='
             }
             # Shell code: top-level, group, subshell, substitution, array, arithmetic or case.
             if (c ~ /[[:space:]]/) continue
-            if (c !~ /[;&|()<>#\\]/ && top != "a" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:];&|(<>]/)) sc_start(s, i)
             if (c == "\\") {
-                if (i == n) { lastop = 1; sc_bs = 1 }
-                else { i++; sc_cmd = 0; lastop = 0 }
+                if (i == n) sc_bs = 1
+                else { i++; sc_cmd = 0 }
                 continue
             }
             if (c == "#" && top != "a" && (i == 1 || substr(s, i - 1, 1) ~ /[[:space:];&|()]/)) break
-            lastop = 0
             if (c == sq) { sc_push(sq); sc_cmd = 0; continue }
             if (c == "\"") { sc_push("\""); sc_cmd = 0; continue }
             if (c == bq) { sc_push("B"); sc_cmd = 0; continue }
-            if (c == "$") { i = sc_dollar(s, i); sc_cmd = 0; continue }
+            if (c == "$") { sc_cmd = 0; i = sc_dollar(s, i); continue }
             if (c == "(") {
                 if (i > 1 && substr(s, i - 1, 1) == "=") sc_push("r")
                 else if (top == "c" && sc_cmd) { }
@@ -217,7 +167,7 @@ _AURGEN_AWK_SHELL_SCANNER='
             if (c == "&" || c == "|") {
                 if (c == "&" && substr(s, i + 1, 1) == ">") { i++; continue }
                 if (substr(s, i + 1, 1) ~ /[&|]/) i++
-                sc_cmd = 1; lastop = 1
+                sc_cmd = 1
                 continue
             }
             if (c == "<" || c == ">") {
@@ -232,7 +182,6 @@ _AURGEN_AWK_SHELL_SCANNER='
             else sc_cmd = 0
             i = j - 1
         }
-        sc_cont = (lastop && !sc_quoted())
     }
     # True when the ) at i closes an empty ( pair opened by a plain word, not by $( <( or >(.
     function sc_emptypair(s, i,    j) {
@@ -253,10 +202,7 @@ _AURGEN_AWK_SHELL_SCANNER='
     }
     function scope_line(s,    t, top, start, name_re) {
         if (bq == "") bq = sprintf("%c", 96)
-        L_hdr = 0; L_open = 0; L_close = 0; L_name = ""; L_words = 0
-        L_depth = length(sc_stk)
-        L_top = 0
-        L_cond = 1
+        L_hdr = 0; L_open = 0; L_close = 0; L_name = ""; L_top = 0
         if (sc_hd_i > 0) {
             L_fn = (sc_fn > 0); L_code = 0
             t = s
@@ -266,7 +212,6 @@ _AURGEN_AWK_SHELL_SCANNER='
         }
         top = sc_top()
         L_code = (top == "" || top ~ /[{(rac]/)
-        L_cond = (sc_kw > 0 || sc_cont || index(sc_stk, "c") > 0)
         L_fn = (sc_fn > 0)
         start = 1
         # After a trailing backslash the line continues the same command.
@@ -282,12 +227,36 @@ _AURGEN_AWK_SHELL_SCANNER='
                 sub(/^[[:space:]]*(function[[:space:]]+)?/, "", L_name)
                 sub(/[[:space:]]*(\([[:space:]]*\))?$/, "", L_name)
                 L_hdr = 1; L_fn = 1; L_top = 0
-                sc_fn = 1; sc_kw = 0; sc_cmd = 1; sc_moved[0] = 0
+                sc_fn = 1; sc_cmd = 1
             }
         }
         sc_lex(s, start)
         if (sc_hd_n > 0 && !sc_quoted()) sc_hd_i = 1
         return L_fn
+    }
+    # The expansion of a variable that <text> starts with, else its first character.
+    function expansion(text) { return substr(text, 1, match(text, /^[$]([A-Za-z_][A-Za-z0-9_]*|[{]([^{}]|[{][^{}]*[}])*[}])/) ? RLENGTH : 1) }
+    # <line> as the shell sees it: without quotes, and with the value of each expansion that AURGEN_VALUES lists
+    # (see aurgen_template_values). X_AT[i] is where character i of the result comes from.
+    function expand(line,    i, j, n, out, text, val, entry) {
+        if (!x_loaded++)
+            for (i = split(ENVIRON["AURGEN_VALUES"], entry, "\n"); i > 0; i--) {
+                j = index(entry[i], "\t")
+                x_value[substr(entry[i], 1, j - 1)] = substr(entry[i], j + 1)
+            }
+        delete X_AT
+        n = length(line)
+        for (i = 1; i <= n; i += length(text)) {
+            text = expansion(substr(line, i))
+            if (text == "\"" || text == sq) continue
+            val = (text in x_value) ? x_value[text] : text
+            # One that is not known can hold others, as ${file#$pkgname-$pkgver/} does.
+            if (val == text && text ~ /^[$][{]/) val = text = "${"
+            for (j = 1; j <= length(val); j++) X_AT[length(out) + j] = i
+            out = out val
+        }
+        X_AT[length(out) + 1] = n + 1
+        return out
     }
 '
 
@@ -542,36 +511,82 @@ aurgen_check_release_collisions() {
     done
 }
 
-# Print the directory below $srcdir that holds the source. The source kind alone names it;
-# write_source_cd in lib/gen-pkgbuild0.sh writes the matching cd, so keep the two in step.
-# Usage: aurgen_source_dir
+# Print expansions such as ${_name,,} with the values a template gives them, one "expansion<tab>value"
+# line each: the listed ones, else all that the template contains. Its top-level lines run in a shell
+# of their own, as makepkg runs them. What only a function sets is left out, and so is a value of several lines.
+# Usage: aurgen_template_values <template> [expansion...]
+aurgen_template_values() {
+    local template="$1"
+    local -a expansions=("${@:2}")
+    # The first search finds what is within the second one, as in ${pkgname#$_prefix}.
+    # shellcheck disable=SC2016 # regular expressions
+    (( $# > 1 )) ||
+        mapfile -t expansions < <({
+            LC_ALL=C grep -oE '\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][^{}$`()]*\})' "$template"
+            LC_ALL=C grep -oE '\$\{[A-Za-z_]([^{}`()]|\{[^{}`()]*\})*\}' "$template"
+        } | LC_ALL=C sort -u)
+    # makepkg sets CARCH, and a template can stop without it.
+    # shellcheck disable=SC2016 # the inner shell expands them
+    env -i PATH="$PATH" CARCH="$(uname -m)" bash --noprofile --norc -c '
+        cd -- "$(dirname -- "$0")" && startdir=$PWD && . "./${0##*/}" &>/dev/null </dev/null
+        : "${pkgbase:=$pkgname}"
+        unset PWD OLDPWD # A function can be in another directory.
+        for __expansion; do
+            ( set -u --; eval "__value=\"$__expansion\"" && [[ $__value != *[[:cntrl:]]* ]] && printf "%s\t%s\n" "$__expansion" "$__value" )
+        done 2>/dev/null
+        :
+    ' "$template" "${expansions[@]}"
+}
+
+# Print the directory below $srcdir that holds the source. The source kind names it;
+# write_source_cd in lib/gen-pkgbuild0.sh writes the matching cd, so keep the two in step. The
+# source= array of <template>, which the recipe of an archive or a signed tag keeps, can give another
+# name. That runs the top-level lines of the template, so only modes that build name it.
+# Usage: aurgen_source_dir [template]
 aurgen_source_dir() {
-    case "${PKG_SOURCE:-release}" in
-        archive) printf '%s\n' "${REPO_NAME:-$PKGNAME}-$PKGVER" ;;
-        signed-tag) printf '%s\n' "$PKGNAME" ;;
-        *) printf '%s\n' "$PKGNAME-$PKGVER" ;;
+    local kind="${PKG_SOURCE:-release}" entry="" dir="$PKGNAME-$PKGVER" pattern=""
+    case "$kind" in
+        archive)
+            dir="${REPO_NAME:-$PKGNAME}-$PKGVER"
+            # The repository and the tag, v1 without the v, whatever file name follows the tag.
+            pattern='github\.com/[^/]+/([^/]+)/(archive|tar\.gz|zip)/(refs/tags/)?(v([0-9][^/]*)|[^/]+)(/[^/]+)?$'
+            ;;
+        signed-tag)
+            dir="$PKGNAME"
+            pattern='^(([^:]+)::)?git\+([^#?]+)'
+            ;;
     esac
+    if [[ -n "$pattern" && -f "${1:-}" ]]; then
+        # Local files can stand before the source.
+        # shellcheck disable=SC2016 # expansions of the template
+        while IFS=$'\t' read -r _ entry; do
+            entry="${entry%.tar.gz}"
+            [[ "${entry%.zip}" =~ $pattern ]] || continue
+            if [[ "$kind" == archive ]]; then
+                dir="${BASH_REMATCH[1]}-${BASH_REMATCH[5]:-"${BASH_REMATCH[4]}"}"
+            else
+                dir="${BASH_REMATCH[3]##*/}"
+                dir="${BASH_REMATCH[2]:-"${dir%.git}"}"
+            fi
+            break
+        done < <(aurgen_template_values "$1" '${source['{0..9}']}')
+    fi
+    printf '%s\n' "$dir"
 }
 
 # Refuse a hand-written (stamp-less) template that enters another directory than the source
 # directory. When its phases use a variable of their own, which may hold the right name, only warn.
-# Usage: aurgen_check_source_dir <mode> <template>
+# Usage: aurgen_check_source_dir <mode> <template> <source dir>
 aurgen_check_source_dir() {
-    local mode="$1" template="$2" phases dir name hint others
+    local mode="$1" template="$2" dir="$3" phases hint others
     [[ -f "$template" && ! -f "${template%/*}/.PKGBUILD.0.stamp" ]] || return 0
-    dir=$(aurgen_source_dir)
-    phases=$(LC_ALL=C awk -v sq="'" "$_AURGEN_AWK_SHELL_SCANNER"'
+    phases=$(AURGEN_VALUES="$(aurgen_template_values "$template")" LC_ALL=C awk -v sq="'" "$_AURGEN_AWK_SHELL_SCANNER"'
         BEGIN { scope_reset() }
         { scope_line($0) }
         L_hdr { in_phase = phase_name(L_name) }
-        L_fn && in_phase && !/^[[:space:]]*#/
+        L_fn && in_phase && !/^[[:space:]]*#/ { print expand($0) }
     ' "$template") || return 1
     phases="${phases//[\{\}\"\']/}"
-    phases="${phases//%-git/}"
-    for name in pkgname pkgbase; do
-        phases="${phases//"\$$name"/"$PKGNAME"}"
-    done
-    phases="${phases//"\$pkgver"/"$PKGVER"}"
     [[ "$phases" != *"$dir"* ]] || return 0
     hint="Begin each function that uses the source with: cd \"\$srcdir/${dir/%"-$PKGVER"/-\$pkgver}\""
     others="${phases//"\$srcdir"/}"
