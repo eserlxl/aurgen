@@ -460,7 +460,8 @@ asset_exists() {
     # HEAD probe covers a URL this parser does not recognize and a host without gh.
     if [[ "$url" =~ https://github\.com/([^/]+/[^/]+)/releases/download ]]; then
         repo_info="${BASH_REMATCH[1]}"
-        if command -v gh > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
+        # gh would read a tag that begins with "-" as an option.
+        if [[ "$pkgver" != -* ]] && command -v gh > /dev/null 2>>"$AURGEN_ERROR_LOG"; then
             # A timed-out gh falls through to the HEAD probe like any other gh failure.
             names=$(timeout 15 gh release view "$pkgver" --repo "$repo_info" --json assets -q '.assets[].name' 2>>"$AURGEN_ERROR_LOG") || gh_status=$?
             if (( gh_status == 0 )); then

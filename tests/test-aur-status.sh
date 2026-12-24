@@ -1198,6 +1198,20 @@ start_s=$SECONDS
 grep -Eq 'GitHub release: v?2\.0\.0 \(tarball: missing, signature: missing\)' "$tmp/gh-hang.out" || { echo "gh-hang: a timed-out gh did not fall back to the HEAD probe"; cat "$tmp/gh-hang.out"; exit 1; }
 grep -q -- '--max-time' "$tmp/curl-args.log" || { echo "gh-hang: the HEAD probe has no --max-time"; cat "$tmp/curl-args.log"; exit 1; }
 install_curl_stub 'exit 1'
+# 8. gh gets no tag that it would read as an option, from the source URL or from pkgver.
+install_gh_stub "printf '%s\n' \"\$*\" >> \"$tmp/gh-args.log\"; exit 1"
+cp "$gh_proj/aur/.SRCINFO" "$tmp/gh-plain.srcinfo"
+git -C "$gh_proj" update-ref refs/tags/--web HEAD
+for edit in '' '$a source = https://github.com/example/ghpkg/releases/download/--web/ghpkg-2.0.0.tar.gz' 's/\(pkgver = \).*/\1--web/'; do
+    sed "$edit" "$tmp/gh-plain.srcinfo" >| "$gh_proj/aur/.SRCINFO"
+    : >| "$tmp/gh-args.log"
+    (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-option.out" 2>/dev/null || true
+    grep -q '^GitHub release: ' "$tmp/gh-option.out" || { echo "gh-option: no release line for '$edit'"; cat "$tmp/gh-option.out"; exit 1; }
+    [[ -n "$edit" || -s "$tmp/gh-args.log" ]] || { echo "gh-option: gh was not asked for an ordinary tag"; exit 1; }
+    if grep -q '^release view -' "$tmp/gh-args.log"; then echo "gh-option: gh got an option"; cat "$tmp/gh-args.log"; exit 1; fi
+done
+git -C "$gh_proj" update-ref -d refs/tags/--web
+mv "$tmp/gh-plain.srcinfo" "$gh_proj/aur/.SRCINFO"
 install_gh_stub 'exit 1'
 
 # Newer project version tag not packaged yet: Release line, release_pending JSON field, and exit 3
