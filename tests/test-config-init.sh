@@ -534,4 +534,38 @@ for no_backup_cfg in "$etc_cfg" "$cfg"; do
     fi
 done
 
+# aurgen writes nothing through a link out of the project: a cloned project could name any file with it.
+# With aur/PKGBUILD the same command imports that recipe.
+new_etc_repo link7
+git -C "$etc_repo" add bin VERSION
+mkdir -p "$etc_repo/aur"
+ln -s "$tmp/elsewhere.yaml" "$etc_cfg"
+# shellcheck disable=SC2016 # $pkgdir is recipe text
+for action in init import; do
+    [[ "$action" != import ]] || printf 'pkgname=link7\npkgver=1.0.0\npkgrel=1\npkgdesc=x\narch=(any)\npackage() {\n    make DESTDIR="$pkgdir" install\n}\n' > "$etc_repo/aur/PKGBUILD"
+    if run_aurgen "$etc_repo" "$tmp/link.out" "$tmp/link.err" config init; then
+        fail_with "config $action accepted a link to a missing file" "$tmp/link.out" "$tmp/link.err"
+    fi
+    [[ ! -e "$tmp/elsewhere.yaml" ]] || fail_with "config $action wrote through a link" "$tmp/elsewhere.yaml"
+done
+grep -Fq "'$etc_cfg' is a link to a missing file out of the project" "$tmp/link.err" || \
+    fail_with "the refusal does not name the link" "$tmp/link.err"
+mv "$etc_cfg" "$etc_repo/aur/.aurgen.lock"
+if run_aurgen "$etc_repo" "$tmp/link.out" "$tmp/link.err" clean || [[ -e "$tmp/elsewhere.yaml" ]]; then
+    fail_with "clean took its lock through a link" "$tmp/link.out" "$tmp/link.err"
+fi
+# An existing file out of the project changes only when the user names it.
+rm "$etc_repo/aur/.aurgen.lock"
+echo '# mine' > "$tmp/elsewhere.yaml"
+ln -s "$tmp/elsewhere.yaml" "$etc_cfg"
+if run_aurgen "$etc_repo" "$tmp/link.out" "$tmp/link.err" config import; then
+    fail_with "config import changed a file out of the project" "$tmp/elsewhere.yaml"
+fi
+[[ "$(<"$tmp/elsewhere.yaml")" == '# mine' ]] || fail_with "config import wrote through a link" "$tmp/elsewhere.yaml"
+if fixture_bwrap_works; then
+    run_aurgen "$etc_repo" "$tmp/link.out" "$tmp/link.err" -c "$etc_cfg" config import || \
+        fail_with "config import refused a link that the user names" "$tmp/link.out" "$tmp/link.err"
+    grep -q '^package:' "$tmp/elsewhere.yaml" || fail_with "config import did not write to the named file" "$tmp/elsewhere.yaml"
+fi
+
 echo "PASS test-config-init.sh"

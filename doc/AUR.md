@@ -415,6 +415,8 @@ variable_data:
 - **YAML Format**: The new YAML format provides better structure and readability compared to the previous colon-separated format
 - **Section-Based**: Each configuration section can be independently enabled, disabled, or customized
 - **Permission Types**: Use `executable` for executable files (755), `read-only` for data files (644), or a three- or four-digit octal mode (`750`, `0750`)
+- **Links**: A link in `aur/` to a missing file out of the project stops the run. `config import` changes a linked file out of the project only when you name that file with `--config`.
+- **Projects of other people**: `local`, `aur`, `git`, `test`, `golden` and `aur-deploy` run the lines of the recipe, as `makepkg` does, so use them only on a project that you trust. Git runs the programs that `.git/config` names. A clone never brings that file, but do not run AURGen or Git in a directory whose `.git/` somebody else made.
 
 [↑ Back to top](#aurgen-aur-packaging-automation-script)
 

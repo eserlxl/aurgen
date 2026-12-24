@@ -193,6 +193,12 @@ aurgen_validate_output_dirs() {
             return 1
         fi
     done
+    # A cloned project can bring a link to any file, and a new file is written through one to a missing file.
+    while IFS= read -r -d '' dir; do
+        resolved=$(realpath -m -- "$dir") && [[ "$resolved" == "${project%/}/"* ]] && continue
+        err "[aurgen] '$dir' is a link to a missing file out of the project. Remove it."
+        return 1
+    done < <(find "$AUR_DIR" "$@" -maxdepth 1 -xtype l -print0 2>/dev/null || :)
 }
 
 require() {

@@ -1083,6 +1083,11 @@ _import_yaml_list() {
 
 _import_publish_config() (
     local target parent staging original staged lock_fd mode
+    # A linked configuration stays a link, but a cloned project could name any file with one. The path of --config is resolved already.
+    if [[ -L "$1" && "$(realpath -m -- "$1")" != "$(realpath -m -- "${PROJECT_ROOT:-.}")/"* ]]; then
+        err "[config] $1 is a link to a file out of the project. Name that file with --config."
+        return 1
+    fi
     target="$(realpath -m -- "$1")" || return 1
     parent="$(dirname -- "$target")" || return 1
     mkdir -p -- "$parent" || return 1

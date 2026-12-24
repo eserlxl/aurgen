@@ -591,7 +591,7 @@ aurgen_init() {
                     kept_name=$(_init_keep_handwritten_pkgbuild0 "$PKGBUILD0" "$target_dir") || exit 1
                     warn "[aurgen] The hand-written PKGBUILD.0 (no .PKGBUILD.0.stamp) failed validation ($(_init_pkgbuild0_failed_checks "$PKGBUILD0" "$check_out")) and will be replaced by a generated template. It has been saved as ${label_dir}${kept_name}, which aurgen never overwrites."
                 elif [[ -f "$PKGBUILD0" ]]; then
-                    cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
+                    cp -fT --remove-destination "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak" || exit 1
                     warn "[aurgen] PKGBUILD.0 is invalid and will be regenerated. The previous file has been backed up as ${bak_label}."
                 fi
                 _pkgbuild0_write_template "$target_dir" || exit 1
@@ -602,7 +602,7 @@ aurgen_init() {
                     log "[aurgen] Created new PKGBUILD.0 in $PKGBUILD0"
                 fi
             elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
-                cp -f "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak"
+                cp -fT --remove-destination "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak" || exit 1
                 warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
                 _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then

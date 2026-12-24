@@ -122,9 +122,12 @@ after=$(sha256sum "$pkg")
 [[ ! -e "$repo/aur/PKGBUILD.0.bak" ]] || fail "unchanged config wrote PKGBUILD.0.bak"
 
 write_config "$repo" "beta desc"
+mkdir "$tmp/elsewhere"
+ln -s "$tmp/elsewhere" "$repo/aur/PKGBUILD.0.bak"
 run_init "$repo" changed || fail "aurgen_init after description change failed" "$tmp/changed.err"
 [[ "$(pkgdesc_of "$pkg")" == "pkgdesc='beta desc'" ]] || fail "pkgdesc should follow the new description" "$pkg"
 [[ -f "$repo/aur/PKGBUILD.0.bak" ]] || fail "changed config should back up PKGBUILD.0"
+[[ -z "$(ls -A "$tmp/elsewhere")" ]] || fail "the backup went through a link"
 grep -qF "pkgdesc='alpha desc'" "$repo/aur/PKGBUILD.0.bak" || fail "backup should keep the previous pkgdesc" "$repo/aur/PKGBUILD.0.bak"
 grep -qF "backed up as PKGBUILD.0.bak" "$tmp/changed.out" || fail "missing regeneration warning" "$tmp/changed.out"
 
