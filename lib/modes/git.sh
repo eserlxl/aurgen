@@ -365,7 +365,7 @@ _git_write_pkgbuild() {
                         print "    # makepkg sets the new pkgver, and reads this file again with it, only after prepare()."
                         print "    local pkgver=$pkgver pkgrel=$pkgrel _new_pkgver; _new_pkgver=$(pkgver)"
                         print "    if [[ \"$_new_pkgver\" != \"$pkgver\" ]]; then"
-                        print "        _read_again() { eval \"$(sed \"s/^pkgver=[^ ]*/pkgver=$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/\" \"${BASH_SOURCE[0]}\")\"; }"
+                        print "        _read_again() { eval \"$(sed \"s/^pkgver=[^ ]*/pkgver=\\$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/\" \"${BASH_SOURCE[0]}\")\"; }"
                         print "        cd \"${BASH_SOURCE[0]%/*}\"; shopt -u extglob; _read_again || :; shopt -s extglob; cd \"$srcdir\""
                         print "    fi"
                     }
@@ -699,7 +699,8 @@ _git_write_pkgbuild() {
     [[ -z "$warning" ]] || warn "[git] $src_pkgbuild $warning"
 }
 
-# Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them.
+# Insert pkgver() after source= when absent. No aurgen variables: makepkg does not set them. Only the characters of a version may
+# come out of it: makepkg writes the version into the recipe as it is, and would run a $(...) in the name of a tag.
 _git_insert_pkgver() {
     local pkgbuild_git="$1" clone="$2"
     local pkgver_inserted=0 line
@@ -713,7 +714,7 @@ _git_insert_pkgver() {
             printf '    cd "$srcdir/%s"\n' "$clone"
             cat <<'EOF'
     if ver=$(git describe --long --tags --match 'v[0-9]*' --match '[0-9]*' --exclude '*-*' 2>/dev/null); then
-        printf '%s\n' "$ver" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+        printf '%s\n' "$ver" | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/[^[:alnum:]._+]/./g'
     else
         printf 'r%s.%s\n' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
     fi

@@ -143,7 +143,7 @@ check_pkg() {
     grep -qx 'conflicts=(demo)' "$file" || fail "missing conflicts=(demo) (branch ${branch})"
     grep -qE '^makedepends=.*git' "$file" || fail "git missing from makedepends (branch ${branch})"
     grep -qF "git+https://github.com/example/demo.git#branch=${branch}\")" "$file" || fail "source branch should be ${branch}"
-    grep -qF 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' "$file" || fail "pkgver sed does not match the standard transform"
+    grep -qF 's/^v//;s/\([^-]*-g\)/r\1/;s/[^[:alnum:]._+]/./g' "$file" || fail "pkgver sed does not match the standard transform"
     if grep -q '^[[:space:]]*validpgpkeys[[:space:]]*=' "$AUR_DIR/PKGBUILD.git"; then
         fail "PKGBUILD.git should not contain validpgpkeys"
     fi
@@ -1033,13 +1033,20 @@ git -C "$pv_src/demo" -c user.email=t@example.com -c user.name=t -c commit.gpgsi
 git -C "$pv_src/demo" tag v1.9.0
 git -C "$pv_src/demo" -c user.email=t@example.com -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m two
 git -C "$pv_src/demo" tag nightly
-pv_out="$(
+run_pkgver() (
     # shellcheck disable=SC1090
     source "$PKGBUILD" >/dev/null 2>&1
     srcdir="$pv_src"
     pkgver
-)" || fail "generated pkgver() failed"
+)
+pv_out="$(run_pkgver)" || fail "generated pkgver() failed"
 [[ "$pv_out" == 1.9.0.r1.g* ]] || fail "pkgver() should skip the nightly tag, got: $pv_out"
+# makepkg runs the version as a part of the recipe. git prints the name that is inside of an annotated tag, which can be another one.
+pv_tag="$(printf 'object %s\ntype commit\ntag v9$(touch${IFS}mark);`x`/"\ntagger t <t@example.com> 1700000000 +0000\n\nx\n' "$(git -C "$pv_src/demo" rev-parse HEAD)" |
+    git -C "$pv_src/demo" hash-object -t tag -w --stdin --literally)"
+git -C "$pv_src/demo" update-ref refs/tags/v9 "$pv_tag"
+pv_out="$(run_pkgver)" || fail "generated pkgver() failed on a tag with a command in its name"
+[[ "$pv_out" == 9..touch..IFS.mark*.r0.g* && "$pv_out" != *[^[:alnum:]._+]* ]] || fail "pkgver() prints what makepkg would run: $pv_out"
 
 # Print a function body without its header and closer; functions here end at a blank line.
 # Usage: fn_body <function> [recipe]
@@ -1530,7 +1537,7 @@ _name_clone() (
 reread_lines='    # makepkg sets the new pkgver, and reads this file again with it, only after prepare().
     local pkgver=$pkgver pkgrel=$pkgrel _new_pkgver; _new_pkgver=$(pkgver)
     if [[ "$_new_pkgver" != "$pkgver" ]]; then
-        _read_again() { eval "$(sed "s/^pkgver=[^ ]*/pkgver=$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/" "${BASH_SOURCE[0]}")"; }
+        _read_again() { eval "$(sed "s/^pkgver=[^ ]*/pkgver=\$_new_pkgver/; s/^pkgrel=[^ ]*/pkgrel=1/" "${BASH_SOURCE[0]}")"; }
         cd "${BASH_SOURCE[0]%/*}"; shopt -u extglob; _read_again || :; shopt -s extglob; cd "$srcdir"
     fi'
 # Usage: check_reread <top-level line> <command of the phases> [first lines of prepare()]
