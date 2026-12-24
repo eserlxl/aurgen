@@ -1458,7 +1458,7 @@ warn_dropped_sources() {
         elif [[ " ${PKG_LOCAL_SOURCES[*]-} " != *" $entry "* ]]; then
             dropped+="${dropped:+, }$entry"
         fi
-    done < <(cd "${template%/*}" && makepkg --printsrcinfo -p "${template##*/}" 2>/dev/null | sed -n 's/^[[:space:]]*source = //p')
+    done < <(cd "${template%/*}" && makepkg --printsrcinfo -p "${template##*/}" 2>/dev/null | sed -n 's/^[[:space:]]*source = //p' || :)
     [[ -z "$dropped" ]] ||
         warn "[$mode] aurgen writes source= of $template anew, without: $dropped. List a file in $(dirname -- "$template") under package.local_sources to keep it."
 }

@@ -130,7 +130,9 @@ prepare_repo() {
 run_git() {
     (
         mode_git
-    ) >"$tmp/git.out" 2>"$tmp/git.err"
+    ) >"$tmp/git.out" 2>"$tmp/git.err" || return $?
+    # A command that fails without an effect on the result still leaves a line of the error trap.
+    ! grep -F FATAL "$tmp/git.err" || fail "mode_git reports an unhandled error"
 }
 
 check_pkg() {
