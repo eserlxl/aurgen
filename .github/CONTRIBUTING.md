@@ -18,7 +18,7 @@ bash tests/run.sh    # functional tests (tests/test-*.sh)
 ./bin/aurgen test    # dry-run the local, aur and git modes
 ```
 
-GitHub Actions runs only ShellCheck and `bash tests/run.sh`, so run `./bin/aurgen lint` and `./bin/aurgen test` yourself. For the development workflow, code style and CI details, see the [Developer Guide](../doc/DEVELOPER_GUIDE.md).
+No check runs on GitHub, so run all three yourself. For the development workflow and code style, see the [Developer Guide](../doc/DEVELOPER_GUIDE.md).
 
 ## Code Style
 

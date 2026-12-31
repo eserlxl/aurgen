@@ -13,7 +13,7 @@ This guide is intended for developers contributing to AURGen or using it for adv
   - [Code Quality](#code-quality)
 - [Contributing](#contributing)
 - [Security](#security)
-- [Automation & CI/CD](#automation--cicd)
+- [Checks and Releases](#checks-and-releases)
 - [GitHub CLI Integration](#github-cli-integration)
 - [Environment Variables for Automation/CI](#environment-variables-for-automationci)
 
@@ -94,12 +94,9 @@ Bug reports and feature requests go to the GitHub issue tracker. A pull request 
 
 Report a security vulnerability privately by emailing **lxldev.contact@gmail.com**. Do not open a public issue for a security problem. Security updates are published for the latest stable version.
 
-## Automation & CI/CD
+## Checks and Releases
 
-GitHub Actions covers quality checks only. Releases are cut on a local checkout; see [doc/RELEASE_WORKFLOW.md](RELEASE_WORKFLOW.md).
-
-- **Quality checks**: `shellcheck.yml` runs `shellcheck` on tracked shell scripts (`*.sh`, `bin/*`, `scripts/*`), and `test.yml` runs `bash tests/run.sh` in an `archlinux:base-devel` container (which supplies makepkg; the job installs pacman-contrib for updpkgsums) on a GitHub-hosted runner for every push and pull request except a `VERSION`-only change, since the suite reads the whole set of tracked files, so adding, removing or renaming any file can break it (`shellcheck.yml` starts only for `bin/`, `scripts/`, `lib/`, `tests/` or its workflow file; a `VERSION`-only commit starts neither). The PKGBUILD-import and sandboxed `make install` rows need a working unprivileged bubblewrap sandbox, so they skip in a default job container and are covered by the local gate. The workflows do not run `./bin/aurgen lint` or `./bin/aurgen test`, which remain local, and the three local suites (`bash tests/run.sh`, `./bin/aurgen lint`, `./bin/aurgen test`) are the release gate
-- **Dependency updates**: Dependabot updates GitHub Actions dependencies (`dependabot.yml`)
+No check runs on GitHub. The three local suites (`bash tests/run.sh`, `./bin/aurgen lint`, `./bin/aurgen test`) are the release gate, and releases are cut on a local checkout; see [doc/RELEASE_WORKFLOW.md](RELEASE_WORKFLOW.md). The PKGBUILD-import and sandboxed `make install` rows of the tests need a working unprivileged bubblewrap sandbox and are skipped without one.
 
 ## GitHub CLI Integration
 

@@ -113,12 +113,8 @@ The AUR git clones are not kept here. `aur-init` and `aur-deploy` clone into `au
 
 ### GitHub Integration (`.github/`)
 
-GitHub-specific files for automation, documentation, and project governance:
+GitHub-specific files for documentation and project governance:
 
-- `workflows/` — GitHub Actions automation
-  - `shellcheck.yml` — Shell script linting and code quality checks
-  - `test.yml` — Runs `bash tests/run.sh` functional tests on `push` and `pull_request` in an `archlinux:base-devel` container (which supplies makepkg; the job installs pacman-contrib for updpkgsums) on a GitHub-hosted runner; the workflows do not run `./bin/aurgen lint` or `./bin/aurgen test`, which remain local checks in the release gate
-- `dependabot.yml` — Automated dependency updates for GitHub Actions
 - `SECURITY.md` — Security policy and vulnerability reporting guidelines
 - `CONTRIBUTING.md` — Contribution guidelines and the local gate commands; development setup lives in `doc/DEVELOPER_GUIDE.md`
 - `CODE_OF_CONDUCT.md` — Community code of conduct
