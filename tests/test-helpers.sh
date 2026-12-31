@@ -387,10 +387,20 @@ fi
     expect_records "failure after an item equal to the end record" 1 0 print_then 3 a ok
     expect_records "a producer that ends without an end record" 1 0 print_then_exit a b
 ) || exit 1
-# Every library that lists files this way goes through the helper.
+# Every library that needs the status of such a command goes through the helper.
 # shellcheck disable=SC2016 # The literal text is searched for.
-if grep -nF 'wait "$!"' "$ROOT"/lib/*.sh "$ROOT"/lib/modes/*.sh; then
+if grep -nF 'wait "$!"' "$ROOT"/lib/*.sh "$ROOT"/lib/modes/*.sh | grep -vF 'wait "$!" 2>/dev/null || :'; then
     echo "a library waits for a process substitution; use aurgen_read_records"
+    exit 1
+fi
+# The functions of a generated recipe run under fakeroot. A helper that still ends while the next file test
+# asks fakeroot makes it print an internal error, so each one is waited for.
+if ! awk '
+    waiting { if ($0 !~ /^ *wait "\$!" 2>\/dev\/null \|\| :$/) { print "not waited for: " line; bad = 1 } waiting = 0 }
+    /< <\((realpath|readlink|"\$\{find_cmd)/ { waiting = 1; line = $0; n++ }
+    END { if (n < 7) { print "only " n + 0 " helpers found"; bad = 1 } exit bad }
+' "$ROOT/lib/gen-pkgbuild0.sh"; then
+    echo "a generated recipe goes on while a helper is still ending"
     exit 1
 fi
 
