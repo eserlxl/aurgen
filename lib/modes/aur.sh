@@ -1091,7 +1091,7 @@ _aur_check_archive_tree() (
 # Dynamic scope contract with mode_aur: reads RELEASE_TAG, dry_run; sets RELEASE_COMMIT.
 _aur_prepare_archive_source() {
     local ref="refs/tags/$RELEASE_TAG" local_oid="" local_commit="" checked_commit=""
-    local tag_remote="" tag_remote_name=""
+    local tag_remote="" tag_remote_name="" check_make="${1:-0}"
     if local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") && [[ -n "$local_oid" ]]; then
         if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$local_commit" ]]; then
             err "[aur] Local tag ${RELEASE_TAG} does not point to a commit"
@@ -1099,6 +1099,10 @@ _aur_prepare_archive_source() {
         fi
         _aur_check_archive_tree "$RELEASE_TAG" "$local_commit" 0 || return 1
         checked_commit="$local_commit"
+        # Check the tag before aur_require_remote_tag can push it.
+        if (( check_make )); then
+            aur_check_make_targets "$RELEASE_TAG" "$local_commit"
+        fi
     fi
     if (( ! ${dry_run:-0} )); then
         aur_require_remote_tag "$RELEASE_TAG" "" RELEASE_COMMIT || return 1
@@ -1107,6 +1111,9 @@ _aur_prepare_archive_source() {
             _aur_tag_remote tag_remote tag_remote_name || return 1
             _aur_check_archive_tree "$RELEASE_TAG" "$RELEASE_COMMIT" 1 "$tag_remote" "$tag_remote_name" || return 1
         fi
+    fi
+    if (( check_make )) && [[ -z "$checked_commit" ]]; then
+        aur_check_make_targets "$RELEASE_TAG" "${RELEASE_COMMIT:-}"
     fi
 }
 
@@ -1145,10 +1152,21 @@ _aur_resolve_published_version() {
         # offline preview never reads the clone.
         if [[ -f "${PKGBUILD0:-}" ]] && [[ ( ! -e "${SRCINFO:-}" && ! -L "${SRCINFO:-}" ) ||
             ( -f "$SRCINFO" && ! -s "$SRCINFO" ) ]]; then
-            if ! aur_recipe_package_base "$PKGBUILD0" aur_name rpc_name; then
+            local hooks="" hooks_var=""
+            if [[ "${dry_run:-0}" == 1 && ! "$AUR_DIR" -ef "$out" && "${PKGBUILD0%/*}" -ef "$AUR_DIR" ]]; then
+                hooks_var=hooks
+            fi
+            if ! aur_recipe_package_base "$PKGBUILD0" aur_name rpc_name "$hooks_var"; then
                 [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]] || { exec {lock_fd}>&-; return 1; }
                 aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
                 rpc_name="$aur_name"
+            elif [[ -n "$hooks" ]]; then
+                (
+                    # shellcheck disable=SC2034 # Copy hand-written hooks beside the preview with copy_local_sources_for_makepkg.
+                    local -a PKG_LOCAL_SOURCES=()
+                    _aur_srcinfo_install_files <(printf '%s\n' "$hooks") PKG_LOCAL_SOURCES &&
+                        copy_local_sources_for_makepkg "$out"
+                ) || { exec {lock_fd}>&-; return 1; }
             fi
         else
             aur_name=$(aur_package_name "${SRCINFO:-}" allow-empty-file) || { exec {lock_fd}>&-; return 1; }
@@ -1438,7 +1456,7 @@ _aur_prepare_recipe() {
 # refusal leaves aur/ (built packages included) as it was. It writes nothing to the AUR clone.
 # Reads PKGBUILD0, PROJECT_ROOT, PKGNAME, deploy and dry_run; sets PKGVER.
 aur_strict_preflight() {
-    local file_ver="" aur_name=""
+    local file_ver="" aur_name="" hooks=""
     extract_pkgbuild_data || return 1
     if ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/v${PKGVER}" &&
         ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/${PKGVER}"; then
@@ -1468,8 +1486,8 @@ aur_strict_preflight() {
     load_aur_integration_config || return 1
     # The deploy names its clone after this run's .SRCINFO, which keeps PKGBUILD.0's pkgbase and
     # pkgname; a previous run's .SRCINFO does not decide it, and cleanup removes it.
-    aur_recipe_package_base "$PKGBUILD0" aur_name || return 1
-    aur_deploy_preflight "$aur_name" "$PKGBUILD0" || {
+    aur_recipe_package_base "$PKGBUILD0" aur_name "" hooks || return 1
+    aur_deploy_preflight "$aur_name" "$PKGBUILD0" <(printf '%s\n' "$hooks") || {
         err "[aur] --strict --deploy: the AUR clone is not ready; nothing was built, signed or uploaded"
         return 1
     }
@@ -1527,7 +1545,10 @@ mode_aur() {
             ;;
     esac
     # A --build-only --nocheck build never runs check().
-    if [[ "${build_only:-0}" != 1 || "${nocheck:-0}" != 1 ]]; then
+    local check_make=1
+    if [[ "${build_only:-0}" == 1 && "${nocheck:-0}" == 1 ]]; then
+        check_make=0
+    elif [[ "$source_kind" != archive ]]; then
         aur_check_make_targets
     fi
     if [[ "$source_kind" == "signed-tag" ]]; then
@@ -1557,7 +1578,7 @@ mode_aur() {
         local -r TARBALL="${PKGNAME}-${PKGVER}.tar.gz"
         _aur_prepare_release_archive || { _aur_release_lock; return 1; }
     elif [[ "$source_kind" == "archive" ]]; then
-        _aur_prepare_archive_source || { _aur_release_lock; return 1; }
+        _aur_prepare_archive_source "$check_make" || { _aur_release_lock; return 1; }
     fi
 
     _aur_resolve_published_version || return 1

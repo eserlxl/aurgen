@@ -224,6 +224,11 @@ pkgbase = demopkg
 	sha256sums = SKIP
 	b2sums = SKIP
 	b2sums = $3
+	b2sums = SKIP
+	b2sums = SKIP
+	b2sums = SKIP
+	b2sums = SKIP
+	b2sums = SKIP
 	source_x86_64 = arch.patch
 	sha256sums_x86_64 = $2
 
@@ -254,6 +259,12 @@ expect_sum_mismatch "a wrong sha256sums_x86_64 entry" "Local source arch.patch d
     "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$fix_sha" "$fix_b2")
 expect_sum_mismatch "a wrong b2sums entry beside a matching sha256sums entry" "Local source fix.patch does not match its b2sums entry" \
     "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$arch_sha" "$(b2 "$sums_repo/alias.patch")")
+expect_sum_mismatch "a short second checksum array" "b2sums and source differ in size" \
+    "$sums_repo" HEAD 0 < <(sums_srcinfo "$fix_sha" "$arch_sha" "$fix_b2" | sed '/b2sums = SKIP/d')
+expect_sum_mismatch "a tracked file at the checkout path" "VCS checkout notes.txt conflicts" \
+    "$sums_repo" HEAD 0 <<< $'source = git+https://example.com/notes.txt.git#branch=release/1\nsha256sums = SKIP'
+expect_sum_mismatch "a planned file at the checkout alias" "VCS checkout launcher conflicts" \
+    "$sums_repo" :0 0 launcher "$sums_repo/notes.txt" <<< $'source = launcher::git+https://example.com/demo.git\nb2sums = SKIP'
 # A committed edit no longer matches the digests pinned for the earlier bytes.
 printf 'fix, edited\n' > "$sums_repo/fix.patch"
 git -C "$sums_repo" commit -q -a -m edit
@@ -297,7 +308,7 @@ pkgbase = demopkg
 	source = demopkg-1.0.0.tar.gz::https://example.com/archive/v1.0.0.tar.gz
 	source = fix.patch::https://example.com/fix-v2.patch
 	source = https://example.com/dl/plain.patch
-	source = git+https://example.com/notes
+	source = upstream::git+https://example.com/notes
 	source = https://example.com/dl/fix.patch.sig
 	sha256sums = 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 	sha256sums = $1
@@ -397,6 +408,14 @@ EOF
         exit 1
     fi
 
+    for fields in '' $'sha256sums = abc\nsource = fix.patch' $'sha256sums = abc\nsource_x86_64 = fix.patch'; do
+        printf '%s\n' 'pkgbase = valpkg' 'source = https://example.com/data' "$fields" 'pkgname = valpkg' >| "$vrepo/.SRCINFO"
+        if validate_aur_repo valpkg >|"$tmp/val.out" 2>|"$tmp/val.err"; then
+            echo "validate_aur_repo accepted incomplete checksums: $fields"
+            exit 1
+        fi
+    done
+
     cat > "$vrepo/PKGBUILD" << 'EOF'
 pkgbase=valpkg
 pkgname=(valpkg valpkg-tools)
@@ -480,7 +499,7 @@ EOF
     git -C "$clone" config user.email tester@example.com || exit 1
     git -C "$clone" config commit.gpgsign false || exit 1
     printf 'pkgname=pushpkg\nsource_x86_64=(fix.patch)\n' > "$clone/PKGBUILD"
-    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\npkgname = pushpkg\n' > "$clone/.SRCINFO"
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\n\tsha256sums_x86_64 = SKIP\npkgname = pushpkg\n' > "$clone/.SRCINFO"
     printf 'patch\n' > "$clone/fix.patch"
     git -C "$clone" add PKGBUILD .SRCINFO fix.patch || exit 1
     git -C "$clone" commit -qm 'Include patch' || exit 1
@@ -526,7 +545,7 @@ EOF
         git -C "$clone" commit -qm "$message" || exit 1
     }
     git -C "$clone" update-index --no-assume-unchanged -- .SRCINFO || exit 1
-    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = fix.patch\n\tsha256sums_x86_64 = SKIP\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
 
     # A committed link is a blob too, but makepkg needs its target: a dangling or
     # out-of-tree link leaves the AUR build without the file.
@@ -576,7 +595,7 @@ EOF
     rm -f -- "$clone/.SRCINFO"
 
     # A split package's hook must be in the commit, not only in the checkout.
-    printf 'pkgbase = pushpkg\n\tsource_x86_64 = real.patch\npkgname = pushpkg\n\npkgname = pushpkg-tools\n\tinstall = tools.install\n' > "$clone/.SRCINFO"
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = real.patch\n\tsha256sums_x86_64 = SKIP\npkgname = pushpkg\n\npkgname = pushpkg-tools\n\tinstall = tools.install\n' > "$clone/.SRCINFO"
     printf 'post_install() { :; }\n' > "$clone/tools.install"
     commit_files 'Split hook' .SRCINFO
     expect_refused 'an untracked split hook' '.SRCINFO names tools.install,'

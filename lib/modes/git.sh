@@ -880,6 +880,7 @@ mode_git() {
     else
         release_dirs+=" $PKGNAME-$version $repo_name-$version"
     fi
+    clone=$(_aur_load_source_filter && pkg_vcs_clone_name "$clone") || exit 1
     if [[ -n "${PKG_GIT_BRANCH:-}" ]]; then
         # package.git_branch overrides origin/HEAD; the remote is never contacted here.
         default_branch="$PKG_GIT_BRANCH"

@@ -246,13 +246,14 @@ for source_row in 'release|demo-1.0.0' 'archive|upstream-demo-1.0.0' 'signed-tag
 done
 
 # The source entry of an archive or a signed tag, which the published recipe keeps, can name another directory.
-for source_row in 'archive|TestPkg-1.0.0-rc1|https://github.com/example/TestPkg/archive/refs/tags/v${pkgver}-rc1.tar.gz' \
+for source_row in 'archive|demo-1.0.0|https://github.com/other/helper/archive/v$pkgver.tar.gz" "app.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz' \
+    'archive|TestPkg-1.0.0-rc1|https://github.com/example/TestPkg/archive/refs/tags/v${pkgver}-rc1.tar.gz' \
     'archive|TestPkg-version-1.0.0|https://github.com/example/TestPkg/archive/version-$pkgver/$pkgname.tar.gz' \
     'archive|TestPkg-1.0.0-rc2|demo.conf" "https://github.com/example/TestPkg/archive/v$pkgver-rc2.zip' \
     'archive|TestPkg-1.0.0-rc3|https://codeload.github.com/example/TestPkg/tar.gz/refs/tags/v$pkgver-rc3' 'signed-tag|Tool|git+https://github.com/example/Tool.git#tag=v$pkgver' \
     'signed-tag|src|src::git+$url.git#tag=v$pkgver?signed'; do
     IFS='|' read -r source_kind source_dir entry <<< "$source_row"
-    sed -i "s|^  \"[^\"]*\"|  \"$entry\"|" "$PKGBUILD0"
+    sed -i "s|^  \".*\"|  \"$entry\"|" "$PKGBUILD0"
     sed -i "s|^    cd .*|    cd \"\$srcdir/$source_dir\"|" "$PKGBUILD0"
     PKG_SOURCE="$source_kind" REPO_NAME=upstream-demo run_local || fail "mode_local failed for $entry"
     ! grep -F 'the directory that holds the source' "$tmp/local.out" || fail "mode_local does not know the directory of $entry"

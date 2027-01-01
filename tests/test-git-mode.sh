@@ -170,6 +170,17 @@ if ! run_git; then
 fi
 check_pkg "release/1"
 
+(
+    # shellcheck disable=SC2034 # mode_git reads it
+    PKG_LOCAL_SOURCES=(demo demo-src)
+    printf '%s\n' 'package() {' '    cd "$srcdir/$pkgname-$pkgver"' '}' >> "$PKGBUILD0"
+    run_git || fail "mode_git failed with a launcher named after the clone"
+    grep -Fq 'source=("demo-src-src::git+https://github.com/example/demo.git#branch=release/1"' "$PKGBUILD" ||
+        fail "the clone name collides with a local file"
+    [[ "$(grep -Fc 'cd "$srcdir/demo-src-src"' "$PKGBUILD")" == 2 ]] ||
+        fail "pkgver and package must both enter the renamed clone"
+) || exit 1
+
 # package.git_branch replaces the origin/HEAD branch in both outputs; without it origin/HEAD stays.
 prepare_repo "$tmp/git-branch" main origin
 PKG_GIT_BRANCH=develop run_git || fail "mode_git failed with package.git_branch develop"

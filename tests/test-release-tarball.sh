@@ -1166,6 +1166,31 @@ expect_copied "copy rules" usr/bin/demo usr/bin/helpers/{.rc,README.md,page.html
     "usr/share/demo/it's help/a.md" usr/share/demo/web/index.html usr/share/demo/web/page.html~
 [[ -d "$tmp/named-pkg/usr/share/demo/empty" ]] || fail "a placeholder did not create its directory"
 
+# A working-tree license must not change which licenses the tag ships.
+printf 'MIT License\n' > "$named_repo/LICENSE-MIT"
+git -C "$named_repo" add LICENSE-MIT
+git -C "$named_repo" commit -qm license
+git -C "$named_repo" tag -f v1.0.0 >/dev/null
+named_config '  exclude: [LICENSE-MIT]'
+run_named_cli aur || fail "archive with a pattern license failed" "$tmp/unknown.out"
+cp "$named_tarball" "$tmp/license.tar.gz"
+cp "$named_repo/LICENSE-MIT" "$named_repo/LICENSE"
+run_named_cli aur || fail "archive with an untracked LICENSE failed" "$tmp/unknown.out"
+cmp -s "$named_tarball" "$tmp/license.tar.gz" || fail "an untracked LICENSE changed the tagged archive"
+
+mkdir -p "$named_repo/docs"
+mv "$named_repo/LICENSE" "$named_repo/docs/text"
+ln -s text "$named_repo/docs/license"
+ln -s docs/license "$named_repo/LICENSE"
+git -C "$named_repo" add LICENSE docs
+git -C "$named_repo" commit -qm 'linked license'
+git -C "$named_repo" tag -f v1.0.0 >/dev/null
+named_config '  exclude: [docs/]'
+run_named_cli aur || fail "archive with a linked license failed" "$tmp/unknown.out"
+expect_named_package 'linked license' usr/share/licenses/demo/LICENSE
+cmp -s "$named_repo/docs/text" "$tmp/named-pkg/usr/share/licenses/demo/LICENSE" ||
+    fail "the package lost the text of the linked license"
+
 # Gitlink filtering matches slash-terminated directory rules (including built-in
 # excluded directories) without applying file-extension rules to gitlinks or
 # slash-terminated rules to regular files.

@@ -100,6 +100,20 @@ detect_license_spdx() {
 # The release tarball ships them whatever package.exclude says.
 LICENSE_FILE_NAMES=(LICENSE LICENSE.txt LICENSE.md LICENCE COPYING COPYING.md)
 
+# makepkg creates the checkout beside the local files in source=.
+pkg_vcs_clone_name() {
+    local clone="$1" name
+    shift
+    local -A files=([PKGBUILD]=1 [.SRCINFO]=1)
+    for name in "${PKG_LOCAL_SOURCES[@]}" "${PKG_INSTALL:-}" "$@"; do
+        [[ -z "$name" ]] || files["$name"]=1
+    done
+    while [[ -n "${files[$clone]:-}" || ( -n "${AUR_DIR:-}" && -f "$AUR_DIR/$clone" ) ]]; do
+        clone+="-src"
+    done
+    printf '%s\n' "$clone"
+}
+
 # Match exact kept paths or directory prefixes ending in a slash.
 pkg_path_is_kept() {
     local file="$1"
@@ -171,7 +185,7 @@ _pkg_is_secret_path() {
 # Print the paths on stdin that a release tarball ships (ship), or the ones that build system,
 # architecture and dependency detection look at (scan). package.keep paths and the root license
 # files pass both, and package.exclude drops any other path from both.
-# Usage: _pkg_select_paths ship|scan [gitlinks-file]
+# Usage: _pkg_select_paths ship|scan [gitlinks-file] [pattern-licenses]
 _pkg_select_paths() {
     local selection="$1" gitlinks_file="${2:-}"
     local name file="" pattern_licenses=1 standard_on_disk=0 has_gitlinks=0 is_gitlink=0 dir_path=""
@@ -191,18 +205,22 @@ _pkg_select_paths() {
     fi
     # LICENSE-*/COPYING-* files are the license only when no standard name exists,
     # as in detect_project_license; otherwise the usual rules apply to them.
-    for name in "${LICENSE_FILE_NAMES[@]}"; do
-        [[ -f "${PROJECT_ROOT:-.}/$name" ]] || continue
-        standard_on_disk=1
-        for file in "${files[@]}"; do
-            if [[ "$file" == "$name" ]]; then
-                pattern_licenses=0
-                break 2
-            fi
+    if [[ -n "${3:-}" ]]; then
+        pattern_licenses="$3"
+    else
+        for name in "${LICENSE_FILE_NAMES[@]}"; do
+            [[ -f "${PROJECT_ROOT:-.}/$name" ]] || continue
+            standard_on_disk=1
+            for file in "${files[@]}"; do
+                if [[ "$file" == "$name" ]]; then
+                    pattern_licenses=0
+                    break 2
+                fi
+            done
         done
-    done
-    if (( standard_on_disk && pattern_licenses )) && ! git -C "${PROJECT_ROOT:-.}" rev-parse --verify HEAD >/dev/null 2>&1; then
-        pattern_licenses=0
+        if (( standard_on_disk && pattern_licenses )) && ! git -C "${PROJECT_ROOT:-.}" rev-parse --verify HEAD >/dev/null 2>&1; then
+            pattern_licenses=0
+        fi
     fi
     for file in ${files[@]+"${files[@]}"}; do
         is_gitlink=0
@@ -257,10 +275,10 @@ _pkg_select_paths() {
 
 # Select the files the release tarball ships: every path except aur/, key and secret files
 # and package.exclude. With pkg_warn_secrets set, each key or secret file left out is named
-# on stderr. Usage: filter_shipped_sources [gitlinks-file]
+# on stderr. Usage: filter_shipped_sources [gitlinks-file] [pattern-licenses]
 # shellcheck disable=SC2120 # Archive selection passes an optional list of gitlinks.
 filter_shipped_sources() {
-    _pkg_select_paths ship "${1:-}"
+    _pkg_select_paths ship "${1:-}" "${2:-}"
 }
 
 # Select the files build system, architecture and dependency detection look at; the release

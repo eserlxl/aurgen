@@ -646,6 +646,22 @@ check_command 'make Makefile README.md' || fail "a delivered file goal should pa
 check_command "${archive_cd}make server.key" archive || fail "the tag archive keeps server.key without export-ignore"
 [[ ! -s "$tmp/run.out" ]] || fail "the tag archive's server.key goal should not warn"
 
+for ignored in Makefile GNUmakefile; do
+    repo="$(new_repo "ignore-$ignored")"
+    printf '/%s export-ignore\n' "$ignored" > "$repo/.gitattributes"
+    printf 'all:\n\t@true\n' > "$repo/GNUmakefile"
+    git -C "$repo" add .gitattributes
+    [[ "$ignored" != GNUmakefile ]] || git -C "$repo" add GNUmakefile
+    commit_makefile "$repo" $'check:\n\t@true\n'
+    git -C "$repo" tag v1.0.0
+    if [[ "$ignored" == Makefile ]]; then
+        check_command 'make check' && fail "an excluded Makefile supplied check"
+        grep -Fq 'v1.0.0 has no Makefile' "$tmp/run.err" || fail "missing Makefile refusal"
+    else
+        check_command "${archive_cd}make check" archive || fail "an excluded GNUmakefile hid Makefile"
+    fi
+done
+
 # export-ignore removes a file from the release tarball and from the tag archive. A
 # directory rule applies to the files under it.
 repo="$(new_repo export-ignored-goal)"

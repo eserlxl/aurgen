@@ -407,6 +407,13 @@ for i in "${!expr_forms[@]}"; do
 done
 rmdir "$clones/testpkg-alt"
 cp -p "$tmp/PKGBUILD.0.saved" "$pkgbuild0"
+sed -i '/^pkgname=/a\_name=testpkg\ninstall="${_name}.install"' "$pkgbuild0"
+printf 'post_install() { :; }\n' > "$repo_main/aur/testpkg.install"
+run variable-hook "$repo_main" -- --strict --dry-run --deploy aur ||
+    fail "strict preflight failed to resolve the variable install hook" variable-hook
+grep -Fq 'new file: testpkg.install' "$tmp/variable-hook.out" || fail "the preview missed the resolved hook" variable-hook
+rm -f "$repo_main/aur/testpkg.install"
+cp -p "$tmp/PKGBUILD.0.saved" "$pkgbuild0"
 cp -p "$tmp/PKGBUILD.0.stamp.saved" "$repo_main/aur/.PKGBUILD.0.stamp"
 
 # Untracked or symlinked files the deploy would copy over. Status ignores untracked files.

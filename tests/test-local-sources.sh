@@ -312,6 +312,15 @@ for kind in release archive signed-tag; do
     esac
 done
 
+repo="$(new_repo signed-launcher)"
+signed_tag "$repo"
+write_kind_config "$repo" signed-tag 'local_sources: [testpkg]'
+printf 'launcher\n' > "$repo/aur/testpkg"
+run_aur "$repo" 1 || fail "signed-tag failed beside a same-name launcher" aur
+pkg="$repo/aur/dry-run/PKGBUILD"
+expect_line "$pkg" "source=(\"\$pkgname-src::git+\$url.git#tag=v\$pkgver?signed\" 'testpkg')" "signed-tag launcher"
+expect_line "$pkg" '    cd "$srcdir/$pkgname-src"' "signed-tag checkout directory"
+
 # A missing or escaping local source stops generation before PKGBUILD.0 is left behind.
 repo="$(new_repo refuse)"
 git -C "$repo" tag -a v1.0.0 -m v1.0.0

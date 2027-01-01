@@ -1449,7 +1449,7 @@ _aur_check_deploy_targets() {
 # master is looked up with ls-remote to check ancestry; nothing is fetched into the clone
 # (FETCH_HEAD and refs stay). An operation that holds the clone lock fails the check; no lock
 # file is created. <pkgbuild> names the install= hooks the deploy stages (default PKGBUILD0).
-# Usage: aur_deploy_preflight <pkgname> [pkgbuild]
+# Usage: aur_deploy_preflight <pkgname> [pkgbuild] [srcinfo]
 aur_deploy_preflight() {
     local source_mode=deploy
     local -a install_files=() extra_names=()
@@ -1458,7 +1458,7 @@ aur_deploy_preflight() {
     (( ${dry_run:-0} )) && source_mode=preview
     # As _aur_deploy_to_repo does: hooks first, so a hook also listed in extra_files resolves as
     # the hook (a dry run generates it beside the recipe, not in aur/).
-    _aur_install_sources "" "${2:-${PKGBUILD0:-}}" install_files sources "$source_mode" || return 1
+    _aur_install_sources "${3:-}" "${2:-${PKGBUILD0:-}}" install_files sources "$source_mode" || return 1
     _aur_extra_sources extra_names sources || return 1
     # Ancestry checks in a partial clone must not fetch missing objects into it.
     GIT_NO_LAZY_FETCH=1 _aur_with_clone_lock --read-only _aur_deploy_preflight "$1" \

@@ -548,28 +548,53 @@ aurgen_source_dir() {
     case "$kind" in
         archive)
             dir="${REPO_NAME:-$PKGNAME}-$PKGVER"
-            # The repository and the tag, v1 without the v, whatever file name follows the tag.
-            pattern='github\.com/[^/]+/([^/]+)/(archive|tar\.gz|zip)/(refs/tags/)?(v([0-9][^/]*)|[^/]+)(/[^/]+)?$'
+            pattern='github\.com/[^/]+/[^/]+/(archive|tar\.gz|zip)/'
             ;;
         signed-tag)
             dir="$PKGNAME"
+            if [[ -z "${1:-}" ]] && declare -F pkg_vcs_clone_name >/dev/null; then
+                dir=$(pkg_vcs_clone_name "$PKGNAME") || return 1
+            fi
             pattern='^(([^:]+)::)?git\+([^#?]+)'
             ;;
     esac
     if [[ -n "$pattern" && -f "${1:-}" ]]; then
-        # Local files can stand before the source.
+        local key url="" base tag expected="" first=""
+        local -a project_repos=()
         # shellcheck disable=SC2016 # expansions of the template
-        while IFS=$'\t' read -r _ entry; do
-            entry="${entry%.tar.gz}"
-            [[ "${entry%.zip}" =~ $pattern ]] || continue
-            if [[ "$kind" == archive ]]; then
-                dir="${BASH_REMATCH[1]}-${BASH_REMATCH[5]:-"${BASH_REMATCH[4]}"}"
-            else
+        while IFS=$'\t' read -r key entry; do
+            if [[ "$key" == '$url' ]]; then
+                url="$entry"
+                continue
+            fi
+            if [[ "$kind" == signed-tag ]]; then
+                [[ "$entry" =~ $pattern ]] || continue
                 dir="${BASH_REMATCH[3]##*/}"
                 dir="${BASH_REMATCH[2]:-"${dir%.git}"}"
+                break
             fi
-            break
-        done < <(aurgen_template_values "$1" '${source['{0..9}']}')
+            entry="${entry#*::}"
+            [[ "$entry" =~ $pattern ]] || continue
+            if [[ -z "$first" ]]; then
+                if ! declare -F _aur_extract_archive_tag >/dev/null; then
+                    # shellcheck source=aur-recipe-verify.sh
+                    # shellcheck disable=SC1091
+                    . "$(dirname -- "${BASH_SOURCE[0]}")/aur-recipe-verify.sh" || return 1
+                fi
+                _aur_project_repos "$url"
+                expected=$(version_tag_name)
+            fi
+            _aur_extract_archive_tag "$entry" tag base || continue
+            [[ -n "$tag" && "$tag" != */* ]] || continue
+            local version="$tag"
+            [[ "$tag" != v[0-9]* ]] || version="${tag#v}"
+            [[ -n "$first" ]] || first="${base##*/}-$version"
+            if [[ "$tag" == "$expected" ]] && _aur_repo_matches_any "$base" "${project_repos[@]}"; then
+                first="${base##*/}-$version"
+                break
+            fi
+        done < <(aurgen_template_values "$1" '$url' '${source['{0..9}']}')
+        dir="${first:-$dir}"
     fi
     printf '%s\n' "$dir"
 }
@@ -617,10 +642,57 @@ _aur_load_source_filter() {
     . "$_meta_dir/project-metadata.sh"
 }
 
+# Decide which root names are licenses from ls-tree alone. Keep every link
+# and the file it leads to, unless the archive cannot safely ship the chain.
+_aur_keep_tree_licenses() {
+    # shellcheck disable=SC2034 # _aur_tree_file sets blob. Only the paths matter here.
+    local tree="$1" line name file blob shipped
+    local -A roots=() _aur_planned=()
+    local -a chain=() licenses=()
+    while IFS= read -r line; do
+        roots["${line#* }"]="${line%% *}"
+    done < "$2"
+    pattern_licenses=1
+    for name in "${LICENSE_FILE_NAMES[@]}"; do
+        [[ -n "${roots[$name]:-}" ]] || continue
+        pattern_licenses=0
+        licenses+=("$name")
+    done
+    if (( pattern_licenses )); then
+        for name in "${!roots[@]}"; do
+            case "$name" in
+                LICENSE-*|COPYING-*|LICENCE-*) licenses+=("$name") ;;
+            esac
+        done
+    fi
+    for name in "${licenses[@]}"; do
+        [[ "${roots[$name]}" == 120000 ]] || continue
+        if ! declare -F _aur_tree_file >/dev/null; then
+            # shellcheck source=aur-recipe-check.sh
+            # shellcheck disable=SC1091
+            . "$(dirname -- "${BASH_SOURCE[0]}")/aur-recipe-check.sh" || return 1
+        fi
+        chain=()
+        if ! _aur_tree_file "$PROJECT_ROOT" "$tree" "$name" blob chain project; then
+            err "[aur] License $name does not resolve to a tracked file in $tree."
+            return 1
+        fi
+        shipped=$(printf '%s\n' "${chain[@]}" | aurgen_drop_export_ignored --source="$tree") || return 1
+        for file in "${chain[@]}"; do
+            if [[ $'\n'"$shipped"$'\n' != *$'\n'"$file"$'\n'* ]] ||
+                { ! pkg_path_is_kept "$file" && { [[ "$file" == aur/* ]] || _pkg_is_secret_path "$file"; }; }; then
+                err "[aur] License $name depends on $file, which the release archive excludes."
+                return 1
+            fi
+            PKG_KEEP+=("$file")
+        done
+    done
+}
+
 # ls-files --stage and ls-tree -r both put the mode first and a tab before the raw path.
 aurgen_select_archive_files() (
     set -o pipefail
-    local mode="$1" selected="$2" scratch submodules warn_secrets=""
+    local mode="$1" selected="$2" scratch submodules warn_secrets="" pattern_licenses=""
     shift 2
     _aur_load_source_filter || exit 1
     scratch=$(mktemp -d) || exit 1
@@ -639,9 +711,16 @@ aurgen_select_archive_files() (
             {
                 path = substr($0, index($0, "\t") + 1)
                 if ($1 == "160000") print path > "/dev/fd/3"
+                else if (path !~ /\// && path ~ /^(LICEN[CS]E|COPYING)/) print $1, path > "/dev/fd/4"
                 print path
-            }' 3>| "$submodules" > "$scratch/paths" ||
-        ! pkg_warn_secrets="$warn_secrets" filter_shipped_sources "$submodules" < "$scratch/paths" >| "$selected"; then
+            }' 3>| "$submodules" 4>| "$scratch/licenses" > "$scratch/paths"; then
+        err "[$mode] Failed to list project files"
+        exit 1
+    fi
+    if [[ "$mode" == aur && "${PKG_SOURCE:-release}" == release ]]; then
+        _aur_keep_tree_licenses "${!#}" "$scratch/licenses" || exit 1
+    fi
+    if ! pkg_warn_secrets="$warn_secrets" filter_shipped_sources "$submodules" "$pattern_licenses" < "$scratch/paths" >| "$selected"; then
         err "[$mode] Failed to list project files"
         exit 1
     fi

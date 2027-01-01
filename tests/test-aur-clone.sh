@@ -469,7 +469,7 @@ fi
 # The package drops install= but still uses the former hook as a local source.
 printf 'pkgname=demopkg\npkgver=1.2.3\npkgrel=1\nsource=(new.install)\n' >| "$PKGBUILD"
 source_srcinfo="$tmp/source.SRCINFO"
-printf '%s\n' "$base_fields" $'\tsource = new.install' >| "$source_srcinfo"
+printf '%s\n' "$base_fields" $'\tsource = new.install' $'\tsha256sums = SKIP' >| "$source_srcinfo"
 if dry_run=1 AUR_PREVIEW_SRCINFO="$source_srcinfo" deploy_to_aur demopkg >|"$tmp/source.out" 2>&1 \
     || ! grep -Fq '.SRCINFO names new.install, but declares no pkgname' "$tmp/source.out"; then
     echo "preview accepted incomplete package metadata or failed without identifying it"
@@ -540,6 +540,9 @@ pkgbase = drypkg
 	source = common "hook".install
 	source = old.install::https://example.invalid/hook
 	source_x86_64 = payload::./arch.install
+	sha256sums = SKIP
+	sha256sums = abc
+	sha256sums_x86_64 = SKIP
 
 pkgname = drypkg
 pkgname = drypkg-tools

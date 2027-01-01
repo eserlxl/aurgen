@@ -231,7 +231,7 @@ pkgbuild_write_array() {
 }
 
 # Archive extracts to <repo>-<pkgver> (GitHub drops the leading v). A named git
-# source clones into $srcdir/$pkgname. A release tarball unpacks into $pkgname-$pkgver.
+# source clones into $srcdir/<alias>. A release tarball unpacks into $pkgname-$pkgver.
 # aurgen_source_dir in lib/aur-archive.sh names the same directories: keep the two in step.
 # shellcheck disable=SC2016 # $srcdir, $pkgver and $pkgname are for makepkg
 write_source_cd() {
@@ -242,7 +242,7 @@ write_source_cd() {
             printf '    cd "$srcdir/%s-$pkgver"\n' "$repo"
             ;;
         signed-tag)
-            printf '    cd "$srcdir/$pkgname"\n'
+            printf '    cd "$srcdir/%s"\n' "$repo"
             ;;
         release)
             printf '    cd "$srcdir/$pkgname-$pkgver"\n'
@@ -727,7 +727,9 @@ _pkgbuild0_emit_depends_and_sources() {
     if [[ "$source_kind" == "archive" ]]; then
         printf 'source=("$pkgname-$pkgver.tar.gz::%s/archive/refs/tags/%s.tar.gz"%s)\n' "$source_repo_url" "$source_tag" "$local_entries" >> "$PKGBUILD0"
     elif [[ "$source_kind" == "signed-tag" ]]; then
-        printf 'source=("$pkgname::git+%s.git#tag=%s?signed"%s)\n' "$source_repo_url" "$source_tag" "$local_entries" >> "$PKGBUILD0"
+        archive_repo=$(pkg_vcs_clone_name "$PKGNAME" "$install_file") || return 1
+        archive_repo="\$pkgname${archive_repo#"$PKGNAME"}"
+        printf 'source=("%s::git+%s.git#tag=%s?signed"%s)\n' "$archive_repo" "$source_repo_url" "$source_tag" "$local_entries" >> "$PKGBUILD0"
     else
         # One tarball name. local and aur replace this line; git writes its own.
         printf 'source=("$pkgname-$pkgver.tar.gz"%s)\n' "$local_entries" >> "$PKGBUILD0"

@@ -66,7 +66,7 @@ pkgdesc='demo'
 arch=('x86_64')
 url='https://example.com'
 license=('GPL-3.0-or-later')
-source=("https://example.com/demo-${ver}.tar.gz")
+source=("https://github.com/example/demo/archive/refs/tags/v${ver}.tar.gz")
 b2sums=('SKIP')
 EOF
 }

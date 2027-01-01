@@ -221,7 +221,8 @@ aur_package_name() {
 # makepkg runs on the same file later in the run. A recipe that fails to source or names no
 # valid package is refused. <pkgname-var>, when given, receives the first pkgname: the AUR RPC
 # looks a package up by pkgname, not by pkgbase.
-# Usage: aur_recipe_package_base <pkgbuild> <base-var> [pkgname-var]
+# Strict preflight can also collect install fields from the same makepkg environment.
+# Usage: aur_recipe_package_base <pkgbuild> <base-var> [pkgname-var] [hooks-var]
 aur_recipe_package_base() {
     local _arpb_pkgbuild="$1" _arpb_out="" _arpb_base="" _arpb_name=""
     if [[ ! -f "$_arpb_pkgbuild" || ! -r "$_arpb_pkgbuild" ]]; then
@@ -236,8 +237,19 @@ aur_recipe_package_base() {
             load_makepkg_config || exit 1
             startdir=$PWD
             shopt -u extglob
+            _arpb_hooks=$2
+            set -- "$1"
             source "$startdir/$1" || exit 1
-            printf "%s\n%s\n" "${pkgbase:-${pkgname[0]:-}}" "${pkgname[0]:-}" >&3' aurgen-recipe "${_arpb_pkgbuild##*/}" </dev/null); then
+            printf "%s\n%s\n" "${pkgbase:-${pkgname[0]:-}}" "${pkgname[0]:-}" >&3
+            if [[ -n "$_arpb_hooks" ]]; then
+                source "${MAKEPKG_LIBRARY:-/usr/share/makepkg}/srcinfo.sh" || exit 1
+                : "${pkgbase:=$pkgname}"
+                pkgbuild_extract_to_srcinfo "" install 0 >&3
+                for pkg in "${pkgname[@]}"; do
+                    srcinfo_open_section pkgname "$pkg" >&3
+                    pkgbuild_extract_to_srcinfo "$pkg" install 0 >&3
+                done
+            fi' aurgen-recipe "${_arpb_pkgbuild##*/}" "${4:-}" </dev/null); then
         { IFS= read -r _arpb_base; IFS= read -r _arpb_name; } <<< "$_arpb_out"
     fi
     if [[ -z "$_arpb_base" || -z "$_arpb_name" ]]; then
@@ -249,6 +261,9 @@ aur_recipe_package_base() {
     if [[ -n "${3:-}" ]]; then
         _aur_validate_package_name "$_arpb_name" || return 1
         printf -v "$3" '%s' "$_arpb_name"
+    fi
+    if [[ -n "${4:-}" ]]; then
+        printf -v "$4" '%s' "${_arpb_out#*$'\n'*$'\n'}"
     fi
 }
 
@@ -284,21 +299,27 @@ _aur_srcinfo_local_source() {
     fi
 }
 
-# Store the file name makepkg saves a non-VCS download of a .SRCINFO source under: the name
-# before "::", else the last URL component (makepkg's get_filename). makepkg's download_file
-# uses a regular file of that name in the build directory instead of downloading, so a file
-# the AUR commit holds there is what source verification checks. VCS sources are checked out
-# as directories and never match here.
+# makepkg uses a file in the build directory instead of downloading it. A VCS
+# checkout needs a directory there instead (get_filename in libmakepkg).
 _aur_srcinfo_download_source() {
-    local -n _download="$2"
+    local -n _download="$2" _checkout="$3"
     local proto
     [[ "$1" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]] || return 1
     _aur_source_protocol "${BASH_REMATCH[2]}" proto
     case "$proto" in
-        local|bzr|fossil|git|hg|svn) return 1 ;;
+        local|fossil) return 1 ;;
+        bzr|git|hg|svn) _checkout=1 ;;
     esac
     if [[ "${BASH_REMATCH[2]}" == *::* ]]; then
         _download="${BASH_REMATCH[2]%%::*}"
+    elif (( _checkout )); then
+        _download="${BASH_REMATCH[2]%%[?#]*}"
+        _download="${_download%/}"
+        _download="${_download##*/}"
+        case "$proto" in
+            bzr) _download="${_download#*lp:}" ;;
+            git) _download="${_download%%.git*}" ;;
+        esac
     else
         _download="${BASH_REMATCH[2]##*/}"
     fi
@@ -312,10 +333,12 @@ _aur_srcinfo_download_source() {
 # paths-var, appends each in-tree symlink the walk expands and the path it ends at. Never
 # reads the maintainer's checkout. Returns 1 when the path is not a file there (absolute,
 # above the root, dangling, or more than 40 symlinks deep), 2 when the clone cannot be read.
-# Usage: _aur_tree_file <repo> <tree> <path> <blob-var> [paths-var]
+# Usage: _aur_tree_file <repo> <tree> <path> <blob-var> [paths-var] [project]
 _aur_tree_file() {
     local LC_ALL=C repo="$1" tree="$2" rest="$3" hops=0 prefix="" path name more line mode type oid target count
     local -n _blob="$4"
+    local -a git_cmd=(_aur_clone_git "$repo")
+    [[ "${6:-}" != project ]] || git_cmd=(git -C "$repo")
     if [[ -n "${5:-}" ]]; then
         local -n _aur_chain_paths="$5"
     else
@@ -350,8 +373,8 @@ _aur_tree_file() {
             blob) return "$more" ;;
             missing) return 1 ;;
         esac
-        aur_is_clone_root "$repo" || return 2
-        line=$(_aur_clone_git "$repo" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$tree:$path") || return 2
+        [[ "${6:-}" == project ]] || aur_is_clone_root "$repo" || return 2
+        line=$("${git_cmd[@]}" cat-file --batch-check='%(objectmode) %(objecttype) %(objectname)' <<< "$tree:$path") || return 2
         if [[ "$line" =~ ^([0-7]{6})\ ([a-z]+)\ ([0-9a-f]+)$ ]]; then
             mode="${BASH_REMATCH[1]}" type="${BASH_REMATCH[2]}" oid="${BASH_REMATCH[3]}"
         elif [[ "$tree" == :0 ]]; then
@@ -379,7 +402,7 @@ _aur_tree_file() {
         (( more )) && _aur_chain_paths+=("$path")
         (( ++hops <= 40 )) || return 1
         # The sentinel keeps trailing newlines, which command substitution would strip.
-        target=$(_aur_clone_git "$repo" cat-file blob "$oid" && printf x) || return 2
+        target=$("${git_cmd[@]}" cat-file blob "$oid" && printf x) || return 2
         target="${target%x}"
         [[ -n "$target" && "$target" != /* && "$target" != *$'\n'* ]] || return 1
         # The target replaces the link's own component; prefix stays its parent directory.
@@ -400,7 +423,7 @@ _aur_tree_file() {
 # Usage: aur_validate_local_sources <repo> <tree> <removed-count> [removed-file ...] [added-file added-source ...]
 aur_validate_local_sources() {
     local LC_ALL=C
-    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1 group download
+    local repo="$1" tree="$2" removed_count="$3" name line value path blob status in_base=1 group download checkout
     shift 3
     local -A _aur_planned=() planned_sources=() source_counts=() sums=()
     # Each pinned local source: its arch group, position in that group, label, bytes (a blob
@@ -423,10 +446,10 @@ aur_validate_local_sources() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ "$line" =~ ^[[:space:]]*pkgname[[:space:]]*= ]] && in_base=0
         group=""
-        download=0
+        download=0 checkout=0
         if (( in_base )) && [[ "$line" =~ ^[[:space:]]*(ck|md5|sha1|sha224|sha256|sha384|sha512|b2)sums(_[A-Za-z0-9_]+)?[[:space:]]*=[[:space:]]*(.*)$ ]]; then
             # makepkg pairs each checksum array with the source array of the same suffix.
-            sums["${BASH_REMATCH[1]} ${BASH_REMATCH[2]:-_}"]+="${BASH_REMATCH[3]}"$'\n'
+            sums["${BASH_REMATCH[1]}sums${BASH_REMATCH[2]}"]+="${BASH_REMATCH[3]}"$'\n'
             continue
         elif (( in_base )) && [[ "$line" =~ ^[[:space:]]*source(_[A-Za-z0-9_]+)?[[:space:]]*= ]]; then
             group="${BASH_REMATCH[1]:-_}"
@@ -442,7 +465,7 @@ aur_validate_local_sources() {
         elif (( in_base )) && _aur_srcinfo_local_source "$line" value; then
             # makepkg looks the name up as $startdir/<name>, even when it starts with a slash.
             path="${value#"${value%%[!/]*}"}"
-        elif (( in_base )) && _aur_srcinfo_download_source "$line" value; then
+        elif (( in_base )) && _aur_srcinfo_download_source "$line" value checkout; then
             # makepkg tests $startdir/<name> with -f before downloading; no such file downloads.
             path="${value#"${value%%[!/]*}"}"
             [[ -n "$path" ]] || continue
@@ -461,6 +484,10 @@ aur_validate_local_sources() {
             fi
         fi
         if (( status == 0 )); then
+            if (( checkout )); then
+                err "[aur-integration] VCS checkout $value conflicts with a file in the AUR commit. Give the checkout another name with name:: in source=."
+                return 1
+            fi
             [[ -n "$group" ]] || continue
             local_groups+=("$group")
             local_indexes+=($(( source_counts[$group] - 1 )))
@@ -486,24 +513,45 @@ aur_validate_local_sources() {
         return 1
     done
 
+    _aur_check_sum_counts || return 1
     _aur_verify_local_checksums || return 1
     return 0
 }
 
+# Each checksum kind covers the entire source array with the same suffix.
+_aur_check_sum_counts() {
+    local key group
+    local -a values=()
+    local -A covered=()
+    for key in "${!sums[@]}"; do
+        group="${key#*sums}"
+        mapfile -t values <<< "${sums[$key]%$'\n'}"
+        if (( ${#values[@]} != ${source_counts[${group:-_}]:-0} )); then
+            err "[aur-integration] $key and source$group differ in size in .SRCINFO"
+            return 1
+        fi
+        covered["${group:-_}"]=1
+    done
+    for group in "${!source_counts[@]}"; do
+        if [[ -z "${covered[$group]:-}" ]]; then
+            err "[aur-integration] Missing checksums for source${group%_} in .SRCINFO"
+            return 1
+        fi
+    done
+}
+
 # Compare the pinned checksums with the bytes of each local source aur_validate_local_sources
-# found; reads its locals. SKIP, and a position the checksum array does not reach, are left to
-# makepkg, as are VCS sources and downloads the tree does not shadow, which are never collected.
+# found. SKIP, VCS sources and downloads the tree does not shadow need no comparison.
 _aur_verify_local_checksums() {
-    local key algo group array expected actual i
+    local algo group array expected actual i
     local -a values=()
     local -A computed=()
     local -
     set -o pipefail
-    for key in "${!sums[@]}"; do
-        algo="${key% *}" group="${key#* }"
-        array="${algo}sums"
-        [[ "$group" == _ ]] || array+="$group"
-        mapfile -t values <<< "${sums[$key]%$'\n'}"
+    for array in "${!sums[@]}"; do
+        algo="${array%%sums*}" group="${array#*sums}"
+        group="${group:-_}"
+        mapfile -t values <<< "${sums[$array]%$'\n'}"
         for i in "${!local_groups[@]}"; do
             [[ "${local_groups[i]}" == "$group" ]] || continue
             expected="${values[local_indexes[i]]:-}"
@@ -540,7 +588,7 @@ _aur_verify_local_checksums() {
 aur_srcinfo_checksums_pinned() {
     local LC_ALL=C
     local srcinfo="$1" line key value i src fname arch_suffix
-    local -A sources_by_arch=()
+    local -A sources_by_arch=() source_counts=()
     local -A sums=()
     local -a arch_sources=()
     [[ -f "$srcinfo" ]] || return 0
@@ -550,15 +598,17 @@ aur_srcinfo_checksums_pinned() {
         value="${BASH_REMATCH[2]}"
         case "$key" in
             pkgname) break ;;
-            source)
-                sources_by_arch["_"]+="$value"$'\n' ;;
-            source_*)
-                sources_by_arch["${key#source}"]+="$value"$'\n' ;;
+            source|source_*)
+                arch_suffix="${key#source}"
+                arch_suffix="${arch_suffix:-_}"
+                sources_by_arch["$arch_suffix"]+="$value"$'\n'
+                source_counts["$arch_suffix"]=$(( ${source_counts[$arch_suffix]:-0} + 1 )) ;;
             md5sums|sha1sums|sha224sums|sha256sums|sha384sums|sha512sums|b2sums|cksums|\
             md5sums_*|sha1sums_*|sha224sums_*|sha256sums_*|sha384sums_*|sha512sums_*|b2sums_*|cksums_*)
                 sums["$key"]+="$value"$'\n' ;;
         esac
     done < "$srcinfo"
+    _aur_check_sum_counts || return 1
     for key in "${!sums[@]}"; do
         if [[ "$key" == *_* ]]; then
             arch_suffix="_${key#*_}"

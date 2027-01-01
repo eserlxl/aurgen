@@ -878,6 +878,21 @@ write_source_recipe() {
     unresolved_archive='data.tar.gz::$url/archive/refs/tags/$_unset_tag.tar.gz'
     third_party='helper.tar.gz::https://github.com/other/helper/archive/refs/tags/v$pkgver.tar.gz'
 }
+for format in tar.gz zip; do
+    codeload="snapshot::https://codeload.github.com/testuser/testpkg/$format/refs/tags"
+    write_source_recipe "$third_party" "$codeload/v0.9.0"
+    if run_mode_aur_only "$repo" archive; then
+        fail "archive accepted the project's old codeload $format beside a matching third-party tag"
+    fi
+    grep -Fq 'fetches tag v0.9.0, which disagrees with release tag v1.0.0' "$tmp/run.err" ||
+        fail "missing codeload $format mismatch" "$tmp/run.err"
+    write_source_recipe "$codeload/v1.0.0" "$other_archive"
+    run_mode_aur_only "$repo" archive || fail "archive refused the project's codeload $format" "$tmp/run.err"
+done
+write_source_recipe 'https://example.com/snapshot.tar.gz'
+if run_mode_aur_only "$repo" archive; then
+    fail "archive accepted a download without a verifiable tag"
+fi
 for companion in "$vendor_asset" "$other_archive"; do
     write_source_recipe "$tag_archive" "$companion"
     run_mode_aur_only "$repo" archive \
@@ -1213,6 +1228,18 @@ grep -Fxq -- '[aur] Cannot archive selected submodule "vendor/lib".' "$tmp/run.e
     || fail "keep-selected archive submodule refusal should name vendor/lib" "$tmp/run.err"
 [[ ! -s "$UPD_LOG" ]] || fail "keep-selected archive submodule refusal ran updpkgsums" "$UPD_LOG"
 
+repo="$(new_repo archive-remote-make)"
+write_config "$repo" archive
+printf 'all:\n\t@true\n' > "$repo/Makefile"
+git -C "$repo" commit -qam release
+git -C "$tmp/remotes/archive-remote-make/testuser/testpkg.git" fetch -q "$repo" HEAD:refs/tags/v1.0.0 || exit 1
+printf 'check:\n\t@true\n' >> "$repo/Makefile"
+git -C "$repo" commit -qam development
+printf '  check: make check\n' >> "$repo/aur/aurgen.install.yaml"
+if run_aur "$repo" || ! grep -Fq "Makefile at v1.0.0 has no 'check' target" "$tmp/run.err"; then
+    fail "archive used HEAD instead of the available remote release commit" "$tmp/run.err"
+fi
+
 # 7) Remote-only tag on origin (tag ref and tagged commit absent locally): archive
 # mode fetches the tree into scratch storage, rejects a selected submodule before
 # checksumming or deployment, permits excluding vendor/lib/, and leaves local git clean.
@@ -1270,7 +1297,10 @@ fi
 [[ ! -e "$repo/.git/FETCH_HEAD" ]] || fail "remote-only tag inspection wrote FETCH_HEAD"
 
 printf '  exclude:\n    - vendor/lib/\n' >> "$repo/aur/aurgen.install.yaml"
+printf '  check: make absent\n' >> "$repo/aur/aurgen.install.yaml"
 run_aur "$repo" || fail "archive mode rejected remote-only tag after excluding vendor/lib/" "$tmp/run.err"
+grep -Fq 'Cannot verify check() Make targets at v1.0.0' "$tmp/run.out" ||
+    fail "missing warning about the unavailable release tree" "$tmp/run.out"
 grep -q called "$UPD_LOG" || fail "archive mode did not run updpkgsums for excluded remote-only tag" "$UPD_LOG"
 grep -F -x -q "b2sums=('deadbeef')" "$repo/aur/PKGBUILD" \
     || fail "archive mode did not write checksum for excluded remote-only tag" "$repo/aur/PKGBUILD"

@@ -695,6 +695,15 @@ _aur_check_makefile_targets() {
             return 0
         fi
         [[ -n "$entry" ]] || continue
+        shipped=0
+        _aur_path_is_shipped "$prefix$name" || shipped=$?
+        case "$shipped" in
+            1) continue ;;
+            2)
+                warn "[aur] Cannot verify that the ${delivery} delivers $prefix$name for 'make $*' in check() at ${ref}."
+                return 0
+                ;;
+        esac
         found="$prefix$name"
         if [[ "$entry" != 100* ]] || ! makefile=$(git -C "$PROJECT_ROOT" cat-file blob "${git_ref}:$found" 2>>"$AURGEN_ERROR_LOG"); then
             warn "[aur] Cannot read $found as a regular Makefile at ${ref} to verify 'make $*'."
@@ -786,7 +795,17 @@ aur_check_make_targets() {
     ' "$PKGBUILD0")
     [[ -n "$body" ]] || return 0
 
+    if (( $# )); then
+        ref="$1" git_ref="$2"
+        if [[ -z "$git_ref" ]] || ! GIT_NO_LAZY_FETCH=1 git -C "$PROJECT_ROOT" cat-file -e "${git_ref}^{tree}" 2>>"$AURGEN_ERROR_LOG"; then
+            warn "[aur] Cannot verify check() Make targets at $ref: the release tree is unavailable locally."
+            return 0
+        fi
+        _aur_check_make_commands "$body"
+        return
+    fi
     for ref in "refs/tags/v${PKGVER}" "refs/tags/${PKGVER}" HEAD; do
+        [[ "$ref" != HEAD || "${PKG_SOURCE:-release}" != archive ]] || break
         if git_ref=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
             ref="${ref#refs/tags/}"
             _aur_check_make_commands "$body"
@@ -1251,7 +1270,7 @@ _aur_normalize_repo_id() {
     [[ -n "$host" ]] || return 1
     host=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$host")
     case "$host" in
-        www.github.com|ssh.github.com) host="github.com" ;;
+        www.github.com|ssh.github.com|codeload.github.com) host="github.com" ;;
     esac
     while [[ "$path" == */ ]]; do
         path="${path%/}"
@@ -1300,7 +1319,7 @@ _aur_archive_rest_to_tag() {
 # Extract the tag (and optional repository base URL) named by a tag-archive URL.
 # Returns 1 when the URL is not a tag-archive URL.
 _aur_extract_archive_tag() {
-    local _eat_url="$1" _eat_tag_var="$2" _eat_base_var="${3:-}"
+    local _eat_url="${1%%[?#]*}" _eat_tag_var="$2" _eat_base_var="${3:-}"
     local _eat_path="" _eat_rest="" _eat_base="" _eat_prefix="" _eat_two_seg=0
     case "$_eat_url" in
         *://*/archive/refs/tags/*)
@@ -1326,6 +1345,13 @@ _aur_extract_archive_tag() {
                 _eat_path="${_eat_path#/}"
             done
             case "$_eat_path" in
+                tar.gz/*|zip/*)
+                    [[ "${_eat_host,,}" == codeload.github.com ]] || return 1
+                    _eat_rest="${_eat_path#*/}"
+                    printf -v "$_eat_tag_var" '%s' "${_eat_rest#refs/tags/}"
+                    [[ -z "$_eat_base_var" ]] || printf -v "$_eat_base_var" '%s' "$_eat_base"
+                    return 0
+                    ;;
                 archive/*)
                     _eat_rest="${_eat_path#archive/}"
                     _eat_two_seg=1
@@ -1403,6 +1429,22 @@ _aur_repo_matches_any() {
     return 1
 }
 
+# Fill the caller's project_repos from the recipe URL and configured GitHub names.
+_aur_project_repos() {
+    local pkg_url="$1" norm_id=""
+    if [[ -n "$pkg_url" ]] && norm_id=$(_aur_normalize_repo_id "$pkg_url"); then
+        project_repos+=("$norm_id")
+    fi
+    local gh_owner="${GH_USER:-}" gh_repo="${repo_name:-${REPO_NAME:-${PKGNAME:-}}}"
+    if [[ -n "$gh_owner" && -n "$gh_repo" ]] && norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${gh_repo}"); then
+        project_repos+=("$norm_id")
+    fi
+    if [[ -n "$gh_owner" && -n "${GH_REPO:-}" && "${GH_REPO:-}" != "$gh_repo" ]] &&
+        norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${GH_REPO}"); then
+        project_repos+=("$norm_id")
+    fi
+}
+
 # Refuse a PKGBUILD.0 whose retained source= disagrees with package.source or the release tag.
 _aur_validate_recipe_source_tag() {
     local pkgbuild="$1" kind="$2" expected_tag="$3"
@@ -1425,18 +1467,7 @@ _aur_validate_recipe_source_tag() {
     fi
 
     local -a project_repos=()
-    local norm_id=""
-    if [[ -n "$pkg_url" ]] && norm_id=$(_aur_normalize_repo_id "$pkg_url"); then
-        project_repos+=("$norm_id")
-    fi
-    local gh_owner="${GH_USER:-}" gh_repo="${repo_name:-${REPO_NAME:-${PKGNAME:-}}}"
-    if [[ -n "$gh_owner" && -n "$gh_repo" ]] && norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${gh_repo}"); then
-        project_repos+=("$norm_id")
-    fi
-    if [[ -n "$gh_owner" && -n "${GH_REPO:-}" && "${GH_REPO:-}" != "$gh_repo" ]] &&
-        norm_id=$(_aur_normalize_repo_id "https://github.com/${gh_owner}/${GH_REPO}"); then
-        project_repos+=("$norm_id")
-    fi
+    _aur_project_repos "$pkg_url"
 
     # On dry runs before any version tag exists locally (or in tagless shallow clones),
     # version_tag_name() falls back to v$PKGVER; accept bare $PKGVER archives too.
@@ -1565,6 +1596,10 @@ _aur_validate_recipe_source_tag() {
     if (( ! has_expected_tag )); then
         if [[ -n "$other_err" ]]; then
             err "$other_err"
+            return 1
+        fi
+        if [[ "$kind" == archive ]]; then
+            err "[aur] $pkgbuild has no archive source for tag ${expected_tag}"
             return 1
         fi
         if [[ "$kind" == "signed-tag" ]] && (( ! ${dry_run:-0} )); then

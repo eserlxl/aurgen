@@ -621,7 +621,7 @@ grep -F -q "Include it in the AUR commit or regenerate with $hint_next aur or $h
 
     printf 'pkgver=1\npkgrel=1\ninstall=new.install\nsource=(./new.install)\nsource_x86_64=(fix.patch)\n' > "$PKGBUILD"
     printf 'post_install() { :; }\n' > "$tmp/new.install"
-    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource_x86_64 = fix.patch\n\tsource = ./new.install\n' "$PKGNAME" > "$SRCINFO"
+    printf 'pkgbase = %s\n\tpkgver = 1\n\tpkgrel = 1\n\tsource_x86_64 = fix.patch\n\tsource = ./new.install\n\tsha256sums = SKIP\n\tsha256sums_x86_64 = SKIP\n' "$PKGNAME" > "$SRCINFO"
     if dry_run=1 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/source.err" \
         || ! grep -Fq 'Cannot check local source fix.patch' "$tmp/source.err" || [[ -e "$clone" ]]; then
         echo "preview did not report the unavailable clone"
@@ -635,7 +635,7 @@ grep -F -q "Include it in the AUR commit or regenerate with $hint_next aur or $h
     printf 'private patch\n' > "$clone/private.patch"
     for missing in private.patch new.install; do
         printf 'pkgver=2\npkgrel=1\nsource=(%s)\n' "$missing" >| "$PKGBUILD"
-        printf 'pkgbase = %s\n\tpkgver = 2\n\tpkgrel = 1\n\tsource = %s\n' "$PKGNAME" "$missing" >| "$SRCINFO"
+        printf 'pkgbase = %s\n\tpkgver = 2\n\tpkgrel = 1\n\tsource = %s\n\tsha256sums = SKIP\n' "$PKGNAME" "$missing" >| "$SRCINFO"
         if dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null 2>|"$tmp/source.err" \
             || ! grep -Fq ".SRCINFO names $missing," "$tmp/source.err"; then
             echo "deploy did not reject the missing source $missing"
