@@ -1408,7 +1408,7 @@ _aur_prepare_release_sources() {
     # Only the sources are checked here: the host's architecture and a package already
     # built in PKGDEST must not reject a valid release. --verifysource exits before any
     # build, so --force leaves a cached package untouched.
-    if (( ! dry_run )) && ! (cd "$out" && makepkg --verifysource --ignorearch --force); then
+    if (( ! dry_run )) && ! (cd "$out" && _in_makepkg_env makepkg --verifysource --ignorearch --force); then
         err "[aur] makepkg could not verify the release archive and signature."
         return 1
     fi

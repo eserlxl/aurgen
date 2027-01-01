@@ -103,6 +103,11 @@ printf 'all:\n\t@true\ncheck:\n\t@true\n' > "$repo/Makefile"
 run_gen "$repo"
 assert_check "$repo" "make check"
 
+repo="$(new_repo make-shared-check)"
+printf '.PHONY: test check\ntest check:\n\tfalse\n' > "$repo/Makefile"
+run_gen "$repo"
+assert_check "$repo" "make check"
+
 repo="$(new_repo make-both)"
 printf 'all:\n\t@true\ntest:\n\t@true\ncheck:\n\t@true\n' > "$repo/Makefile"
 run_gen "$repo"

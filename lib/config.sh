@@ -190,8 +190,6 @@ _yaml_trim() {
     printf '%s' "$value"
 }
 
-# A spaceless quoted token is YAML quoting; other quotes are pattern text and
-# must survive inside pkgbuild_squote.
 _unquote_excludes() {
     local raw="$1" part="" out=""
     local -a parts=()
@@ -199,10 +197,7 @@ _unquote_excludes() {
     IFS=',' read -ra parts <<< "$raw"
     for part in "${parts[@]}"; do
         part="$(_yaml_trim "$part")"
-        if [[ "$part" =~ ^\"[^\"[:space:]]*\"$ || "$part" =~ ^\'[^\'[:space:]]*\'$ ]]; then
-            part="$(_yaml_unquote "$part")"
-            part="$(_yaml_trim "$part")"
-        fi
+        part="$(_yaml_unquote_whole "$part")"
         [[ -z "$part" ]] && continue
         out+="${out:+, }$part"
     done
@@ -633,9 +628,7 @@ _etc_backup_files() {
             ! copy_rule_skips "$perms" "$path" || continue
             for exclude in "${patterns[@]}"; do
                 exclude="$(_yaml_trim "$exclude")"
-                # Copy-rule exclusions are glob patterns, so $exclude stays unquoted.
-                # shellcheck disable=SC2053
-                [[ -n "$exclude" && "$path" == $exclude/* ]] && continue 2
+                [[ -n "$exclude" && "$path" == "$exclude"/* ]] && continue 2
             done
             [[ -z "${seen["$dest$path"]+x}" ]] || continue
             seen["$dest$path"]=1

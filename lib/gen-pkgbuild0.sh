@@ -366,9 +366,8 @@ _pkgbuild0_resolve_metadata() {
 
     # Try to extract description from GitHub, then manifest/README, then fallback to PKGNAME
     DESC=""
-    # test and golden mark their dry-run children offline; bin/aurgen refuses the marker on a real run.
     local desc_online=1
-    if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
+    if pkgbuild0_offline; then
         desc_online=0
     elif ! command -v gh >/dev/null 2>&1; then
         echo -e "${YELLOW:-}[gen-pkgbuild0] Warning: GitHub CLI (gh) is required for fetching repo description but not found. Falling back to README or PKGNAME.${RESET:-}" >&2
@@ -839,14 +838,16 @@ EOF
                         ;;
                     *)
                         # package.build_vars: validated NAME=value words appended to make.
-                        local make_build='make' build_var
+                        local make_build='make' build_var prefix_vars
+                        prefix_vars="$(makefile_prefix_vars "$PROJECT_ROOT/Makefile" build)"
+                        make_build+="${prefix_vars:+ $prefix_vars}"
                         for build_var in "${PKG_BUILD_VARS[@]+"${PKG_BUILD_VARS[@]}"}"; do
                             if [[ "$build_var" == DESTDIR=* ]] || ! _valid_make_var "$build_var"; then
                                 err "[gen-pkgbuild0] Unsafe build variable in package.build_vars: '$build_var'"
                                 rm -f "$PKGBUILD0"
                                 return 1
                             fi
-                            make_build+=" $build_var"
+                            [[ " $make_build " == *" $build_var "* ]] || make_build+=" $build_var"
                         done
                         printf '    %s\n' "$make_build" >> "$PKGBUILD0"
                         ;;
@@ -1140,26 +1141,13 @@ _pkgbuild0_emit_package() {
         use_make_install=1
     fi
 
-    # Projects without a dedicated build-system installer must stage at least one file
-    # or symlink outside the license dir: script projects (including Make without an
-    # install target), compiled projects without a detected build system, plus no-build and
-    # non-compiling unknown projects with non-script payloads (configs, data, themes, units,
-    # rules, completions).
-    local require_payload=0
+    # A dependency-only metapackage has no files to install.
+    local require_payload=1
     case "$BUILDSYS" in
-        none)
-            if _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
-                require_payload=1
-            fi
-            ;;
-        unknown)
-            if project_compiles "$PROJECT_ROOT" || _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
-                require_payload=1
-            fi
-            ;;
-        make)
-            if (( ! use_make_install )) && _project_has_payload script "$PROJECT_ROOT" "$AUR_DIR"; then
-                require_payload=1
+        none|unknown|make)
+            if (( ! use_make_install )) && ! project_compiles "$PROJECT_ROOT" &&
+                ! _project_has_payload any "$PROJECT_ROOT" "$AUR_DIR"; then
+                require_payload=0
             fi
             ;;
     esac
@@ -1233,28 +1221,18 @@ copy_tree() {
         return 1
     fi
 
-    # Patterns stay find arguments so install-YAML metacharacters are not executed.
-    local -a find_cmd=(find "$abs_src" \( -type f -o -type l \))
-    local exclude
-    for exclude in "$@"; do
-        # Trim whitespace
-        exclude="${exclude#"${exclude%%[! ]*}"}"
-        exclude="${exclude%"${exclude##*[! ]}"}"
-        if [[ -n "$exclude" ]]; then
-            find_cmd+=(-not -path "$abs_src/$exclude/*")
-        fi
-    done
-    find_cmd+=(-print0)
-
     local -a files=()
-    mapfile -d '' -t files < <("${find_cmd[@]}") || return 0
+    mapfile -d '' -t files < <(find "$abs_src" \( -type f -o -type l \) -print0) || return 0
     wait "$!" 2>/dev/null || :
 
-    local file relpath rest part cur dest link_target file_mode i last
+    local file relpath exclude rest part cur dest link_target file_mode i last
     local -a parts=()
     for file in "${files[@]}"; do
         # find starts at $abs_src, so every name begins with it.
         relpath="${file#"${abs_src%/}/"}"
+        for exclude in "$@"; do
+            [[ "$relpath" == "$exclude"/* ]] && continue 2
+        done
         # An executable rule installs programs, not the notes and leftovers beside them. Files in
         # a subdirectory are data that a program can need.
         if (( 8#$mode & 8#111 )); then
@@ -1432,6 +1410,19 @@ EOB
     if (( workspace_count > 1 )); then
         pack_target=("$PWD")
     fi
+    # A global install cannot resolve the links npm created for local dependencies.
+    node -e '
+        const fs = require("fs")
+        const pkg = require("./package.json")
+        const bundled = pkg.bundleDependencies ?? pkg.bundledDependencies
+        if (!pkg.workspaces || bundled === true) process.exit(0)
+        const linked = Object.keys({...pkg.dependencies, ...pkg.optionalDependencies})
+            .filter(name => fs.lstatSync("node_modules/" + name, {throwIfNoEntry: false})?.isSymbolicLink())
+        if (linked.length) {
+            pkg.bundleDependencies = [...new Set([...(bundled || []), ...linked])]
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n")
+        }
+    ' || return 1
     # npm leaves out what a .gitignore lists, such as the build output, unless an .npmignore is beside it.
     find . -name node_modules -prune -o -name .gitignore -exec rm -f -- {} + || return 1
     pack_dir=$(mktemp -d -- "$srcdir/.aurgen-npm-pack.XXXXXX") || return 1
@@ -1489,19 +1480,16 @@ EOB
     if (( require_payload )); then
         local payload_msg
         payload_msg="No package payload was installed outside usr/share/licenses/. Check the copy rule sources (${copy_sources[*]:-none}) or package.post_package in aurgen.install.yaml."
-        # A make project gets this guard only when it has no install rule.
-        if [[ "$BUILDSYS" == make ]]; then
-            payload_msg+=" The Makefile has no install rule for package() to run."
-        fi
-        if (( ${#PKG_POST_PACKAGE[@]} )); then
-            cat >> "$PKGBUILD0" <<'EOB'
-    local _aurgen_post_status=$?
-    (( _aurgen_post_status == 0 )) || return "$_aurgen_post_status"
-EOB
+        if [[ "$BUILDSYS" == make && "$use_make_install" == 0 ]]; then
+            payload_msg+=" The Makefile has no install rule. Add an install target."
+        elif [[ "$BUILDSYS" == cmake ]]; then
+            payload_msg+=" Check the install() rules in CMakeLists.txt."
         fi
         cat >> "$PKGBUILD0" <<'EOB'
+    local _aurgen_post_status=$?
+    (( _aurgen_post_status == 0 )) || return "$_aurgen_post_status"
     local _aurgen_pkg_root="" _aurgen_staged="" _aurgen_rel="" _aurgen_has_payload=0
-    local _aurgen_license_dir="usr/share/licenses${pkgname:+/$pkgname}"
+    local _aurgen_license_dir="usr/share/licenses"
     if [[ -n "${pkgdir:-}" && -d "$pkgdir" ]]; then
         IFS= read -r -d '' _aurgen_pkg_root < <(realpath -ez -- "$pkgdir") || return 1
         wait "$!" 2>/dev/null || :
@@ -1557,12 +1545,6 @@ _aurgen_write_pkgbuild0_stamp() {
         if ! pkgbuild0_input_stamp "$stamp_cfg" "$stamp_hdr" >| "$staged"; then
             rm -f -- "$staged"
             return 1
-        fi
-        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
-            if ! printf 'offline\n' >> "$staged"; then
-                rm -f -- "$staged"
-                return 1
-            fi
         fi
     fi
     if ! mv -fT -- "$staged" "$dest"; then

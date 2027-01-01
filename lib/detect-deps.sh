@@ -780,7 +780,7 @@ _runtime_fill_copy_rules() {
             [[ -L "$PROJECT_ROOT/$path" ]] && continue
             for exclude in "${patterns[@]}"; do
                 case "$path" in
-                    "$prefix"$exclude/*) continue 2 ;;
+                    "$prefix$exclude"/*) continue 2 ;;
                 esac
             done
             _RUNTIME_FILES+=("$PROJECT_ROOT/$path")

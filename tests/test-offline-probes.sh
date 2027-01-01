@@ -128,18 +128,6 @@ assert_no_probe() {
     [[ ! -e "$sentinel" ]] || fail "$1: gh or curl ran" "$sentinel"
 }
 
-# A real (non-dry-run) golden parent regenerates aur/PKGBUILD.0 and may ask gh for the
-# description. Every other call would come from a child.
-assert_only_golden_parent_probed() {
-    local line
-    if [[ -e "$sentinel" ]]; then
-        # shellcheck disable=SC2094 # fail only prints the file before exiting.
-        while IFS= read -r line; do
-            [[ "$line" == "gh mode=golden repo view "* ]] || fail "$1: a golden child ran gh or curl" "$sentinel"
-        done < "$sentinel"
-    fi
-}
-
 # assert_test_json_ok <file> <label> <golden_status>: skipped_missing before golden, matched after.
 assert_test_json_ok() {
     python3 - "$1" "$3" <<'PY' || fail "$2: --json test output is not all ok" "$1"
@@ -180,7 +168,7 @@ grep -Fxq "pkgdesc='A local demo tool.'" "$repo_a/aur/dry-run/PKGBUILD" \
     || fail "(a) the offline child did not take pkgdesc from the README" "$repo_a/aur/dry-run/PKGBUILD"
 
 run_aurgen "$repo_a" a-golden-first -- golden || fail "(a) golden failed with fail-on-use gh and curl" "$tmp/a-golden-first.err"
-assert_only_golden_parent_probed "(a) first golden"
+assert_no_probe "(a) first golden"
 rm -f "$sentinel"
 for mode in local aur git; do
     [[ -f "$repo_a/aur/golden/PKGBUILD.$mode.golden" ]] || fail "(a) golden did not write the $mode golden" "$tmp/a-golden-first.err"
@@ -200,7 +188,7 @@ repo_b="$tmp/repo-b"
 new_repo "$repo_b"
 rm -f "$sentinel"
 run_aurgen "$repo_b" b-golden -- golden || fail "(b) golden failed with a talking gh" "$tmp/b-golden.err"
-assert_only_golden_parent_probed "(b) golden"
+assert_no_probe "(b) golden"
 rm -f "$sentinel"
 # gh would have answered v1.0.0; the offline aur child keeps the local tag name.
 grep -Fq "/releases/download/1.0.0/demo-1.0.0.tar.gz" "$repo_b/aur/golden/PKGBUILD.aur.golden" \

@@ -38,6 +38,11 @@ cat > "$stub/makepkg" <<'EOF'
 #!/bin/bash
 case "$1" in
     -sf)
+        mkdir -p src/demo || exit 1
+        if git -C src/demo rev-parse --git-dir >/dev/null 2>&1; then
+            echo "makepkg found the parent project from an extracted directory" >&2
+            exit 1
+        fi
         sed -i "s/^pkgver=.*/pkgver=${BUILT_VERSION:?}/" PKGBUILD || exit 1
         if [[ -n "${INTERRUPT_BUILD:-}" ]]; then
             kill -s "$INTERRUPT_BUILD" "${TEST_CLI_PID:?}"
@@ -173,6 +178,11 @@ if ! run_git; then
     exit 1
 fi
 check_pkg "release/1"
+
+REPO_NAME=io.github.example.Demo run_git || fail "mode_git failed for a .github repository"
+grep -Fxq 'source=("io.github.example.Demo::git+https://github.com/example/io.github.example.Demo.git#branch=release/1")' "$PKGBUILD" ||
+    fail "makepkg would shorten the clone name at .git"
+grep -Fq 'cd "$srcdir/io.github.example.Demo"' "$PKGBUILD" || fail "pkgver does not enter the named clone"
 
 (
     # shellcheck disable=SC2034 # mode_git reads it

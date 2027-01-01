@@ -123,7 +123,8 @@ check_pkgbuild0() {
     local field rc scalar_re
     # Characters that end or change an unquoted word, and what may follow such a word.
     local word_stop="[:space:]\"'();&|<>\`\\" word_end='([[:space:]]+(#.*)?)?$'
-    scalar_re='([^[:space:]"'\''()#]+|"[^"]*[^"[:space:]][^"]*"|'\''[^'\'']*[^'\''[:space:]][^'\'']*'\'')([[:space:]]*(#.*)?)?$'
+    local double_quoted='"[[:space:]]*([^"\\[:space:]]|\\.)([^"\\]|\\.)*"'
+    scalar_re='([^[:space:]"'\''()#]+|'"$double_quoted"'|'\''[^'\'']*[^'\''[:space:]][^'\'']*'\'')([[:space:]]*(#.*)?)?$'
 
     # Check existence
     if [[ ! -f "$PKGBUILD0" ]]; then
@@ -151,7 +152,7 @@ check_pkgbuild0() {
         [pkgver]="^pkgver=${scalar_re}"
         [pkgrel]="^pkgrel=${scalar_re}"
         # pkgbuild_squote writes an embedded quote as '\'', even as the first character.
-        [pkgdesc]="^pkgdesc=(\"[^\"]*[^\"[:space:]][^\"]*\"|'([^']|'\\\\'')+')([[:space:]]*(#.*)?)?$|^pkgdesc=[^$word_stop]+$word_end"
+        [pkgdesc]="^pkgdesc=($double_quoted|'([^']|'\\\\'')+')([[:space:]]*(#.*)?)?$|^pkgdesc=[^$word_stop]+$word_end"
         [url]="$url_re"
     )
 

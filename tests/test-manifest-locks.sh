@@ -438,6 +438,8 @@ assert_array_contains "$node_pkg" depends nodejs 0
     expect_choice make "$install" meson.build
     # A package.json with developer tools alone does not hide the manifest of a compiled project.
     tools='{"private": true, "devDependencies": {"prettier": "3"}}'
+    expect_choice autotools "" package.json "$tools" configure.ac
+    expect_choice make "$build" package.json '{"private":true,"main":"docs.js"}' docs.js
     expect_choice node "" package.json "$tools"
     for text in "" "$helper"; do
         for row in 'rust|Cargo.toml' 'go|go.mod' 'meson|meson.build'; do

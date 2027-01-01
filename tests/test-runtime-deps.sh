@@ -1345,7 +1345,7 @@ fi
 
 # Quoted and bare copy-rule excludes leave matching subtrees out of the runtime scan.
 repo12="$tmp/repo-quoted-exclude"
-mkdir -p "$repo12/bin/test" "$repo12/bin/temp" "$repo12/aur"
+mkdir -p "$repo12/bin/test" "$repo12/bin/temp" "$repo12/bin/Dev [1]" "$repo12/aur"
 cat > "$repo12/bin/main.sh" <<'EOF'
 #!/bin/bash
 curl https://example.com
@@ -1358,6 +1358,7 @@ cat > "$repo12/bin/temp/dev.sh" <<'EOF'
 #!/bin/bash
 jq .
 EOF
+cp "$repo12/bin/temp/dev.sh" "$repo12/bin/Dev [1]/dev.sh"
 cat > "$repo12/aur/aurgen.install.yaml" <<'EOF'
 package:
   name: quoted-exclude
@@ -1365,13 +1366,13 @@ executables:
   source: bin
   destination: usr/bin
   permissions: executable
-  exclude: [test, "temp"]
+  exclude: [test, "temp", "Dev [1]"]
 EOF
 git -C "$repo12" init -q
 git -C "$repo12" config user.email "t@example.com"
 git -C "$repo12" config user.name "t"
 git -C "$repo12" remote add origin "https://example.com/testuser/quoted-exclude.git"
-git -C "$repo12" add bin/main.sh bin/test/check.sh bin/temp/dev.sh
+git -C "$repo12" add bin
 git -C "$repo12" commit -q -m init
 
 if ! (

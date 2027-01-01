@@ -209,6 +209,14 @@ check_pkgbuild node "depends=('glibc' 'nodejs')"
     printf 'module.exports = 1;\n' > "$root/tools/builder/index.js" || exit 1
     check_node_install @example/hello main.js example-hello-1.2.3.tgz
 
+    mkdir -p "$root/packages/cliplib" || exit 1
+    printf '%s\n' '{"name":"cliplib","version":"1.0.0","private":true}' > "$root/packages/cliplib/package.json"
+    printf 'module.exports = 42;\n' > "$root/packages/cliplib/index.js"
+    printf '%s\n' '{"name":"clip","version":"1.0.0","bin":"cli.js","workspaces":["packages/*"],"dependencies":{"cliplib":"1.0.0"}}' > "$root/package.json"
+    check_node_install clip cli.js
+    (cd "$tmp/node stage clip/usr/lib/node_modules/clip" && node -e 'process.exit(require("cliplib") === 42 ? 0 : 1)') ||
+        { echo "the installed CLI lost its private workspace"; exit 1; }
+
     mkdir -p "$root/packages/cli" "$root/packages/other" || exit 1
     printf '{"private":true,"workspaces":["packages/*"]}\n' > "$root/package.json"
     printf 'workspace[]=cli\n' > "$root/.npmrc"
@@ -559,6 +567,31 @@ run_make_package() {
         package
     ) >"$tmp/pkg-${label}.out" 2>"$tmp/pkg-${label}.err"
 }
+
+printf 'MIT License\n' > "$repo/LICENSE"
+printf 'all:\n\ttrue\n' > "$repo/Makefile"
+gen_make_case "$repo" compiled-empty
+if run_make_package "$repo" "$tmp/pkg-compiled-empty" compiled-empty ||
+    ! grep -Fq "install rule" "$tmp/pkg-compiled-empty.err"; then
+    echo "compiled Make project accepted only a license or gave no install hint"
+    exit 1
+fi
+printf 'include rules.mk\n' >> "$repo/Makefile"
+printf '%s\n' '-include missing.mk install.mk' > "$repo/rules.mk"
+printf 'install:\n\tinstall -Dm644 main.c "$(DESTDIR)/usr/share/demo/main.c"\n' > "$repo/install.mk"
+gen_make_case "$repo" make-included
+if ! run_make_package "$repo" "$tmp/pkg-included" make-included || [[ ! -f "$tmp/pkg-included/usr/share/demo/main.c" ]]; then
+    echo "make install from the included Makefile did not run"
+    exit 1
+fi
+
+generate CMakeLists.txt
+# cmake --install succeeds without staging anything when install() is absent.
+if ( cmake() { return 0; }; run_make_package "$repo" "$tmp/pkg-cmake-empty" cmake-empty ) ||
+    ! grep -Fq 'install()' "$tmp/pkg-cmake-empty.err"; then
+    echo "CMake project accepted only a license or gave no install hint"
+    exit 1
+fi
 
 # Default copy rules match no directories in this repo -> license-only output fails.
 rm -f "$make_script_repo/aur/aurgen.install.yaml"

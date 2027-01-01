@@ -673,11 +673,11 @@ assets:
   source: dist
   destination: usr/share/demo
   permissions: read-only
-  exclude: [cache]
+  exclude: ["cache [1]"]
 YAML
-mkdir -p "$copy_repo/dist/cache" "$copy_repo/tests" "$copy_repo/docs" "$copy_repo/.github/workflows"
+mkdir -p "$copy_repo/dist/cache [1]" "$copy_repo/tests" "$copy_repo/docs" "$copy_repo/.github/workflows"
 printf '#!/bin/bash\necho run\n' > "$copy_repo/dist/run.sh"
-printf 'cached\n' > "$copy_repo/dist/cache/blob.txt"
+printf 'cached\n' > "$copy_repo/dist/cache [1]/blob.txt"
 printf '#!/bin/bash\necho test\n' > "$copy_repo/tests/check.sh"
 printf 'notes\n' > "$copy_repo/docs/README.txt"
 printf 'on: push\n' > "$copy_repo/.github/workflows/ci.yml"
@@ -710,7 +710,7 @@ printf 'echo test2\n' >> "$copy_repo/tests/check.sh"
 if copy_stamp_moves test-edit; then
     fail "editing a test script changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
 fi
-printf 'stale\n' >> "$copy_repo/dist/cache/blob.txt"
+printf 'stale\n' >> "$copy_repo/dist/cache [1]/blob.txt"
 if copy_stamp_moves excluded-edit; then
     fail "editing a file under an excluded copy-root path changed the archive-mode stamp" "$copy_repo/aur/.PKGBUILD.0.stamp"
 fi

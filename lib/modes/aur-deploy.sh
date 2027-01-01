@@ -123,7 +123,7 @@ _aur_write_deploy_srcinfo() (
     if (( ! dry_run )); then
         copy_install_for_makepkg || return 1
     fi
-    makepkg --printsrcinfo >| "$target"
+    _in_makepkg_env makepkg --printsrcinfo >| "$target"
 )
 
 # Replace the saved .SRCINFO with the metadata the deploy accepted. Reads and sets the

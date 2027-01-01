@@ -198,6 +198,7 @@ check_unquoted() {
     [[ "$want" == accepted ]] || grep -Fq "missing or invalid ${line%%=*} field" "$tmp/unquoted.err" ||
         fail "expected ${line%%=*} error for $line" "$tmp/unquoted.err"
 }
+check_unquoted accepted 'pkgdesc="Desktop \"copy and paste\" helper"'
 for line in 'url=https://github.com/owner/repo' 'pkgdesc=Tool'; do
     check_unquoted accepted "$line"
     check_unquoted accepted "$line # comment"

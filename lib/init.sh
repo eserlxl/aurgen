@@ -190,20 +190,14 @@ _init_legacy_template_edited() {
 
 # A valid unstamped template is hand-written. A generated one needs both its
 # original inputs and any install scriptlet it generated beside PKGBUILD.0.
-# An offline dry-run stamp only satisfies another offline dry run.
+# Online and offline descriptions use separate stamps.
 _init_pkgbuild0_current() {
     local dir="$1" config_file="$2" header_file="$3" stamp stored install_file
     [[ -f "$dir/.PKGBUILD.0.stamp" ]] || return 0
     _init_legacy_template_edited "$dir" && return 0
     stamp=$(pkgbuild0_input_stamp "$config_file" "$header_file") || return 1
     stored=$(<"$dir/.PKGBUILD.0.stamp") || return 1
-    if [[ "$stored" != "$stamp" ]]; then
-        if [[ "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ]]; then
-            [[ "$stored" == "$stamp"$'\noffline' ]] || return 1
-        else
-            return 1
-        fi
-    fi
+    [[ "$stored" == "$stamp" ]] || return 1
 
     pkgbuild0_has_configured_install && return 0
     # Generated metadata starts at column one. A package() command can assign

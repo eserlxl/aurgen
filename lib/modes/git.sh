@@ -661,7 +661,7 @@ _git_write_pkgbuild() {
         # A one-line source=(...) already closed the array; skipping until ")" drops every function.
         /^source=\(/ {
             branch_spec = (branch != "" && branch != "HEAD") ? "#branch=" branch : ""
-            print "source=(\"" (clone != repo_name ? clone "::" : "") "git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\"" local_entries ")";
+            print "source=(\"" (clone != repo_name || index(repo_name, ".git") ? clone "::" : "") "git+https://github.com/" gh_user "/" repo_name ".git" branch_spec "\"" local_entries ")";
             print sums;
             in_source=1;
             if (unquoted($0) ~ /\)[[:space:]]*$/) {

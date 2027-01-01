@@ -53,6 +53,18 @@ EOF
 chmod +x "$stub/makepkg"
 
 (
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    export AUR_DIR="$tmp/work:dev/aur"
+    mkdir -p "$AUR_DIR/src/demo" || exit 1
+    git init -q "$tmp/work:dev" || exit 1
+    cd "$AUR_DIR" || exit 1
+    makepkg() { git -C src/demo rev-parse --show-toplevel > "$tmp/parent"; }
+    SRCINFO="$AUR_DIR/.SRCINFO" PKGBUILD="$AUR_DIR/PKGBUILD" generate_srcinfo 2>"$tmp/colon.err" || :
+    [[ ! -s "$tmp/parent" ]] || { echo "makepkg found the project through a colon in its path"; exit 1; }
+) || exit 1
+
+(
     set +u
     export PATH="$stub:$PATH"
     export PROJECT_ROOT="$tmp/srcinfo"
@@ -400,7 +412,7 @@ fi
 # asks fakeroot makes it print an internal error, so each one is waited for.
 if ! awk '
     waiting { if ($0 !~ /^ *wait "\$!" 2>\/dev\/null \|\| :$/) { print "not waited for: " line; bad = 1 } waiting = 0 }
-    /< <\((realpath|readlink|"\$\{find_cmd)/ { waiting = 1; line = $0; n++ }
+    /< <\((realpath|readlink|find "\$abs_src")/ { waiting = 1; line = $0; n++ }
     END { if (n < 7) { print "only " n + 0 " helpers found"; bad = 1 } exit bad }
 ' "$ROOT/lib/gen-pkgbuild0.sh"; then
     echo "a generated recipe goes on while a helper is still ending"

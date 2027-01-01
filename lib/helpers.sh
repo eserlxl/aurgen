@@ -829,6 +829,20 @@ copy_local_sources_for_makepkg() {
     done
 }
 
+# An extracted directory or a stale source cache need not be a Git checkout.
+# Never let makepkg discover the project above the recipe directory.
+_in_makepkg_env() (
+    local dir
+    dir=$(pwd -P) || return 1
+    if [[ "$dir" == *:* || "${AUR_DIR:-}" == *:* ]]; then
+        err "[makepkg] Git cannot limit repository discovery in a path containing ':'. Use a checkout path without colons."
+        return 1
+    fi
+    unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+    export GIT_CEILING_DIRECTORIES="${dir%/*}${AUR_DIR:+:$AUR_DIR}${GIT_CEILING_DIRECTORIES:+:$GIT_CEILING_DIRECTORIES}"
+    "$@"
+)
+
 # makepkg resolves install= next to the PKGBUILD. A dry run writes that PKGBUILD
 # under OUT_DIR, so the hand-written file stays in AUR_DIR and is copied across.
 copy_install_for_makepkg() {
@@ -918,7 +932,7 @@ update_checksums() {
         log "[AURGen] VCS source: keeping b2sums=('SKIP')."
         return 0
     fi
-    if ! updpkgsums; then
+    if ! _in_makepkg_env updpkgsums; then
         err "[AURGen] updpkgsums failed."
         return 1
     fi
@@ -936,7 +950,7 @@ generate_srcinfo() {
     fi
     [[ -n "$_srcinfo_name" && "$_srcinfo_name" != . && "$_srcinfo_name" != .. ]] || return 1
     _srcinfo_tmp=$(mktemp -- "${_srcinfo_dir%/}/.aurgen-srcinfo.XXXXXX") || return 1
-    makepkg --printsrcinfo >| "$_srcinfo_tmp" || _srcinfo_status=$?
+    _in_makepkg_env makepkg --printsrcinfo >| "$_srcinfo_tmp" || _srcinfo_status=$?
     if (( _srcinfo_status != 0 )); then
         err "[AURGen] makepkg --printsrcinfo failed."
         rm -f -- "$_srcinfo_tmp"
@@ -1137,7 +1151,7 @@ _makepkg_is_debug_package() {
     # The final three hyphen-separated fields are pkgver, pkgrel and arch.
     [[ "$filename" =~ ^(.+-debug)-[^-]+-[^-]+-[^-]+$ ]] || return 1
     local name="${BASH_REMATCH[1]}"
-    metadata=$(makepkg --printsrcinfo "$@") || return 1
+    metadata=$(_in_makepkg_env makepkg --printsrcinfo "$@") || return 1
     while IFS= read -r line; do
         case "$line" in
             "pkgbase = "*) pkgbase="${line#pkgbase = }" ;;
@@ -1177,6 +1191,18 @@ aurgen_read_build_record() {
 _run_package_build() {
     local out="${OUT_DIR:-${AUR_DIR:-}}" name="${PKGNAME:-}-${PKGVER:-}" parent dir record recorded id tmp status=0
     local -a parents=()
+    if [[ "$1" == makepkg ]]; then
+        local flag clean=1
+        for flag in "${@:2}"; do
+            # Respect source reuse, including clustered short options and long abbreviations.
+            case "$flag" in
+                --noe*|--re*|--cleanb*) clean=0 ;;
+                --*) ;;
+                *) [[ "${flag%%[Dp]*}" == *[CeR]* ]] && clean=0 ;;
+            esac
+        done
+        (( ! clean )) || set -- "$@" -C
+    fi
     if [[ -n "$out" && "$out" -ef . && ! -L "$out" && -n "${PKGNAME:-}" && -n "${PKGVER:-}" && "$name" != */* ]]; then
         out=$(pwd -P) || return 1
         for parent in "$out" "$out/src"; do
@@ -1430,17 +1456,17 @@ _aurgen_build_and_check_pkgs() {
     if [[ -n "${AURGEN_CHROOT_DIR:-}" ]]; then
         warn "$tag Building in chroot: $AURGEN_CHROOT_DIR"
         if (( ${#_aurgen_bc_flags[@]} > 0 )); then
-            _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${_aurgen_bc_flags[@]}" || return $?
+            _in_makepkg_env _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${_aurgen_bc_flags[@]}" || return $?
         else
-            _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+            _in_makepkg_env _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
         fi
     else
         warn "$makepkg_message"
-        _run_package_build makepkg -sf ${_aurgen_bc_flags[@]+"${_aurgen_bc_flags[@]}"} || return $?
+        _in_makepkg_env _run_package_build makepkg -sf ${_aurgen_bc_flags[@]+"${_aurgen_bc_flags[@]}"} || return $?
     fi
     # --packagelist honours PKGDEST and lists this pkgver-pkgrel, so a
     # stale package left in the build directory is not checked.
-    list=$(makepkg --packagelist ${list_flags[@]+"${list_flags[@]}"}) || {
+    list=$(_in_makepkg_env makepkg --packagelist ${list_flags[@]+"${list_flags[@]}"}) || {
         err "$tag makepkg --packagelist failed."
         return 1
     }
@@ -1509,14 +1535,14 @@ install_pkg() {
                     _aurgen_check_chroot_build "[install_pkg]" || return 1
                     warn "[install_pkg] Building in chroot: $AURGEN_CHROOT_DIR"
                     if (( ${#extra_build_flags[@]} > 0 )); then
-                        _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
+                        _in_makepkg_env _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" -- "${extra_build_flags[@]}" || return $?
                     else
-                        _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
+                        _in_makepkg_env _run_package_build makechrootpkg -c -r "$AURGEN_CHROOT_DIR" || return $?
                     fi
                 else
                     warn "[install_pkg] Running makepkg -sif for local install."
                     # -f: a package kept from an earlier build (PKGDEST) would stop or replace this one.
-                    _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
+                    _in_makepkg_env _run_package_build makepkg -sif ${extra_build_flags[@]+"${extra_build_flags[@]}"} || return $?
                 fi
                 _install_pkg_next_command "$orig_mode"
                 return 0
@@ -1534,7 +1560,7 @@ install_pkg() {
                     break
                 fi
             done
-            makepkg -i ${install_flags[@]+"${install_flags[@]}"} || return $?
+            _in_makepkg_env makepkg -i ${install_flags[@]+"${install_flags[@]}"} || return $?
             _install_pkg_next_command "$orig_mode"
             ;;
         aur|git)
@@ -1560,7 +1586,7 @@ warn_dropped_sources() {
         elif [[ " ${PKG_LOCAL_SOURCES[*]-} " != *" $entry "* ]]; then
             dropped+="${dropped:+, }$entry"
         fi
-    done < <(cd "${template%/*}" && makepkg --printsrcinfo -p "${template##*/}" 2>/dev/null | sed -n 's/^[[:space:]]*source = //p' || :)
+    done < <(cd "${template%/*}" && _in_makepkg_env makepkg --printsrcinfo -p "${template##*/}" 2>/dev/null | sed -n 's/^[[:space:]]*source = //p' || :)
     [[ -z "$dropped" ]] ||
         warn "[$mode] aurgen writes source= of $template anew, without: $dropped. List a file in $(dirname -- "$template") under package.local_sources to keep it."
 }
@@ -1630,7 +1656,7 @@ update_source_array_in_pkgbuild() {
     local pkgbuild_name
     pkgbuild_dir=$(dirname "$pkgbuild_file")
     pkgbuild_name=$(basename "$pkgbuild_file")
-    if ! (cd "$pkgbuild_dir" && makepkg --printsrcinfo -p "$pkgbuild_name" &>/dev/null); then
+    if ! (cd "$pkgbuild_dir" && _in_makepkg_env makepkg --printsrcinfo -p "$pkgbuild_name" &>/dev/null); then
         # Restore from backup if makepkg check fails
         if ! mv -fT -- "$backup" "$pkgbuild_file"; then
             err "Error: Failed to restore $pkgbuild_file. Backup kept at $backup."

@@ -629,8 +629,13 @@ assert_backup "an executable rule" "etc/svc7/README.md, etc/svc7/svc7.conf, etc/
 git -C "$etc_repo" rm -q -f --cached etc/README.md etc/svc7/.gitkeep etc/svc7/README.md
 etc_config etc "[svc7/test]"
 assert_backup "excluded directory" "etc/svc7/svc7.conf" -c custom/etc.yaml
-etc_config "/etc/./x//" "[svc7/te*]"
-assert_backup "destination spelled with extra slashes" "etc/x/svc7/svc7.conf" -c custom/etc.yaml
+etc_config "/etc/./x//" '[svc7/te*, "Design notes"]'
+assert_backup "literal star and extra slashes" "etc/x/svc7/svc7.conf, etc/x/svc7/test/t.conf" -c custom/etc.yaml
+python3 - "$tmp/backup.json" <<'PYTHON' || fail_with "wrong copy exclusions" "$tmp/backup.json"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    assert json.load(fh)["copy_rules"][0]["excludes"] == ["svc7/te*", "Design notes"]
+PYTHON
 etc_config etc "[]" "[etc/svc7/other.conf]"
 assert_backup "configured backup" "" -c custom/etc.yaml
 etc_config usr/share/svc7 "[]"

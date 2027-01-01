@@ -744,7 +744,8 @@ rec_stub="$tmp/rec-bin"
 mkdir -p "$rec_stub"
 # Run a competing CLI at the exact point where the first one consumes its output.
 probe_clean() (
-    cd "$OUT_DIR" || exit 1
+    # The competing CLI starts in the project. Git inside makepkg cannot search above aur/.
+    cd "$OUT_DIR/.." || exit 1
     local rc=0
     AURGEN_LOG=/dev/null AURGEN_ERROR_LOG=/dev/null "$AURGEN_BIN" clean >|"$CLEAN_PROBE" 2>&1 || rc=$?
     if (( rc != 1 )); then

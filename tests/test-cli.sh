@@ -594,7 +594,7 @@ EOF
             grep -F -q "$source_pattern" "$RECIPE_BUILT" || fail "$kind built the wrong source" "$RECIPE_BUILT"
             grep -Fx -q "namcap $BUILT" "$BUILD_TRACE" || fail "$kind $builder skipped package namcap" "$BUILD_TRACE"
             if [[ "$builder" == host ]]; then
-                grep -Fx -q "makepkg $repo/aur|-sf" "$BUILD_TRACE" || fail "$kind did not build in OUT_DIR" "$BUILD_TRACE"
+                grep -Fx -q "makepkg $repo/aur|-sf -C" "$BUILD_TRACE" || fail "$kind did not build in OUT_DIR" "$BUILD_TRACE"
             else
                 grep -Fx -q "makechrootpkg $repo/aur|-c -r $tmp/chroot" "$BUILD_TRACE" || fail "$kind ignored the chroot" "$BUILD_TRACE"
                 ! grep -F -q '|-sf' "$BUILD_TRACE" || fail "$kind chroot built on the host" "$BUILD_TRACE"
@@ -653,7 +653,7 @@ EOF
     done
     : >| "$BUILD_TRACE"
     run_in_repo "build-only-plain-nocheck" env AURGEN_MAKEPKG_FLAGS="--nocheck" "$ROOT/bin/aurgen" --build-only local
-    grep -Fx -q "makepkg $repo/aur|-sf --nocheck" "$BUILD_TRACE" || fail "AURGEN_MAKEPKG_FLAGS=--nocheck did not build under --build-only" "$BUILD_TRACE"
+    grep -Fx -q "makepkg $repo/aur|-sf --nocheck -C" "$BUILD_TRACE" || fail "AURGEN_MAKEPKG_FLAGS=--nocheck did not build under --build-only" "$BUILD_TRACE"
 ) || exit 1
 
 # --version, --help and --usage need no run logs, so an unusable state directory must not stop them.

@@ -389,8 +389,7 @@ fi
 
 # End-to-end workflows for default package.source=release and online/offline template caching:
 # 1) golden -> aur -> test and test -> golden -> local -> test must match all three goldens.
-# 2) test (offline) -> golden (online) -> golden (cached) -> git (online) -> test must match
-#    the GitHub description across all three goldens without child or repeat gh probes.
+# 2) Both comparisons use local descriptions even after an online build.
 wf_stub="$tmp/wf-bin"
 wf_gh_log="$tmp/wf-gh.log"
 mkdir -p "$wf_stub"
@@ -510,7 +509,7 @@ grep -Fxq "validpgpkeys=('$vpk_key')" "$wf1/aur/PKGBUILD.0" || {
 run_wf "$wf1" wf1-test -- test
 assert_wf_test_matched wf1-test
 
-# Workflow 2: stale aur/PKGBUILD.0 -> test (offline) -> golden (online) -> local (no validpgpkeys=) -> test.
+# Workflow 2: stale aur/PKGBUILD.0 -> test (offline) -> golden (offline) -> local (no validpgpkeys=) -> test.
 wf2="$tmp/wf-test-golden-local-test"
 new_release_repo "$wf2"
 mkdir -p "$wf2/aur"
@@ -541,19 +540,10 @@ grep -Fxq "pkgdesc='From local README.'" "$wf2/aur/dry-run/PKGBUILD.0" || {
 }
 
 run_wf "$wf2" wf2-golden1 -- golden
-[[ -s "$wf_gh_log" ]] || { echo "wf2: online golden did not regenerate offline dry-run template via gh"; exit 1; }
-wf_gh_out=$(<"$wf_gh_log")
-while IFS= read -r line; do
-    [[ "$line" == "gh mode=golden repo view "* ]] || { echo "wf2: unexpected gh call during golden: $line"; printf '%s\n' "$wf_gh_out"; exit 1; }
-done <<< "$wf_gh_out"
-grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/dry-run/PKGBUILD.0" || {
-    echo "wf2: online golden did not refresh aur/dry-run/PKGBUILD.0 with GitHub pkgdesc"
-    cat "$wf2/aur/dry-run/PKGBUILD.0"
-    exit 1
-}
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: golden probed gh"; cat "$wf_gh_log"; exit 1; }
 for mode in local aur git; do
-    grep -Fxq "pkgdesc='From GitHub.'" "$wf2/aur/golden/PKGBUILD.$mode.golden" || {
-        echo "wf2: $mode golden did not get GitHub pkgdesc"
+    grep -Fxq "pkgdesc='From local README.'" "$wf2/aur/golden/PKGBUILD.$mode.golden" || {
+        echo "wf2: $mode golden did not get README pkgdesc"
         cat "$wf2/aur/golden/PKGBUILD.$mode.golden"
         exit 1
     }
@@ -563,10 +553,11 @@ done
     exit 1
 }
 
-# A second golden and an offline test must both reuse the online scratch template without probing gh.
+# Compare again without the generated template, as in a fresh checkout.
 rm -f "$wf_gh_log"
 run_wf "$wf2" wf2-golden2 -- golden
-[[ ! -e "$wf_gh_log" ]] || { echo "wf2: second golden probed gh instead of reusing online scratch template"; cat "$wf_gh_log"; exit 1; }
+[[ ! -e "$wf_gh_log" ]] || { echo "wf2: second golden probed gh instead of reusing the offline scratch template"; cat "$wf_gh_log"; exit 1; }
+rm -rf -- "$wf2/aur/dry-run"
 run_wf "$wf2" wf2-test2 -- test
 [[ ! -e "$wf_gh_log" ]] || { echo "wf2: test after golden probed gh"; cat "$wf_gh_log"; exit 1; }
 assert_wf_test_matched wf2-test2

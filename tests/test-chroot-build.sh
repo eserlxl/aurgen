@@ -193,16 +193,22 @@ grep -Fq -- "$SPLIT" "$tmp/err" || fail "missing chroot split package was not na
 reset_trace
 unset AURGEN_CHROOT_DIR
 run_local || fail "host build without namcap failed"
-[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '-sif' ]] || fail "unset chroot must keep makepkg -sif"
+[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '-sif -C' ]] || fail "unset chroot must keep makepkg -sif"
 
 mv "$tmp/namcap" "$stub/namcap"
 reset_trace
 run_local || fail "host build with namcap failed"
-[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "unset chroot must keep build, check, install"
+[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'-sf -C\n--packagelist\n-i' ]] || fail "unset chroot must keep build, check, install"
 
 reset_trace
 AURGEN_CHROOT_DIR='' run_local || fail "empty chroot must use host build"
-[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "empty chroot must keep host behavior"
+[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == $'-sf -C\n--packagelist\n-i' ]] || fail "empty chroot must keep host behavior"
+
+for reuse in -de --noextract -R --repackage; do
+    reset_trace
+    AURGEN_MAKEPKG_FLAGS="$reuse" run_local || fail "host build with $reuse failed"
+    [[ "$(cat "$MAKEPKG_TRACE")" == "-sf $reuse"$'\n--packagelist\n-i' ]] || fail "$reuse must keep the existing sources"
+done
 
 # Same-version split left in PKGDEST must fail host build before namcap or install.
 reset_trace
@@ -210,12 +216,12 @@ if OMIT_SPLIT=1 run_local; then
     fail "host build accepted a stale split package"
 fi
 grep -Fq -- "$SPLIT" "$tmp/err" || fail "stale host split package was not named"
-[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist' ]] || fail "stale host split must stop before makepkg -i"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf -C\n--packagelist' ]] || fail "stale host split must stop before makepkg -i"
 [[ ! -s "$NAMCAP_TRACE" && ! -s "$PACMAN_TRACE" ]] || fail "stale host split must stop before namcap or install"
 
 reset_trace
 run_local || fail "host rebuild of both packages failed"
-[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "host rebuild must check and install"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf -C\n--packagelist\n-i' ]] || fail "host rebuild must check and install"
 [[ "$(cat "$NAMCAP_TRACE")" == "$BUILT"$'\n'"$SPLIT" ]] || fail "host rebuild must check both packages"
 
 # Same-version split left in PKGDEST must fail chroot build before namcap.
@@ -250,7 +256,7 @@ unset AURGEN_CHROOT_DIR
 mv "$stub/namcap" "$tmp/namcap"
 reset_trace
 nocheck=1 AURGEN_MAKEPKG_FLAGS="--noconfirm --holdver" run_local || fail "host makepkg -sif with flags failed"
-[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '-sif --nocheck --noconfirm --holdver' ]] || fail "host -sif flags mismatch: $(cat "$MAKEPKG_TRACE")"
+[[ ! -s "$CHROOT_TRACE" && "$(cat "$MAKEPKG_TRACE")" == '-sif --nocheck --noconfirm --holdver -C' ]] || fail "host -sif flags mismatch: $(cat "$MAKEPKG_TRACE")"
 
 mv "$tmp/namcap" "$stub/namcap"
 reset_trace
@@ -259,7 +265,7 @@ nocheck=1 AURGEN_MAKEPKG_FLAGS="--cleanbuild --noconfirm" run_local || fail "hos
 
 reset_trace
 build_only=1 nocheck=1 AURGEN_MAKEPKG_FLAGS="--noconfirm -pPKGBUILD-local" run_local || fail "build-only host with flags failed"
-[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf --nocheck --noconfirm -pPKGBUILD-local\n--packagelist --nocheck --noconfirm -pPKGBUILD-local' ]] || fail "build-only must use the same flags to build and list packages: $(cat "$MAKEPKG_TRACE")"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf --nocheck --noconfirm -pPKGBUILD-local -C\n--packagelist --nocheck --noconfirm -pPKGBUILD-local' ]] || fail "build-only must use the same flags to build and list packages: $(cat "$MAKEPKG_TRACE")"
 
 reset_trace
 AURGEN_MAKEPKG_FLAGS="--cleanbuild" run_local || fail "host without --noconfirm failed"
@@ -267,7 +273,7 @@ AURGEN_MAKEPKG_FLAGS="--cleanbuild" run_local || fail "host without --noconfirm 
 
 reset_trace
 AURGEN_MAKEPKG_FLAGS="   " run_local || fail "whitespace-only AURGEN_MAKEPKG_FLAGS failed"
-[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf\n--packagelist\n-i' ]] || fail "whitespace-only AURGEN_MAKEPKG_FLAGS altered args: $(cat "$MAKEPKG_TRACE")"
+[[ "$(cat "$MAKEPKG_TRACE")" == $'-sf -C\n--packagelist\n-i' ]] || fail "whitespace-only AURGEN_MAKEPKG_FLAGS altered args: $(cat "$MAKEPKG_TRACE")"
 
 # A relative chroot is resolved from the project root before aur/ is entered.
 rel_repo="$tmp/rel-project"

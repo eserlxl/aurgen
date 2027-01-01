@@ -60,7 +60,7 @@ executables:
   source: bin
   destination: usr/bin
   permissions: executable
-  exclude: [${payload}]
+  exclude: ['${payload}']
 package:
   keep: [VERSION, share/help/, README.md]
 EOF

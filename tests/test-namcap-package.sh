@@ -87,7 +87,7 @@ cd "$tmp" || exit 1
 if install_pkg local >"$tmp/e.out" 2>"$tmp/e.err"; then
     fail "E: finding should stop local install"
 fi
-grep -Fx -- '-sf' "$trace" >/dev/null || fail "E: case should build with makepkg -sf"
+grep -Fx -- '-sf -C' "$trace" >/dev/null || fail "E: case should build with makepkg -sf"
 if grep -Fx -- '-i' "$trace" >/dev/null; then
     fail "E: finding should stop before makepkg -i"
 fi
@@ -100,7 +100,7 @@ rm -f "$built"
 if build_only=1 install_pkg local >|"$tmp/build-e.out" 2>|"$tmp/build-e.err"; then
     fail "E: finding should fail build-only"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist' ]] || fail "build-only E: case should build and list without installing"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist' ]] || fail "build-only E: case should build and list without installing"
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only E: case should check only the listed package"
 grep -F ' E: ' "$tmp/build-e.err" >/dev/null || fail "build-only E: line was not printed"
 grep -Fq 'belongs in depends (package.depends in aur/aurgen.install.yaml)' "$tmp/build-e.err" || fail "no hint for a missing dependency"
@@ -121,7 +121,7 @@ PACKAGE_LIST="$built"$'\n'"$debug_pkg"
 if ! install_pkg local >"$tmp/w.out" 2>"$tmp/w.err"; then
     fail "W: findings and an unbuilt debug package should still allow install"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist\n--printsrcinfo\n-i' ]] || fail "W: case should build, list, then install"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist\n--printsrcinfo\n-i' ]] || fail "W: case should build, list, then install"
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "namcap should see only the built package"
 grep -F ' W: ' "$tmp/w.out" >/dev/null || fail "W: line was not shown"
 if grep -F ' E: ' "$tmp/w.out" "$tmp/w.err" >/dev/null; then
@@ -134,7 +134,7 @@ rm -f "$built"
 if ! build_only=1 install_pkg local >|"$tmp/build-w.out" 2>|"$tmp/build-w.err"; then
     fail "W: findings should allow build-only to succeed"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist\n--printsrcinfo' ]] || fail "build-only should build and list without installing"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist\n--printsrcinfo' ]] || fail "build-only should build and list without installing"
 [[ "$(cat "$tmp/namcap-args")" == "$built" ]] || fail "build-only should check only the built package"
 grep -F ' W: ' "$tmp/build-w.out" >/dev/null || fail "build-only W: line was not shown"
 
@@ -171,7 +171,7 @@ if PACKAGE_LIST="$built"$'\n'"$split" PACKAGE_SRCINFO="$PACKAGE_SRCINFO"$'\n'"pk
     fail "host install accepted a stale same-version split package"
 fi
 grep -Fq -- "$split" "$tmp/stale-host.err" || fail "stale host split package was not named"
-[[ "$(cat "$trace")" == $'-sf\n--packagelist' ]] || fail "stale host split should stop before makepkg -i"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist' ]] || fail "stale host split should stop before makepkg -i"
 [[ ! -s "$tmp/namcap-args" ]] || fail "stale host split should stop before namcap"
 
 : >| "$trace"
@@ -190,7 +190,7 @@ if ! EMIT_PACKAGES="$built"$'\n'"$split" PACKAGE_LIST="$built"$'\n'"$split" \
     install_pkg local >|"$tmp/rebuilt-host.out" 2>|"$tmp/rebuilt-host.err"; then
     fail "rebuilding both main and split packages should succeed"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist\n-i' ]] || fail "rebuilt split should build, list, and install"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist\n-i' ]] || fail "rebuilt split should build, list, and install"
 [[ "$(cat "$tmp/namcap-args")" == "$built"$'\n'"$split" ]] || fail "namcap should check both rebuilt packages"
 
 # Effective output directory configured via makepkg.conf (PKGDEST unset in env).
@@ -289,7 +289,7 @@ rm -f "$built"
 if ! PATH="$stub" build_only=1 install_pkg local >|"$tmp/build-no-namcap.out" 2>|"$tmp/build-no-namcap.err"; then
     fail "build-only should succeed without namcap"
 fi
-[[ "$(cat "$trace")" == $'-sf\n--packagelist' && -f "$built" ]] || fail "build-only without namcap should build and list packages"
+[[ "$(cat "$trace")" == $'-sf -C\n--packagelist' && -f "$built" ]] || fail "build-only without namcap should build and list packages"
 
 if PATH="$stub" PACKAGE_LIST='' build_only=1 install_pkg local >|"$tmp/empty.out" 2>|"$tmp/empty.err"; then
     fail "build-only accepted an empty package list without namcap"

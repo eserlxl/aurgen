@@ -804,6 +804,7 @@ _config_print_detect_json() {
         excl_arr=()
         if [[ -n "$excludes" ]]; then
             IFS=',' read -ra excl_arr <<< "$excludes"
+            excl_arr=("${excl_arr[@]# }")
         fi
         (( i > 0 )) && printf ', '
         printf '{"source": "%s", "destination": "%s", "permissions": "%s", "excludes": ' \

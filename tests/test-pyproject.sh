@@ -185,6 +185,7 @@ cat > "$stub/python" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "$PY_LOG"
 [[ "$*" != "-m build "* ]] || : > dist/demo-0.1.0-py3-none-any.whl
+[[ "$*" != "-m installer "* ]] || install -Dm644 src/demo/__init__.py "${3#--destdir=}/usr/lib/demo/__init__.py"
 EOF
 chmod +x "$stub/python"
 export PY_LOG="$tmp/py.log"

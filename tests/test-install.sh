@@ -133,6 +133,11 @@ printf 'prefix = /usr/local\n' >> "$repo/Makefile"
 run_gen "$repo" || { cat "$tmp/gen.err"; fail "gen_pkgbuild0 failed for a lowercase prefix"; }
 grep -Fxq '    make install DESTDIR="$pkgdir" PREFIX=/usr prefix=/usr UNITDIR=/usr/lib/systemd/system' "$pkgbuild" ||
     fail "install line without the lowercase prefix: $(grep 'make install' "$pkgbuild")"
+grep -Fxq '    make PREFIX=/usr prefix=/usr' "$pkgbuild" || fail "build missed the lowercase prefix" "$pkgbuild"
+printf 'PREFIX ?= /usr/local\n' > "$repo/Makefile"
+cat "$tmp/Makefile.orig" >> "$repo/Makefile"
+run_gen "$repo" || fail "generation failed for PREFIX" "$tmp/gen.err"
+grep -Fxq '    make PREFIX=/usr' "$pkgbuild" || fail "build missed PREFIX" "$pkgbuild"
 cp "$tmp/Makefile.orig" "$repo/Makefile"
 if grep -E -q '^    copy_tree "' "$pkgbuild"; then
     echo "copy rules must not run next to make install"
@@ -162,7 +167,7 @@ libraries:
   source: lib
   destination: usr/lib/demo
   permissions: read-only
-  exclude: [skip]
+  exclude: [skip, "Design notes", 'Theme[1]']
 EOF
 if ! run_gen "$repo"; then
     echo "gen_pkgbuild0 failed for make-copy"
@@ -189,6 +194,10 @@ mkdir -p "$deep/src/a/b/c/d/e" "$deep/src/skip" "$deep/pkg" "$sibling"
 printf 'x\n' > "$deep/src/a/b/c/d/e/six.sh"
 printf 'x\n' > "$deep/src/skip/no.sh"
 printf 'outside\n' > "$sibling/outside"
+for dir in 'Design notes' 'Theme[1]' Theme1; do
+    mkdir -p "$deep/src/$dir"
+    touch "$deep/src/$dir/sample"
+done
 ln -s ../../deep-sibling "$deep/src/alias"
 ln -s src "$deep/lib"
 if ! run_package "$deep" "$deep/pkg" 2>"$tmp/deep.err"; then
@@ -196,6 +205,8 @@ if ! run_package "$deep" "$deep/pkg" 2>"$tmp/deep.err"; then
 fi
 [[ -f "$deep/pkg/usr/lib/demo/a/b/c/d/e/six.sh" ]] || fail "copy_tree left out a file six levels deep"
 [[ ! -e "$deep/pkg/usr/lib/demo/skip/no.sh" ]] || fail "copy_tree ignored its exclude"
+[[ ! -e "$deep/pkg/usr/lib/demo/Design notes" && ! -e "$deep/pkg/usr/lib/demo/Theme[1]" &&
+    -f "$deep/pkg/usr/lib/demo/Theme1/sample" ]] || fail "copy_tree exclusions must match literal directory names"
 [[ "$(readlink "$deep/pkg/usr/lib/demo/alias")" == ../../deep-sibling ]] || fail "copy_tree changed a leaf symlink"
 
 # A sibling with the same path prefix is outside the project. The later lib rule must not mask the failure.

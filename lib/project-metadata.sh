@@ -407,8 +407,7 @@ pkgbuild0_stamp_files() {
             for exclude in ${patterns[@]+"${patterns[@]}"}; do
                 exclude="${exclude#"${exclude%%[![:space:]]*}"}"
                 exclude="${exclude%"${exclude##*[![:space:]]}"}"
-                # Copy-rule exclusions are glob patterns, so $exclude stays unquoted.
-                [[ -n "$exclude" && "$file" == "${prefixes[i]}"$exclude/* ]] && continue 2
+                [[ -n "$exclude" && "$file" == "${prefixes[i]}$exclude"/* ]] && continue 2
             done
             printf '%s\n' "$file"
             continue 2
@@ -594,13 +593,13 @@ package_json_declares_commands() {
 }
 
 # Whether package.json describes the project itself and not only the tools of its developers: it
-# declares commands, or its main is a file of the project, which Node also finds without .js or as
+# declares commands, or its public main is a file, which Node also finds without .js or as
 # an index.js. npm init writes a main in any case, and a build may leave one behind.
 # Usage: package_json_is_project <project_root>
 package_json_is_project() {
     local main file
     package_json_declares_commands "$1" && return 0
-    main="$(jq -r '.main | strings' "$1/package.json" 2>/dev/null)"
+    main="$(jq -r 'select(.private != true) | .main | strings' "$1/package.json" 2>/dev/null)"
     for file in "$main" "$main.js" "$main/index.js"; do
         [[ -n "$main" && -f "$1/$file" ]] && project_lock_file_tracked "$1" "$file" && return 0
     done
@@ -628,9 +627,7 @@ detect_buildsys() {
     fi
     local autotools=0
     if [[ -n "${files[configure.ac]:-}${files[configure.in]:-}" ]] && has_autotools_input "$root"; then
-        if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]]; then
-            autotools=1
-        fi
+        autotools=1
         # Even before the first commit, ./configure can leave a local Makefile.
         if [[ -n "${files[Makefile]:-}" ]] && ! project_lock_file_tracked "$root" Makefile; then
             unset 'files[Makefile]'
@@ -640,8 +637,7 @@ detect_buildsys() {
         manifest=python-pep517
     elif [[ -n "${files[setup.py]:-}" ]]; then
         manifest=python
-    elif [[ -n "${files[package.json]:-}" ]] && { package_json_is_project "$root" ||
-        [[ -z "${files[Cargo.toml]:-}${files[go.mod]:-}${files[meson.build]:-}" ]]; }; then
+    elif [[ -n "${files[package.json]:-}" ]] && package_json_is_project "$root"; then
         manifest=node
     elif [[ -n "${files[Cargo.toml]:-}" ]]; then
         manifest=rust
@@ -657,13 +653,16 @@ detect_buildsys() {
             echo cmake
         fi
     elif [[ -n "${files[Makefile]:-}" ]] &&
-        { [[ -z "$manifest" ]] || makefile_has_install_rule "$root/Makefile" ||
-            { [[ "$manifest" == node ]] && ! package_json_is_project "$root"; }; }; then
+        { [[ -z "$manifest" ]] || makefile_has_install_rule "$root/Makefile"; }; then
         echo make
     elif [[ -n "$manifest" ]]; then
         echo "$manifest"
     elif (( autotools )); then
-        echo autotools
+        if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]]; then
+            echo autotools
+        fi
+    elif [[ -n "${files[package.json]:-}" ]]; then
+        echo node
     fi
 }
 # Print "none" for a project without a build system whose files are scripts, configs, docs or
@@ -756,14 +755,14 @@ project_lock_file_tracked() {
 }
 
 # The check() command generation writes when package.check is empty or true.
-# For Make only a ^check: rule counts: check is the GNU self-test target, while
+# For Make only a check rule counts: check is the GNU self-test target, while
 # test is not standard and often a developer suite that needs git, network or
 # the host. make itself is not run to discover the target.
 default_check_command() {
     local buildsys="$1" root="$2"
     case "$buildsys" in
         make)
-            if [[ -f "$root/Makefile" ]] && grep -E -q '^check:' "$root/Makefile"; then
+            if _makefile_has_rule "$root/Makefile" check; then
                 echo 'make check'
             fi
             ;;
@@ -785,7 +784,7 @@ default_check_command() {
             ;;
         autotools)
             # Automake always writes a check target; a hand-written Makefile.in may have none.
-            if [[ -f "$root/Makefile.am" || ! -f "$root/Makefile.in" ]] || grep -E -q '^check:' "$root/Makefile.in"; then
+            if [[ -f "$root/Makefile.am" || ! -f "$root/Makefile.in" ]] || _makefile_has_rule "$root/Makefile.in" check; then
                 echo 'make check'
             fi
             ;;
@@ -796,6 +795,11 @@ default_check_command() {
 # An existing package.install is supplied from aur/ even when generating a preview.
 pkgbuild0_has_configured_install() {
     [[ -n "${AUR_DIR:-}" && -n "${PKG_INSTALL:-}" && "$PKG_INSTALL" != */* && "$PKG_INSTALL" != .* && -f "$AUR_DIR/$PKG_INSTALL" ]]
+}
+
+# Golden initializes its template before it starts the offline dry runs.
+pkgbuild0_offline() {
+    [[ "${AURGEN_MODE:-}" == golden || ( "${dry_run:-0}" == 1 && "${_AURGEN_OFFLINE_DRY_RUN:-0}" == 1 ) ]]
 }
 
 # Checksums of the files baked into PKGBUILD.0, one per line.
@@ -875,18 +879,31 @@ pkgbuild0_input_stamp() {
     [[ -f "$mapping_dir/tool-mapping.sh" ]] || mapping_dir=$(dirname -- "${BASH_SOURCE[0]}")
     sum=$(sha256sum -- "$mapping_dir/tool-mapping.sh") || return 1
     printf 'mapping %s\n' "${sum%% *}"
+    if pkgbuild0_offline; then
+        printf 'offline\n'
+    fi
 }
 
 # Makefile lines that can hold a rule, an assignment or a directive, one per line:
 # continued lines are joined, comments and outer blanks are stripped, and recipe
-# lines and `define ... endef` blocks (text, never rules) are left out.
+# lines and `define ... endef` blocks are skipped when looking for targets.
 _makefile_statements() {
     local LC_ALL=C
-    local file="$1"
-    local line
-    local define_depth=0
+    local file="$1" recipes="${2:-0}" root="${3:-}" line include path define_depth=0
+    local -a includes=()
+    if [[ -z "$root" ]]; then
+        local -A seen=()
+        [[ "$file" == */* ]] || file="./$file"
+        root=$(realpath -e -- "${file%/*}/") || return 1
+    fi
+    file=$(realpath -e -- "$file") || return 1
+    [[ "$file" == "$root"/* && -f "$file" && -z "${seen[$file]+x}" ]] || return 0
+    seen["$file"]=1
     while IFS= read -r line || [[ -n "$line" ]]; do
-        [[ "$line" == $'\t'* ]] && continue
+        if [[ "$line" == $'\t'* ]]; then
+            (( recipes && ! define_depth )) && printf '%s\n' "${line%%#*}"
+            continue
+        fi
         if (( define_depth > 0 )); then
             # As in GNU Make, a body line nests or ends the block only when its
             # first word is a bare `define` or `endef`; prefixes do not count.
@@ -908,24 +925,38 @@ _makefile_statements() {
             define_depth=1
             continue
         fi
+        # Make resolves even nested includes from the build directory.
+        if [[ "$line" =~ ^(-?include|sinclude)[[:blank:]]+(.+)$ ]]; then
+            read -ra includes <<< "${BASH_REMATCH[2]}"
+            for include in "${includes[@]}"; do
+                path="$root/$include"
+                [[ "$include" != /* && "$include" != *'$'* && -f "$path" ]] || continue
+                _makefile_statements "$path" "$recipes" "$root"
+            done
+            continue
+        fi
         printf '%s\n' "$line"
     done < <(LC_ALL=C sed -E ':a; s/\r$//; /(^|[^\\])(\\\\)*\\$/{N; s/\\\n/ /; ba}' -- "$file")
 }
 
 _makefile_assign_re='^[[:space:]]*((export|unexport|override|private)[[:space:]]+)*[^[:space:]:=]*[[:space:]]*(:{0,3}|[?+!])='
 
-# Return 0 when the Makefile has an explicit rule with `install` among its targets
+makefile_has_install_rule() {
+    _makefile_has_rule "$1" install
+}
+
+# Return 0 when the Makefile has an explicit rule with the given name among its targets
 # (`install:`, `install::`, `all install: deps`). An assignment and a target-specific
 # variable (`install: export X := y`) define no rule. Make is not executed.
-# Usage: makefile_has_install_rule <file>
-makefile_has_install_rule() {
+# Usage: _makefile_has_rule <file> <target>
+_makefile_has_rule() {
     local LC_ALL=C
-    local file="$1"
+    local file="$1" target="$2"
     local line targets rest found=0
     local directive_re='^(export|unexport|vpath|-?include|sinclude|ifn?eq|ifn?def|else)[[:space:]]'
     [[ -f "$file" ]] || return 1
     while IFS= read -r line; do
-        [[ "$line" == *install*:* ]] || continue
+        [[ "$line" == *"$target"*:* ]] || continue
         # A variable reference can hold colons, blanks and `=`: $(SRC:.c=.o).
         while [[ "$line" =~ \$(\([^()]*\)|\{[^{}]*\}) ]]; do
             line="${line/"${BASH_REMATCH[0]}"/_}"
@@ -935,7 +966,7 @@ makefile_has_install_rule() {
         targets="${line%%:*}"
         # `install all &:` is a grouped target list.
         targets="${targets%&}"
-        [[ "$targets" =~ (^|[[:space:]])install([[:space:]]|$) ]] || continue
+        [[ "$targets" =~ (^|[[:space:]])"$target"([[:space:]]|$) ]] || continue
         rest="${line#*:}"
         rest="${rest#:}"
         # Text after `;` is a recipe, where NAME=value is shell.
@@ -947,16 +978,22 @@ makefile_has_install_rule() {
 
 # Print the prefix variables for `make install`. A Makefile that follows the GNU convention
 # reads prefix instead of PREFIX; one that builds it from PREFIX or DESTDIR needs no other value.
-# Usage: makefile_prefix_vars <file>
+# Usage: makefile_prefix_vars <file> [build]
 makefile_prefix_vars() {
-    local LC_ALL=C line vars="PREFIX=/usr"
-    local prefix_re='^((export|override)[[:space:]]+)*prefix[[:space:]]*(:{0,3}|[?+!])=(.*)$'
+    local LC_ALL=C line vars="PREFIX=/usr" uses_prefix=0
+    local prefix_re='^((export|override)[[:space:]]+)*(PREFIX|prefix)[[:space:]]*(:{0,3}|[?+!])=(.*)$'
     while IFS= read -r line; do
+        if [[ "$line" == *"\$(PREFIX)"* || "$line" == *"\${PREFIX}"* ]]; then
+            uses_prefix=1
+        fi
         [[ "$line" =~ $prefix_re ]] || continue
+        uses_prefix=1
+        [[ "${BASH_REMATCH[3]}" == prefix ]] || continue
         vars="PREFIX=/usr"
-        [[ "${BASH_REMATCH[4]}" == *@(PREFIX|DESTDIR)* ]] && break
+        [[ "${BASH_REMATCH[5]}" == *@(PREFIX|DESTDIR)* ]] && break
         vars+=" prefix=/usr"
-    done < <(_makefile_statements "$1")
+    done < <(_makefile_statements "$1" 1)
+    [[ "${2:-}" != build || "$uses_prefix" == 1 ]] || return 0
     printf '%s\n' "$vars"
 }
 
