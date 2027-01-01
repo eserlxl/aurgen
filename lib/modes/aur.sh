@@ -1506,7 +1506,7 @@ _aur_stage_archive_local_sources() {
         [[ ! -f "$name" ]] || _link_local "${name##*/}" || return 1
     done
     # The same holds for changelog= and for an install= file with another ending.
-    if grep -E '^[[:space:]]*(install|changelog)=' "$PKGBUILD" | grep -Eqv "\.install[\"']?[[:space:]]*(#.*)?\$"; then
+    if grep -Eqv "\.install[\"']?[[:space:]]*(#.*)?\$" < <(grep -E '^[[:space:]]*(install|changelog)=' "$PKGBUILD"); then
         while IFS= read -r name; do
             _link_local "$name" || return 1
         done < <(
