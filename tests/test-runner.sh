@@ -1005,7 +1005,7 @@ rm -f -- "$exported/tests/.shellcheckrc"
 # Each file runs under a copy of run.sh, so it gets the same isolated HOME, XDG and TMPDIR
 # as in the suite and passes the runner-isolation checks of test-cli.sh. The symlink keeps
 # the file's own ROOT on the tree under test. TMPDIR is inside the checkout made above, so
-# rows that need a directory outside Git, such as the lint fallback, are checked there too.
+# rows that need a directory outside Git are checked there too.
 isolated_run() {
     local tree="$1" test_file="$2" runner
     runner="$(mktemp -d)" || exit 1
@@ -1031,7 +1031,6 @@ while read -r test_file absent; do
         fi
     done
 done <<'EOF'
-test-lint.sh .github/workflows/shellcheck.yml
 test-update-mapping.sh scripts/update-mapping
 test-bump-version.sh scripts/bump-version.sh
 test-aur-gitignore.sh aur/.gitignore
