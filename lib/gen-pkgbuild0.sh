@@ -1325,16 +1325,10 @@ EOF
     # later file (an earlier one is a pointer or another license), try that file first.
     # When no standard name exists, install every tracked LICENSE-*/COPYING-*/LICENCE-* file.
     local -a license_names=("${LICENSE_FILE_NAMES[@]}") pattern_licenses=()
-    local license_name first_license=""
-    for license_name in "${LICENSE_FILE_NAMES[@]}"; do
-        if [[ -f "$PROJECT_ROOT/$license_name" ]]; then
-            first_license="$license_name"
-            break
-        fi
-    done
-    if [[ -z "$first_license" ]]; then
-        mapfile -t pattern_licenses < <(_project_pattern_license_files "$PROJECT_ROOT")
-    fi
+    local license_name
+    case "${LICENSE_FILE_DETECTED:-}" in
+        LICENSE-*|COPYING-*|LICENCE-*) mapfile -t pattern_licenses < <(_project_pattern_license_files "$PROJECT_ROOT") ;;
+    esac
     if (( ${#pattern_licenses[@]} )); then
         local -a quoted_licenses=()
         for license_name in "${pattern_licenses[@]}"; do
@@ -1347,8 +1341,8 @@ EOF
         # shellcheck disable=SC2016 # $name, $pkgdir and $pkgname are for makepkg
         printf '    # Install license file\n    for name in %s; do\n        if [[ -f "$name" ]]; then\n            install -Dm644 "$name" "$pkgdir/usr/share/licenses/$pkgname/$name" || return 1\n        fi\n    done\n' \
             "${quoted_licenses[*]}" >> "$PKGBUILD0"
-    else
-        if [[ -n "${LICENSE_FILE_DETECTED:-}" && "$LICENSE_FILE_DETECTED" != "$first_license" ]]; then
+    elif [[ -n "${LICENSE_FILE_DETECTED:-}" ]] || ! git -C "$PROJECT_ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
+        if [[ -n "${LICENSE_FILE_DETECTED:-}" && "$LICENSE_FILE_DETECTED" != "${license_names[0]}" ]]; then
             license_names=("$LICENSE_FILE_DETECTED")
             for license_name in "${LICENSE_FILE_NAMES[@]}"; do
                 [[ "$license_name" == "$LICENSE_FILE_DETECTED" ]] || license_names+=("$license_name")

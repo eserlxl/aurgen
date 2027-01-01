@@ -266,6 +266,14 @@ cmp -s "$dual_src/LICENSE-MIT" "$dual_pkg/usr/share/licenses/testpkg/LICENSE-MIT
 [[ ! -e "$dual_pkg/usr/share/licenses/testpkg/LICENSE" ]] || fail "dual-licensed package() should not install a generic LICENSE file"
 [[ ! -e "$dual_pkg/usr/share/licenses/testpkg/LICENSE-UNTRACKED" ]] || fail "dual-licensed package() should ignore untracked LICENSE-* files"
 
+# Automake writes COPYING both in the checkout and during build().
+cat "$gpl3" > "$dual_repo/COPYING"
+[[ "$(detect_project_license "$dual_repo")" == $'1\tApache-2.0\tLICENSE-APACHE' ]] || fail "untracked COPYING changed the license"
+selected=$(PROJECT_ROOT="$dual_repo" PKG_EXCLUDE=LICENSE-MIT pkg_shipped_source_files)
+grep -Fxq LICENSE-MIT <<< "$selected" || fail "untracked COPYING let package.exclude drop LICENSE-MIT"
+run_gen "$dual_repo" automake || fail "generation failed with an untracked COPYING" "$tmp/automake.err"
+grep -Fq 'for name in LICENSE-APACHE LICENSE-MIT;' "$dual_repo/aur/PKGBUILD.0" || fail "package() chose generated COPYING"
+
 # When the first sorted LICENSE-* file is unrecognized, detection skips to the first
 # recognized one while package() still installs every tracked LICENSE-*/COPYING-* file.
 dual_skip_repo="$(new_repo dual-skip)"

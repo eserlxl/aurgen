@@ -101,10 +101,11 @@ expect_depends() {
 expect_depends "$script_repo" "'bash'"
 expect_depends "$c_repo" "'glibc'"
 source=main.c
-for want in "main.go 'glibc'" "main.cpp 'glibc' 'libstdc++'" "main.rs 'glibc' 'libgcc'" "main.vala 'glib2' 'glibc'"; do
+for want in "main.go 'glibc'" "main.cpp 'glibc' 'libstdc++'" "main.C 'glibc' 'libstdc++'" "main.rs 'glibc' 'libgcc'" "main.vala 'glib2' 'glibc'"; do
     git -C "$c_repo" mv "$source" "${want%% *}" || fail "git mv failed"
     source="${want%% *}"
     run_gen "$c_repo"
+    expect_arch "$c_repo" "arch=('x86_64' 'aarch64')"
     expect_depends "$c_repo" "${want#* }"
 done
 

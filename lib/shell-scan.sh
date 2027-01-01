@@ -493,18 +493,21 @@ _shell_scan() {
             words = first
         }
         # Print the command in words i to end.
-        function run(i, end,    name, text, query, replaced, j) {
+        function run(i, end,    name, text, query, replaced, j, external) {
             while (i <= end) {
                 name = W[i]
                 sub(/^\/(usr\/)?s?bin\//, "", name)
                 # A variable that holds sudo or the like may be empty: the command follows it.
                 if (name == "$" && tolower(V[i]) ~ /sudo|doas|pkexec|^run0|as_root|asroot|elevate|^priv(_|$)/) name = "sudo"
                 else if (raw) break
-                else if (name ~ /^(nohup|nice|timeout|sudo|env|stdbuf|xargs)$/) { text = W[i]; emit(text) }
-                else if (W[i] == "command") {
+                else if (name ~ /^(nohup|nice|timeout|sudo|env|stdbuf|xargs)$/) {
+                    text = W[i]
+                    emit(external ? "command -- " text : text)
+                } else if (W[i] == "command") {
                     # With -v or -V it is a presence query.
                     for (j = i + 1; j <= end && W[j] ~ /^-[^-]/; j++) if (W[j] ~ /^-[pvV]*[vV]/) query = 1
                     if (query) break
+                    external = 1
                 } else if (W[i] == "exec") replaced = 1
                 else break
                 i = after_options(name, i + 1, end)
@@ -515,7 +518,7 @@ _shell_scan() {
             if (i > end) replaced = 0
             text = i > end || W[i] in reserved ? "$" : W[i]
             while (++i <= end) text = text " " W[i]
-            emit(text)
+            emit(external ? "command -- " text : text)
             if (replaced) emit("exec")
         }
         # Index of the command after the options, assignments and values a wrapper takes at word i.
@@ -554,6 +557,7 @@ _shell_scan() {
 # Print how the shell script in a file uses commands, one "<kind> <name>" per line:
 #   function            it defines a function of this name
 #   call, guarded       it runs the command; guarded only where a check has found it
+#   external            the command builtin bypasses shell functions
 #   optional, required  it checks for the command; without a required one it stops
 # A positive probe ID means this branch needs the probe to succeed. A negative
 # ID identifies a probe whose failure leads into the branch. Failed probes joined
@@ -851,6 +855,7 @@ _shell_command_usage() {
             next
         }
         {
+            external = sub(/^command -- /, "")
             name = command_name($1)
             guarded = 0
             facts = context()
@@ -858,7 +863,7 @@ _shell_command_usage() {
             for (i = 1; i <= count; i++)
                 if ((ids[i], name) in tested) guarded = 1
             if (($1 == "exit" || $1 == "return") && exit_fails()) require_failed(facts)
-            if (name != "") print (guarded ? "guarded" : "call"), $1
+            if (name != "") print (guarded ? "guarded" : external ? "external" : "call"), $1
             if (($1 == "exit" || $1 == "return" && in_function()) && !was_wrapped) end_branch()
 
             args = probe_args(name)

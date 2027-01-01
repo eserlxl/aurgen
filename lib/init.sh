@@ -185,12 +185,21 @@ _init_is_generated_default() (
     cmp -s -- "$staging/default.yaml" "$file"
 )
 
+# Old stamps have no template checksum. The writer finished PKGBUILD.0 first.
+_init_legacy_template_edited() {
+    local stamp="$1/.PKGBUILD.0.stamp" stored
+    [[ -s "$stamp" && "$1/PKGBUILD.0" -nt "$stamp" ]] || return 1
+    stored=$(<"$stamp") || return 1
+    [[ "${stored%$'\noffline'}" == *$'\n'[01] ]]
+}
+
 # A valid unstamped template is hand-written. A generated one needs both its
 # original inputs and any install scriptlet it generated beside PKGBUILD.0.
 # An offline dry-run stamp only satisfies another offline dry run.
 _init_pkgbuild0_current() {
     local dir="$1" config_file="$2" header_file="$3" stamp stored install_file
     [[ -f "$dir/.PKGBUILD.0.stamp" ]] || return 0
+    _init_legacy_template_edited "$dir" && return 0
     stamp=$(pkgbuild0_input_stamp "$config_file" "$header_file") || return 1
     stored=$(<"$dir/.PKGBUILD.0.stamp") || return 1
     if [[ "$stored" != "$stamp" ]]; then
@@ -585,7 +594,10 @@ aurgen_init() {
             [[ "$target_dir" != "$AUR_DIR" ]] && label_dir="$target_dir/" && bak_label="$target_dir/PKGBUILD.0.bak"
             if ! check_out=$(check_pkgbuild0 "$PKGBUILD0" 2>&1); then
                 [[ -z "$check_out" ]] || printf '%s\n' "$check_out" >&2
-                if [[ -s "$PKGBUILD0" && ! -f "$target_dir/.PKGBUILD.0.stamp" ]]; then
+                if _init_legacy_template_edited "$target_dir"; then
+                    err "[aurgen] $PKGBUILD0 failed validation and is newer than its old stamp. Fix the template before running again."
+                    exit 1
+                elif [[ -s "$PKGBUILD0" && ! -f "$target_dir/.PKGBUILD.0.stamp" ]]; then
                     # A hand-written file has no other copy: the next stamp-driven
                     # regeneration would overwrite PKGBUILD.0.bak with a generated one.
                     kept_name=$(_init_keep_handwritten_pkgbuild0 "$PKGBUILD0" "$target_dir") || exit 1
@@ -603,7 +615,7 @@ aurgen_init() {
                 fi
             elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
                 cp -fT --remove-destination "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak" || exit 1
-                warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
+                warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the tool mapping, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
                 _pkgbuild0_write_template "$target_dir" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0." >&2

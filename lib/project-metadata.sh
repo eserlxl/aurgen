@@ -174,7 +174,7 @@ _pkg_is_secret_path() {
 # Usage: _pkg_select_paths ship|scan [gitlinks-file]
 _pkg_select_paths() {
     local selection="$1" gitlinks_file="${2:-}"
-    local name file="" pattern_licenses=1 has_gitlinks=0 is_gitlink=0 dir_path=""
+    local name file="" pattern_licenses=1 standard_on_disk=0 has_gitlinks=0 is_gitlink=0 dir_path=""
     local -a files=()
     local -A gitlinks=()
     mapfile -t files
@@ -192,11 +192,18 @@ _pkg_select_paths() {
     # LICENSE-*/COPYING-* files are the license only when no standard name exists,
     # as in detect_project_license; otherwise the usual rules apply to them.
     for name in "${LICENSE_FILE_NAMES[@]}"; do
-        if [[ -f "${PROJECT_ROOT:-.}/$name" ]]; then
-            pattern_licenses=0
-            break
-        fi
+        [[ -f "${PROJECT_ROOT:-.}/$name" ]] || continue
+        standard_on_disk=1
+        for file in "${files[@]}"; do
+            if [[ "$file" == "$name" ]]; then
+                pattern_licenses=0
+                break 2
+            fi
+        done
     done
+    if (( standard_on_disk && pattern_licenses )) && ! git -C "${PROJECT_ROOT:-.}" rev-parse --verify HEAD >/dev/null 2>&1; then
+        pattern_licenses=0
+    fi
     for file in ${files[@]+"${files[@]}"}; do
         is_gitlink=0
         dir_path="$file"
@@ -529,6 +536,25 @@ generate_gitattributes_from_filter() {
     fi
 }
 
+# Read the index once for all root markers. Before the first commit the files
+# on disk still describe the project.
+# shellcheck disable=SC2034 # selected is the caller's array.
+_project_root_files() {
+    local root="$1" file
+    local -n selected="$2"
+    [[ -n "$root" ]] || return 0
+    if git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+        while IFS= read -r file; do
+            [[ -f "$root/$file" ]] && selected["$file"]=1
+        done < <(aurgen_ls_files "$root" -- ':(glob)*' | filter_shipped_sources)
+    else
+        for file in "$root"/*; do
+            [[ -f "$file" ]] && selected["${file##*/}"]=1
+        done
+    fi
+    return 0
+}
+
 # Whether Git tracks an Autotools input file in the project root.
 # Usage: has_autotools_input <project_root>
 has_autotools_input() {
@@ -572,41 +598,47 @@ package_json_is_project() {
 # an Autotools project (an out-of-tree build has no root Makefile), so none is named then.
 detect_buildsys() {
     local root="$1" manifest=""
+    local -A files=()
+    _project_root_files "$root" files
     local pyproject="$root/pyproject.toml"
     local pyproject_pep517=0 pyproject_compiled=0
-    if pyproject_is_pep517 "$pyproject"; then
+    if [[ -n "${files[pyproject.toml]:-}" ]] && pyproject_is_pep517 "$pyproject"; then
         pyproject_pep517=1
         if pyproject_is_compiled "$pyproject"; then
             pyproject_compiled=1
         fi
     fi
     local autotools=0
-    if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]] && has_autotools_input "$root"; then
-        autotools=1
+    if [[ -n "${files[configure.ac]:-}${files[configure.in]:-}" ]] && has_autotools_input "$root"; then
+        if [[ -z "${PKG_BUILD[*]+set}${PKG_POST_PACKAGE[*]+set}" ]]; then
+            autotools=1
+        fi
+        # Even before the first commit, ./configure can leave a local Makefile.
+        if [[ -n "${files[Makefile]:-}" ]] && ! project_lock_file_tracked "$root" Makefile; then
+            unset 'files[Makefile]'
+        fi
     fi
     if (( pyproject_pep517 )); then
         manifest=python-pep517
-    elif [[ -f "$root/setup.py" ]]; then
+    elif [[ -n "${files[setup.py]:-}" ]]; then
         manifest=python
-    elif [[ -f "$root/package.json" ]] && { package_json_is_project "$root" ||
-        [[ ! -f "$root/Cargo.toml" && ! -f "$root/go.mod" && ! -f "$root/meson.build" ]]; }; then
+    elif [[ -n "${files[package.json]:-}" ]] && { package_json_is_project "$root" ||
+        [[ -z "${files[Cargo.toml]:-}${files[go.mod]:-}${files[meson.build]:-}" ]]; }; then
         manifest=node
-    elif [[ -f "$root/Cargo.toml" ]]; then
+    elif [[ -n "${files[Cargo.toml]:-}" ]]; then
         manifest=rust
-    elif [[ -f "$root/go.mod" ]]; then
+    elif [[ -n "${files[go.mod]:-}" ]]; then
         manifest=go
-    elif [[ -f "$root/meson.build" ]]; then
+    elif [[ -n "${files[meson.build]:-}" ]]; then
         manifest=meson
     fi
-    if [[ -f "$root/CMakeLists.txt" ]]; then
+    if [[ -n "${files[CMakeLists.txt]:-}" ]]; then
         if (( pyproject_compiled )); then
             echo python-pep517
         else
             echo cmake
         fi
-    # Beside configure.ac, an untracked Makefile is what a local ./configure wrote: it never ships,
-    # also when a configured key keeps the autotools flag off.
-    elif [[ -f "$root/Makefile" ]] && { ! has_autotools_input "$root" || project_lock_file_tracked "$root" Makefile; } &&
+    elif [[ -n "${files[Makefile]:-}" ]] &&
         { [[ -z "$manifest" ]] || makefile_has_install_rule "$root/Makefile" ||
             { [[ "$manifest" == node ]] && ! package_json_is_project "$root"; }; }; then
         echo make
@@ -665,7 +697,7 @@ compiled_sources() {
     git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
     while IFS= read -r tracked; do
         case "$tracked" in
-            *.c|*.cc|*.cpp|*.cxx|*.c++|*.rs|*.go|*.vala) ;;
+            *.c|*.C|*.cc|*.cpp|*.cxx|*.c++|*.rs|*.go|*.vala) ;;
             *) continue ;;
         esac
         _is_side_path "$tracked" || printf '%s\n' "$tracked"
@@ -695,6 +727,10 @@ project_compiles() {
 project_lock_file_tracked() {
     local root="$1" name="$2"
     if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if pkg_path_is_excluded "${name#./}" && ! pkg_path_is_kept "${name#./}" &&
+            git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+            return 1
+        fi
         git -C "$root" ls-files --error-unmatch -- "$name" >/dev/null 2>&1
     else
         [[ -f "$root/$name" ]]
@@ -817,6 +853,10 @@ pkgbuild0_input_stamp() {
     else
         printf '0\n'
     fi
+    local mapping_dir="${_detect_deps_lib_dir:-${LIB_INSTALL_DIR:-}}"
+    [[ -f "$mapping_dir/tool-mapping.sh" ]] || mapping_dir=$(dirname -- "${BASH_SOURCE[0]}")
+    sum=$(sha256sum -- "$mapping_dir/tool-mapping.sh") || return 1
+    printf 'mapping %s\n' "${sum%% *}"
 }
 
 # Makefile lines that can hold a rule, an assignment or a directive, one per line:
@@ -854,6 +894,8 @@ _makefile_statements() {
     done < <(LC_ALL=C sed -E ':a; s/\r$//; /(^|[^\\])(\\\\)*\\$/{N; s/\\\n/ /; ba}' -- "$file")
 }
 
+_makefile_assign_re='^[[:space:]]*((export|unexport|override|private)[[:space:]]+)*[^[:space:]:=]*[[:space:]]*(:{0,3}|[?+!])='
+
 # Return 0 when the Makefile has an explicit rule with `install` among its targets
 # (`install:`, `install::`, `all install: deps`). An assignment and a target-specific
 # variable (`install: export X := y`) define no rule. Make is not executed.
@@ -862,7 +904,6 @@ makefile_has_install_rule() {
     local LC_ALL=C
     local file="$1"
     local line targets rest found=0
-    local assign_re='^[[:space:]]*((export|unexport|override|private)[[:space:]]+)*[^[:space:]:=]*[[:space:]]*(:{0,3}|[?+!])='
     local directive_re='^(export|unexport|vpath|-?include|sinclude|ifn?eq|ifn?def|else)[[:space:]]'
     [[ -f "$file" ]] || return 1
     while IFS= read -r line; do
@@ -872,7 +913,7 @@ makefile_has_install_rule() {
             line="${line/"${BASH_REMATCH[0]}"/_}"
         done
         [[ "$line" == *:* ]] || continue
-        [[ "$line" =~ $assign_re || "$line" =~ $directive_re ]] && continue
+        [[ "$line" =~ $_makefile_assign_re || "$line" =~ $directive_re ]] && continue
         targets="${line%%:*}"
         # `install all &:` is a grouped target list.
         targets="${targets%&}"
@@ -880,7 +921,7 @@ makefile_has_install_rule() {
         rest="${line#*:}"
         rest="${rest#:}"
         # Text after `;` is a recipe, where NAME=value is shell.
-        [[ "${rest%%;*}" =~ $assign_re ]] && continue
+        [[ "${rest%%;*}" =~ $_makefile_assign_re ]] && continue
         found=1
     done < <(_makefile_statements "$file")
     (( found ))
@@ -907,7 +948,7 @@ makefile_prefix_vars() {
 makefile_default_goal() {
     local LC_ALL=C
     local file="$1"
-    local line target default_goal="" first_goal=""
+    local line target rest default_goal="" first_goal=""
     [[ -f "$file" ]] || return 0
     while IFS= read -r line; do
         while [[ "$line" =~ ^(export|override|private)[[:space:]]+(.*)$ ]]; do
@@ -931,6 +972,9 @@ makefile_default_goal() {
             if [[ "$target" == .* || "$target" == *%* || "$target" == *=* ]]; then
                 continue
             fi
+            rest="${line#*:}"
+            rest="${rest#:}"
+            [[ "${rest%%;*}" =~ $_makefile_assign_re ]] && continue
             first_goal="$target"
         fi
     done < <(_makefile_statements "$file")
@@ -983,15 +1027,19 @@ detect_project_description() {
             desc_src="github"
         fi
     fi
-    if [[ -z "${desc// }" ]] && pyproject_is_pep517 "$root/pyproject.toml"; then
+    local -A files=()
+    if [[ -z "${desc// }" ]]; then
+        _project_root_files "$root" files
+    fi
+    if [[ -z "${desc// }" && -n "${files[pyproject.toml]:-}" ]] && pyproject_is_pep517 "$root/pyproject.toml"; then
         desc="$(_toml_extract "$root/pyproject.toml" "project" "description" "scalar" || true)"
         [[ -n "${desc// }" ]] && desc_src="pyproject.toml"
     fi
-    if [[ -z "${desc// }" && -f "$root/Cargo.toml" ]]; then
+    if [[ -z "${desc// }" && -n "${files[Cargo.toml]:-}" ]]; then
         desc="$(_toml_extract "$root/Cargo.toml" "package" "description" "scalar" || true)"
         [[ -n "${desc// }" ]] && desc_src="Cargo.toml"
     fi
-    if [[ -z "${desc// }" && -f "$root/package.json" ]]; then
+    if [[ -z "${desc// }" && -n "${files[package.json]:-}" ]]; then
         desc="$(_package_json_description "$root/package.json" || true)"
         [[ -n "${desc// }" ]] && desc_src="package.json"
     fi
@@ -1076,8 +1124,10 @@ detect_project_license() {
     local root="${1:-${PROJECT_ROOT:-}}"
     local license="LicenseRef-custom" found=0 found_file="" detected="" f
     local -a candidates=()
+    local -A files=()
+    _project_root_files "$root" files
     for f in "${LICENSE_FILE_NAMES[@]}"; do
-        [[ -f "$root/$f" ]] && candidates+=("$f")
+        [[ -n "${files[$f]:-}" ]] && candidates+=("$f")
     done
     if (( ! ${#candidates[@]} )); then
         mapfile -t candidates < <(_project_pattern_license_files "$root")

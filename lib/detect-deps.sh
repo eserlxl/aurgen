@@ -51,7 +51,7 @@ fi
 # Note: Using git ls-files with filter_pkgbuild_sources instead of find for better performance
 
 # Detect dependencies from README.md files
-# Usage: detect_readme_deps
+# Usage: detect_readme_deps [root file array]
 # Returns: space-separated list of dependencies found in README
 detect_readme_deps() {
     local -x LC_ALL=C
@@ -62,9 +62,15 @@ detect_readme_deps() {
     local -a exclude_words
     readarray -t exclude_words <<< "$(get_exclude_words)"
     
-    # Look for README files (case-insensitive)
+    local readme
+    if [[ -n "${1:-}" ]]; then
+        local -n readmes="$1"
+    else
+        local -A readmes=()
+        _project_root_files "$PROJECT_ROOT" readmes
+    fi
     for readme in README.md README.txt README.rst README; do
-        if [[ -f "$PROJECT_ROOT/$readme" ]]; then
+        if [[ -n "${readmes[$readme]:-}" ]]; then
             readme_file="$PROJECT_ROOT/$readme"
             break
         fi
@@ -84,79 +90,74 @@ detect_readme_deps() {
         return 0
     fi
     
-    # Look for specific dependency patterns in the content
-    # Focus on installation/requirements sections and package manager commands
-    
-    # Pacman -S package names. apt, yum, and brew names are not Arch packages.
+    # Pacman accepts a version constraint after the package name.
     local pacman_deps
-    pacman_deps=$(echo "$content" | grep -o -E 'pacman\s+-S\s+[a-zA-Z0-9_-]+(\s+[a-zA-Z0-9_-]+)*' | sed -E 's/pacman[[:space:]]+-S[[:space:]]*//' | tr ' ' '\n' | grep -v '^$' || true)
-    
-    # Sections that explicitly list packages. /regex/i is not a gawk flag.
-    # The README awk scans run under LC_ALL=C: a Turkish LC_CTYPE makes tolower("I") a dotless i.
-    local section_deps
-    section_deps=$(echo "$content" | LC_ALL=C awk '
-    BEGIN { in_deps_section = 0; deps = "" }
-    tolower($0) ~ /^##?[[:space:]]*(installation|requirements|dependencies|prerequisites|build dependencies|make dependencies)/ { in_deps_section = 1; next }
-    /^##?[[:space:]]*[^#]/ { in_deps_section = 0 }
-    in_deps_section && /^\s*[-*+]\s*[a-zA-Z0-9_-]+/ { 
-        gsub(/^\s*[-*+]\s*/, ""); 
-        gsub(/\s*[:;].*$/, ""); 
-        if ($0 ~ /^[a-zA-Z0-9_-]+$/) deps = deps " " $0 
-    }
-    END { print deps }
-    ' | tr ' ' '\n' | grep -v '^$' || true)
-    
-    # 6. Backticked names on a Required: line, and on the single list line after it.
-    # Optional names are not makedepends, including when that line follows Required.
-    # Only inside a dependency section: an "Optional" doc-table row once pulled
-    # the previous row's `lint` in as a makedepend. Every backtick on the line counts.
-    local explicit_deps
-    # shellcheck disable=SC2016 # literal backticks: Markdown code spans
-    explicit_deps=$(echo "$content" | LC_ALL=C awk '
-    tolower($0) ~ /^##?[[:space:]]*(installation|requirements|dependencies|prerequisites|build dependencies|make dependencies)/ { in_deps_section = 1; after_marker = 0; next }
-    /^##?[[:space:]]*[^#]/ { in_deps_section = 0 }
-    in_deps_section && (/Required/ || after_marker) && !/Optional/ { print }
-    { after_marker = in_deps_section && /Required/ }
-    ' | LC_ALL=C grep -oE '`[a-zA-Z0-9_-]+`' | tr -d '`' | tr '\n' ' ' || true)
-    
-    # 6.5. Look for AURGen's specific format: "Required: bash (v4+), getopt (GNU, from util-linux), makepkg, updpkgsums, curl, jq"
-local aurgen_required_deps
-aurgen_required_deps=$(echo "$content" | LC_ALL=C awk '
-    BEGIN { in_required = 0; deps = "" }
-    # Like step 6, a "Required:" marker counts only inside a dependency section.
-    # Names on the marker line count: strip the label and parse the remainder.
-    tolower($0) ~ /^##?[[:space:]]*(installation|requirements|dependencies|prerequisites|build dependencies|make dependencies)/ { in_deps_section = 1; in_required = 0; next }
-    in_deps_section && /Required:/ { in_required = 1; sub(/^.*Required:[[:space:]]*/, "") }
-    /Optional:/ { in_required = 0; next }
-    /^##?\s*[^#]/ { in_deps_section = 0; in_required = 0; next }
-    in_required && /[a-zA-Z0-9_-]+/ {
-        # Extract package names from the line
-        gsub(/[[:space:]]*\([^)]*\)/, "");  # Remove parenthetical descriptions
-        gsub(/[[:space:]]*,[[:space:]]*/, " ");  # Replace commas with spaces
-        gsub(/[[:space:]]+/, " ");  # Normalize spaces
-        split($0, arr, " ");
-        for (i in arr) {
-            if (arr[i] ~ /^[a-zA-Z0-9_-]+$/) {
-                deps = deps " " arr[i]
+    # shellcheck disable=SC2016 # literal Markdown backticks
+    pacman_deps=$(awk '
+        match($0, /(^|[^[:alnum:]_-])pacman[[:space:]]+-S[[:space:]]+/) {
+            $0 = substr($0, RSTART + RLENGTH)
+            sub(/[`;&|].*$/, "")
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^#/) break
+                if ($i ~ /^-/) continue
+                end = ($i ~ /\.$/)
+                sub(/(>=?|<=?|=)[^<>=]+$/, "", $i)
+                print $i
+                if (end) break
             }
         }
-    }
-    END { print deps }
-    ' | tr ' ' '\n' | grep -v '^$' || true)
-    
-    # Install-section tool-name mentions are not scanned: they name runtime tools,
-    # not makedepends, and awk gsub has no \1 backreference, so that scan only ever
-    # kept a tool mentioned at the end of a line.
+    ' <<< "$content")
 
-    # Combine all detected dependencies
+    # The marker applies to both the name list and the bullets below it.
+    local section_deps
+    # shellcheck disable=SC2016 # literal Markdown backticks
+    section_deps=$(awk '
+        /^[[:space:]]*(```|~~~)/ { fence = !fence; required = 0; next }
+        fence { next }
+        /^##?[[:space:]]*[^#]/ {
+            section = tolower($0) ~ /^##?[[:space:]]*(installation|requirements|dependencies|prerequisites|build dependencies|make dependencies)/
+            optional = required = 0
+            next
+        }
+        !section { next }
+        /^[[:space:]]*$/ { required = 0; next }
+        {
+            bullet = sub(/^[[:space:]]*[-*+][[:space:]]+/, "")
+            sub(/^[[:space:]#*]*/, "")
+            if (tolower($0) ~ /^optional([[:space:]:*]|$)/) {
+                optional = 1
+                required = 0
+                next
+            }
+            if (tolower($0) ~ /^required([[:space:]:*]|$)/) {
+                optional = 0
+                required = 1
+                sub(/^[^[:space:]:*]+[[:space:]:*]*/, "")
+                bullet = 0
+            }
+            if (optional || (!required && !bullet)) next
+            gsub(/`/, "")
+            if (/(^|[[:space:]/])(apt|apt-get|dnf|yum|zypper|brew|apk|port|pacman)[[:space:]]/) {
+                required = 0
+                next
+            }
+            sub(/[:;].*$/, "")
+            gsub(/[[:space:]]*\([^)]*\)/, "")
+            gsub(/,/, " ")
+            if (!bullet || NF == 1)
+                for (i = 1; i <= NF; i++) print $i
+        }
+    ' <<< "$content")
+
     local all_deps
-    all_deps=$(printf '%s\n%s\n%s\n%s' "$pacman_deps" "$section_deps" "$aurgen_required_deps" "$explicit_deps" | tr ' ' '\n' | LC_ALL=C tr '[:upper:]' '[:lower:]' | sort -u | grep -v '^$' || true)
-    
+    all_deps=$(printf '%s\n%s\n' "$pacman_deps" "$section_deps" | tr '[:upper:]' '[:lower:]' | sort -u)
+
     # Package names are lowercase, so "- Linux" must meet the lowercase exclusion list.
     # LC_ALL=C above keeps a Turkish locale from lowercasing I to a dotless i.
     # Filter for valid package names and add to dependencies
     while IFS= read -r dep; do
-        if [[ -n "$dep" && "$dep" != -* && "$dep" =~ ^[a-zA-Z0-9_-]+$ && ${#dep} -gt 1 ]]; then
+        dep="${dep%.}"
+        if [[ "$dep" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
             # Check if dependency is in exclusion list
             local should_exclude=false
             for exclude_word in "${exclude_words[@]}"; do
@@ -189,10 +190,12 @@ aurgen_required_deps=$(echo "$content" | LC_ALL=C awk '
 detect_makedepends() {
     local -x LC_ALL=C
     local makedepends=()
+    local -A files=()
+    _project_root_files "$PROJECT_ROOT" files
 
     # First, detect dependencies from README.md
     local readme_deps
-    readme_deps=$(detect_readme_deps)
+    readme_deps=$(detect_readme_deps files)
     if [[ -n "${readme_deps// }" ]]; then
         # Convert space-separated string to array
         readarray -t readme_deps_array <<< "$(echo "$readme_deps" | tr ' ' '\n')"
@@ -201,7 +204,7 @@ detect_makedepends() {
     fi
     
     # Check for CMake
-    if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
+    if [[ -n "${files[CMakeLists.txt]:-}" ]]; then
         local mapped_cmake
         mapped_cmake=$(map_tool_to_package "cmake")
         makedepends+=("$mapped_cmake")
@@ -211,20 +214,20 @@ detect_makedepends() {
     fi
     
     # Check for Makefile
-    if [[ -f "$PROJECT_ROOT/Makefile" ]]; then
+    if [[ -n "${files[Makefile]:-}" ]]; then
         local mapped_make
         mapped_make=$(map_tool_to_package "make")
         makedepends+=("$mapped_make")
     fi
     
     # Check for Python pyproject.toml (PEP 517/621) or legacy setup.py
-    if pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then
+    if [[ -n "${files[pyproject.toml]:-}" ]] && pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then
         local -a pep517_deps=()
         readarray -t pep517_deps < <(_pyproject_makedepends "$PROJECT_ROOT/pyproject.toml")
         if (( ${#pep517_deps[@]} )); then
             makedepends+=("${pep517_deps[@]}")
         fi
-    elif [[ -f "$PROJECT_ROOT/setup.py" ]]; then
+    elif [[ -n "${files[setup.py]:-}" ]]; then
         local mapped_setuptools
         mapped_setuptools=$(map_tool_to_package "python-setuptools")
         makedepends+=("$mapped_setuptools")
@@ -233,30 +236,34 @@ detect_makedepends() {
     # Check for package.json (Node.js). Beside the manifest of a compiled project it may hold
     # developer tools only; then npm counts when a build file names it or a configured line, which
     # can run a script or make, exists.
-    if [[ -f "$PROJECT_ROOT/package.json" ]] && { [[ "$(detect_buildsys "$PROJECT_ROOT")" != @(rust|go|meson) ]] ||
+    if [[ -n "${files[package.json]:-}" ]] && { [[ "$(detect_buildsys "$PROJECT_ROOT")" != @(rust|go|meson) ]] ||
         [[ "${PKG_PREPARE[*]-}${PKG_BUILD[*]-}${PKG_POST_PACKAGE[*]-}${PKG_CHECK-}" != @(|true|false) ]] ||
-        git -C "$PROJECT_ROOT" grep -qw 'np[mx]' -- '*build.rs' '*meson.build' 2>/dev/null; }; then
+        git -C "$PROJECT_ROOT" grep -lw 'np[mx]' -- '*build.rs' '*meson.build' 2>/dev/null |
+            filter_pkgbuild_sources | grep . >/dev/null; }; then
         local mapped_npm
         mapped_npm=$(map_tool_to_package "npm")
         makedepends+=("$mapped_npm")
     fi
     
+    local sources
+    sources=$(aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources) || sources=""
+
     # Check for C++ files using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.(cpp|cc|cxx|c\+\+)$' | grep . >/dev/null; then
+    if grep -Eq '\.(C|cpp|cc|cxx|c\+\+)$' <<< "$sources"; then
         local mapped_gcc
         mapped_gcc=$(map_tool_to_package "gcc")
         makedepends+=("$mapped_gcc")
     fi
     
     # Check for C files using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.c$' | grep . >/dev/null; then
+    if grep -Eq '\.c$' <<< "$sources"; then
         local mapped_gcc
         mapped_gcc=$(map_tool_to_package "gcc")
         makedepends+=("$mapped_gcc")
     fi
     
     # Check for Rust (Cargo.toml)
-    if [[ -f "$PROJECT_ROOT/Cargo.toml" ]]; then
+    if [[ -n "${files[Cargo.toml]:-}" ]]; then
         local mapped_rust
         mapped_rust=$(map_tool_to_package "rust")
         makedepends+=("$mapped_rust")
@@ -266,14 +273,14 @@ detect_makedepends() {
     fi
     
     # Check for Go (go.mod)
-    if [[ -f "$PROJECT_ROOT/go.mod" ]]; then
+    if [[ -n "${files[go.mod]:-}" ]]; then
         local mapped_go
         mapped_go=$(map_tool_to_package "go")
         makedepends+=("$mapped_go")
     fi
     
     # Check for Java (pom.xml or build.gradle)
-    if [[ -f "$PROJECT_ROOT/pom.xml" ]]; then
+    if [[ -n "${files[pom.xml]:-}" ]]; then
         local mapped_maven
         mapped_maven=$(map_tool_to_package "maven")
         makedepends+=("$mapped_maven")
@@ -282,7 +289,7 @@ detect_makedepends() {
         makedepends+=("$mapped_jdk")
     fi
     
-    if [[ -f "$PROJECT_ROOT/build.gradle" ]]; then
+    if [[ -n "${files[build.gradle]:-}" ]]; then
         local mapped_gradle
         mapped_gradle=$(map_tool_to_package "gradle")
         makedepends+=("$mapped_gradle")
@@ -292,7 +299,7 @@ detect_makedepends() {
     fi
     
     # Check for Meson
-    if [[ -f "$PROJECT_ROOT/meson.build" ]]; then
+    if [[ -n "${files[meson.build]:-}" ]]; then
         local mapped_meson
         mapped_meson=$(map_tool_to_package "meson")
         makedepends+=("$mapped_meson")
@@ -302,7 +309,7 @@ detect_makedepends() {
     fi
     
     # Check for Autotools
-    if [[ -f "$PROJECT_ROOT/configure.ac" ]] || [[ -f "$PROJECT_ROOT/configure.in" ]]; then
+    if [[ -n "${files[configure.ac]:-}${files[configure.in]:-}" ]]; then
         local mapped_autoconf
         mapped_autoconf=$(map_tool_to_package "autoconf")
         makedepends+=("$mapped_autoconf")
@@ -331,7 +338,7 @@ detect_makedepends() {
         # A !name entry drops a package, and an optdepends reason is not a package name.
         [[ "$qt_dep" != \!* && "${qt_dep%%:*}" == *qt[56]* ]] && qt_known=1
     done
-    if [[ -f "$PROJECT_ROOT/CMakeLists.txt" ]]; then
+    if [[ -n "${files[CMakeLists.txt]:-}" ]]; then
         mapfile -t qt_majors < <(QT_KNOWN="$qt_known" perl -0777 -ne '
             print "$1\n" while /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
             my %seen = map { $_ => 1 } /^\h*(?i:find_package)\s*\(\s*Qt([56])(?=[\s)])/mg;
@@ -358,7 +365,7 @@ detect_makedepends() {
             print "$names_major\n" if defined $names_major && !%seen && !$ENV{QT_KNOWN};
         ' "$PROJECT_ROOT/CMakeLists.txt")
     fi
-    if (( ${#qt_majors[@]} == 0 )) && aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pro$' | grep . >/dev/null; then
+    if (( ${#qt_majors[@]} == 0 )) && grep -Eq '\.pro$' <<< "$sources"; then
         qt_majors+=(6)
     fi
     local qt_major mapped_qt
@@ -368,42 +375,42 @@ detect_makedepends() {
     done
     
     # Check for Vala using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.vala$' | grep . >/dev/null; then
+    if grep -Eq '\.vala$' <<< "$sources"; then
         local mapped_vala
         mapped_vala=$(map_tool_to_package "vala")
         makedepends+=("$mapped_vala")
     fi
     
     # Check for TypeScript using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.(ts|tsx)$' | grep . >/dev/null; then
+    if grep -Eq '\.(ts|tsx)$' <<< "$sources"; then
         local mapped_typescript
         mapped_typescript=$(map_tool_to_package "typescript")
         makedepends+=("$mapped_typescript")
     fi
     
     # Check for SCSS/SASS using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.(scss|sass)$' | grep . >/dev/null; then
+    if grep -Eq '\.(scss|sass)$' <<< "$sources"; then
         local mapped_sassc
         mapped_sassc=$(map_tool_to_package "sassc")
         makedepends+=("$mapped_sassc")
     fi
     
     # Check for pkg-config (common dependency) using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.pc\.in$' | grep . >/dev/null; then
+    if grep -Eq '\.pc\.in$' <<< "$sources"; then
         local mapped_pkgconf
         mapped_pkgconf=$(map_tool_to_package "pkgconf")
         makedepends+=("$mapped_pkgconf")
     fi
     
     # Check for gettext (internationalization) using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.(po|pot)$' | grep . >/dev/null; then
+    if grep -Eq '\.(po|pot)$' <<< "$sources"; then
         local mapped_gettext
         mapped_gettext=$(map_tool_to_package "gettext")
         makedepends+=("$mapped_gettext")
     fi
     
     # Check for asciidoc documentation using filtered file list
-    if aurgen_ls_files "$PROJECT_ROOT" | filter_pkgbuild_sources | grep -E '\.adoc$' | grep . >/dev/null; then
+    if grep -Eq '\.adoc$' <<< "$sources"; then
         local mapped_asciidoc
         mapped_asciidoc=$(map_tool_to_package "asciidoc")
         makedepends+=("$mapped_asciidoc")
@@ -467,7 +474,8 @@ _shebang_program() {
             case "$tok" in
                 env|*/env|-*) continue ;;
             esac
-            printf '%s\n' "$tok"
+            [[ "$tok" =~ ^[a-zA-Z_][a-zA-Z0-9_]*= ]] && continue
+            printf '%s\n' "${tok##*/}"
             return 0
         done
         return 0
@@ -560,7 +568,7 @@ _pyproject_makedepends() {
         [[ -n "$req" ]] || continue
         norm="$(_pyproject_pep508_name "$req")"
         [[ -n "$norm" ]] || continue
-        pkg="$(_pyproject_backend_to_pkg "$norm")"
+        pkg="$(_pyproject_backend_to_pkg "$norm" distribution)"
         if [[ -n "$pkg" ]]; then
             backend_found=1
         elif [[ "$norm" == "wheel" ]]; then
@@ -690,7 +698,6 @@ _runtime_try_install() {
     local makefile="$PROJECT_ROOT/Makefile"
     local install_var path
     local -a make_args=()
-    makefile_has_install_rule "$makefile" || return 1
     # The project's Makefile runs at generation time, outside makepkg and fakeroot. Run it
     # only in a bubblewrap sandbox: read-only root, writable copy and DESTDIR, no network.
     if ! command -v bwrap >/dev/null 2>&1; then
@@ -790,6 +797,10 @@ _runtime_fill_copy_rules() {
 # Usage: _runtime_fill_tracked [suffix of the wanted files]
 _runtime_fill_tracked() {
     local file path real root_real
+    local -A copied=()
+    for path in "${_RUNTIME_FILES[@]}"; do
+        copied["$path"]=1
+    done
     root_real=$(realpath -e -- "$PROJECT_ROOT" 2>/dev/null) || return 0
     while IFS= read -r -d '' file; do
         [[ "$file" == *"${1:-}" ]] || continue
@@ -798,6 +809,7 @@ _runtime_fill_tracked() {
             continue
         fi
         path="$PROJECT_ROOT/$file"
+        [[ -z "${copied[$path]:-}" ]] || continue
         if [[ -L "$path" ]]; then
             real=$(realpath -e -- "$path" 2>/dev/null) || continue
             [[ "$real" == "$root_real"/* ]] || continue
@@ -814,14 +826,23 @@ _runtime_collect_files() {
     if [[ "$(git -C "$PROJECT_ROOT" rev-parse --is-inside-work-tree 2>/dev/null)" == true ]]; then
         _runtime_packaged_load || return 1
     fi
-    if _runtime_try_install; then
-        warn "[detect_runtime_deps] source: installed files" >&2
-        return 0
+    local buildsys install_failed=0
+    buildsys="$(detect_buildsys "$PROJECT_ROOT")"
+    if [[ "$buildsys" == make ]] && makefile_has_install_rule "$PROJECT_ROOT/Makefile"; then
+        if _runtime_try_install; then
+            warn "[detect_runtime_deps] source: installed files" >&2
+            return 0
+        fi
+        install_failed=1
+        _RUNTIME_FILES=()
     fi
-    _RUNTIME_FILES=()
     if _runtime_fill_copy_rules; then
-        # A Python build installs its packages from anywhere in the tree.
-        [[ "$(detect_buildsys "$PROJECT_ROOT")" != python* ]] || _runtime_fill_tracked .py
+        # A Make install rule can take scripts from outside the copy roots.
+        if (( install_failed )); then
+            _runtime_fill_tracked
+        elif [[ "$buildsys" == python* ]]; then
+            _runtime_fill_tracked .py
+        fi
         warn "[detect_runtime_deps] source: copy rules" >&2
         return 0
     fi
@@ -856,10 +877,7 @@ _runtime_systemd_units() {
 }
 
 _runtime_script_kind() {
-    local path="$1"
-    local first="" prog="" kind=""
-    IFS= read -r first < "$path" || true
-    prog="$(_shebang_program "$first")"
+    local path="$1" prog="$2" kind=""
     case "$prog" in
         bash|sh) kind=shell ;;
         python|python3) kind=python ;;
@@ -926,8 +944,9 @@ _detect_runtime_deps_impl() {
         [[ -f "$path" && -r "$path" ]] || continue
         first=""
         IFS= read -r first < "$path" || true
+        [[ "$first" == '#!'* || "$path" == *.py || "$path" == *.bash || "$path" == *.sh ]] || continue
         prog="$(_shebang_program "$first")"
-        kind="$(_runtime_script_kind "$path")"
+        kind="$(_runtime_script_kind "$path" "$prog")"
         if [[ -n "$prog" ]]; then
             pkg="$(_interpreter_package "$prog")"
             if [[ -n "$pkg" && -z "${seen[$pkg]:-}" ]]; then
@@ -966,7 +985,7 @@ _detect_runtime_deps_impl() {
                         continue
                         ;;
                 esac
-                [[ -n "${file_defined[$cmd]:-}" ]] && continue
+                [[ "$usage" != external && -n "${file_defined[$cmd]:-}" ]] && continue
                 cmd="${cmd##*/}"
                 [[ "$usage" == required ]] && required["$cmd"]=1
                 # One lookup per command, however often the scripts call it.
@@ -997,7 +1016,9 @@ _detect_runtime_deps_impl() {
         fi
     done
 
-    if pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then
+    local -A files=()
+    _project_root_files "$PROJECT_ROOT" files
+    if [[ -n "${files[pyproject.toml]:-}" ]] && pyproject_is_pep517 "$PROJECT_ROOT/pyproject.toml"; then
         pkg="$(map_tool_to_package python)"
         if [[ -n "$pkg" && -z "${seen[$pkg]:-}" ]]; then
             seen["$pkg"]=1
@@ -1032,7 +1053,7 @@ _detect_runtime_deps_impl() {
         detected+=(glibc)
         while IFS= read -r path; do
             case "$path" in
-                *.cc|*.cpp|*.cxx|*.c++) detected+=(libstdc++) ;;
+                *.C|*.cc|*.cpp|*.cxx|*.c++) detected+=(libstdc++) ;;
                 *.rs) detected+=(libgcc) ;;
                 *.vala) detected+=(glib2) ;;
             esac

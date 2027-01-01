@@ -116,6 +116,24 @@ assert_array_contains() {
     fi
 }
 
+# Developer files left out of a release cannot choose the build or add dependencies.
+omit_repo="$(new_repo omitted)"
+printf 'all:\n\tnpm run format\n' > "$omit_repo/Makefile"
+printf '{"private":true}\n' > "$omit_repo/package.json"
+printf '[project]\ndependencies = ["requests"]\n' > "$omit_repo/pyproject.toml"
+printf 'find_package(Qt6 REQUIRED)\n' > "$omit_repo/CMakeLists.txt"
+git -C "$omit_repo" add Makefile package.json pyproject.toml
+printf 'package:\n  exclude: [Makefile, package.json, pyproject.toml]\n' > "$omit_repo/aur/aurgen.install.yaml"
+run_gen "$omit_repo"
+omit_pkg="$omit_repo/aur/PKGBUILD.0"
+grep -Fq '# No build steps required' "$omit_pkg" || { echo "an unshipped file selected the build"; exit 1; }
+for dep in npm python-build cmake qt6-base; do assert_array_contains "$omit_pkg" makedepends "$dep" 0; done
+assert_array_contains "$omit_pkg" depends python-requests 0
+printf '  keep: [package.json]\n' >> "$omit_repo/aur/aurgen.install.yaml"
+run_gen "$omit_repo"
+assert_array_contains "$omit_pkg" makedepends npm 1
+assert_array_contains "$omit_pkg" depends nodejs 1
+
 # 1. Rust Cargo.lock -> --locked in both build() and check(), absent -> omitted
 rust_repo="$(new_repo rust-lock)"
 cat > "$rust_repo/Cargo.toml" <<'EOF'
@@ -130,6 +148,7 @@ with 'quotes' and $(pwn) `cmd`
 [[bin]]
 name = "helper"
 EOF
+git -C "$rust_repo" add Cargo.toml
 run_gen "$rust_repo"
 rust_pkg="$rust_repo/aur/PKGBUILD.0"
 grep -Eq '^[[:space:]]+cargo build --release( |$)' "$rust_pkg" || { echo "rust without lockfile missing release build"; cat "$rust_pkg"; exit 1; }
@@ -184,6 +203,7 @@ version = "0.1.0"
 name = "helper"
 description = "Do not leak bin description"
 EOF
+git -C "$bin_repo" add Cargo.toml
 run_gen "$bin_repo"
 if ! (
     pkgdesc=""
@@ -206,6 +226,7 @@ json.dump({
     "description": "Node CLI\nwith 'quotes' & $(evil)"
 }, open(sys.argv[1], "w"))
 PY
+git -C "$node_repo" add package.json
 run_gen "$node_repo"
 node_pkg="$node_repo/aur/PKGBUILD.0"
 grep -Fxq '    npm install "${workspace_root[@]}" || return 1' "$node_pkg" || { echo "node without lockfile missing npm install"; cat "$node_pkg"; exit 1; }
@@ -249,6 +270,7 @@ grep -Fxq '    npm ci "${workspace_root[@]}" || return 1' "$node_pkg" || { echo 
 import_repo="$(new_repo node-import)"
 printf '{"name":"node-import","version":"1.0.0"}\n' > "$import_repo/package.json"
 mkdir -p "$tmp/node-hand"
+git -C "$import_repo" add package.json
 # Write a hand PKGBUILD whose build() is read from stdin.
 write_node_hand() {
     {
@@ -349,6 +371,7 @@ assert_array_contains "$node_pkg" depends nodejs-lts-iron 1
 
 rm -f "$node_repo/aur/aurgen.install.yaml"
 printf 'all:\n\t@true\n' > "$node_repo/Makefile"
+git -C "$node_repo" add Makefile
 run_gen "$node_repo"
 assert_array_contains "$node_pkg" depends nodejs 0
 # Beside the same Makefile a package with commands is a Node project, and needs the interpreter.
@@ -360,6 +383,7 @@ cp "$tmp/no-commands.json" "$node_repo/package.json"
 rm -f "$node_repo/Makefile"
 
 printf '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' > "$node_repo/pyproject.toml"
+git -C "$node_repo" add pyproject.toml
 run_gen "$node_repo"
 assert_array_contains "$node_pkg" depends nodejs 0
 
@@ -434,6 +458,7 @@ assert_array_contains "$node_pkg" depends nodejs 0
 bad_repo="$(new_repo bad-manifests)"
 printf 'x\n' > "$bad_repo/Cargo.toml"
 printf 'x\n' > "$bad_repo/package.json"
+git -C "$bad_repo" add Cargo.toml package.json
 tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
 if [[ -z "$tr_loc" ]]; then
     printf 'SKIP: tr_TR.UTF-8 unavailable, invalid-manifest fallback row runs under C only\n'

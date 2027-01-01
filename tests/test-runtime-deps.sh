@@ -31,7 +31,7 @@ fail() {
 
 # Names of the commands a script runs, and of those it checks for.
 _shell_commands() {
-    _shell_command_usage "$1" | awk '$1 == "call" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
+    _shell_command_usage "$1" | awk '$1 == "call" || $1 == "external" || $1 == "guarded" { sub(/^.*\//, "", $2); print $2 }'
 }
 _shell_guarded_commands() {
     _shell_command_usage "$1" | awk '$1 == "optional" || $1 == "required" { sub(/^.*\//, "", $2); print $2 }'
@@ -58,6 +58,22 @@ if (
 fi
 grep -Eq 'package\.install_vars.*DESTDIR' "$tmp/destdir.err" || fail "missing detector DESTDIR diagnostic" "$tmp/destdir.err"
 [[ ! -e "$tmp/destdir-scan" ]] || fail "detect_runtime_deps scanned files with a reserved install variable"
+
+# No timing threshold: an ordinary asset should never reach the interpreter parser.
+printf '<svg/>\n' > "$repo/logo.svg"
+printf 'jq .\n' > "$repo/filter.bash"
+if ! (
+    export PROJECT_ROOT="$repo" AURGEN_ERROR_LOG="$tmp/asset.log" color_enabled=0
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    # shellcheck source=../lib/detect-deps.sh
+    source "$ROOT/lib/detect-deps.sh"
+    _runtime_collect_files() { _RUNTIME_FILES=("$repo/logo.svg" "$repo/filter.bash"); }
+    _shebang_program() { if [[ "$1" == '<svg/>' ]]; then touch "$tmp/parsed-asset"; fi; }
+    [[ "$(detect_runtime_deps)" == 'jq ' && ! -e "$tmp/parsed-asset" ]]
+); then
+    fail "runtime scan parsed a non-script asset or skipped a .bash file"
+fi
 
 # Inside a case arm, $(...) and subshells run; only the arm's pattern is stripped.
 # An array, a function definition, an =~ group and (( )) are not commands.
@@ -530,7 +546,7 @@ if ! (
         expect_usage 'call tar;call jq;call sed;call echo;' 'echo `jq \`tar x\`` "`sed \"rsync patch\"`"'
         # Wrappers show the command they run, whatever their options are.
         expect_usage 'call sudo;call env;call nice;call jq;' 'sudo -u "$u" -- env -u X A="b c" nice -n "$n" jq .'
-        expect_usage 'call tar;call sed;call jq;' '$SUDO -u root tar x; "${SUDO:-}" sed p; $PRIVATE rsync; command jq .'
+        expect_usage 'call tar;call sed;external jq;' '$SUDO -u root tar x; "${SUDO:-}" sed p; $PRIVATE rsync; command jq .'
         expect_usage 'call timeout;call jq;call xargs;' 'timeout -k 5 "$t" jq .; xargs -n 1'
         expect_usage 'call sudo;call sudo;' 'sudo -e notes; sudo --edit patch'
         # The status of a check passes through an assignment and a test of its output.
@@ -2448,6 +2464,37 @@ jq() { :; }
 EOF
 got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "detect_runtime_deps failed on literal command paths" "$tmp/guard24.err"
 [[ "${got24% }" == "bash gnupg gzip jq tar" ]] || fail "wrong dependencies for literal command paths (got: $got24)"
+
+cat >| "$repo24/bin/run.sh" <<'EOF'
+#!/bin/bash
+jq() { command -p -- jq -er "$@"; }
+env() { command env "$@"; }
+curl() { :; }
+jq .
+curl
+command -v wget
+command -V tar
+type gzip
+which xz
+hash rsync
+EOF
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "scan of a command wrapper failed" "$tmp/guard24.err"
+[[ "${got24% }" == "bash coreutils jq which" ]] || fail "wrong dependencies for command wrapper and queries (got: $got24)"
+
+git -C "$repo24" mv bin/run.sh bin/run
+printf '#!/usr/bin/env -S LC_ALL=C DEMO_1=x /usr/bin/bash -e\njq .\n' >| "$repo24/bin/run"
+got24="$(guard_deps 2>|"$tmp/guard24.err")" || fail "scan of env assignments failed" "$tmp/guard24.err"
+[[ "${got24% }" == "bash jq" ]] || fail "env assignments hid an extensionless script (got: $got24)"
+
+mkdir -p "$repo24/scripts" "$repo24/share/man"
+git -C "$repo24" mv bin/run scripts/demo
+rmdir "$repo24/bin"
+printf '#!/bin/bash\njq .\n' >| "$repo24/scripts/demo"
+printf '.TH DEMO 1\n' > "$repo24/share/man/demo.1"
+printf 'install:\n\tinstall -Dm755 scripts/demo $(DESTDIR)/usr/bin/demo\n' > "$repo24/Makefile"
+git -C "$repo24" add Makefile share
+got24="$(PATH="$stub_nons:$PATH" guard_deps 2>|"$tmp/guard24.err")" || fail "install fallback failed" "$tmp/guard24.err"
+[[ "${got24% }" == "bash jq" ]] || fail "a data directory hid a script after the install scan failed (got: $got24)"
 
 # A "name() {" line inside a heredoc body defines nothing: the real curl call stays a dependency.
 repo25="$tmp/repo-heredoc-func"

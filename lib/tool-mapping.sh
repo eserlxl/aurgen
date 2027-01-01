@@ -313,6 +313,7 @@ map_tool_to_package() {
         python-scikit-build-core) echo "python-scikit-build-core" ;;
         python-semantic-version) echo "python-semantic-version" ;;
         python-setuptools) echo "python-setuptools" ;;
+        python-setuptools-scm) echo "python-setuptools-scm" ;;
         python-watchdog) echo "python-watchdog" ;;
         python-wheel) echo "python-wheel" ;;
         python-wxpython) echo "python-wxpython" ;;

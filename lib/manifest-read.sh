@@ -393,6 +393,13 @@ _pyproject_backend_to_pkg() {
     local raw="$1" mod
     mod="${raw%%:*}"
     mod="$(printf '%s' "$mod" | tr '[:upper:]' '[:lower:]' | sed -E 's/[._-]+/-/g; s/^-+//; s/-+$//')"
+    # Only build-backend can name a submodule such as setuptools.build_meta.
+    if [[ "${2:-}" == distribution ]]; then
+        case "$mod" in
+            setuptools|hatchling|flit-core|flit|poetry-core|poetry|pdm-backend|pdm-pep517|maturin|scikit-build-core|mesonpy|meson-python) ;;
+            *) return 0 ;;
+        esac
+    fi
     case "$mod" in
         setuptools|setuptools-*) map_tool_to_package "python-setuptools" ;;
         hatchling|hatchling-*) map_tool_to_package "python-hatchling" ;;
@@ -420,7 +427,7 @@ pyproject_is_compiled() {
         [[ -n "$req" ]] || continue
         norm="$(_pyproject_pep508_name "$req")"
         [[ -n "$norm" ]] || continue
-        pkg="$(_pyproject_backend_to_pkg "$norm")"
+        pkg="$(_pyproject_backend_to_pkg "$norm" distribution)"
         case "$pkg" in
             maturin|python-scikit-build-core|meson-python) return 0 ;;
         esac

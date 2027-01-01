@@ -42,6 +42,7 @@ new_repo() {
 
 run_gen() {
     local repo="$1"
+    git -C "$repo" add -A
     if ! (
         export PATH="$stub:$PATH"
         export LIB_INSTALL_DIR="$ROOT/lib"

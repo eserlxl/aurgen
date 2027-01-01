@@ -62,6 +62,7 @@ EOF
     elif [[ -n "$marker" ]]; then
         printf 'x\n' > "$repo/$marker"
     fi
+    git -C "$repo" add -A
     if ! (
         cd "$repo" || exit 1
         export PATH="$stub:$PATH"

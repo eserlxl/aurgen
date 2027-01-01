@@ -211,6 +211,44 @@ EOF
 run_detect "$repo"
 assert_deps "$(cat "$tmp/out")" "zlib "
 
+repo="$tmp/package-names"
+mkdir -p "$repo"
+cat > "$repo/README.md" <<'EOF'
+sudo pacman -S --needed gtkmm-4.0 fmt libsigc++ @scope .hidden foo>=1.2 zstd.
+EOF
+run_detect "$repo"
+assert_deps "$(cat "$tmp/out")" "@scope fmt foo gtkmm-4.0 libsigc++ zstd "
+
+repo="$tmp/optional-block"
+mkdir -p "$repo"
+cat > "$repo/README.md" <<'EOF'
+## Requirements
+Required: cmake, ninja
+
+On Ubuntu, install the dependencies with:
+```sh
+sudo apt install cmake ninja-build
+```
+Optional:
+- doxygen
+- `graphviz`
+Required:
+- `gtkmm-4.0`
+Optional: extra
+- rsync
+Required: meson
+sudo apt-get install libtool-dev
+Required:
+dnf install python3-devel
+Required: yum install qt6-qtbase-devel
+Required: zypper install gcc-c++
+Required: `brew` install qt@6
+Required: apk add build-base
+Required: port install pkgconfig
+EOF
+run_detect "$repo"
+assert_deps "$(cat "$tmp/out")" "cmake gtkmm-4.0 meson ninja "
+
 
 # Presence checks read the whole file list: under pipefail an early-exiting
 # grep -q made the producer die of SIGPIPE on a long list and hid the match.
@@ -304,6 +342,9 @@ grep -qw gcc "$tmp/standalone-c.out" || fail "standalone detect_makedepends miss
 if grep -q 'command not found' "$tmp/standalone-c.err"; then
     fail "standalone detect_makedepends wrote 'command not found': $(cat "$tmp/standalone-c.err")"
 fi
+git -C "$repo" mv main.c main.C
+got="$(standalone_makedepends "$repo")" || fail "detect_makedepends failed for main.C"
+grep -qw gcc <<< "$got" || fail "standalone detect_makedepends missed gcc for main.C: [$got]"
 
 repo="$tmp/standalone-build"
 mkdir -p "$repo/build"

@@ -81,6 +81,7 @@ run_package() (
 
 repo="$(new_repo make-install)"
 printf 'all:\n\t@true\ninstall:\n\t@true\n' > "$repo/Makefile"
+git -C "$repo" add Makefile
 # A configured variable that aurgen passes anyway is written once.
 cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
 package:
@@ -151,6 +152,7 @@ fi
 
 repo="$(new_repo make-copy)"
 printf 'all:\n\t@true\n' > "$repo/Makefile"
+git -C "$repo" add Makefile
 cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
 executables:
   source: bin
@@ -318,6 +320,7 @@ tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || tr
 if [[ -n "$tr_loc" ]]; then
     repo="$(new_repo make-tr)"
     printf 'INSTALL_DIR := /usr/bin\ninstall:\n\t@true\n' > "$repo/Makefile"
+    git -C "$repo" add Makefile
     cat > "$repo/aur/aurgen.install.yaml" <<'EOF'
 package:
   name: linux-tool
@@ -350,6 +353,7 @@ endef
 install:
 	@true
 EOF
+git -C "$repo" add Makefile
 run_gen "$repo" || fail "generation failed for a Makefile with define ... endef" "$tmp/gen.err"
 grep -F -q '# No build steps required' "$repo/aur/PKGBUILD.0" || fail "makefile_default_goal read a define body line as the default goal" "$repo/aur/PKGBUILD.0"
 (
@@ -368,3 +372,7 @@ grep -F -q '# No build steps required' "$repo/aur/PKGBUILD.0" || fail "makefile_
 printf 'define HELP\nUsage: make install\nendef\nall:\n\t@true\ninstall: all\n\t@true\n' > "$repo/Makefile"
 run_gen "$repo" || fail "generation failed for a define ... endef Makefile with all" "$tmp/gen.err"
 grep -Eq '^    make$' "$repo/aur/PKGBUILD.0" || fail "all after define ... endef did not emit make in build()" "$repo/aur/PKGBUILD.0"
+
+printf 'install: mode = 755\ninstall: private X ?= y\nall: ; CC=gcc true\ninstall:\n\ttrue\n' > "$repo/Makefile"
+run_gen "$repo" || fail "generation failed for target-specific variables" "$tmp/gen.err"
+grep -Fxq '    make' "$repo/aur/PKGBUILD.0" || fail "target-specific variables hid the default all goal"

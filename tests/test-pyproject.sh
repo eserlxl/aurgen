@@ -385,6 +385,8 @@ EOF
     ) || fail "backend assertions failed for $name" "$pkgbuild"
 }
 
+check_backend scm "setuptools.build_meta:__legacy__" '"setuptools>=64", "setuptools_scm[toml]>=8"' "" "any" python-setuptools python-setuptools-scm
+check_backend plugins "" '"setuptools-scm", "meson-python-helper"' "" "any" python-setuptools python-setuptools-scm
 check_backend hatchling "hatchling.build" \
     "\"hatchling>=1.18\", \"pip; os_name == 'nt' or python_version >= '3.10'\"" "" "any" \
     python-build python-installer python-wheel python-hatchling python-pip

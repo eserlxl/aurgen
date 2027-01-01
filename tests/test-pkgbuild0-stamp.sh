@@ -94,10 +94,35 @@ pkgdesc_of() {
     grep -E '^pkgdesc=' "$1" || true
 }
 
+mapping="$tmp/mapping"
+prepare_repo "$mapping"
+write_config "$mapping" "mapping"
+printf '#!/bin/bash\nexampletool\n' > "$mapping/tool.sh"
+"$real_git" -C "$mapping" add tool.sh
+mkdir "$tmp/alternate"
+cp -R "$ROOT/lib" "$tmp/alternate/"
+ROOT="$tmp/alternate" run_init "$mapping" unmapped || fail "initial mapping run failed" "$tmp/unmapped.err"
+sed -i '/^        make) echo/i\        exampletool) echo "imagemagick" ;;' "$tmp/alternate/lib/tool-mapping.sh"
+ROOT="$tmp/alternate" run_init "$mapping" mapped || fail "mapping refresh failed" "$tmp/mapped.err"
+grep -Fxq "depends=('bash' 'imagemagick')" "$mapping/aur/PKGBUILD.0" || fail "updated mapping did not reach depends"
+
+# Old stamps record the inputs only. The writer finishes the template first.
+legacy="$mapping/aur/.PKGBUILD.0.stamp"
+sed -i '/^mapping /d' "$legacy"
+ROOT="$tmp/alternate" run_init "$mapping" legacy || fail "legacy stamp refresh failed" "$tmp/legacy.err"
+grep -q '^mapping ' "$legacy" || fail "an unedited legacy template kept its old stamp"
+sed -i '/^mapping /d' "$legacy"
+printf '# hand edit\n' >> "$mapping/aur/PKGBUILD.0"
+touch -t 200001010000 "$legacy"
+write_config "$mapping" "changed"
+ROOT="$tmp/alternate" run_init "$mapping" edited || fail "legacy hand edit check failed" "$tmp/edited.err"
+grep -Fxq '# hand edit' "$mapping/aur/PKGBUILD.0" || fail "overwrote a hand edit to a legacy template"
+
 repo="$tmp/repo"
 prepare_repo "$repo"
 write_config "$repo" "alpha desc"
 printf 'all:\n\t@true\n' >| "$repo/Makefile"
+git -C "$repo" add Makefile
 run_init "$repo" first || fail "first aurgen_init failed" "$tmp/first.err"
 if grep -qF '[FATAL]' "$tmp/first.err"; then
     fail "untagged aurgen_init emitted spurious [FATAL] on stderr" "$tmp/first.err"
