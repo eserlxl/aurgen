@@ -151,7 +151,17 @@ _doctor_check_git() {
         else
             display_url=$(aurgen_display_remote_url "$repo_url")
             if aurgen_is_github_remote "$repo_url"; then
-                _doctor_emit PASS "GitHub origin" "$display_url"
+                local origin_owner="" effective_owner=""
+                if [[ "$display_url" =~ github\.com[:/]([^/]+)/[^/]+$ ]]; then
+                    origin_owner="${BASH_REMATCH[1]}"
+                fi
+                effective_owner="${GH_USER:-$origin_owner}"
+                if ! aurgen_valid_github_owner "$effective_owner"; then
+                    _doctor_emit FAIL "GitHub origin" "invalid GitHub owner '$effective_owner' (letters, digits and inner hyphens only)"
+                    _doctor_hint "Check GH_USER and remote.origin.url"
+                else
+                    _doctor_emit PASS "GitHub origin" "$display_url"
+                fi
             elif aurgen_is_github_remote "$display_url"; then
                 _doctor_emit FAIL "GitHub origin" "use a plain GitHub origin URL such as $display_url"
             else
@@ -244,8 +254,14 @@ _doctor_check_config() {
         local install_out=""
         if [[ "$PKG_INSTALL" == */* || "$PKG_INSTALL" == .* ]]; then
             _doctor_emit FAIL "Install scriptlet" "package.install must be a filename in aur/: $PKG_INSTALL"
-        elif [[ ! -f "$AUR_DIR/$PKG_INSTALL" ]]; then
-            _doctor_emit FAIL "Install scriptlet" "file not found: $AUR_DIR/$PKG_INSTALL"
+        elif [[ ! -e "$AUR_DIR/$PKG_INSTALL" && ! -L "$AUR_DIR/$PKG_INSTALL" ]]; then
+            local -a _doc_scan_lines=()
+            mapfile -t _doc_scan_lines < <(detect_runtime_deps --units 2>/dev/null || true)
+            if (( ${#_doc_scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
+                _doctor_emit PASS "Install scriptlet" "$AUR_DIR/$PKG_INSTALL is missing; aurgen generates $PKGNAME.install"
+            else
+                _doctor_emit FAIL "Install scriptlet" "file not found: $AUR_DIR/$PKG_INSTALL"
+            fi
         # aur-deploy refuses a scriptlet that resolves outside the project (a symlink
         # out of aur/), so check with its own resolver and report its refusal.
         elif ! install_out="$(
@@ -307,7 +323,12 @@ _doctor_check_config() {
             if [[ -z "$pkgver" ]]; then
                 :
             elif [[ -n "$file_ver" && "$file_ver" != "$pkgver" ]] && command -v vercmp >/dev/null 2>&1 &&
-                (( $(vercmp "$file_ver" "$pkgver") > 0 )); then
+                [[ "$file_ver" =~ ^[0-9][A-Za-z0-9._+-]*-[A-Za-z0-9._+]+$ ]] &&
+                aurgen_pkgver_newer "${file_ver//-/}" "$pkgver"; then
+                _doctor_emit WARN "Version" "$pkgver (tag); VERSION says $file_ver, which contains '-' (invalid in makepkg pkgver, so hyphenated tags are skipped)"
+                _doctor_hint "Set VERSION to ${file_ver//-/} and tag v${file_ver//-/}: git tag -a v${file_ver//-/} -m 'v${file_ver//-/}'"
+            elif [[ -n "$file_ver" && "$file_ver" != "$pkgver" ]] && command -v vercmp >/dev/null 2>&1 &&
+                aurgen_pkgver_newer "$file_ver" "$pkgver"; then
                 _doctor_emit WARN "Version" "$pkgver (tag); VERSION says $file_ver"
                 _doctor_hint "Tag the new version: git tag -a v$file_ver -m 'v$file_ver'"
             else

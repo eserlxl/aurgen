@@ -84,8 +84,9 @@ mode_lint() {
     local lint_aur_dir="${AUR_DIR:-$PROJECT_ROOT/aur}" scriptlet="" scriptlet_path="" scriptlet_src=""
     # package.install names the scriptlet the next PKGBUILD.0 will use, so it wins over a
     # PKGBUILD.0 generated before that key changed; then aur/PKGBUILD.0, then a dry run's.
+    # Without that file aurgen generates one, which only PKGBUILD.0 names.
     scriptlet="${PKG_INSTALL:-}"
-    if [[ -z "$scriptlet" ]] && declare -F pkgbuild_install_file >/dev/null 2>&1; then
+    if [[ -z "$scriptlet" || ! -f "$lint_aur_dir/$scriptlet" ]] && declare -F pkgbuild_install_file >/dev/null 2>&1; then
         for scriptlet_src in "${PKGBUILD0:-$lint_aur_dir/PKGBUILD.0}" "$lint_aur_dir/dry-run/PKGBUILD.0"; do
             scriptlet="$(pkgbuild_install_file "$scriptlet_src" 2>/dev/null || true)"
             [[ -n "$scriptlet" ]] && break

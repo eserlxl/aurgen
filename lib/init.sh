@@ -299,6 +299,45 @@ aurgen_init() {
             scratch_dirs+=("$template_out" "$GOLDEN_DIR")
             ;;
     esac
+
+    # Resolve REPO_NAME and validate the GitHub owner before creating aur/, locking,
+    # starting recovery, importing a recipe or writing .gitattributes.
+    local repo_url="" _init_gh_user=""
+    repo_url="${2-$(git -C "$PROJECT_ROOT" config --get remote.origin.url || true)}"
+    if [[ -n "$repo_url" ]]; then
+        if ! aurgen_remote_has_plain_path "$repo_url"; then
+            err "[aurgen] Cannot derive package metadata from an origin with a query, fragment or remote helper."
+            exit 1
+        fi
+        repo_url=$(aurgen_display_remote_url "$repo_url")
+        REPO_NAME=$(basename -- "${repo_url%.git}")
+    else
+        REPO_NAME=$(basename "$PROJECT_ROOT")
+    fi
+    if [[ ! "$REPO_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+        echo "[aurgen] ERROR: Invalid repository name '$REPO_NAME'." >&2
+        exit 1
+    fi
+    declare -grx REPO_NAME
+
+    if _init_mode_generates_pkgbuild0 && (( dry_isolated || ${dry_run:-0} == 0 )); then
+        # A fork can keep the upstream homepage in its recipe.
+        _init_gh_user="${GH_USER:-}"
+        if [[ -z "$_init_gh_user" ]]; then
+            if aurgen_is_github_remote "$repo_url" && [[ "$repo_url" =~ github\.com[:/]([^/]+)/[^/]+$ ]]; then
+                _init_gh_user="${BASH_REMATCH[1]}"
+            else
+                err "[aurgen] Cannot determine the GitHub owner from remote.origin.url. Set GH_USER or configure a GitHub origin."
+                exit 1
+            fi
+        fi
+        # GH_USER lands in double-quoted source= URLs, so only GitHub's owner characters pass.
+        if ! aurgen_valid_github_owner "$_init_gh_user"; then
+            err "[aurgen] Invalid GitHub owner '$_init_gh_user' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+            exit 1
+        fi
+    fi
+
     local ignore_file=""
     if _init_needs_aur_dir "$AUR_DIR"; then
         aurgen_validate_output_dirs ${scratch_dirs[@]+"${scratch_dirs[@]}"} || exit 1
@@ -368,29 +407,6 @@ aurgen_init() {
     set -E
     set -o errtrace
     trap 'err "[FATAL] ${BASH_SOURCE[0]}:$LINENO: $BASH_COMMAND"' ERR
-
-    # --- Constants ---
-    # REPO_NAME keeps the remote's spelling for GitHub URLs. pkgname is
-    # package.name when that is set, otherwise the lowercased repo name.
-    if git_root=$(git rev-parse --show-toplevel 2>>"$AURGEN_ERROR_LOG"); then
-        # The CLI passes its validated origin. Direct callers default to the checkout's origin.
-        local repo_url
-        repo_url="${2-$(git -C "$PROJECT_ROOT" config --get remote.origin.url || true)}"
-        if [[ -n "$repo_url" ]]; then
-            if ! aurgen_remote_has_plain_path "$repo_url"; then
-                err "[aurgen] Cannot derive package metadata from an origin with a query, fragment or remote helper."
-                exit 1
-            fi
-            repo_url=$(aurgen_display_remote_url "$repo_url")
-            REPO_NAME=$(basename -- "${repo_url%.git}")
-        else
-            REPO_NAME=$(basename "$git_root")
-        fi
-    else
-        echo "[aurgen] ERROR: This script must be run inside a git repository (no .git found)." >&2
-        exit 1
-    fi
-    declare -grx REPO_NAME
 
     # shellcheck source=../lib/config.sh
     # shellcheck disable=SC1091
@@ -538,10 +554,6 @@ aurgen_init() {
             exit 1
         fi
     fi
-    if [[ ! "$REPO_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
-        echo "[aurgen] ERROR: Invalid repository name '$REPO_NAME'." >&2
-        exit 1
-    fi
     # shellcheck disable=SC2034 # Read by the mode scripts sourced after init
     declare -gr PKGNAME
 
@@ -609,20 +621,7 @@ aurgen_init() {
             fi
         fi
 
-        # A fork can keep the upstream homepage in its recipe.
-        if [[ -z "${GH_USER:-}" ]]; then
-            if aurgen_is_github_remote "$repo_url" && [[ "$repo_url" =~ github\.com[:/]([^/]+)/[^/]+$ ]]; then
-                GH_USER="${BASH_REMATCH[1]}"
-            else
-                err "[aurgen] Cannot determine the GitHub owner from remote.origin.url. Set GH_USER or configure a GitHub origin."
-                exit 1
-            fi
-        fi
-        # GH_USER lands in double-quoted source= URLs, so only GitHub's owner characters pass.
-        if ! (LC_ALL=C; [[ "$GH_USER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]); then
-            err "[aurgen] Invalid GitHub owner '$GH_USER' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
-            exit 1
-        fi
+        GH_USER="$_init_gh_user"
         declare -gr GH_USER
     fi
 

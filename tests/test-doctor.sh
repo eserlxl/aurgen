@@ -386,6 +386,20 @@ if grep -Fq "[FAIL] GitHub origin:" "$tmp/ssh.out"; then
     fail "doctor refused an ssh.github.com origin" "$tmp/ssh.out"
 fi
 grep -Eq '\[PASS\][[:space:]]+GitHub origin:.*ssh\.github\.com' "$tmp/ssh.out" || fail "doctor did not accept the ssh.github.com origin" "$tmp/ssh.out"
+git -C "$ssh_repo" remote set-url origin "ssh://git@github.com/example/demo.git"
+(cd "$ssh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ssh-uri.out" 2>|"$tmp/ssh-uri.err" || true
+grep -Eq '\[PASS\][[:space:]]+GitHub origin:[[:space:]]+ssh://github\.com/example/demo\.git$' "$tmp/ssh-uri.out" || fail "doctor refused ssh://git@github.com origin" "$tmp/ssh-uri.out"
+
+# An invalid GitHub owner fails unless a valid GH_USER overrides it.
+git -C "$ssh_repo" remote set-url origin "https://github.com/bad_owner/demo.git"
+if (cd "$ssh_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/bad-owner.out" 2>|"$tmp/bad-owner.err"; then
+    fail "doctor accepted invalid GitHub owner bad_owner" "$tmp/bad-owner.out"
+fi
+grep -Eq "\[FAIL\][[:space:]]+GitHub origin:[[:space:]]+invalid GitHub owner 'bad_owner'" "$tmp/bad-owner.out" \
+    || fail "doctor did not report invalid GitHub owner" "$tmp/bad-owner.out"
+(cd "$ssh_repo" && GH_USER=good-owner PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/override-owner.out" 2>|"$tmp/override-owner.err" || true
+grep -Eq '\[PASS\][[:space:]]+GitHub origin:' "$tmp/override-owner.out" \
+    || fail "doctor did not honor valid GH_USER over invalid origin owner" "$tmp/override-owner.out"
 
 # 7. Invalid config, missing -c config, missing install scriptlet, and unmatched gpg_key fail cleanly
 bad_cfg="$tmp/bad-cfg.yaml"
@@ -418,6 +432,22 @@ if (cd "$ready_repo" && PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$bad_inst" do
     fail "doctor should exit 1 for missing install scriptlet" "$tmp/badinst.out"
 fi
 grep -Fq "[FAIL] Install scriptlet:" "$tmp/badinst.out" || fail "missing install scriptlet FAIL" "$tmp/badinst.out"
+
+gen_inst="$tmp/gen-inst.yaml"
+cat > "$gen_inst" <<'EOF'
+package:
+  name: ready-demo
+  gpg_key: 0123456789ABCDEF0123456789ABCDEF01234567
+  install: custom.install
+  install_messages:
+    post_install:
+      - "Configured post-install message"
+EOF
+if ! (cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$gen_inst" doctor) >|"$tmp/geninst.out" 2>|"$tmp/geninst.err"; then
+    fail "doctor rejected a missing package.install that will be generated from install_messages" "$tmp/geninst.out"
+fi
+grep -Fq "aur/custom.install is missing; aurgen generates ready-demo.install" "$tmp/geninst.out" \
+    || fail "doctor did not name the scriptlet aurgen generates" "$tmp/geninst.out"
 
 # aur-deploy resolves the scriptlet and refuses one outside the project, so doctor must too.
 # A regular scriptlet and a symlink to a file inside the project still pass.
@@ -1457,6 +1487,21 @@ grep -Fq "git tag -a v1.3.0 -m 'v1.3.0'" "$tmp/ver-ahead.out" || fail "VERSION a
 printf '1.2.3\n' >| "$tag_repo/VERSION"
 (cd "$tag_repo" && PATH="$vc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ver-same.out" 2>|"$tmp/ver-same.err" || true
 grep -Eq '\[PASS\][[:space:]]+Version:.*1\.2\.3 \(tag\)' "$tmp/ver-same.out" || fail "a VERSION equal to the tag should pass" "$tmp/ver-same.out"
+printf -- '-h\n' >| "$tag_repo/VERSION"
+(cd "$tag_repo" && PATH="$vc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ver-dash.out" 2>|"$tmp/ver-dash.err" || true
+grep -Eq '\[PASS\][[:space:]]+Version:.*1\.2\.3 \(tag\)' "$tmp/ver-dash.out" || fail "a leading-dash VERSION behind a valid tag should not break doctor" "$tmp/ver-dash.out"
+if grep -Fq 'arithmetic syntax error' "$tmp/ver-dash.err"; then
+    fail "leading-dash VERSION caused arithmetic syntax error in doctor" "$tmp/ver-dash.err"
+fi
+printf '2.0.0-rc1\n' >| "$tag_repo/VERSION"
+git -C "$tag_repo" tag -f -a v2.0.0-rc1 -m v2.0.0-rc1 >/dev/null 2>&1
+(cd "$tag_repo" && PATH="$vc_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/ver-prerelease.out" 2>|"$tmp/ver-prerelease.err" || true
+git -C "$tag_repo" tag -d v2.0.0-rc1 >/dev/null 2>&1
+grep -Eq "\[WARN\][[:space:]]+Version:.*1\.2\.3 \(tag\); VERSION says 2\.0\.0-rc1, which contains '-'" "$tmp/ver-prerelease.out" \
+    || fail "pre-release VERSION with hyphen did not explain pkgver hyphen rule" "$tmp/ver-prerelease.out"
+grep -Fq "git tag -a v2.0.0rc1 -m 'v2.0.0rc1'" "$tmp/ver-prerelease.out" \
+    || fail "pre-release VERSION did not suggest hyphen-free v2.0.0rc1 tag" "$tmp/ver-prerelease.out"
+printf '1.2.3\n' >| "$tag_repo/VERSION"
 
 # 13. --online checks that the release tag of an archive source is on origin (a local bare repo).
 ln -sf "$(command -v timeout)" "$vc_bin/timeout"

@@ -1186,6 +1186,12 @@ for color in 0 1; do
     grep -Fq 'only supports GitHub projects' "$origin_err" || fail "non-GitHub refusal missing message" "$origin_err"
     grep -Fq 'https://gitlab.com:8443/example/preflight@v2.git' "$origin_err" || fail "non-GitHub refusal missing origin URL" "$origin_err"
 done
+for ssh_url in "git@github.com:example/preflight.git" "ssh://git@github.com/example/preflight.git"; do
+    git -C "$preflight" remote set-url origin "$ssh_url"
+    if ! (cd "$preflight" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n config show effective) >|"$tmp/pf-ssh-ok.out" 2>|"$tmp/pf-ssh-ok.err"; then
+        fail "SSH GitHub origin $ssh_url should be accepted" "$tmp/pf-ssh-ok.err"
+    fi
+done
 for url in "https://github.com/example/preflight.git#${origin_credential}-fragment" \
     "user:$origin_credential@github.com:example/preflight.git" \
     "hg::https://${origin_credential}-helper@gitlab.com/example/preflight.git" \

@@ -330,20 +330,66 @@ generate_install_scriptlet() {
     fi
 }
 
+# Validate the effective GitHub owner (and repository name when origin is set) before any file write.
+_pkgbuild0_validate_owner() {
+    local override="${GH_USER:-}" repo_url="" owner="" repo_part=""
+    if [[ -n "$override" ]]; then
+        if ! aurgen_valid_github_owner "$override"; then
+            err "[gen-pkgbuild0] Invalid GitHub owner '$override' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+            return 1
+        fi
+    fi
+    repo_url=$(_import_origin_url git -C "$PROJECT_ROOT" || true)
+    if [[ -n "$repo_url" ]]; then
+        owner=$(basename "$(dirname "$repo_url")")
+        repo_part=$(basename -- "${repo_url%.git}")
+        if [[ "$repo_url" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
+            owner="${BASH_REMATCH[1]}"
+            repo_part="${BASH_REMATCH[2]%.git}"
+        fi
+        if [[ -z "$override" ]] && ! aurgen_valid_github_owner "$owner"; then
+            err "[gen-pkgbuild0] Invalid GitHub owner '$owner' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+            return 1
+        fi
+        if [[ ! "$repo_part" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+            err "[gen-pkgbuild0] Invalid repository name '$repo_part'."
+            return 1
+        fi
+    fi
+    if [[ -n "${REPO_NAME:-}" && ! "$REPO_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+        err "[gen-pkgbuild0] Invalid repository name '$REPO_NAME'."
+        return 1
+    fi
+}
+
 # Resolve repository, version, description, license, source mode, GPG key, build system,
 # and dependency metadata into the template writer's local variables.
 _pkgbuild0_resolve_metadata() {
     local REPO_URL _ver_src="" LICENSE_FOUND=0 select_gpg_key_status=0
-    REPO_URL=$(git -C "$PROJECT_ROOT" config --get remote.origin.url || true)
+    REPO_URL=$(_import_origin_url git -C "$PROJECT_ROOT" || true)
     # basename(dirname) is the owner only for https://github.com/owner/repo.
     # SSH is git@github.com:owner/repo.git, so the same github.com[:/] split
     # used for the VCS URL supplies both owner and repo.
-    GH_USER=$(basename "$(dirname "$REPO_URL")")
+    GH_USER=""
     GH_REPO=""
-    # Dots belong to the repository name (my.tool). Only a trailing .git is the VCS suffix.
-    if [[ "$REPO_URL" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
-        GH_USER="${BASH_REMATCH[1]}"
-        GH_REPO="${BASH_REMATCH[2]%.git}"
+    if [[ -n "$REPO_URL" ]]; then
+        GH_USER=$(basename "$(dirname "$REPO_URL")")
+        # Dots belong to the repository name (my.tool). Only a trailing .git is the VCS suffix.
+        if [[ "$REPO_URL" =~ github\.com[:/]([^/]+)/([^/]+)$ ]]; then
+            GH_USER="${BASH_REMATCH[1]}"
+            GH_REPO="${BASH_REMATCH[2]%.git}"
+        fi
+    fi
+    if [[ -n "${caller_gh_user:-}" ]] && { [[ -z "$GH_USER" ]] || ! aurgen_valid_github_owner "$GH_USER"; }; then
+        GH_USER="$caller_gh_user"
+    fi
+    if [[ -n "$GH_USER" ]] && ! aurgen_valid_github_owner "$GH_USER"; then
+        err "[gen-pkgbuild0] Invalid GitHub owner '$GH_USER' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
+        return 1
+    fi
+    if [[ -n "$GH_REPO" && ! "$GH_REPO" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+        err "[gen-pkgbuild0] Invalid repository name '$GH_REPO'."
+        return 1
     fi
 
     # Try to extract version from git tag, then VERSION file, then fallback
@@ -609,6 +655,7 @@ _pkgbuild0_emit_depends_and_sources() {
     fi
     if [[ -z "$install_file" || ! -f "$AUR_DIR/$install_file" ]]; then
         if (( ${#scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
+            # Not the configured name: the next run would take that file for a hand-written one.
             install_file="$PKGNAME.install"
             local hook="$template_dir/$install_file"
             if [[ -n "${_AURGEN_RECOVERY_DIR:-}" ]]; then
@@ -719,7 +766,7 @@ _pkgbuild0_emit_depends_and_sources() {
         override_url=$(GH_USER="$caller_gh_user" aurgen_owner_override_url) || { rm -f "$PKGBUILD0"; return 1; }
         if [[ -n "$override_url" ]]; then
             # The owner lands in a double-quoted source= entry: only GitHub's owner characters pass.
-            if ! (LC_ALL=C; [[ "$caller_gh_user" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]); then
+            if ! aurgen_valid_github_owner "$caller_gh_user"; then
                 err "[gen-pkgbuild0] Invalid GitHub owner '$caller_gh_user' (letters, digits and inner hyphens only). Check GH_USER and remote.origin.url."
                 # Leave no truncated template: a rerun would take it for the previous recipe.
                 rm -f "$PKGBUILD0"
@@ -1555,6 +1602,7 @@ _aurgen_write_pkgbuild0_stamp() {
 
 gen_pkgbuild0() {
     local -x LC_ALL=C
+    _pkgbuild0_validate_owner || return 1
     _check_install_var_keys "${PKG_INSTALL_VARS[@]}" || return 1
     generate_gitattributes_from_filter || return 1
     _pkgbuild0_write_template
@@ -1562,6 +1610,7 @@ gen_pkgbuild0() {
 
 _pkgbuild0_write_template() {
     local template_dir="${1:-}" template_backup="${2:-}"
+    _pkgbuild0_validate_owner || return 1
     if [[ -z "$template_dir" ]]; then
         template_dir="$AUR_DIR"
         if (( ${dry_run:-0} == 1 )) && [[ -n "${OUT_DIR:-}" && "$OUT_DIR" != "$AUR_DIR" ]]; then

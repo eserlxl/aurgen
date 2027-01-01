@@ -132,10 +132,12 @@ unit_paths=()
 generate
 [[ "$(run_hook pre_remove)" == 'remove only after review' ]] || fail 'messages require units'
 
-# A missing hand file can be replaced by generated messages.
+# A missing hand file can be replaced by generated messages. They never take its name: the next
+# run would keep that file as hand-written and miss later messages.
 printf '\n  install: missing.install\n' >> "$AUR_DIR/aurgen.install.yaml"
 generate
 grep -Fxq "install='demo.install'" "$AUR_DIR/PKGBUILD.0" || fail 'missing file blocked generation'
+[[ ! -e "$AUR_DIR/missing.install" ]] || fail 'generated under the name of the hand file'
 
 # An explicit existing file wins and must not be rewritten.
 printf '\n  install: hand.install\n' >> "$AUR_DIR/aurgen.install.yaml"

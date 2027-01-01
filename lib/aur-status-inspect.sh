@@ -455,6 +455,12 @@ _aur_st_clone_access_problem() {
     return 1
 }
 
+_aur_st_https_push_url() {
+    local url=""
+    url="$(aur_https_push_url "$1")" || return 1
+    _aur_display_push_url "$url"
+}
+
 _aur_inspect_status() {
     local pkgname="$1"
     local aur_repo_path="$AUR_REPO_DIR/$pkgname"
@@ -512,7 +518,7 @@ _aur_inspect_status() {
     # aur-deploy and aur-push refuse both; they do not change the exit code here.
     AUR_ST_INDEX_LOCK="$(aur_index_lock "$aur_repo_path")" || AUR_ST_INDEX_LOCK=""
     AUR_ST_GIT_OPERATION="$(aur_clone_operation "$aur_repo_path")" || AUR_ST_GIT_OPERATION=""
-    AUR_ST_HTTPS_PUSH_URL="$(aur_https_push_url "$aur_repo_path")" || AUR_ST_HTTPS_PUSH_URL=""
+    AUR_ST_HTTPS_PUSH_URL="$(_aur_untraced _aur_st_https_push_url "$aur_repo_path")" || AUR_ST_HTTPS_PUSH_URL=""
     AUR_ST_GIT_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain 2>/dev/null || echo "error")
     AUR_ST_REMOTE_STATUS=$(_aur_clone_git "$aur_repo_path" status --porcelain --branch 2>/dev/null | grep '^##' || echo "error")
 
@@ -538,7 +544,7 @@ _aur_inspect_status() {
                     local ver_src="" tag_ver=""
                     IFS=$'\t' read -r ver_src tag_ver < <(detect_project_version "$proj_root")
                     # A tagless project takes pkgver from VERSION, so a bumped VERSION is unpackaged too.
-                    if [[ ( "$ver_src" == "tag" || "$ver_src" == "version-file" ) && -n "$tag_ver" ]] && (( $(vercmp "$tag_ver" "$gen_pkgver") > 0 )); then
+                    if [[ ( "$ver_src" == "tag" || "$ver_src" == "version-file" ) && -n "$tag_ver" ]] && aurgen_pkgver_newer "$tag_ver" "$gen_pkgver"; then
                         AUR_ST_RELEASE_PENDING="$tag_ver"
                         AUR_ST_RC=3
                     fi

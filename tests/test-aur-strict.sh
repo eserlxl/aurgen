@@ -257,6 +257,30 @@ printf '0.9.0\n' > "$repo_bumped/VERSION"
 git -C "$repo_bumped" commit -q -am 'Older VERSION'
 run older-version "$repo_bumped" -- --strict --dry-run aur || fail "--strict refused VERSION older than the tag" older-version
 
+# A leading-hyphen VERSION causes no arithmetic syntax error; an older pre-release passes, while a
+# newer pre-release VERSION containing '-' explains makepkg's pkgver rule instead of advising an ignored tag.
+printf -- '-h\n' > "$repo_bumped/VERSION"
+git -C "$repo_bumped" commit -q -am 'Dash VERSION'
+run dash-version "$repo_bumped" -- --strict --dry-run aur || fail "--strict failed on leading-hyphen VERSION behind v1.0.0" dash-version
+if grep -Fq 'arithmetic syntax error' "$tmp/dash-version.err"; then
+    fail "leading-hyphen VERSION caused arithmetic syntax error" dash-version
+fi
+printf '1.0.0-rc1\n' > "$repo_bumped/VERSION"
+git -C "$repo_bumped" commit -q -am 'Older pre-release VERSION'
+run older-prerelease "$repo_bumped" -- --strict --dry-run aur || fail "--strict refused older pre-release 1.0.0-rc1 behind v1.0.0" older-prerelease
+printf '2.0.0-rc1\n' > "$repo_bumped/VERSION"
+git -C "$repo_bumped" commit -q -am 'Newer pre-release VERSION'
+git -C "$repo_bumped" tag -a v2.0.0-rc1 -m v2.0.0-rc1
+if run newer-prerelease "$repo_bumped" -- --strict --dry-run aur; then
+    fail "--strict passed with newer pre-release VERSION 2.0.0-rc1" newer-prerelease
+fi
+expect_refused newer-prerelease "--strict: VERSION says 2.0.0-rc1, which contains '-'"
+expect_refused newer-prerelease "set VERSION to 2.0.0rc1 and tag v2.0.0rc1"
+if grep -Fq "git tag -a v2.0.0-rc1" "$tmp/newer-prerelease.err"; then
+    fail "--strict suggested creating ignored hyphenated tag v2.0.0-rc1" newer-prerelease
+fi
+no_release_calls newer-prerelease
+
 # --- 4. --strict --deploy aur checks the AUR clone before the release is built or uploaded. ---
 clones="$tmp/aurclones"
 clone="$clones/testpkg"

@@ -159,6 +159,42 @@ if ! grep -F -q "sha256sums_aarch64 is SKIP for downloaded source ftp://example.
     exit 1
 fi
 
+# rsync:// and scp:// downloads also require pinned checksums (except detached signatures).
+for proto in rsync scp; do
+    cat >| "$tmp/$proto-skip.srcinfo" <<EOF
+pkgbase = demopkg
+	pkgver = 1.0.0
+	source = demopkg-1.0.0.tar.gz::${proto}://example.com/pub/demopkg-1.0.0.tar.gz
+	b2sums = SKIP
+
+pkgname = demopkg
+EOF
+    if aur_srcinfo_checksums_pinned "$tmp/$proto-skip.srcinfo" 2>"$tmp/$proto.err"; then
+        echo "unpinned $proto download with b2sums = SKIP was accepted"
+        exit 1
+    fi
+    if ! grep -F -q "b2sums is SKIP for downloaded source demopkg-1.0.0.tar.gz::${proto}://example.com/pub/demopkg-1.0.0.tar.gz" "$tmp/$proto.err"; then
+        echo "$proto refusal did not name the key and source"
+        cat "$tmp/$proto.err"
+        exit 1
+    fi
+    cat >| "$tmp/$proto-sig.srcinfo" <<EOF
+pkgbase = demopkg
+	pkgver = 1.0.0
+	source = ${proto}://example.com/pub/demopkg-1.0.0.tar.gz
+	source = ${proto}://example.com/pub/demopkg-1.0.0.tar.gz.sig
+	b2sums = 0123456789abcdef0123456789abcdef
+	b2sums = SKIP
+
+pkgname = demopkg
+EOF
+    if ! aur_srcinfo_checksums_pinned "$tmp/$proto-sig.srcinfo" 2>"$tmp/$proto-sig.err"; then
+        echo "pinned $proto download with SKIP signature was rejected"
+        cat "$tmp/$proto-sig.err"
+        exit 1
+    fi
+done
+
 # Turkish LC_ALL must still match source_i686 and b2sums_i686 = SKIP in .SRCINFO.
 tr_loc="$(LC_ALL=C grep -im1 '^tr_TR\.utf-\?8$' < <(locale -a 2>/dev/null) || true)"
 if [[ -n "$tr_loc" ]]; then
@@ -592,6 +628,29 @@ EOF
     commit_files 'Metadata for another package' .SRCINFO
     expect_refused 'a HEAD .SRCINFO naming only another pkgname' \
         "[aur-integration] .SRCINFO in HEAD of $clone publishes package base other, not the AUR package pushpkg"
+
+    # Unpinned downloaded sources in HEAD:.SRCINFO are refused by push_to_aur (dry-run and real)
+    # even when AUR_VALIDATE_BEFORE_PUSH=false, and by dry-run deploy_to_aur.
+    for dl_url in "https://example.com/pushpkg-1.0.0.tar.gz" "rsync://example.com/pushpkg-1.0.0.tar.gz" "scp://example.com/pushpkg-1.0.0.tar.gz"; do
+        cat >| "$clone/.SRCINFO" <<EOF
+pkgbase = pushpkg
+	pkgver = 1.0.0
+	pkgrel = 1
+	source = $dl_url
+	b2sums = SKIP
+
+pkgname = pushpkg
+EOF
+        commit_files "Unpinned $dl_url" .SRCINFO
+        expect_refused "an unpinned $dl_url in HEAD:.SRCINFO" \
+            "[aur-integration] b2sums is SKIP for downloaded source $dl_url"
+        if PKGBUILD="$clone/PKGBUILD" dry_run=1 deploy_to_aur pushpkg "$clone/.SRCINFO" >|"$tmp/dry-dep.out" 2>|"$tmp/dry-dep.err" \
+            || ! grep -Fq "[aur-integration] b2sums is SKIP for downloaded source $dl_url" "$tmp/dry-dep.err"; then
+            echo "dry-run deploy_to_aur accepted unpinned $dl_url"
+            cat "$tmp/dry-dep.err"
+            exit 1
+        fi
+    done
     rm -f -- "$clone/.SRCINFO"
 
     # A split package's hook must be in the commit, not only in the checkout.

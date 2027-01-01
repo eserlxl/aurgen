@@ -88,6 +88,7 @@ check_remote() {
 check_remote "https://github.com/octocat/demo" demo "url='https://github.com/octocat/demo'"
 check_remote "https://github.com/octocat/demo.git" demo "url='https://github.com/octocat/demo'"
 check_remote "git@github.com:octocat/demo.git" demo "url='https://github.com/octocat/demo'"
+check_remote "ssh://git@github.com/octocat/demo.git" demo "url='https://github.com/octocat/demo'"
 check_remote "https://github.com/owner/my.tool" my.tool "url='https://github.com/owner/my.tool'"
 check_remote "https://github.com/owner/my.tool.git" my.tool "url='https://github.com/owner/my.tool'"
 check_remote "git@github.com:owner/my.tool.git" my.tool "url='https://github.com/owner/my.tool'"

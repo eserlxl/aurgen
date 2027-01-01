@@ -23,6 +23,9 @@ if ! declare -F aurgen_ls_files >/dev/null 2>&1; then
     # Same as lib/helpers.sh, for callers that source this file alone.
     aurgen_ls_files() { local root="$1"; shift; git -C "$root" ls-files -z "$@" | perl -0ne 'chomp; print "$_\n" unless /\n/'; }
 fi
+if ! declare -F aurgen_valid_github_owner >/dev/null 2>&1; then
+    aurgen_valid_github_owner() { local LC_ALL=C; [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]; }
+fi
 if ! declare -F pyproject_is_pep517 >/dev/null 2>&1; then
     # The manifest readers live in a leaf library; lib/detect-deps.sh sources this
     # file, never the other way round.
@@ -864,11 +867,18 @@ pkgbuild0_input_stamp() {
     # Hash the full origin so every change invalidates the template without storing credentials.
     sum=$({ git -C "${PROJECT_ROOT:-.}" config --get remote.origin.url 2>/dev/null || true; } | sha256sum) || return 1
     printf '%s\n' "${sum%% *}"
-    # archive and signed-tag sources name an overriding GH_USER's repository. The line is
+    # archive and signed-tag sources name an overriding GH_USER's repository. In release mode
+    # GH_USER also replaces url= when origin's owner is not a valid GitHub name. The line is
     # absent without an override, so templates written without one keep their stamps.
     if [[ "$(pkg_source_mode)" != release ]]; then
         sum=$(aurgen_owner_override_url) || return 1
         [[ -z "$sum" ]] || printf 'source-repo %s\n' "$sum"
+    elif [[ -n "${GH_USER:-}" ]]; then
+        local _stamp_origin=""
+        _stamp_origin=$(_import_origin_url git -C "${PROJECT_ROOT:-.}" 2>/dev/null || true)
+        if [[ "$_stamp_origin" =~ github\.com[:/]([^/]+)/[^/]+$ ]] && ! aurgen_valid_github_owner "${BASH_REMATCH[1]}"; then
+            printf 'source-repo https://github.com/%s/%s\n' "$GH_USER" "${REPO_NAME:-${PKGNAME:-}}"
+        fi
     fi
     if pkgbuild0_has_configured_install; then
         printf '1\n'

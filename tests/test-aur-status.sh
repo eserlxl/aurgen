@@ -1074,10 +1074,21 @@ d = json.load(open(sys.argv[1]))
 assert d["github_release"] == {"tag": "v2.0.0", "tarball": "present", "signature": "present"}, d["github_release"]
 PY
 
-# 2b. A credentialed origin gives the same release line, and a DEBUG_LEVEL=2 trace
-# never writes its token to stdout or stderr. The AUR clone's push URL carries a token too:
-# the push URL check reads it raw before it knows the URL is not the anonymous AUR URL.
+# 2b. An HTTPS origin with userinfo is refused at the CLI gate without printing its token,
+# while an SSH origin and a credentialed AUR push URL never write tokens under DEBUG_LEVEL=2.
 git -C "$gh_proj" remote set-url origin https://user:status-token-987@github.com/example/ghpkg.git
+if (cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-cred-refused.out" 2>|"$tmp/gh-cred-refused.err"; then
+    echo "gh-trace: aur-status accepted HTTPS userinfo origin"
+    exit 1
+fi
+if grep -Fq status-token-987 "$tmp/gh-cred-refused.out" "$tmp/gh-cred-refused.err"; then
+    echo "gh-trace: HTTPS userinfo refusal leaked the origin credential"
+    exit 1
+fi
+grep -Fq 'Use a plain GitHub origin URL such as https://github.com/example/ghpkg.git' "$tmp/gh-cred-refused.err" \
+    || { echo "gh-trace: missing plain GitHub origin hint"; cat "$tmp/gh-cred-refused.err"; exit 1; }
+
+git -C "$gh_proj" remote set-url origin ssh://git@github.com/example/ghpkg.git
 git -C "$gh_clone" remote set-url --push origin https://user:aur-push-token-654@aur.example.org/ghpkg.git
 gh_trace_rc=0
 (cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-trace.out" 2>|"$tmp/gh-trace.err" || gh_trace_rc=$?
@@ -1091,11 +1102,6 @@ fi
 (( gh_trace_rc == 0 )) || { echo "gh-trace exited $gh_trace_rc"; cat "$tmp/gh-trace.out" "$tmp/gh-trace.err"; exit 1; }
 grep -Fq 'GitHub release: v2.0.0 (tarball: present, signature: present)' "$tmp/gh-trace.out" || { echo "gh-trace prose mismatch"; cat "$tmp/gh-trace.out"; exit 1; }
 grep -Fq '+ ' "$tmp/gh-trace.err" || { echo "gh-trace: DEBUG_LEVEL=2 did not trace"; exit 1; }
-if grep -Fq status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"; then
-    echo "gh-trace: aur-status wrote the origin credential"
-    grep -Fn status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"
-    exit 1
-fi
 
 # 3. gh release view lists tarball and .asc (missing for .sig default, present with -a)
 install_gh_stub 'printf "%s\n" "ghpkg-2.0.0.tar.gz" "ghpkg-2.0.0.tar.gz.asc"'
@@ -1350,6 +1356,18 @@ ver_rc=0
 (cd "$ver_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/ver-new.out" 2>|"$tmp/ver-new.err" || ver_rc=$?
 (( ver_rc == 3 )) || { echo "ver-new exited $ver_rc instead of 3"; cat "$tmp/ver-new.out" "$tmp/ver-new.err"; exit 1; }
 grep -Fq 'Release: 1.1.0 is not packaged yet; run aurgen aur' "$tmp/ver-new.out" || { echo "ver-new missing Release line"; cat "$tmp/ver-new.out"; exit 1; }
+for bad_ver in '-h' '--help'; do
+    printf -- '%s\n' "$bad_ver" >| "$ver_proj/VERSION"
+    bad_ver_rc=0
+    (cd "$ver_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/ver-flag.out" 2>|"$tmp/ver-flag.err" || bad_ver_rc=$?
+    (( bad_ver_rc == 0 )) || { echo "VERSION='$bad_ver' exited $bad_ver_rc instead of 0"; cat "$tmp/ver-flag.out" "$tmp/ver-flag.err"; exit 1; }
+    if grep -Fq 'arithmetic syntax error' "$tmp/ver-flag.err" || grep -Fq 'Release:' "$tmp/ver-flag.out"; then
+        echo "VERSION='$bad_ver' caused arithmetic syntax error or bogus Release line"
+        cat "$tmp/ver-flag.out" "$tmp/ver-flag.err"
+        exit 1
+    fi
+done
+printf '1.1.0\n' >| "$ver_proj/VERSION"
 
 
 # A leftover index.lock and the anonymous https push URL are reported, without changing the exit code.
@@ -1369,6 +1387,20 @@ assert d["index_lock"] == sys.argv[2], d["index_lock"]
 assert d["https_push_url"] == "https://aur.archlinux.org/relpkg.git", d["https_push_url"]
 assert "git_operation" in d and d["git_operation"] is None, d.get("git_operation", "missing")
 PY
+# Query and fragment tokens on an https AUR push URL are redacted in text, --json, logs, and DEBUG_LEVEL=2 traces.
+git -C "$rel_clone" remote set-url --push origin "https://aur.archlinux.org/relpkg.git?token=query-secret-42#frag-secret-42"
+(cd "$ver_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/qpush.out" 2>|"$tmp/qpush.err" || true
+(cd "$ver_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/qpush.json" 2>|"$tmp/qpush-json.err" || true
+grep -Fq 'Push URL: https://aur.archlinux.org/relpkg.git does not accept pushes' "$tmp/qpush.out" || { echo "redacted https push URL missing in prose"; cat "$tmp/qpush.out"; exit 1; }
+python3 - "$tmp/qpush.json" <<'PY' || { echo "redacted https_push_url wrong in json"; cat "$tmp/qpush.json"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["https_push_url"] == "https://aur.archlinux.org/relpkg.git", d["https_push_url"]
+PY
+if grep -rFq -e 'query-secret-42' -e 'frag-secret-42' "$tmp/qpush.out" "$tmp/qpush.err" "$tmp/qpush.json" "$tmp/qpush-json.err" "$XDG_STATE_HOME/aurgen"; then
+    echo "aur-status leaked https_push_url query or fragment secret"
+    exit 1
+fi
 rm -f "$rel_clone/.git/index.lock"
 git -C "$rel_clone" config --unset remote.origin.pushurl
 

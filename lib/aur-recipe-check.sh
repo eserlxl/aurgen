@@ -625,7 +625,7 @@ aur_srcinfo_checksums_pinned() {
             # the name before "::"; gpg verifies those, so they are not unpinned downloads.
             src="${arch_sources[i]:-}"
             fname="${src%%::*}"
-            if [[ "$value" == SKIP && "$src" =~ ^([^:/]+::)?(https?|ftp):// \
+            if [[ "$value" == SKIP && "$src" =~ ^([^:/]+::)?(https?|ftp|rsync|scp):// \
                   && "$fname" != *.sig && "$fname" != *.sign && "$fname" != *.asc ]]; then
                 err "[aur-integration] $key is SKIP for downloaded source $src; run $(aurgen_next_cmd) aur so the checksum is pinned before deploying"
                 return 1

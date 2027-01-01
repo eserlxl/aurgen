@@ -443,6 +443,20 @@ version_tag_name() {
     fi
 }
 
+# True when <v1> and <v2> are valid makepkg pkgver strings and vercmp ranks <v1> newer.
+aurgen_pkgver_newer() {
+    local LC_ALL=C v1="$1" v2="$2" cmp=""
+    [[ "$v1" =~ ^[A-Za-z0-9._+]+$ && "$v2" =~ ^[A-Za-z0-9._+]+$ ]] || return 1
+    cmp=$(vercmp "$v1" "$v2" 2>/dev/null) || return 1
+    [[ "$cmp" =~ ^-?[0-9]+$ ]] && (( cmp > 0 ))
+}
+
+# GitHub user and organization names allow ASCII letters, digits and inner hyphens.
+aurgen_valid_github_owner() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]
+}
+
 # Package metadata needs a plain repository path. Remote helpers own their address syntax.
 aurgen_remote_has_plain_path() {
     [[ "$1" != *[?#]* && ! "$1" =~ ^[[:alnum:]+._-]+:: ]]
@@ -450,6 +464,7 @@ aurgen_remote_has_plain_path() {
 
 # The host must be github.com itself, optionally with its www or ssh subdomain.
 aurgen_is_github_remote() {
+    local LC_ALL=C
     local github_remote_re='^([[:alnum:]+.-]+://([^/@]+@)?|[^/:@]+@)?((www|ssh)\.)?github\.com[:/][^/]+/[^/]+$'
     aurgen_remote_has_plain_path "$1" && [[ "$1" =~ $github_remote_re ]]
 }
@@ -1718,26 +1733,71 @@ aurgen_source_needs_release_key() {
     [[ "${1:-release}" == "release" ]]
 }
 
-# List 40-hex fingerprints of usable signing secret keys (skipping expired, revoked,
-# disabled, invalid, or certify-only keys).
+# Emit usable signing keyblocks from gpg --list-secret-keys --with-colons:
+#   P:<primary-fpr>
+#   S:<subkey-fpr>:<primary-fpr>
+# Field 15 is '#' on an offline stub; field 12 holds lowercase 's' only when that key signs.
+_gpg_collect_signing_keys() {
+    gpg --list-secret-keys --with-colons 2>/dev/null | LC_ALL=C awk -F: '
+        function flush_block(    i) {
+            if (pfpr != "" && (sec_sign || n_ssb > 0)) {
+                printf "P:%s\n", pfpr
+                for (i = 1; i <= n_ssb; i++) {
+                    printf "S:%s:%s\n", ssb_fprs[i], pfpr
+                }
+            }
+            pfpr = ""; sec_valid = 0; sec_sign = 0; want = ""
+            n_ssb = 0; split("", ssb_fprs)
+        }
+        $1 == "sec" {
+            flush_block()
+            sec_valid = ($2 !~ /^[erdi]$/)
+            sec_sign = (sec_valid && $12 ~ /s/ && $15 != "#")
+            if (sec_valid) want = "sec"
+            next
+        }
+        $1 == "ssb" {
+            want = (sec_valid && $2 !~ /^[erdi]$/ && $12 ~ /s/ && $15 != "#") ? "ssb" : ""
+            next
+        }
+        $1 == "fpr" && $10 ~ /^[0-9A-Fa-f]{40}$/ {
+            if (want == "sec") {
+                pfpr = $10
+                want = ""
+            } else if (want == "ssb" && pfpr != "") {
+                ssb_fprs[++n_ssb] = $10
+                want = ""
+            }
+            next
+        }
+        $1 == "uid" || $1 == "uat" {
+            want = ""
+            next
+        }
+        END { flush_block() }
+    '
+}
+
+# List 40-hex primary fingerprints of usable signing secret keys (skipping expired,
+# revoked, disabled, invalid, certify-only, or offline-without-signing-subkey entries).
 # Usage: _gpg_list_usable_secret_keys <array-name>
 _gpg_list_usable_secret_keys() {
     local -n _aurgen_gpg_keys_out="$1"
+    local _rec
     _aurgen_gpg_keys_out=()
-    # makepkg validpgpkeys requires the 40-hex fingerprint. Field 5 of sec is only the 16-character key id.
-    mapfile -t _aurgen_gpg_keys_out < <(gpg --list-secret-keys --with-colons 2>/dev/null | LC_ALL=C awk -F: '
-        $1 == "sec" { want = ($2 !~ /^[erdi]$/ && $12 ~ /S/); next }
-        want && $1 == "fpr" && $10 ~ /^[0-9A-Fa-f]{40}$/ { print $10; want = 0; next }
-        $1 == "ssb" || $1 == "uid" || $1 == "uat" { want = 0 }
-    ')
+    while IFS= read -r _rec; do
+        [[ "$_rec" == P:* ]] && _aurgen_gpg_keys_out+=("${_rec#P:}")
+    done < <(_gpg_collect_signing_keys)
 }
 
 # Resolve non-interactive GPG signing eligibility without prompting or modifying GPG_KEY_ID.
+# <value-var> receives the 40-hex primary fingerprint for validpgpkeys; optional [signer-var]
+# receives the gpg -u specifier: a chosen subkey gets a trailing '!', for a primary gpg picks the key.
 # Options:
 #   --release        Apply release-signing rules (reject TEST_KEY_FOR_DRY_RUN when not dry-run).
 #   --check-keyring  Verify 40-hex GPG_KEY_ID against usable keyring entries too.
 #   --no-dry-run     Ignore dry_run / test-mode bypasses (for readiness diagnostics).
-# Usage: aurgen_resolve_signing_key [options...] <status-var> <value-var> [keys-array-var]
+# Usage: aurgen_resolve_signing_key [options...] <status-var> <value-var> [keys-array-var] [signer-var]
 aurgen_resolve_signing_key() {
     local _release_mode=0 _check_keyring=0 _allow_dry_run=1
     while (( $# > 0 )); do
@@ -1750,15 +1810,20 @@ aurgen_resolve_signing_key() {
     done
     local -n _aurgen_sig_status="$1"
     local -n _aurgen_sig_value="$2"
-    local _keys_var="${3:-}"
-    local -a _local_keys=()
+    local _keys_var="${3:-}" _signer_var="${4:-}"
+    local -a _local_keys=() _records=()
     _aurgen_sig_status=""
     _aurgen_sig_value=""
+    if [[ -n "$_signer_var" ]]; then
+        local -n _aurgen_sig_signer="$_signer_var"
+        _aurgen_sig_signer=""
+    fi
 
     # Dry runs and test-mode metadata keep a preset key without consulting the keyring.
     if (( _allow_dry_run )) && [[ "${dry_run:-0}" -eq 1 || ( "${AURGEN_MODE:-}" == "test" && _release_mode -eq 0 ) ]]; then
         _aurgen_sig_status="dry-run"
         _aurgen_sig_value="${GPG_KEY_ID:-}"
+        [[ -z "$_signer_var" ]] || _aurgen_sig_signer="${GPG_KEY_ID:-}"
         return 0
     fi
 
@@ -1771,17 +1836,17 @@ aurgen_resolve_signing_key() {
         fi
         _aurgen_sig_status="placeholder-ok"
         _aurgen_sig_value="$GPG_KEY_ID"
-        return 0
-    fi
-
-    # validpgpkeys needs the full fingerprint. Resolve shorter IDs against the keyring below.
-    if (( ! _check_keyring )) && [[ "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
-        _aurgen_sig_status="preset-fpr"
-        _aurgen_sig_value="$GPG_KEY_ID"
+        [[ -z "$_signer_var" ]] || _aurgen_sig_signer="$GPG_KEY_ID"
         return 0
     fi
 
     if ! command -v gpg >/dev/null 2>&1; then
+        if (( ! _check_keyring )) && [[ "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
+            _aurgen_sig_status="preset-fpr"
+            _aurgen_sig_value="$GPG_KEY_ID"
+            [[ -z "$_signer_var" ]] || _aurgen_sig_signer="$GPG_KEY_ID"
+            return 0
+        fi
         _aurgen_sig_status="no-gpg"
         if [[ -n "${GPG_KEY_ID:-}" ]]; then
             _aurgen_sig_value="GPG_KEY_ID"
@@ -1791,14 +1856,18 @@ aurgen_resolve_signing_key() {
         return 1
     fi
 
-    _gpg_list_usable_secret_keys _local_keys
+    mapfile -t _records < <(_gpg_collect_signing_keys)
+    local _rec _pfpr _sfpr
+    for _rec in "${_records[@]}"; do
+        [[ "$_rec" != P:* ]] || _local_keys+=("${_rec#P:}")
+    done
     if [[ -n "$_keys_var" ]]; then
         local -n _aurgen_sig_keys="$_keys_var"
         _aurgen_sig_keys=("${_local_keys[@]}")
     fi
 
     # GPG_KEY_ID or package.gpg_key: a 40-hex fingerprint, or a 16+ hex suffix of exactly
-    # one listed fingerprint. A preset GPG_KEY_ID wins over package.gpg_key.
+    # one usable primary or signing subkey fingerprint. A preset GPG_KEY_ID wins over package.gpg_key.
     local _key_src="" _key_want=""
     if [[ -n "${GPG_KEY_ID:-}" ]]; then
         _key_src="env" _key_want="$GPG_KEY_ID"
@@ -1806,24 +1875,46 @@ aurgen_resolve_signing_key() {
         _key_src="config" _key_want="$PKG_GPG_KEY"
     fi
     if [[ -n "$_key_src" ]]; then
-        if (( ! _check_keyring && ${#_local_keys[@]} == 0 )); then
-            _aurgen_sig_status="no-keys"
-            return 1
-        fi
-        local _want="${_key_want^^}" _key _match="" _matches=0
+        local _want="${_key_want^^}" _match="" _match_signer="" _matches=0
         _want="${_want#0X}"
         if [[ "$_want" =~ ^[[:xdigit:]]{16,40}$ ]]; then
-            for _key in "${_local_keys[@]}"; do
-                if [[ "${_key^^}" == *"$_want" ]]; then
-                    _match="$_key"
-                    _matches=$((_matches + 1))
+            for _rec in "${_records[@]}"; do
+                if [[ "$_rec" == P:* ]]; then
+                    _pfpr="${_rec#P:}"
+                    if [[ "${_pfpr^^}" == *"$_want" ]]; then
+                        _match="$_pfpr"
+                        if [[ "$_key_src" == "env" && -n "${GPG_SIGNING_KEY:-}" && "${_GPG_SIGNING_OWNER:-}" == "$_pfpr" && "${_pfpr^^}" == "$_want" ]]; then
+                            _match_signer="$GPG_SIGNING_KEY"
+                        else
+                            _match_signer="$_pfpr"
+                        fi
+                        _matches=$((_matches + 1))
+                    fi
+                elif [[ "$_rec" == S:* ]]; then
+                    IFS=: read -r _ _sfpr _pfpr <<< "$_rec"
+                    if [[ "${_sfpr^^}" == *"$_want" ]]; then
+                        _match="$_pfpr"
+                        _match_signer="${_sfpr}!"
+                        _matches=$((_matches + 1))
+                    fi
                 fi
             done
         fi
         if (( _matches == 1 )); then
             _aurgen_sig_status="matched-$_key_src"
             _aurgen_sig_value="$_match"
+            [[ -z "$_signer_var" ]] || _aurgen_sig_signer="$_match_signer"
             return 0
+        fi
+        if (( _matches == 0 && ! _check_keyring )) && [[ "$_key_src" == "env" && "${GPG_KEY_ID:-}" =~ ^[[:xdigit:]]{40}$ ]]; then
+            _aurgen_sig_status="preset-fpr"
+            _aurgen_sig_value="$GPG_KEY_ID"
+            [[ -z "$_signer_var" ]] || _aurgen_sig_signer="$GPG_KEY_ID"
+            return 0
+        fi
+        if (( ! _check_keyring && ${#_local_keys[@]} == 0 )); then
+            _aurgen_sig_status="no-keys"
+            return 1
         fi
         _aurgen_sig_status="unmatched-$_key_src"
         _aurgen_sig_value="$_key_want"
@@ -1837,6 +1928,7 @@ aurgen_resolve_signing_key() {
     if (( ${#_local_keys[@]} == 1 )); then
         _aurgen_sig_status="single-key"
         _aurgen_sig_value="${_local_keys[0]}"
+        [[ -z "$_signer_var" ]] || _aurgen_sig_signer="${_local_keys[0]}"
         return 0
     fi
     _aurgen_sig_status="multiple-keys"
@@ -1848,64 +1940,84 @@ aurgen_resolve_signing_key() {
 # Pass --release when selecting the key for a detached release signature.
 select_gpg_key() {
     local -a KEYS=() resolve_args=()
-    local sig_status="" sig_val="" key_uid="" i choice=""
+    local sig_status="" sig_val="" sig_signer="" key_uid="" i choice=""
     [[ "${1:-}" == --release ]] && resolve_args+=(--release)
 
-    aurgen_resolve_signing_key ${resolve_args[@]+"${resolve_args[@]}"} sig_status sig_val KEYS || true
+    aurgen_resolve_signing_key ${resolve_args[@]+"${resolve_args[@]}"} sig_status sig_val KEYS sig_signer || true
     case "$sig_status" in
         dry-run)
             if [[ -z "$sig_val" ]]; then
                 warn "Dry-run mode detected: using test GPG key to avoid signing issues" >&2
                 export GPG_KEY_ID="TEST_KEY_FOR_DRY_RUN"
+                export GPG_SIGNING_KEY="TEST_KEY_FOR_DRY_RUN"
+                export _GPG_SIGNING_OWNER="TEST_KEY_FOR_DRY_RUN"
             fi
             return 0
             ;;
         placeholder-ok|preset-fpr)
+            export GPG_SIGNING_KEY="${sig_signer:-$GPG_KEY_ID}"
+            export _GPG_SIGNING_OWNER="$GPG_KEY_ID"
             return 0
             ;;
         placeholder-err)
             err "GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN cannot sign a release. Stopping before upload and updpkgsums. Set a signing key or use --dry-run."
             GPG_KEY_ID=""
+            GPG_SIGNING_KEY=""
+            _GPG_SIGNING_OWNER=""
             return 1
             ;;
         no-gpg|no-keys)
             err "No usable GPG signing key found (expired, revoked or certify-only keys are skipped). Create one with: gpg --full-generate-key"
             GPG_KEY_ID=""
+            GPG_SIGNING_KEY=""
+            _GPG_SIGNING_OWNER=""
             return 1
             ;;
         matched-env)
             warn "Using GPG key from GPG_KEY_ID: $sig_val" >&2
             GPG_KEY_ID="$sig_val"
-            export GPG_KEY_ID
+            GPG_SIGNING_KEY="$sig_signer"
+            _GPG_SIGNING_OWNER="$sig_val"
+            export GPG_KEY_ID GPG_SIGNING_KEY _GPG_SIGNING_OWNER
             return 0
             ;;
         matched-config)
             warn "Using GPG key from package.gpg_key: $sig_val" >&2
             GPG_KEY_ID="$sig_val"
-            export GPG_KEY_ID
+            GPG_SIGNING_KEY="$sig_signer"
+            _GPG_SIGNING_OWNER="$sig_val"
+            export GPG_KEY_ID GPG_SIGNING_KEY _GPG_SIGNING_OWNER
             return 0
             ;;
         unmatched-env)
             err "GPG_KEY_ID '$sig_val' does not match exactly one GPG secret key fingerprint."
             GPG_KEY_ID=""
+            GPG_SIGNING_KEY=""
+            _GPG_SIGNING_OWNER=""
             return 1
             ;;
         unmatched-config)
             err "package.gpg_key '$sig_val' does not match exactly one GPG secret key fingerprint."
             GPG_KEY_ID=""
+            GPG_SIGNING_KEY=""
+            _GPG_SIGNING_OWNER=""
             return 1
             ;;
         single-key)
             key_uid=$(_gpg_key_uid_label "$sig_val")
             warn "Only one GPG key found. Auto-selecting: $sig_val ($key_uid)" >&2
             GPG_KEY_ID="$sig_val"
-            export GPG_KEY_ID
+            GPG_SIGNING_KEY="$sig_signer"
+            _GPG_SIGNING_OWNER="$sig_val"
+            export GPG_KEY_ID GPG_SIGNING_KEY _GPG_SIGNING_OWNER
             return 0
             ;;
         multiple-keys)
             ;;
         *)
             GPG_KEY_ID=""
+            GPG_SIGNING_KEY=""
+            _GPG_SIGNING_OWNER=""
             return 1
             ;;
     esac
@@ -1919,6 +2031,8 @@ select_gpg_key() {
     if ! have_tty; then
         err "No interactive terminal: please set GPG_KEY_ID in headless mode."
         GPG_KEY_ID=""
+        GPG_SIGNING_KEY=""
+        _GPG_SIGNING_OWNER=""
         return 1
     fi
     
@@ -1942,14 +2056,18 @@ select_gpg_key() {
     if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( 10#$choice < 1 || 10#$choice > ${#KEYS[@]} )); then
         err "Invalid selection."
         GPG_KEY_ID=""
+        GPG_SIGNING_KEY=""
+        _GPG_SIGNING_OWNER=""
         return 1
     fi
     
     choice=$((10#$choice))
     key_uid=$(_gpg_key_uid_label "${KEYS[$((choice-1))]}")
     GPG_KEY_ID="${KEYS[$((choice-1))]}"
+    GPG_SIGNING_KEY="$GPG_KEY_ID"
+    _GPG_SIGNING_OWNER="$GPG_KEY_ID"
     warn "Selected GPG key: ${KEYS[$((choice-1))]} ($key_uid)" >&2
-    export GPG_KEY_ID
+    export GPG_KEY_ID GPG_SIGNING_KEY _GPG_SIGNING_OWNER
 }
 
 # Replace every validpgpkeys array with one line. When absent, insert it

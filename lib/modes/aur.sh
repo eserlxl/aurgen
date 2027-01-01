@@ -941,11 +941,14 @@ _aur_resolve_release_tag() {
 }
 
 _aur_sign_tarball() {
-    local signature="$1" tarball="$2"
+    local signature="$1" tarball="$2" sign_key="$GPG_KEY_ID"
+    if [[ -n "${GPG_SIGNING_KEY:-}" && "${_GPG_SIGNING_OWNER:-}" == "$GPG_KEY_ID" ]]; then
+        sign_key="$GPG_SIGNING_KEY"
+    fi
     # Let GPG overwrite the private file reserved by mktemp.
     local -a gpg_args=(--detach-sign --yes)
     [[ -n "$GPG_ARMOR_OPT" ]] && gpg_args+=("$GPG_ARMOR_OPT")
-    gpg "${gpg_args[@]}" -u "$GPG_KEY_ID" --output "$signature" "$tarball" && [[ -s "$signature" ]]
+    gpg "${gpg_args[@]}" -u "$sign_key" --output "$signature" "$tarball" && [[ -s "$signature" ]]
 }
 
 # Dynamic scope contract with mode_aur: reads out, repo_name, TARBALL;
@@ -1466,12 +1469,17 @@ aur_strict_preflight() {
     if [[ -f "$PROJECT_ROOT/VERSION" ]]; then
         file_ver="$(tr -d '[:space:]' < "$PROJECT_ROOT/VERSION")" || return 1
     fi
-    if [[ -n "$file_ver" && "$file_ver" != "$PKGVER" ]]; then
+    if [[ -n "$file_ver" && "$file_ver" != "$PKGVER" ]] &&
+        [[ "$file_ver" =~ ^[A-Za-z0-9._+]+$ || "$file_ver" =~ ^[0-9][A-Za-z0-9._+-]*-[A-Za-z0-9._+]+$ ]]; then
         if ! command -v vercmp >/dev/null 2>&1; then
             err "[aur] --strict: vercmp not found; it compares VERSION ($file_ver) with pkgver $PKGVER. Install it with: sudo pacman -S pacman"
             return 1
         fi
-        if (( $(vercmp "$file_ver" "$PKGVER") > 0 )); then
+        if [[ "$file_ver" == *-* ]] && aurgen_pkgver_newer "${file_ver//-/}" "$PKGVER"; then
+            err "[aur] --strict: VERSION says $file_ver, which contains '-' (invalid in makepkg pkgver, so hyphenated tags are skipped and $PKGVER would be packaged); set VERSION to ${file_ver//-/} and tag v${file_ver//-/}, or omit --strict to package $PKGVER"
+            return 1
+        fi
+        if aurgen_pkgver_newer "$file_ver" "$PKGVER"; then
             err "[aur] --strict: VERSION says $file_ver but the latest tag packages $PKGVER; tag the new version first: git tag -a v$file_ver -m 'v$file_ver'"
             return 1
         fi

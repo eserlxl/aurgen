@@ -142,16 +142,10 @@ if grep -E -qi 'Clean unnecessary|AUR, and system' "$tmp/dry-wf"; then
 fi
 grep -Fq 'Apply new mappings to lib/tool-mapping.sh' "$tmp/dry-wf" || fail "dry-run workflow did not describe applying mappings" "$tmp/dry-wf"
 
-if [[ ! -d "$tmp/aurgen-mapping" ]]; then
-    fail "mapping scratch is missing from the test temp dir"
-fi
-scratch="$(realpath "$tmp/aurgen-mapping")"
 root_tmp="$(realpath "$tmp")"
-case "$scratch" in
-    "$root_tmp"/*) ;;
-    *) fail "mapping scratch is outside the trapped dir" ;;
-esac
-[[ -z "$(ls -A "$scratch")" ]] || fail "read-only commands left files in the scratch root"
+if compgen -G "$tmp/aurgen-mapping*" >/dev/null; then
+    fail "read-only commands created files or directories in TMPDIR"
+fi
 
 # Two checkouts share TMPDIR but have different original mappings and package owners.
 declare -A writers
@@ -182,8 +176,8 @@ for command in workflow expand; do
     live="$checkout/lib/tool-mapping.sh"
     backup=$(sed -n 's/^.*Backup saved to: //p' "$checkout/out")
     run_dir=${backup%/*}
-    [[ ${run_dir%/*} -ef "$scratch" && $(stat -c %a "$run_dir") == 700 ]] ||
-        fail "$command did not report a private directory under $scratch" "$checkout/out"
+    [[ ${run_dir%/*} -ef "$root_tmp" && "${run_dir##*/}" == aurgen-mapping.* && $(stat -c %a "$run_dir") == 700 ]] ||
+        fail "$command did not report a private per-run directory under $root_tmp" "$checkout/out"
     cmp -s "$checkout/original" "$backup" || fail "$command lost its original backup"
     [[ -s "$run_dir/workflow.log" && -s "$run_dir/analysis.log" ]] || fail "$command lost its logs"
     grep -Fxq "getopt:$command" "$run_dir/expanded-mapping.txt" || fail "$command lost its expansion"
@@ -261,19 +255,33 @@ else
     printf '%s\n' 'SKIP: tr_TR.UTF-8 is unavailable'
 fi
 
-# A planted ${TMPDIR}/aurgen-mapping (here a symlink to another dir) is refused, never written through.
+# A planted ${TMPDIR}/aurgen-mapping symlink neither blocks read-only/writing commands nor is written through.
 planted="$tmp/planted"
 target="$tmp/planted-target"
+planted_repo="$tmp/planted-repo"
 mkdir -p "$planted" "$target"
+cp -a "$repo" "$planted_repo"
 ln -s "$target" "$planted/aurgen-mapping"
-if (
+for ro_args in "--help" "status" "check" "--dry-run expand"; do
+    # shellcheck disable=SC2086
+    if ! (
+        export PATH="$stub:$PATH"
+        export TMPDIR="$planted"
+        "$planted_repo/scripts/update-mapping" $ro_args
+    ) >"$tmp/planted.out" 2>&1; then
+        fail "read-only update-mapping '$ro_args' failed beside a planted aurgen-mapping symlink" "$tmp/planted.out"
+    fi
+    if compgen -G "$planted/aurgen-mapping.*" >/dev/null; then
+        fail "read-only update-mapping '$ro_args' created a temp directory in TMPDIR"
+    fi
+done
+if ! (
     export PATH="$stub:$PATH"
     export TMPDIR="$planted"
-    "$repo/scripts/update-mapping" --dry-run expand
-) >"$tmp/planted.out" 2>&1; then
-    fail "update-mapping ran with a symlinked work directory" "$tmp/planted.out"
+    "$planted_repo/scripts/update-mapping" expand
+) >"$tmp/planted-write.out" 2>&1; then
+    fail "writing update-mapping expand failed beside a planted aurgen-mapping symlink" "$tmp/planted-write.out"
 fi
-grep -q 'is a symlink or not a directory you own' "$tmp/planted.out" || fail "the planted directory was not named" "$tmp/planted.out"
 [[ -z "$(ls -A "$target")" ]] || fail "update-mapping wrote into the symlink target"
 
 # Statistics include punctuation in tool names, ignore comments/default arms, and handle empty mappings.
@@ -700,17 +708,17 @@ for name in checkout-wf checkout-exp; do
     cp "$restore_tmp/$name/lib/tool-mapping.sh" "$restore_tmp/$name.updated"
 done
 
-restore_scratch="$(realpath "$restore_tmp/aurgen-mapping")"
+restore_scratch="$(realpath "$restore_tmp")"
 wf_restore_cmd=$(awk '/^To restore from backup:$/ { getline; print; exit }' "$restore_tmp/checkout-wf.out")
-[[ "$wf_restore_cmd" == *'cp -- '* && "$wf_restore_cmd" == *'/update.'*'/tool-mapping.sh.backup'* ]] ||
+[[ "$wf_restore_cmd" == *'cp -- '* && "$wf_restore_cmd" == *'/aurgen-mapping.'*'/tool-mapping.sh.backup'* ]] ||
     fail "workflow did not print a per-run restore command" "$restore_tmp/checkout-wf.out"
 exp_backup=$(sed -n 's/^.*Backup saved to: //p' "$restore_tmp/checkout-exp.out")
 exp_run_dir="${exp_backup%/*}"
-[[ -f "$exp_backup" && "${exp_run_dir%/*}" -ef "$restore_scratch" && "${exp_run_dir##*/}" == update.* ]] ||
+[[ -f "$exp_backup" && "${exp_run_dir%/*}" -ef "$restore_scratch" && "${exp_run_dir##*/}" == aurgen-mapping.* ]] ||
     fail "expand did not print a per-run backup path" "$restore_tmp/checkout-exp.out"
 wf_backup=$(sed -n 's/^.*Backup saved to: //p' "$restore_tmp/checkout-wf.out")
 wf_run_dir="${wf_backup%/*}"
-[[ -f "$wf_backup" && "${wf_run_dir%/*}" -ef "$restore_scratch" && "${wf_run_dir##*/}" == update.* && "$wf_backup" != "$exp_backup" ]] ||
+[[ -f "$wf_backup" && "${wf_run_dir%/*}" -ef "$restore_scratch" && "${wf_run_dir##*/}" == aurgen-mapping.* && "$wf_backup" != "$exp_backup" ]] ||
     fail "checkouts sharing TMPDIR did not isolate their per-run backups" "$restore_tmp/checkout-wf.out"
 
 output_files_section=$(awk '
@@ -718,8 +726,8 @@ output_files_section=$(awk '
     in_sec && /^## / { exit }
     in_sec { print }
 ' "$ROOT/doc/MAPPING-EXPANSION.md")
-grep -Fq 'aurgen-mapping/update.XXXXXX' <<< "$output_files_section" ||
-    fail "doc/MAPPING-EXPANSION.md Output Files does not identify the per-run update.XXXXXX directory"
+grep -Fq 'aurgen-mapping.XXXXXX' <<< "$output_files_section" ||
+    fail "doc/MAPPING-EXPANSION.md Output Files does not identify the per-run aurgen-mapping.XXXXXX directory"
 grep -qi 'per-run' <<< "$output_files_section" ||
     fail "doc/MAPPING-EXPANSION.md Output Files does not identify the per-run directory"
 

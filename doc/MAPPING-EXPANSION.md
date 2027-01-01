@@ -51,7 +51,7 @@ Expansion only adds tools that have no mapping yet:
 
 ## Output Files
 
-Each update run creates a private per-run directory `${TMPDIR:-/tmp}/aurgen-mapping/update.XXXXXX/` containing its scratch files:
+Each update run creates a private per-run directory `${TMPDIR:-/tmp}/aurgen-mapping.XXXXXX/` containing its scratch files:
 
 - **`expanded-mapping.txt`** - Raw expanded mappings
 - **`analysis.log`** - Detailed analysis log
@@ -99,7 +99,7 @@ The updated mapping replaces the repository's `lib/tool-mapping.sh` in place.
 
 ### Restore from Backup
 
-Each update run saves its backup in a per-run directory (`${TMPDIR:-/tmp}/aurgen-mapping/update.XXXXXX/tool-mapping.sh.backup`), so restore from the backup printed by that run:
+Each update run saves its backup in a per-run directory (`${TMPDIR:-/tmp}/aurgen-mapping.XXXXXX/tool-mapping.sh.backup`), so restore from the backup printed by that run:
 
 - After `./scripts/update-mapping workflow`, run the exact `cp -- ...` command printed under `To restore from backup:`.
 - After `./scripts/update-mapping expand`, copy the exact path printed after `Backup saved to:` back over `lib/tool-mapping.sh`:

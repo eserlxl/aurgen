@@ -971,6 +971,107 @@ PY
 fi
 grep -F -q 'No interactive terminal: please set GPG_KEY_ID in headless mode.' "$tmp/pty-nonint.err" || fail "PTY select_gpg_key error message absent" "$tmp/pty-nonint.err"
 
+# Offline primary-key stubs (sec#) without a signing secret key are rejected, while a signing
+# subkey (including under an offline primary key) signs with the chosen subkey and sets
+# validpgpkeys (GPG_KEY_ID) to the primary fingerprint that makepkg compares.
+stop_gnupg_agent() {
+    local dir="$1" p pid cmd
+    for p in /proc/[0-9]*/cmdline; do
+        pid="${p#/proc/}"
+        pid="${pid%/cmdline}"
+        cmd=""
+        { cmd=$(tr '\0' ' ' < "$p"); } 2>/dev/null || continue
+        case "$cmd" in
+            *gpg-agent*"$dir"*) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
+}
+gnupg_stub="$tmp/gstub"
+gnupg_sub="$tmp/gsub"
+mkdir -m 700 "$gnupg_stub" "$gnupg_sub"
+trap 'stop_gnupg_agent "$gnupg_stub"; stop_gnupg_agent "$gnupg_sub"; rm -rf "$tmp"' EXIT
+
+# 1. Offline primary key + encryption-only subkey has no usable signing key.
+GNUPGHOME="$gnupg_stub" gpg --batch --passphrase '' --quick-generate-key 'Stub <s@example.com>' ed25519 sign,cert never >"$tmp/gstub.out" 2>&1 \
+    || fail "could not create stub primary key" "$tmp/gstub.out"
+stub_pfpr=$(GNUPGHOME="$gnupg_stub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="sec"{p=1;next} p&&$1=="fpr"{print $10;exit}')
+GNUPGHOME="$gnupg_stub" gpg --batch --passphrase '' --quick-add-key "$stub_pfpr" cv25519 encr never >"$tmp/gstub-add.out" 2>&1 \
+    || fail "could not add encryption subkey" "$tmp/gstub-add.out"
+stub_grp=$(GNUPGHOME="$gnupg_stub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="sec"{g=1;next} g&&$1=="grp"{print $10;exit}')
+rm -f "$gnupg_stub/private-keys-v1.d/${stub_grp}.key"
+if (
+    export GNUPGHOME="$gnupg_stub" dry_run=0 AURGEN_MODE=aur
+    unset GPG_KEY_ID PKG_GPG_KEY
+    # shellcheck source=../lib/helpers.sh
+    source "$ROOT/lib/helpers.sh"
+    aurgen_resolve_signing_key --release --check-keyring --no-dry-run st val && exit 0
+    [[ "$st" == "no-keys" ]] && exit 1
+    exit 2
+); then
+    fail "offline sec# keyring without signing subkey was treated as usable"
+fi
+stop_gnupg_agent "$gnupg_stub"
+
+# 2. Primary key with two signing subkeys (first online, then primary offline sec#):
+# choosing sub1 signs with sub1 (not the newer default sub2) while GPG_KEY_ID becomes primary.
+GNUPGHOME="$gnupg_sub" gpg --batch --passphrase '' --quick-generate-key 'SubTester <sub@example.com>' ed25519 sign,cert never >"$tmp/gsub.out" 2>&1 \
+    || fail "could not create subkey test primary" "$tmp/gsub.out"
+sub_pfpr=$(GNUPGHOME="$gnupg_sub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="sec"{p=1;next} p&&$1=="fpr"{print $10;exit}')
+sub_pgrp=$(GNUPGHOME="$gnupg_sub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="sec"{g=1;next} g&&$1=="grp"{print $10;exit}')
+GNUPGHOME="$gnupg_sub" gpg --batch --passphrase '' --quick-add-key "$sub_pfpr" ed25519 sign never >"$tmp/gsub1.out" 2>&1 \
+    || fail "could not add first signing subkey" "$tmp/gsub1.out"
+sleep 1
+GNUPGHOME="$gnupg_sub" gpg --batch --passphrase '' --quick-add-key "$sub_pfpr" ed25519 sign never >"$tmp/gsub2.out" 2>&1 \
+    || fail "could not add second signing subkey" "$tmp/gsub2.out"
+mapfile -t sub_fprs < <(GNUPGHOME="$gnupg_sub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="ssb"{s=1;next} s&&$1=="fpr"{print $10;s=0}')
+(( ${#sub_fprs[@]} == 2 )) || fail "expected 2 signing subkeys, got ${#sub_fprs[@]}"
+sub1="${sub_fprs[0]}" sub2="${sub_fprs[1]}"
+
+# A chosen primary names the whole key, so gpg signs with its newest subkey, sub2.
+check_chosen_signer() {
+    local mode="$1" chosen="$2" want_sub="$3" out_sig="$4"
+    (
+        set +u
+        export GNUPGHOME="$gnupg_sub" dry_run=0 AURGEN_MODE=aur color_enabled=0 ascii_armor=0
+        export AURGEN_ERROR_LOG="$tmp/sub-aurerr.log" AURGEN_LOG="$tmp/sub-aurlog.log"
+        unset GPG_KEY_ID PKG_GPG_KEY GPG_SIGNING_KEY _GPG_SIGNING_OWNER
+        if [[ "$mode" == env ]]; then
+            export GPG_KEY_ID="$chosen"
+        else
+            export PKG_GPG_KEY="$chosen"
+        fi
+        # shellcheck source=../lib/helpers.sh
+        source "$ROOT/lib/helpers.sh"
+        # shellcheck source=../lib/modes/aur.sh
+        source "$ROOT/lib/modes/aur.sh"
+        select_gpg_key || exit 10
+        [[ "$GPG_KEY_ID" == "$sub_pfpr" ]] || exit 11
+        # mode_aur calls select_gpg_key --release a second time after gen_pkgbuild0 updated GPG_KEY_ID.
+        select_gpg_key --release || exit 12
+        [[ "$GPG_KEY_ID" == "$sub_pfpr" ]] || exit 13
+        set_signature_ext
+        aurgen_write_artifact "$out_sig" _aur_sign_tarball "$asig/demo-1.0.0.tar.gz" || exit 14
+    ) </dev/null >"$tmp/sub-sign.out" 2>&1 || return 1
+    local vsig
+    vsig=$(GNUPGHOME="$gnupg_sub" gpg --batch --status-fd 1 --verify "$out_sig" "$asig/demo-1.0.0.tar.gz" 2>/dev/null \
+        | awk '/\[GNUPG:\] VALIDSIG / { print $3 ":" $NF; exit }')
+    [[ "$vsig" == "${want_sub}:${sub_pfpr}" ]]
+}
+check_chosen_signer env "$sub_pfpr" "$sub2" "$asig/pri.sig" \
+    || fail "selecting the primary key did not leave the signing key to gpg" "$tmp/sub-sign.out"
+
+# Take primary key offline (sec#) and verify sub1 (40-hex, 16-hex suffix, and package.gpg_key) and sub2.
+rm -f "$gnupg_sub/private-keys-v1.d/${sub_pgrp}.key"
+check_chosen_signer env "$sub1" "$sub1" "$asig/sub1.sig" \
+    || fail "selecting offline-primary sub1 (40-hex) did not sign with sub1 and primary validpgpkeys" "$tmp/sub-sign.out"
+check_chosen_signer env "${sub1: -16}" "$sub1" "$asig/sub1-short.sig" \
+    || fail "selecting offline-primary sub1 (16-hex) did not sign with sub1" "$tmp/sub-sign.out"
+check_chosen_signer cfg "$sub1" "$sub1" "$asig/sub1-cfg.sig" \
+    || fail "package.gpg_key sub1 did not sign with sub1 and primary validpgpkeys" "$tmp/sub-sign.out"
+check_chosen_signer env "$sub2" "$sub2" "$asig/sub2.sig" \
+    || fail "selecting offline-primary sub2 did not sign with sub2" "$tmp/sub-sign.out"
+stop_gnupg_agent "$gnupg_sub"
+
 # A failing mktemp stops this file before it builds a fixture path from an empty tmp:
 # the mkdir probe logs any call, which would otherwise write tool stubs into /bin. The
 # probes are functions, so they also run when the temp mount is noexec.

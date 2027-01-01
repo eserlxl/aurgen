@@ -456,6 +456,38 @@ if run_mode_lint "$dr_repo" "$tmp/nosc" >"$tmp/dr-bad.out" 2>"$tmp/dr-bad.err"; 
     fail "mode_lint missed a broken scriptlet named only by aur/dry-run/PKGBUILD.0" "$tmp/dr-bad.out"
 fi
 
+# When the file package.install names is missing, mode_lint lints the generated one.
+gen_sl_repo="$tmp/gen-scriptlet-repo"
+mkdir -p "$gen_sl_repo/aur"
+git -C "$gen_sl_repo" init -q
+git -C "$gen_sl_repo" config user.email "t@example.com"
+git -C "$gen_sl_repo" config user.name "t"
+git -C "$gen_sl_repo" remote add origin "https://github.com/example/demo.git"
+printf '#!/bin/bash\nprintf ok\n' >| "$gen_sl_repo/good.sh"
+cat >| "$gen_sl_repo/aur/aurgen.install.yaml" <<'EOF'
+package:
+  install: custom.install
+  install_messages:
+    post_install:
+      - "Generated custom scriptlet"
+EOF
+git -C "$gen_sl_repo" add good.sh
+git -C "$gen_sl_repo" commit -q -m init
+(
+    cd "$gen_sl_repo" || exit 1
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$gen_sl_repo" AUR_DIR="$gen_sl_repo/aur" PKGNAME=demo
+    export AURGEN_ERROR_LOG="$tmp/gen-sl.errlog" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config
+    gen_pkgbuild0
+) >"$tmp/gen-sl.out" 2>"$tmp/gen-sl.err" || fail "gen_pkgbuild0 failed for configured custom.install fallback" "$tmp/gen-sl.err"
+[[ -f "$gen_sl_repo/aur/demo.install" ]] || fail "gen_pkgbuild0 did not write aur/demo.install"
+if ! (export PKG_INSTALL=custom.install; run_mode_lint "$gen_sl_repo" "$tmp/nosc") >"$tmp/gen-sl-ok.out" 2>"$tmp/gen-sl-ok.err"; then
+    fail "mode_lint rejected the generated scriptlet" "$tmp/gen-sl-ok.err"
+fi
+grep -Fq '2 passed, 0 failed' "$tmp/gen-sl-ok.out" || fail "mode_lint skipped the generated scriptlet" "$tmp/gen-sl-ok.out"
+
 # The CI ShellCheck step fails when tracked-file enumeration fails, skips an empty index,
 # and passes a spaced filename as one argument under the workflow's declared shell settings.
 # An exported source tree has no .github/workflows/shellcheck.yml (.gitattributes

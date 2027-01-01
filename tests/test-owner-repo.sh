@@ -178,18 +178,38 @@ for kind in archive signed-tag; do
     done
 done
 
-# An invalid override is refused before it reaches the template's source= line.
+# An invalid override is refused before any file is written or backed up.
 if (cd "$tmp/team-archive" && GH_USER=bad_owner "$ROOT/bin/aurgen" -n --dry-run aur) >"$tmp/team.out" 2>"$tmp/team.err"; then
     fail "an invalid GH_USER was accepted for an archive source" "$tmp/team.out"
 fi
-grep -Fq "[gen-pkgbuild0] Invalid GitHub owner 'bad_owner'" "$tmp/team.err" || fail "the template writer did not reject the invalid owner" "$tmp/team.err"
+grep -Fq "[aurgen] Invalid GitHub owner 'bad_owner'" "$tmp/team.err" || fail "aurgen_init did not reject the invalid owner early" "$tmp/team.err"
 if grep -Fq bad_owner "$tmp/team-archive/aur/dry-run/PKGBUILD.0" 2>/dev/null; then
     fail "an invalid GH_USER was written into PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
 fi
-# The rejected run leaves no truncated template that the next run would back up over
-# PKGBUILD.0.bak or keep as a hand-written recipe.
-[[ ! -e "$tmp/team-archive/aur/dry-run/PKGBUILD.0" ]] || fail "the rejected owner left a partial PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
+# The rejected run leaves the previous valid PKGBUILD.0 and PKGBUILD.0.bak untouched.
+grep -Fq 'package()' "$tmp/team-archive/aur/dry-run/PKGBUILD.0" || fail "the rejected owner removed or truncated PKGBUILD.0" "$tmp/team-archive/aur/dry-run/PKGBUILD.0"
 grep -Fq 'package()' "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak" || fail "setup error: PKGBUILD.0.bak should hold the previous template" "$tmp/team-archive/aur/dry-run/PKGBUILD.0.bak"
+
+# Direct gen_pkgbuild0 callers also refuse an invalid owner before touching .gitattributes or PKGBUILD.0.
+direct_bad="$tmp/direct-bad-owner"
+init_repo "$direct_bad" 'https://github.com/bad$(touch "$MARKER")/tool.git'
+printf '*.bak export-ignore\n' >| "$direct_bad/.gitattributes"
+rm -f "$direct_bad/aur/PKGBUILD.0"
+if (
+    cd "$direct_bad" || exit 1
+    export MARKER="$tmp/direct-pwn"
+    export LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$direct_bad" AUR_DIR="$direct_bad/aur" PKGNAME=tool
+    export AURGEN_ERROR_LOG="$tmp/direct-bad.errlog" AURGEN_MODE=test GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN color_enabled=0
+    # shellcheck source=../lib/gen-pkgbuild0.sh
+    source "$ROOT/lib/gen-pkgbuild0.sh"
+    load_aurgen_config
+    gen_pkgbuild0
+) >"$tmp/direct-bad.out" 2>"$tmp/direct-bad.err"; then
+    fail "direct gen_pkgbuild0 accepted an invalid origin owner" "$tmp/direct-bad.out"
+fi
+grep -Fq "[gen-pkgbuild0] Invalid GitHub owner" "$tmp/direct-bad.err" || fail "gen_pkgbuild0 did not report the invalid owner" "$tmp/direct-bad.err"
+[[ "$(cat "$direct_bad/.gitattributes")" == "*.bak export-ignore" ]] || fail "gen_pkgbuild0 modified .gitattributes before owner validation" "$direct_bad/.gitattributes"
+[[ ! -e "$direct_bad/aur/PKGBUILD.0" && ! -e "$tmp/direct-pwn" ]] || fail "gen_pkgbuild0 wrote PKGBUILD.0 or executed owner payload"
 
 # A custom package.url stays the homepage while the source follows GH_USER.
 printf '  url: https://example.org/tool\n' >> "$tmp/team-archive/aur/aurgen.install.yaml" || exit 1
@@ -417,5 +437,63 @@ for guide in doc/AUR.md doc/USAGE.md; do
         fail "$guide still says only generating modes stop without GH_USER"
     fi
     grep -Fq '`GH_USER` only overrides the owner' "$ROOT/$guide" || fail "$guide does not say GH_USER only overrides the owner"
+done
+
+# README.md and doc/AUR.md promise that local, aur, and git refuse an invalid GitHub owner
+# before deleting generated files or writing .gitattributes / aur/PKGBUILD.0, while GH_USER
+# from the environment keeps its precedence and invalidates the stamp when changed.
+inj_marker="$tmp/owner-inj-marker"
+inj_repo="$tmp/owner-inj"
+mkdir -p "$inj_repo/bin" "$inj_repo/aur" || exit 1
+git -C "$inj_repo" init -q -b master || exit 1
+git -C "$inj_repo" config user.email "t@example.com" || exit 1
+git -C "$inj_repo" config user.name "t" || exit 1
+git -C "$inj_repo" config commit.gpgsign false || exit 1
+git -C "$inj_repo" remote add origin 'https://github.com/bad$(touch "$MARKER")/demo.git' || exit 1
+printf '#!/bin/sh\necho hi\n' > "$inj_repo/bin/demo" && chmod +x "$inj_repo/bin/demo" || exit 1
+printf '1.0.0\n' > "$inj_repo/VERSION" || exit 1
+printf '*.bak export-ignore\n' > "$inj_repo/.gitattributes" || exit 1
+printf 'dummy\n' > "$inj_repo/app.key" || exit 1
+cat > "$inj_repo/aur/aurgen.install.yaml" <<'EOF'
+executables:
+  source: bin
+  destination: usr/bin
+  permissions: executable
+package:
+  url: https://example.org/demo
+  source: archive
+EOF
+git -C "$inj_repo" add bin/demo VERSION .gitattributes app.key || exit 1
+git -C "$inj_repo" commit -q -m init || exit 1
+printf 'kept-pkgbuild\n' > "$inj_repo/aur/PKGBUILD" || exit 1
+printf 'kept-srcinfo\n' > "$inj_repo/aur/.SRCINFO" || exit 1
+printf 'kept-pkg\n' > "$inj_repo/aur/demo-1.0.0-1-any.pkg.tar.zst" || exit 1
+for mode in local aur git; do
+    if (cd "$inj_repo" && MARKER="$inj_marker" GPG_KEY_ID=0123456789ABCDEF0123456789ABCDEF01234567 "$ROOT/bin/aurgen" -n "$mode") >"$tmp/inj-$mode.out" 2>"$tmp/inj-$mode.err"; then
+        fail "aurgen $mode accepted a command-substitution GitHub owner" "$tmp/inj-$mode.out"
+    fi
+    grep -Fq "Invalid GitHub owner" "$tmp/inj-$mode.err" || fail "aurgen $mode did not report the invalid GitHub owner" "$tmp/inj-$mode.err"
+    [[ "$(cat "$inj_repo/.gitattributes")" == "*.bak export-ignore" ]] || fail "aurgen $mode rewrote .gitattributes before owner validation" "$inj_repo/.gitattributes"
+    [[ ! -e "$inj_repo/aur/PKGBUILD.0" && ! -e "$inj_repo/aur/.PKGBUILD.0.stamp" ]] || fail "aurgen $mode wrote PKGBUILD.0 before owner validation"
+    [[ "$(cat "$inj_repo/aur/PKGBUILD")" == "kept-pkgbuild" && "$(cat "$inj_repo/aur/.SRCINFO")" == "kept-srcinfo" && -f "$inj_repo/aur/demo-1.0.0-1-any.pkg.tar.zst" ]] \
+        || fail "aurgen $mode deleted generated files before refusing the invalid GitHub owner"
+    [[ ! -e "$inj_marker" ]] || fail "aurgen $mode executed the owner command substitution"
+done
+
+# GH_USER from the environment overrides an invalid origin owner in both archive and release modes,
+# never lets the invalid origin owner into url= or source=, and invalidates the stamp when changed.
+if ! (cd "$inj_repo" && GH_USER=good-user "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/inj-override.out" 2>"$tmp/inj-override.err"; then
+    fail "valid GH_USER failed to override an invalid origin owner" "$tmp/inj-override.err"
+fi
+if grep -Fq 'bad$(' "$inj_repo/aur/dry-run/PKGBUILD.0" "$inj_repo/aur/dry-run/PKGBUILD"; then
+    fail "invalid origin owner leaked into generated recipe despite GH_USER override" "$inj_repo/aur/dry-run/PKGBUILD.0"
+fi
+sed -i '/^  url:/d;/^  source: archive$/d' "$inj_repo/aur/aurgen.install.yaml" || exit 1
+for ov in first-owner second-owner; do
+    if ! (cd "$inj_repo" && GH_USER="$ov" "$ROOT/bin/aurgen" -n --dry-run git) >"$tmp/inj-$ov.out" 2>"$tmp/inj-$ov.err"; then
+        fail "release-mode git dry-run failed with GH_USER=$ov over invalid origin owner" "$tmp/inj-$ov.err"
+    fi
+    grep -Fxq "url='https://github.com/$ov/demo'" "$inj_repo/aur/dry-run/PKGBUILD.0" \
+        || fail "release-mode PKGBUILD.0 did not use GH_USER=$ov over invalid origin owner" "$inj_repo/aur/dry-run/PKGBUILD.0"
 done
 

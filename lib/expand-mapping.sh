@@ -20,21 +20,10 @@ LIB_DIR=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")") || return 1
 # shellcheck source=/dev/null
 source "$LIB_DIR/tool-mapping.sh" || return 1
 
-# Configuration
-MAPPING_ROOT="${TMPDIR:-/tmp}/aurgen-mapping"
-
-# Create the shared root first, then check what is there before using it.
-mkdir -m 700 -- "$MAPPING_ROOT" 2>/dev/null || true
-if [[ -L "$MAPPING_ROOT" || ! -d "$MAPPING_ROOT" || ! -O "$MAPPING_ROOT" ]]; then
-    echo "[expand-mapping] $MAPPING_ROOT is a symlink or not a directory you own; remove it or set TMPDIR" >&2
-    return 1
-fi
-chmod 700 -- "$MAPPING_ROOT" || return 1
-MAPPING_ROOT=$(realpath -e -- "$MAPPING_ROOT") || return 1
-
 start_mapping_update() {
-    local run_dir
-    run_dir=$(mktemp -d -- "$MAPPING_ROOT/update.XXXXXX") || return 1
+    local tmp_root run_dir
+    tmp_root=$(realpath -e -- "${TMPDIR:-/tmp}") || return 1
+    run_dir=$(mktemp -d -- "${tmp_root%/}/aurgen-mapping.XXXXXX") || return 1
     if (( $# )); then
         cp -- "$1" "$run_dir/expanded-mapping.txt" || return 1
     fi

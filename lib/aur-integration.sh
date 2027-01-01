@@ -991,7 +991,7 @@ _aur_https_push_url() {
     local push_url=""
     push_url="$(_aur_clone_git "$1" remote get-url --push origin 2>/dev/null || true)"
     [[ "$push_url" =~ ^https?://aur\.archlinux\.org/ ]] || return 1
-    printf '%s\n' "$push_url"
+    _aur_display_push_url "$push_url"
 }
 
 # Print the repository path of an http or https URL on aur.archlinux.org, without the slash that
@@ -1760,9 +1760,11 @@ _aur_deploy_to_repo() {
     # Every check below reads this .SRCINFO, so the commit must stage exactly these bytes: a
     # clean filter that drops source or checksum lines would drop their checks too.
     local srcinfo_sum=""
+    if (( ! dry_run )) || [[ "${AURGEN_MODE:-}" != "aur" ]]; then
+        aur_srcinfo_checksums_pinned "$srcinfo_src" || return 1
+    fi
     if (( ! dry_run )); then
         srcinfo_sum=$(sha256sum < "$srcinfo_src" 2>/dev/null) || srcinfo_sum=""
-        aur_srcinfo_checksums_pinned "$srcinfo_src" || return 1
         if [[ -z "$srcinfo_sum" ]]; then
             err "[aur-integration] Could not read $srcinfo_src"
             return 1
@@ -2084,7 +2086,15 @@ aur_push_preconditions() {
         err "[aur-integration] Cannot read .SRCINFO from HEAD in $aur_repo_path"
         return 1
     fi
-    _aur_check_srcinfo_base <(printf '%s\n' "$srcinfo") "$pkgname" ".SRCINFO in HEAD of $aur_repo_path" allow-missing || return 1
+    local srcinfo_tmp=""
+    srcinfo_tmp=$(mktemp "${TMPDIR:-/tmp}/aurgen-push-srcinfo.XXXXXX") || return 1
+    if ! printf '%s\n' "$srcinfo" >| "$srcinfo_tmp" \
+        || ! _aur_check_srcinfo_base "$srcinfo_tmp" "$pkgname" ".SRCINFO in HEAD of $aur_repo_path" allow-missing \
+        || ! aur_srcinfo_checksums_pinned "$srcinfo_tmp"; then
+        rm -f -- "$srcinfo_tmp"
+        return 1
+    fi
+    rm -f -- "$srcinfo_tmp"
     aur_validate_local_sources "$aur_repo_path" "$commit" 0 <<< "$srcinfo" || return 1
     _commit="$commit"
 }
