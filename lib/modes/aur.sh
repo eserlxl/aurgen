@@ -73,7 +73,7 @@ _aur_pkgrel_valid() {
 # Refuse a published version that is not plain text: a co-maintainer writes it, and its pkgrel goes
 # into a PKGBUILD that makepkg sources, dry runs included. An empty field is a missing one and
 # passes. %q in the C locale keeps the value's control characters off the terminal.
-# Usage: _aur_check_published_version <source> <pkgver> <pkgrel>
+# Usage: _aur_check_published_version <source> <pkgver> <pkgrel> [epoch]
 _aur_check_published_version() {
     local LC_ALL=C quoted
     # Characters makepkg allows in a pkgver, without the shell's metacharacters.
@@ -86,6 +86,11 @@ _aur_check_published_version() {
     if [[ -n "$3" ]] && ! _aur_pkgrel_valid "$3"; then
         printf -v quoted '%q' "$3"
         err "[aur] Refusing the published pkgrel $quoted from $1: a pkgrel is a number such as 2 or 2.1; review and correct it there first"
+        return 1
+    fi
+    if [[ -n "${4:-}" && ! "$4" =~ ^[0-9]+$ ]]; then
+        printf -v quoted '%q' "$4"
+        err "[aur] Refusing the published epoch $quoted from $1: an epoch is a whole number; review and correct it there first"
         return 1
     fi
 }
@@ -112,7 +117,7 @@ aur_clone_published_version() {
     _acpv_pkgver=$(aur_srcinfo_field pkgver "$_acpv_srcinfo") || _acpv_pkgver=""
     _acpv_pkgrel=$(aur_srcinfo_field pkgrel "$_acpv_srcinfo") || _acpv_pkgrel=""
     _acpv_epoch=$(aur_srcinfo_field epoch "$_acpv_srcinfo") || _acpv_epoch=""
-    _aur_check_published_version "$_acpv_srcinfo" "$_acpv_pkgver" "$_acpv_pkgrel" || return 2
+    _aur_check_published_version "$_acpv_srcinfo" "$_acpv_pkgver" "$_acpv_pkgrel" "$_acpv_epoch" || return 2
     printf -v "$2" '%s' "$_acpv_pkgver"
     printf -v "$3" '%s' "$_acpv_pkgrel"
     [[ -z "${4:-}" ]] || printf -v "$4" '%s' "$_acpv_epoch"
@@ -1252,7 +1257,7 @@ _aur_resolve_published_version() {
                 fi
                 OLD_PKGVER="${published_version%-*}"
                 OLD_PKGREL="${published_version##*-}"
-                _aur_check_published_version "the $pkgrel_source" "$OLD_PKGVER" "$OLD_PKGREL" || { exec {lock_fd}>&-; return 1; }
+                _aur_check_published_version "the $pkgrel_source" "$OLD_PKGVER" "$OLD_PKGREL" "$OLD_EPOCH" || { exec {lock_fd}>&-; return 1; }
             else
                 pkgrel_source="AUR RPC ($rpc_name, unpublished)"
             fi
@@ -1281,7 +1286,7 @@ _aur_resolve_published_version() {
             OLD_PKGVER=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgver_line")")")
             old_pkgrel_line=$(awk '/^[[:space:]]*pkgrel[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
             OLD_PKGREL=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgrel_line")")")
-            # This file's pkgver is the maintainer's own and only compared; its pkgrel can be written.
+            # This file's pkgver and epoch are the maintainer's own and only compared; its pkgrel can be written.
             _aur_check_published_version "$published" "" "$OLD_PKGREL" || { exec {lock_fd}>&-; return 1; }
             published_pkgbuild="$published"
             published_install_baseline="${published%/*}/.aurgen-install.sha256"

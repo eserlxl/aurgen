@@ -1534,7 +1534,8 @@ if ! (
             seen=1
         fi
         if [[ "$seen" -eq 1 ]]; then
-            [[ "$line" == '}' ]] && break
+            # The payload check aurgen adds follows the imported commands.
+            [[ "$line" == '}' || "$line" == '    local _aurgen_post_status=$?' ]] && break
             printf '%s\n' "$line" >> "$tmp/case.got" || exit 1
         fi
     done < "$case_repo/aur/PKGBUILD.0" || exit 1
@@ -1545,7 +1546,7 @@ if ! (
     fi
 ) >|"$tmp/case.out" 2>|"$tmp/case.err"; then
     echo "case import failed"
-    cat "$tmp/case.err"
+    cat "$tmp/case.out" "$tmp/case.err"
     exit 1
 fi
 

@@ -398,4 +398,24 @@ git -C "$clone" cat-file -e HEAD:tracked.patch || fail "tracked.patch was lost f
 expect_no_leftovers deploy-head-tree
 : > "$build_log"
 
+# A link in the published tree that leaves it must not redirect the build; one inside it is fine.
+mkdir -p "$tmp/outside/linux-tmpcleaner-git/pkg" || exit 1
+: > "$tmp/outside/linux-tmpcleaner-git/pkg/keep"
+ln -s tracked.patch "$clone/inside.patch"
+ln -s "$tmp/outside" "$clone/build"
+git -C "$clone" add inside.patch build && git -C "$clone" commit -qm "add links" || exit 1
+printf '# link change\n' >> "$repo/aur/PKGBUILD"
+if run deploy-link --verify-build aur-deploy; then
+    fail "--verify-build followed a published link out of its scratch directory" deploy-link
+fi
+grep -Fq -- "--verify-build: build in the AUR clone is a link that points outside it" "$tmp/deploy-link.err" \
+    || fail "the outside link was not named" deploy-link
+[[ -f "$tmp/outside/linux-tmpcleaner-git/pkg/keep" && ! -s "$build_log" ]] || fail "the build ran through the link" deploy-link
+expect_clone_unchanged deploy-link 10
+expect_no_leftovers deploy-link
+git -C "$clone" rm -q build && git -C "$clone" commit -qm "remove the outside link" || exit 1
+run deploy-inside-link --verify-build aur-deploy || fail "--verify-build refused a link inside the clone" deploy-inside-link
+[[ "$(clone_commits)" == 12 ]] || fail "the deploy with an inside link did not commit" deploy-inside-link
+expect_no_leftovers deploy-inside-link
+
 echo "test-deploy-verify-build: all checks passed"

@@ -1737,7 +1737,7 @@ _aur_verify_staged_build() {
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        local i name sum mode
+        local i name sum mode tree link quoted
         # shellcheck disable=SC2034 # Filled and read through namerefs
         local -a verify_flags=()
         # Seed from HEAD via a private index so tracked files not in stage_files (e.g. patches)
@@ -1749,6 +1749,15 @@ _aur_verify_staged_build() {
             local _AUR_CLONE_INDEX="$index_dir/index"
             _aur_clone_git "$_aur_vb_repo" read-tree HEAD || exit 1
             _aur_clone_git "$_aur_vb_repo" checkout-index -a -f --prefix="$verify_dir/" || exit 1
+            # A published link that leaves the scratch directory (build -> ~/x) would let the copies
+            # below or makepkg write and delete outside it.
+            tree=$(realpath -- "$verify_dir") || exit 1
+            while IFS= read -r -d '' link; do
+                [[ "$(realpath -m -- "$link")" == "$tree/"* ]] && continue
+                printf -v quoted '%q' "${link#"$verify_dir/"}"
+                err "[aur-integration] --verify-build: $quoted in the AUR clone is a link that points outside it; remove it there first"
+                exit 1
+            done < <(find "$verify_dir" -type l -print0)
             rm -rf -- "$index_dir"
             index_dir=""
             _AUR_CLONE_INDEX=""

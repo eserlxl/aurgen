@@ -136,6 +136,26 @@ if [[ "$got" != 1 ]]; then
     fail "epoch 1 to 2 at same pkgver should reset pkgrel to 1, got ${got}"
 fi
 
+# A published epoch is a whole number; anything else is refused and shown quoted.
+mkdir -p "$tmp/epoch-clone"
+(
+# shellcheck source=../lib/aur-recipe-check.sh
+source "$ROOT/lib/aur-recipe-check.sh"
+set +e
+for epoch in 2 $'1\033]0;x\a' 1a; do
+    printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 3\n\tepoch = %s\n' "$epoch" >| "$tmp/epoch-clone/.SRCINFO"
+    ver="" rel="" got="" rc=0
+    aur_clone_published_version "$tmp/epoch-clone" ver rel got 2>|"$tmp/epoch.err" || rc=$?
+    if [[ "$epoch" == 2 ]]; then
+        [[ "$rc" == 0 && "$ver-$rel" == 1.0.0-3 && "$got" == 2 ]] || fail "published epoch 2 was not read: rc=$rc, got ${got}"
+    else
+        [[ "$rc" == 2 && -z "$got" ]] || fail "a malformed published epoch was accepted: rc=$rc"
+        grep -Fq 'Refusing the published epoch' "$tmp/epoch.err" || fail "a malformed published epoch was not named"
+        ! grep -Fq $'\033]' "$tmp/epoch.err" || fail "a published epoch reached the terminal unquoted"
+    fi
+done
+) || exit 1
+
 write_pkgbuild "$tmp/set-pkgrel" 1.0.0 1
 for rel in 2 2.1; do
     aur_set_pkgrel "$tmp/set-pkgrel" "$rel" || fail "aur_set_pkgrel refused $rel"
