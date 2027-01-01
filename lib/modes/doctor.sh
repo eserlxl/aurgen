@@ -381,8 +381,11 @@ _doctor_check_config() {
     buildsys="$(detect_buildsys "$PROJECT_ROOT")"
     if [[ -n "$pkgver" ]] && declare -F aur_check_make_targets >/dev/null 2>&1; then
         local -a check_args=()
+        local check_dir="$REPO_NAME"
         if [[ ! -f "$pkgbuild0_file" || -f "${pkgbuild0_file%/*}/.PKGBUILD.0.stamp" ]]; then
-            check_args=("" "" "$(pkgbuild0_check_body "$buildsys" "${PKG_SOURCE:-release}" "$REPO_NAME")")
+            # A signed-tag build runs in the checkout, which is not named after the repository.
+            [[ "${PKG_SOURCE:-}" != signed-tag ]] || check_dir=$(pkg_vcs_clone_name "$PKGNAME") || check_dir="$PKGNAME"
+            check_args=("" "" "$(pkgbuild0_check_body "$buildsys" "${PKG_SOURCE:-release}" "$check_dir")")
         fi
         target_out="$(PKGVER="$pkgver" PKGBUILD0="$pkgbuild0_file" color_enabled=0 aur_check_make_targets "${check_args[@]}" 2>&1)" || target_rc=$?
         target_out="${target_out##*check() runs }"

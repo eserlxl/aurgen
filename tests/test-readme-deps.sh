@@ -169,6 +169,25 @@ EOF
 run_detect "$repo"
 assert_deps "$(cat "$tmp/out")" "cmake ninja "
 
+# "Required packages:" is a label as a whole, with the names after it or below it.
+repo="$tmp/required-label"
+mkdir -p "$repo"
+cat > "$repo/README.md" <<'EOF'
+## Dependencies
+Required packages: `cmake`, `ninja`
+**Required build tools:** `meson`, `pkgconf`
+
+Required tools:
+- autoconf
+
+Required gettext: for the translations
+EOF
+run_detect "$repo"
+for dep in cmake ninja meson autoconf gettext; do
+    grep -qw -- "$dep" "$tmp/out" || fail "a Required label lost $dep: [$(cat "$tmp/out")]"
+done
+! grep -qwE 'packages|tools|build|for' "$tmp/out" || fail "a Required label became a package: [$(cat "$tmp/out")]"
+
 # A section label is not a package name.
 repo="$tmp/dependencies-label"
 mkdir -p "$repo"

@@ -193,7 +193,7 @@ _pkg_select_paths() {
     local selection="$1" gitlinks_file="${2:-}"
     local name file="" pattern_licenses=1 standard_on_disk=0 has_gitlinks=0 is_gitlink=0 dir_path=""
     local -a files=()
-    local -A gitlinks=()
+    local -A gitlinks=() license_targets=()
     mapfile -t files
     # Git lists gitlinks (mode 160000) without a trailing slash; match them as
     # directories against slash-terminated keep/exclude and built-in directory
@@ -224,6 +224,15 @@ _pkg_select_paths() {
         if (( standard_on_disk && pattern_licenses )) && ! git -C "${PROJECT_ROOT:-.}" rev-parse --verify HEAD >/dev/null 2>&1; then
             pattern_licenses=0
         fi
+        # A root license that links into an excluded folder ships with its target. The release
+        # archive resolves its licenses in the tagged tree instead (_aur_keep_tree_licenses).
+        if [[ "$selection" == ship ]]; then
+            for file in ${files[@]+"${files[@]}"}; do
+                [[ "$file" == @(LICEN[SC]E|COPYING)* && "$file" != */* && -L "${PROJECT_ROOT:-.}/$file" ]] || continue
+                name=$(realpath -e --relative-to="${PROJECT_ROOT:-.}" -- "${PROJECT_ROOT:-.}/$file" 2>/dev/null) || continue
+                [[ "$name" == ../* || "$name" == aur/* ]] || _pkg_is_secret_path "$name" || license_targets["$name"]=1
+            done
+        fi
     fi
     for file in ${files[@]+"${files[@]}"}; do
         is_gitlink=0
@@ -233,6 +242,10 @@ _pkg_select_paths() {
             dir_path="$file/"
         fi
         if pkg_path_is_kept "$file" || { (( is_gitlink )) && pkg_path_is_kept "$dir_path"; }; then
+            printf '%s\n' "$file"
+            continue
+        fi
+        if [[ -n "$file" && -n "${license_targets[$file]+x}" ]]; then
             printf '%s\n' "$file"
             continue
         fi
@@ -941,6 +954,12 @@ _makefile_statements() {
             for include in "${includes[@]}"; do
                 path="$root/$include"
                 [[ "$include" != /* && "$include" != *'$'* && -f "$path" ]] || continue
+                # A local or excluded file (-include local.mk) is missing where the package builds.
+                # Any other root is a copy of a release tree, which holds only what ships.
+                if [[ "$root" -ef "${PROJECT_ROOT:-}" ]] && git -C "$root" rev-parse --verify HEAD >/dev/null 2>&1; then
+                    path=$(realpath -e -- "$path") || continue
+                    [[ -n "$(aurgen_ls_files "$root" -- ":(top,literal)${path#"$root"/}" | filter_shipped_sources)" ]] || continue
+                fi
                 _makefile_statements "$path" "$recipes" "$root"
             done
             continue

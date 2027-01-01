@@ -132,7 +132,11 @@ detect_readme_deps() {
             if (tolower($0) ~ /^required([[:space:]:*]|$)/) {
                 optional = 0
                 required = 1
-                sub(/^[^[:space:]:*]+[[:space:]:*]*/, "")
+                # "Required build tools:" is a label as a whole, "Required cmake" is not.
+                if (match(tolower($0), /^required([[:space:]]+[a-z-]+)*[[:space:]]+(packages?|tools?|dependenc(y|ies)|deps|librar(y|ies)|programs?|software|utilities)[*[:space:]]*(:[*[:space:]]*|$)/))
+                    $0 = substr($0, RLENGTH + 1)
+                else
+                    sub(/^[^[:space:]:*]+[[:space:]:*]*/, "")
                 bullet = 0
             }
             if (optional || (!required && !bullet)) next

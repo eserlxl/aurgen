@@ -128,6 +128,18 @@ for lib_state in unset "$ROOT/lib" "$tmp/nolib"; do
     cmp -s "$out1" "$leaf_out" || fail "standalone lib/aur-archive.sh tarball differs with LIB_INSTALL_DIR=${lib_state}"
 done
 
+# A root license that links into an excluded folder ships with its target, and nothing else there.
+(
+    PROJECT_ROOT="$tmp/license-link"
+    # shellcheck disable=SC2034 # Read by pkg_path_is_excluded
+    PKG_EXCLUDE=(docs/)
+    mkdir -p "$PROJECT_ROOT/docs"
+    printf 'MIT License\n' > "$PROJECT_ROOT/docs/LICENSE"
+    ln -s docs/LICENSE "$PROJECT_ROOT/LICENSE"
+    shipped=$(printf '%s\n' LICENSE docs/LICENSE docs/guide.md src.txt | filter_shipped_sources)
+    [[ "$shipped" == $'LICENSE\ndocs/LICENSE\nsrc.txt' ]] || fail "the target of a linked license did not ship: $shipped"
+) || exit 1
+
 (
     dest="$tmp/failed-archives"
     mkdir "$dest"

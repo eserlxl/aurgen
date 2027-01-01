@@ -586,6 +586,20 @@ if ! run_make_package "$repo" "$tmp/pkg-included" make-included || [[ ! -f "$tmp
     echo "make install from the included Makefile did not run"
     exit 1
 fi
+# An included file that does not ship defines no rule for the package.
+printf '%s\n' '-include local.mk' >> "$repo/Makefile"
+printf 'check:\n\ttrue\n' > "$repo/local.mk"
+git -C "$repo" add Makefile
+gen_make_case "$repo" make-local-include
+if grep -Fq 'make check' "$repo/aur/PKGBUILD.0"; then
+    echo "an untracked included Makefile gave the recipe a check()"
+    exit 1
+fi
+git -C "$repo" add local.mk
+gen_make_case "$repo" make-tracked-include
+grep -Fq 'make check' "$repo/aur/PKGBUILD.0" || { echo "a tracked included Makefile gave no check()"; exit 1; }
+git -C "$repo" rm -q --cached local.mk
+rm -f "$repo/local.mk"
 
 generate CMakeLists.txt
 # cmake --install succeeds without staging anything when install() is absent.

@@ -200,6 +200,12 @@ cp -a "$ready_repo" "$ct"
 printf 'all:\n\t@true\n' > "$ct/Makefile"
 git -C "$ct" add Makefile
 git -C "$ct" commit -q -m makefile
+# A signed-tag checkout is named after the package, not after the GitHub repository.
+printf 'package:\n  name: other-name\n  source: signed-tag\n  check: make test\n' > "$ct/aur/aurgen.install.yaml"
+if (cd "$ct" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/signed-target.out" 2>&1 ||
+    ! grep -Eq '\[FAIL\].*Check target:.*make test' "$tmp/signed-target.out"; then
+    fail "doctor missed package.check of a signed-tag package" "$tmp/signed-target.out"
+fi
 printf 'package:\n  source: archive\n  check: make test\n' > "$ct/aur/aurgen.install.yaml"
 if (cd "$ct" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/missing.out" 2>&1 ||
     ! grep -Eq '\[FAIL\].*Check target:.*make test' "$tmp/missing.out"; then
