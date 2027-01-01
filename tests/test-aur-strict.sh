@@ -562,10 +562,30 @@ run hook-extra "$repo_main" -- --strict --deploy aur || fail "--strict --deploy 
 git -C "$clone" cat-file -e HEAD:testpkg.install || fail "hook-extra: the clone commit has no install hook" hook-extra
 write_config "$repo_main"
 
-# A clone that does not exist yet passes: the deploy clones it on first publication.
+# Finding 4+7: a local tag pointing to a different commit than origin stops --strict before
+# cleanup, signing, or any GitHub call.
+orig_tag_oid="$(git -C "$repo_main" rev-parse refs/tags/v1.0.0)"
+git -C "$repo_main" commit -q --allow-empty -m 'moved-tag'
+git -C "$repo_main" tag -fa v1.0.0 -m 'moved'
+plant_package "$repo_main"
+if run tag-mismatch "$repo_main" -- --strict --deploy aur; then
+    fail "--strict --deploy aur passed with local v1.0.0 != origin v1.0.0" tag-mismatch
+fi
+expect_refused tag-mismatch "Tag v1.0.0 on origin does not match the local commit"
+no_release_calls tag-mismatch
+package_kept "$repo_main" tag-mismatch
+git -C "$repo_main" update-ref refs/tags/v1.0.0 "$orig_tag_oid"
+git -C "$repo_main" reset -q --hard HEAD~1
+
+# Finding 7: a clone that does not exist yet still checks commit identity before building or
+# uploading; with an identity configured it passes for first publication.
 mv "$clone" "$clones/later"
+deploy_refused absent-no-identity "No git identity for the AUR clone"
+deploy_refused absent-no-identity-dry "No git identity for the AUR clone" --dry-run --deploy
+write_config "$repo_main" "git_user_name: AURGen Test" "git_user_email: test@example.com"
 run absent-dry "$repo_main" -- --strict --dry-run --deploy aur \
     || fail "--strict --dry-run --deploy aur refused a clone that does not exist yet" absent-dry
+write_config "$repo_main"
 mv "$clones/later" "$clone"
 
 printf 'PASS: --strict aur release and deploy preflight\n'

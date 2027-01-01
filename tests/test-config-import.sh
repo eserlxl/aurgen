@@ -1245,7 +1245,8 @@ if ! (
             seen=1
         fi
         if [[ "$seen" -eq 1 ]]; then
-            [[ "$line" == '}' ]] && break
+            # The payload check aurgen adds follows the imported commands.
+            [[ "$line" == '}' || "$line" == '    local _aurgen_post_status=$?' ]] && break
             printf '%s\n' "$line" >> "$tmp/quote.got" || exit 1
         fi
     done < "$quote_repo/aur/PKGBUILD.0" || exit 1
@@ -1256,7 +1257,7 @@ if ! (
     fi
 ) >"$tmp/quote.out" 2>"$tmp/quote.err"; then
     echo "quote import failed"
-    cat "$tmp/quote.err"
+    cat "$tmp/quote.out" "$tmp/quote.err"
     exit 1
 fi
 

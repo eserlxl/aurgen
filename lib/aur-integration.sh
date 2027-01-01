@@ -958,15 +958,23 @@ aur_clone_unlocked() {
     fi
 }
 
-# Refuse a clone with a leftover index.lock or an unfinished git operation. A rebase stopped at an
-# edit can leave a clean status while HEAD names an intermediate commit, which a deploy would
-# commit onto and a push would publish.
+# Refuse a clone with a leftover index.lock, an unfinished git operation, or a detached HEAD.
+# A rebase stopped at an edit can leave a clean status while HEAD names an intermediate commit,
+# and a detached HEAD would receive orphaned commits that aur-pull and --rollback refuse.
 # Usage: aur_clone_idle <aur_repo_path>
 aur_clone_idle() {
-    local aur_repo_path="$1" op=""
+    local aur_repo_path="$1" op="" head_status=0
     aur_clone_unlocked "$aur_repo_path" || return 1
     if op=$(aur_clone_operation "$aur_repo_path"); then
         err "[aur-integration] AUR clone $aur_repo_path has a $op in progress; $(aur_clone_operation_hint "$aur_repo_path" "$op")"
+        return 1
+    fi
+    _aur_clone_git "$aur_repo_path" symbolic-ref -q HEAD >/dev/null 2>&1 || head_status=$?
+    if (( head_status == 1 )); then
+        err "[aur-integration] AUR clone $aur_repo_path has a detached HEAD; check out its branch first: git -C $(printf '%q' "$aur_repo_path") switch master"
+        return 1
+    elif (( head_status != 0 )); then
+        err "[aur-integration] Cannot read HEAD in $aur_repo_path"
         return 1
     fi
 }
@@ -1119,6 +1127,14 @@ _aur_check_push_destination() {
     aur_verify_push_destination "$aur_repo_path" "$pkgname"
 }
 
+# True when HEAD names a branch ref that does not exist yet (an empty clone with no commits).
+_aur_head_is_unborn() {
+    local branch status=0
+    branch=$(_aur_clone_git "$1" symbolic-ref -q HEAD 2>/dev/null) || return 1
+    _aur_clone_git "$1" show-ref --exists "$branch" 2>/dev/null || status=$?
+    (( status == 2 ))
+}
+
 # Compare with origin's fetched master, or the cached ref when a fetch fails. read-only compares
 # with the tip origin serves now and sets AUR_UPSTREAM_TIP to it; an origin it cannot query fails.
 # Returns 4 when origin could not be reached and there is no cached ref to compare with.
@@ -1143,6 +1159,9 @@ _aur_upstream_status() {
             fi
         fi
         if [[ -n "$tip" ]]; then
+            if _aur_head_is_unborn "$repo"; then
+                return 1
+            fi
             if _aur_clone_git "$repo" cat-file -e "${tip}^{commit}" 2>/dev/null; then
                 AUR_UPSTREAM_TIP="$tip"
                 _aur_clone_git "$repo" merge-base --is-ancestor "$tip" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
@@ -1181,6 +1200,9 @@ _aur_upstream_status() {
     fi
     # Only show-ref --exists status 2 proves that a ref is absent.
     if _aur_clone_git "$repo" show-ref --exists "$upstream" 2>/dev/null; then
+        if _aur_head_is_unborn "$repo"; then
+            return 1
+        fi
         _aur_clone_git "$repo" merge-base --is-ancestor "$upstream" HEAD 2>>"${AURGEN_ERROR_LOG:-/dev/null}"
         return $?
     elif (( $? != 2 )); then
@@ -1362,12 +1384,18 @@ _aur_check_deploy_pkgrel() {
 # Usage: _aur_check_commit_identity <aur_repo_path>
 _aur_check_commit_identity() {
     local aur_repo_path="$1" git_name="$AUR_GIT_USER_NAME" git_email="$AUR_GIT_USER_EMAIL" ident
-    local -a overrides=()
+    local -a git_cmd=() overrides=()
+    if aur_is_clone_root "$aur_repo_path"; then
+        git_cmd=(_aur_clone_git "$aur_repo_path")
+    else
+        # Before the clone exists, check global/system config and env without reading $PWD's repo.
+        git_cmd=(_aur_in_clone_env env GIT_DIR=/dev/null git)
+    fi
     if [[ -z "$git_name" ]]; then
-        git_name=$(_aur_clone_git "$aur_repo_path" config user.name 2>/dev/null || true)
+        git_name=$("${git_cmd[@]}" config user.name 2>/dev/null || true)
     fi
     if [[ -z "$git_email" ]]; then
-        git_email=$(_aur_clone_git "$aur_repo_path" config user.email 2>/dev/null || true)
+        git_email=$("${git_cmd[@]}" config user.email 2>/dev/null || true)
     fi
     git_name="${git_name:-${GIT_AUTHOR_NAME:-${GIT_COMMITTER_NAME:-}}}"
     git_email="${git_email:-${GIT_AUTHOR_EMAIL:-${GIT_COMMITTER_EMAIL:-${EMAIL:-}}}}"
@@ -1375,7 +1403,7 @@ _aur_check_commit_identity() {
     [[ -z "$AUR_GIT_USER_EMAIL" ]] || overrides+=(-c "user.email=$AUR_GIT_USER_EMAIL")
     if [[ -n "$git_name" && -n "$git_email" ]]; then
         for ident in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
-            _aur_clone_git "$aur_repo_path" "${overrides[@]}" var "$ident" >/dev/null 2>&1 || {
+            "${git_cmd[@]}" "${overrides[@]}" var "$ident" >/dev/null 2>&1 || {
                 git_name=""
                 break
             }
@@ -1476,8 +1504,9 @@ _aur_deploy_preflight() {
             err "[aur-integration] $aur_repo_path exists but is not the root of a git clone; move/remove it or run '$(aurgen_next_cmd) aur-init' to reinitialize"
             return 1
         fi
-        _aur_check_clone_parent
-        return
+        _aur_check_clone_parent || return 1
+        _aur_check_commit_identity "$aur_repo_path" || return 1
+        return 0
     fi
     aur_clone_idle "$aur_repo_path" || return 1
     _aur_check_deploy_clean "$aur_repo_path" || return 1
@@ -1504,13 +1533,9 @@ _aur_copy_clone_artifact() (
     local src="$1" dest="$2" tracked="$3" staged
     staged=$(mktemp -- "${dest%/*}/.aurgen-deploy.XXXXXX") || return 1
     trap 'rm -f -- "$staged"' EXIT
-    if (( tracked )); then
-        cp -T -- "$src" "$staged" || return 1
-        chmod --reference="$dest" -- "$staged" || return 1
-    else
-        # Let cp create the file with the source permissions and the caller's umask.
-        cp -T --remove-destination -- "$src" "$staged" || return 1
-    fi
+    # Let cp create the file with the source permissions and the caller's umask,
+    # so executable-bit changes propagate to tracked files as well as new ones.
+    cp -T --remove-destination -- "$src" "$staged" || return 1
 
     # Claim a vacant name atomically. cp -n can also succeed when it skips a collision.
     if cp --link -nT -- "$staged" "$dest" 2>>"${AURGEN_ERROR_LOG:-/dev/null}" && [[ ! -L "$dest" && "$dest" -ef "$staged" ]]; then
@@ -1665,27 +1690,37 @@ _aur_push_failed() {
     err "[aur-integration] To drop it, preview with '$next aur-deploy --rollback --dry-run$select', then run '$next aur-deploy --rollback$select'. It resets every unpushed commit and discards uncommitted changes and untracked files in $repo, and refuses unless @{u} matches origin's master"
 }
 
-# Succeed when the deploy's index stages a blob with the sha256 <sum> at <name>.
-# Usage: _aur_staged_sum_is <repo> <name> <sum>
+# Succeed when the deploy's index stages a blob with the sha256 <sum> (and, when given,
+# git mode <mode>) at <name>.
+# Usage: _aur_staged_sum_is <repo> <name> <sum> [mode]
 _aur_staged_sum_is() {
-    local actual
+    local actual entry staged_mode
     [[ -n "$3" ]] || return 1
     # :0: names stage 0 explicitly, so a name such as 1:x is not read as a stage number.
     actual=$(set -o pipefail; _aur_clone_git "$1" cat-file blob ":0:$2" | sha256sum) || return 1
-    [[ "${actual%% *}" == "$3" ]]
+    [[ "${actual%% *}" == "$3" ]] || return 1
+    if [[ -n "${4:-}" ]]; then
+        IFS= read -r -d '' entry < <(GIT_LITERAL_PATHSPECS=1 _aur_clone_git "$1" ls-files --stage -z -- "$2") || return 1
+        staged_mode="${entry%% *}"
+        [[ "$staged_mode" == "$4" ]] || return 1
+    fi
 }
 
-# --verify-build: copy exactly the files a deploy stages into a scratch directory, build them
-# there without installing, and namcap-check the packages, so a recipe that does not build never
-# reaches the clone. Sources are fetched into and reused from SRCDEST (aur/ unless the caller set
-# one); the packages go to the scratch directory, which is removed afterwards. <sums-var> gets
-# the sha256 of each scratch copy, taken before the build, in the order of <names-var>: the
-# project files can change during the build, and the deploy must commit the bytes that built.
-# Usage: _aur_verify_staged_build <names-var> <sources-var> <sums-var>
+# --verify-build: materialize the exact tree the commit will have (HEAD minus stale files,
+# overlaid with the staged files) into a scratch directory, build it there without installing,
+# and namcap-check the packages, so a recipe that does not build never reaches the clone.
+# Sources are fetched into and reused from SRCDEST (aur/ unless the caller set one); the packages
+# go to the scratch directory, which is removed afterwards. <sums-var> and <modes-var> get the
+# sha256 and git file mode of each staged scratch copy, taken before the build, in the order of
+# <names-var>: project files can change during the build, and the deploy must commit the exact
+# bytes and mode that built.
+# Usage: _aur_verify_staged_build <repo> <names-var> <sources-var> <stale-var> <sums-var> <modes-var>
 _aur_verify_staged_build() {
-    local -n _aur_vb_names="$1" _aur_vb_sources="$2" _aur_vb_sums="$3"
-    local verify_dir srcdest="${SRCDEST:-${OUT_DIR:-$AUR_DIR}}" status=0 sum_lines=""
+    local _aur_vb_repo="$1"
+    local -n _aur_vb_names="$2" _aur_vb_sources="$3" _aur_vb_stale="$4" _aur_vb_sums="$5" _aur_vb_modes="$6"
+    local verify_dir srcdest="${SRCDEST:-${OUT_DIR:-$AUR_DIR}}" status=0 sum_lines="" line
     _aur_vb_sums=()
+    _aur_vb_modes=()
     [[ "$srcdest" == /* ]] || srcdest="$PWD/$srcdest"
     if ! verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-verify-build.XXXXXX"); then
         err "[aur-integration] --verify-build: could not create a scratch directory"
@@ -1693,25 +1728,45 @@ _aur_verify_staged_build() {
     fi
     # PKGDEST must stay valid after the build changes into the directory.
     [[ "$verify_dir" == /* ]] || verify_dir="$PWD/$verify_dir"
-    # The subshell reports the sums on fd 3, captured here; its stdout and the build's go to fd 4,
-    # the caller's stdout. The group opens fd 4 before the substitution runs.
+    # The subshell reports "<mode> <sum>" lines on fd 3, captured here; its stdout and the build's
+    # go to fd 4, the caller's stdout. The group opens fd 4 before the substitution runs.
     { sum_lines=$( (
+        local index_dir=""
         # A signal exits through the EXIT trap, so an interrupted build leaves no scratch directory.
-        trap 'rm -rf -- "$verify_dir"' EXIT
+        trap 'rm -rf -- "$verify_dir" "${index_dir:-}"' EXIT
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
-        local i name sum
+        local i name sum mode
         # shellcheck disable=SC2034 # Filled and read through namerefs
         local -a verify_flags=()
+        # Seed from HEAD via a private index so tracked files not in stage_files (e.g. patches)
+        # are present in the exact tree the commit will produce.
+        if _aur_clone_git "$_aur_vb_repo" rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null 2>&1; then
+            index_dir=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-verify-index.XXXXXX") || exit 1
+            [[ "$index_dir" == /* ]] || index_dir="$PWD/$index_dir"
+            # shellcheck disable=SC2034 # Read by _aur_in_clone_env for GIT_INDEX_FILE
+            local _AUR_CLONE_INDEX="$index_dir/index"
+            _aur_clone_git "$_aur_vb_repo" read-tree HEAD || exit 1
+            _aur_clone_git "$_aur_vb_repo" checkout-index -a -f --prefix="$verify_dir/" || exit 1
+            rm -rf -- "$index_dir"
+            index_dir=""
+            _AUR_CLONE_INDEX=""
+        fi
+        for name in "${_aur_vb_stale[@]}"; do
+            rm -f -- "$verify_dir/$name" || exit 1
+        done
         for i in "${!_aur_vb_names[@]}"; do
             name="${_aur_vb_names[i]}"
             if [[ "$name" == */* ]]; then
                 mkdir -p -- "$verify_dir/${name%/*}" || exit 1
             fi
-            cp -- "${_aur_vb_sources[i]}" "$verify_dir/$name" || exit 1
+            # --remove-destination replaces any HEAD file with the source's mode and inode.
+            cp -T --remove-destination -- "${_aur_vb_sources[i]}" "$verify_dir/$name" || exit 1
             sum=$(sha256sum < "$verify_dir/$name") || exit 1
-            printf '%s\n' "${sum%% *}" >&3 || exit 1
+            mode=100644
+            [[ -x "$verify_dir/$name" ]] && mode=100755
+            printf '%s %s\n' "$mode" "${sum%% *}" >&3 || exit 1
         done
         exec 3>&-
         cd -- "$verify_dir" || exit 1
@@ -1725,8 +1780,12 @@ _aur_verify_staged_build() {
     ) 3>&1 1>&4 4>&- ) || status=$?; } 4>&1
     rm -rf -- "$verify_dir"
     if (( status == 0 )); then
-        mapfile -t _aur_vb_sums <<< "${sum_lines%$'\n'}"
-        if (( ${#_aur_vb_sums[@]} != ${#_aur_vb_names[@]} )); then
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            _aur_vb_modes+=("${line%% *}")
+            _aur_vb_sums+=("${line#* }")
+        done <<< "${sum_lines%$'\n'}"
+        if (( ${#_aur_vb_sums[@]} != ${#_aur_vb_names[@]} || ${#_aur_vb_modes[@]} != ${#_aur_vb_names[@]} )); then
             err "[aur-integration] --verify-build: could not record the bytes of the staged files"
             return 1
         fi
@@ -1872,6 +1931,11 @@ _aur_deploy_to_repo() {
                 printf 'new file: %s\n' "$preview_name"
                 preview_dest=/dev/null
             elif cmp -s -- "$preview_dest" "$preview_src"; then
+                if [[ -x "$preview_dest" && ! -x "$preview_src" ]]; then
+                    printf 'mode change: %s (100755 -> 100644)\n' "$preview_name"
+                elif [[ ! -x "$preview_dest" && -x "$preview_src" ]]; then
+                    printf 'mode change: %s (100644 -> 100755)\n' "$preview_name"
+                fi
                 continue
             fi
             # diff exits 2 for binary files that differ, the same status as a real error.
@@ -1898,10 +1962,10 @@ _aur_deploy_to_repo() {
     _aur_check_commit_identity "$aur_repo_path" || return 1
 
     # The last check before the clone changes: the staged files must build and pass namcap.
-    # verified_sums holds the sha256 of each file the build used, which the commit must stage.
-    local -a verified_sums=()
+    # verified_sums and verified_modes hold the sha256 and git mode of each file the build used.
+    local -a verified_sums=() verified_modes=()
     if (( ${AURGEN_VERIFY_BUILD:-0} == 1 )); then
-        _aur_verify_staged_build stage_files stage_sources verified_sums || return 1
+        _aur_verify_staged_build "$aur_repo_path" stage_files stage_sources stale_files verified_sums verified_modes || return 1
         # The build can take long; the clone may have changed since the first check.
         _aur_check_deploy_clean "$aur_repo_path" || return 1
     fi
@@ -1955,9 +2019,9 @@ _aur_deploy_to_repo() {
         err "[aur-integration] The .SRCINFO git staged in $aur_repo_path differs from $srcinfo_src, which the deploy checked (git attributes or a clean filter may have rewritten it, or it changed during the deploy); the AUR clone was not changed"
         return 1
     fi
-    # With --verify-build, every staged file must be the bytes that built.
+    # With --verify-build, every staged file must have the bytes and mode that built.
     for i in "${!verified_sums[@]}"; do
-        if ! _aur_staged_sum_is "$aur_repo_path" "${stage_files[i]}" "${verified_sums[i]}"; then
+        if ! _aur_staged_sum_is "$aur_repo_path" "${stage_files[i]}" "${verified_sums[i]}" "${verified_modes[i]}"; then
             _aur_rollback_clone_staging "$aur_repo_path" copied newly_created stale_files
             err "[aur-integration] The ${stage_files[i]} git staged in $aur_repo_path differs from the file --verify-build built (it changed during the build, or git attributes rewrote it); the AUR clone was not changed"
             return 1

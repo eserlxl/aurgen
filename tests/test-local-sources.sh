@@ -92,6 +92,8 @@ cat > "$stub/updpkgsums" <<'EOF'
 printf 'called\n' >> "$UPD_LOG"
 [[ -f PKGBUILD ]] || exit 1
 source ./PKGBUILD || exit 1
+# makepkg checks install= before it hashes anything.
+[[ -z "${install:-}" || -f "$install" ]] || { echo "install file ($install) does not exist" >&2; exit 1; }
 sums=()
 for entry in "${source[@]}"; do
     name="${entry%%::*}"
@@ -320,6 +322,24 @@ run_aur "$repo" 1 || fail "signed-tag failed beside a same-name launcher" aur
 pkg="$repo/aur/dry-run/PKGBUILD"
 expect_line "$pkg" "source=(\"\$pkgname-src::git+\$url.git#tag=v\$pkgver?signed\" 'testpkg')" "signed-tag launcher"
 expect_line "$pkg" '    cd "$srcdir/$pkgname-src"' "signed-tag checkout directory"
+
+# A stale archive tarball left in aur/ under a remote source's filename must not be reused by
+# package.source=archive, while local sources beside the recipe still hash from aur/ and the
+# user's file in aur/ stays untouched.
+repo="$(new_repo stale-archive)"
+git -C "$repo" tag -a v1.0.0 -m v1.0.0
+git -C "$repo" push -q origin refs/tags/v1.0.0
+write_kind_config "$repo" archive $'local_sources: [fix.patch]\n  install: hook.install'
+printf 'post_install() { :; }\n' > "$repo/aur/hook.install"
+printf 'stale-v0-bytes\n' > "$repo/aur/testpkg-1.0.0.tar.gz"
+stale_sum=$(b2sum < "$repo/aur/testpkg-1.0.0.tar.gz" | cut -d' ' -f1)
+run_aur "$repo" 0 || fail "archive with stale tarball in aur/ failed" aur
+pkg="$repo/aur/PKGBUILD"
+grep -Fq "$stale_sum" "$pkg" && fail "archive reused stale aur/testpkg-1.0.0.tar.gz instead of downloading fresh" "$pkg"
+grep -Eq "^b2sums=\('[0-9a-f]{128}' '$patch_sum'\)$" "$pkg" \
+    || fail "archive did not pin downloaded archive and local fix.patch b2sums" "$pkg"
+[[ "$(cat "$repo/aur/testpkg-1.0.0.tar.gz")" == "stale-v0-bytes" ]] \
+    || fail "archive deleted or overwrote the user's aur/testpkg-1.0.0.tar.gz"
 
 # A missing or escaping local source stops generation before PKGBUILD.0 is left behind.
 repo="$(new_repo refuse)"

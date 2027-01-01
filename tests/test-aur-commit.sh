@@ -299,6 +299,26 @@ if ! grep -F -q "rev-list --count refs/remotes/origin/master..HEAD" "$GIT_ARGV_L
     exit 1
 fi
 
+# With auto_push=false and identical files (nothing committed), aur-deploy must not claim
+# a commit was created or tell the user to run aur-push.
+: > "$GIT_ARGV_LOG"
+: > "$tmp/out"
+export GIT_DIFF_STATUS=0
+export GIT_REV_LIST_COUNT=0
+sed -i 's/auto_push: true/auto_push: false/' "$AUR_DIR/aurgen.install.yaml"
+if ! mode_aur_deploy >"$tmp/out" 2>"$tmp/mode.err"; then
+    sed -i 's/auto_push: false/auto_push: true/' "$AUR_DIR/aurgen.install.yaml"
+    echo "empty index with auto_push=false failed"
+    cat "$tmp/mode.err"
+    exit 1
+fi
+sed -i 's/auto_push: false/auto_push: true/' "$AUR_DIR/aurgen.install.yaml"
+if grep -F -q -e "Successfully deployed" -e "Package has been committed" -e "aur-push" "$tmp/out"; then
+    echo "empty index with auto_push=false claimed a commit or suggested aur-push"
+    cat "$tmp/out"
+    exit 1
+fi
+
 : > "$GIT_ARGV_LOG"
 : > "$tmp/out"
 export GIT_REV_LIST_COUNT=1
@@ -1859,10 +1879,24 @@ fi
         echo "deploy changed the external hard link to PKGBUILD"
         exit 1
     fi
-    if ! cmp -s "$PKGBUILD" "$clone/PKGBUILD" || [[ ! -x "$clone/PKGBUILD" || ! -x "$clone/$scriptlet" ]]; then
-        echo "deploy did not copy PKGBUILD and preserve the executable modes"
+    # Both tracked and new files take the source file's executable bit (PKGBUILD is 0644, scriptlet is 0755).
+    if ! cmp -s "$PKGBUILD" "$clone/PKGBUILD" || [[ -x "$clone/PKGBUILD" || ! -x "$clone/$scriptlet" ]]; then
+        echo "deploy did not copy PKGBUILD and apply the source executable modes"
         exit 1
     fi
+    # Toggling the executable bit on an already tracked file propagates both +x and -x into the commit.
+    chmod -x "$tmp/$scriptlet" || exit 1
+    dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null || exit 1
+    [[ "$(git -C "$clone" ls-tree HEAD "$scriptlet")" == 100644* ]] || {
+        echo "deploy did not drop +x on tracked $scriptlet"
+        exit 1
+    }
+    chmod +x "$tmp/$scriptlet" || exit 1
+    dry_run=0 deploy_to_aur "$PKGNAME" >/dev/null || exit 1
+    [[ "$(git -C "$clone" ls-tree HEAD "$scriptlet")" == 100755* ]] || {
+        echo "deploy did not set +x on tracked $scriptlet"
+        exit 1
+    }
     if ! git -C "$clone" show "HEAD:$scriptlet" | cmp -s - "$tmp/$scriptlet" \
         || [[ "$(<"$clone/note2.txt")" != 'keep note' || "$(git -C "$clone" ls-files --others -- note2.txt)" != note2.txt ]]; then
         echo "deploy failed to copy the install file and preserve the unrelated untracked note"

@@ -570,6 +570,7 @@ run_make_package() {
 
 printf 'MIT License\n' > "$repo/LICENSE"
 printf 'all:\n\ttrue\n' > "$repo/Makefile"
+git -C "$repo" add LICENSE Makefile
 gen_make_case "$repo" compiled-empty
 if run_make_package "$repo" "$tmp/pkg-compiled-empty" compiled-empty ||
     ! grep -Fq "install rule" "$tmp/pkg-compiled-empty.err"; then
@@ -579,6 +580,7 @@ fi
 printf 'include rules.mk\n' >> "$repo/Makefile"
 printf '%s\n' '-include missing.mk install.mk' > "$repo/rules.mk"
 printf 'install:\n\tinstall -Dm644 main.c "$(DESTDIR)/usr/share/demo/main.c"\n' > "$repo/install.mk"
+git -C "$repo" add Makefile rules.mk install.mk
 gen_make_case "$repo" make-included
 if ! run_make_package "$repo" "$tmp/pkg-included" make-included || [[ ! -f "$tmp/pkg-included/usr/share/demo/main.c" ]]; then
     echo "make install from the included Makefile did not run"

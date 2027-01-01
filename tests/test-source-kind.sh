@@ -380,8 +380,7 @@ if ! grep -F -x -q "b2sums=('${want%% *}')" "$repo/aur/PKGBUILD"; then
 fi
 cmp -s "$tmp/cached-archive" "$cache/testpkg-1.0.0.tar.gz" || fail "archive modified the caller's SRCDEST file"
 [[ "$(ls -A "$cache")" == testpkg-1.0.0.tar.gz ]] || fail "archive wrote into the caller's SRCDEST"
-[[ -f "$repo/aur/testpkg-1.0.0.tar.gz" ]] || fail "archive left no downloaded source in the output directory"
-rm -f "$repo/aur/testpkg-1.0.0.tar.gz"
+[[ ! -e "$repo/aur/testpkg-1.0.0.tar.gz" ]] || fail "archive left a downloaded tarball behind in the output directory"
 printf "validpgpkeys=('%s')\n" "$KEY" >> "$repo/aur/PKGBUILD.0"
 (
     export PATH="$stub:$PATH" LIB_INSTALL_DIR="$ROOT/lib" PROJECT_ROOT="$repo" AUR_DIR="$repo/aur"

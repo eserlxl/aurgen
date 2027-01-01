@@ -119,6 +119,22 @@ got=$(aur_next_pkgrel "" "" 1.0.0)
 if [[ "$got" != 1 ]]; then
     fail "missing published pkgrel should start at 1, got ${got}"
 fi
+got=$(aur_next_pkgrel 1.0.0 3 1.0.0 "" 1)
+if [[ "$got" != 1 ]]; then
+    fail "epoch bump at same pkgver should reset pkgrel to 1, got ${got}"
+fi
+got=$(aur_next_pkgrel 1.0.0 3 1.0.0 1 1)
+if [[ "$got" != 4 ]]; then
+    fail "same epoch and pkgver should bump pkgrel 3 to 4, got ${got}"
+fi
+got=$(aur_next_pkgrel 1.0.0 3 1.0.0 0 "")
+if [[ "$got" != 4 ]]; then
+    fail "epoch 0 and unset epoch should match and bump pkgrel 3 to 4, got ${got}"
+fi
+got=$(aur_next_pkgrel 1.0.0 3 1.0.0 1 2)
+if [[ "$got" != 1 ]]; then
+    fail "epoch 1 to 2 at same pkgver should reset pkgrel to 1, got ${got}"
+fi
 
 write_pkgbuild "$tmp/set-pkgrel" 1.0.0 1
 for rel in 2 2.1; do
@@ -509,7 +525,10 @@ grep -F -q 'https://aur.archlinux.org/rpc/v5/info/release-demo' "$AUR_RPC_CALLS"
 printf '{"resultcount":1,"results":[{"Version":"1.0.0-4"}]}\n' >| "$AUR_RPC_RESPONSE"
 check_published_pkgrel 5 "AUR RPC (release-demo)"
 printf '{"resultcount":1,"results":[{"Version":"1:1.0.0-4"}]}\n' >| "$AUR_RPC_RESPONSE"
+check_published_pkgrel 1 "AUR RPC (release-demo)"
+sed -i '/^pkgver=/i epoch=1' "$PKGBUILD0"
 check_published_pkgrel 5 "AUR RPC (release-demo)"
+write_pkgbuild "$PKGBUILD0" 1.0.0 1
 printf '{"resultcount":1,"results":[{"Version":"1.0.0-4.1"}]}\n' >| "$AUR_RPC_RESPONSE"
 check_published_pkgrel 5 "AUR RPC (release-demo)"
 write_pkgbuild "$PKGBUILD0" 2.0.0 1
@@ -1021,6 +1040,36 @@ unset artifact_mode
             cmp -s "$art_sig" <(printf 'pre-existing-sig\n') || fail "signing failure changed the previous signature"
         fi
     done
+) || exit 1
+
+# Finding 8: bumping epoch at the same pkgver resets pkgrel to 1 across clone, RPC, and local fallback.
+(
+    ep_dir="$tmp/epoch-aur"
+    ep_clone="$ep_dir/clones/demo"
+    mkdir -p "$ep_dir/aur" "$ep_clone"
+    export OUT_DIR="$ep_dir/aur" AUR_DIR="$ep_dir/aur"
+    export PKGBUILD0="$ep_dir/aur/PKGBUILD.0" PKGBUILD="$ep_dir/aur/PKGBUILD" SRCINFO="$ep_dir/aur/.SRCINFO"
+    export AUR_REPO_DIR="$ep_dir/clones"
+    printf 'aur_integration:\n  aur_repo_dir: %s\n' "$ep_dir/clones" >| "$ep_dir/aur/aurgen.install.yaml"
+    write_pkgbuild "$PKGBUILD0" 1.0.0 1
+    sed -i '/^pkgver=/i epoch=1' "$PKGBUILD0"
+    write_pkgbuild "$ep_clone/PKGBUILD" 1.0.0 3
+    printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 3\n\npkgname = demo\n' >| "$ep_clone/.SRCINFO"
+    # 1. AUR clone published 1.0.0-3 (epoch 0) -> candidate epoch=1 must get pkgrel=1.
+    LIB_INSTALL_DIR="$ROOT/lib" run_aur "$tmp/epoch-clone.err" || fail "epoch bump against clone failed" "$tmp/epoch-clone.err"
+    [[ "$(pkgrel_of "$PKGBUILD")" == 1 ]] || fail "epoch bump against clone should reset pkgrel to 1, got $(pkgrel_of "$PKGBUILD")"
+    # Same epoch=1 published at 1.0.0-3 with changed recipe -> bumps to 4.
+    printf 'pkgbase = demo\n\tpkgver = 1.0.0\n\tpkgrel = 3\n\tepoch = 1\n\npkgname = demo\n' >| "$ep_clone/.SRCINFO"
+    sed -i '/^pkgver=/i epoch=1' "$ep_clone/PKGBUILD"
+    printf '# changed\n' >> "$PKGBUILD0"
+    LIB_INSTALL_DIR="$ROOT/lib" run_aur "$tmp/epoch-same.err" || fail "same epoch against clone failed" "$tmp/epoch-same.err"
+    [[ "$(pkgrel_of "$PKGBUILD")" == 4 ]] || fail "same epoch against clone should bump pkgrel to 4, got $(pkgrel_of "$PKGBUILD")"
+    # 2. Local fallback published 1.0.0-3 (epoch 0) -> candidate epoch=1 gets pkgrel=1.
+    rm -rf "$ep_clone"
+    write_pkgbuild "$PKGBUILD" 1.0.0 3
+    printf 'source=("https://github.com/example/demo/releases/download/v1.0.0/demo-1.0.0.tar.gz")\n' >> "$PKGBUILD"
+    LIB_INSTALL_DIR="$tmp/nolib" run_aur "$tmp/epoch-local.err" || fail "epoch bump against local fallback failed" "$tmp/epoch-local.err"
+    [[ "$(pkgrel_of "$PKGBUILD")" == 1 ]] || fail "epoch bump against local fallback should reset pkgrel to 1, got $(pkgrel_of "$PKGBUILD")"
 ) || exit 1
 
 # Repeated dry runs with no AUR clone and no published aur/PKGBUILD must not count their

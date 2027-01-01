@@ -2390,3 +2390,17 @@ check_refused "hyphen in pkgver" 1.0-0 3
 rm -f "$reconcile_clone/.SRCINFO"
 run_reconcile || fail "mode_git failed with a clone without a .SRCINFO"
 check_pkgrel 2 "clone without a .SRCINFO"
+
+# Finding 8: bumping epoch at the same pkgver in git mode resets pkgrel to 1; same epoch keeps
+# an unchanged recipe's pkgrel and bumps a changed one.
+publish_clone 1.0.0 3
+sed -i '/^pkgver=/i epoch=1' "$PKGBUILD0"
+run_reconcile || fail "mode_git failed on epoch bump"
+check_pkgrel 1 "epoch bump"
+sed -i '/^pkgver=/i epoch=1' "$reconcile_clone/PKGBUILD"
+printf 'pkgbase = demo-git\n\tpkgver = 1.0.0\n\tpkgrel = 3\n\tepoch = 1\n\npkgname = demo-git\n' >| "$reconcile_clone/.SRCINFO"
+run_reconcile || fail "mode_git failed at same epoch with unchanged recipe"
+check_pkgrel 3 "same epoch unchanged recipe"
+sed -i "s/^pkgdesc=.*/pkgdesc='demo, epoch changed'/" "$PKGBUILD0"
+run_reconcile || fail "mode_git failed at same epoch with changed recipe"
+check_pkgrel 4 "same epoch changed recipe"

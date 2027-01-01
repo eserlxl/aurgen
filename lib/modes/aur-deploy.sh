@@ -261,7 +261,7 @@ _aur_deploy_package() {
                 aur_set_keywords "$deploy_name"
             fi
         fi
-    else
+    elif [[ "$AUR_COMMIT_CREATED" == "true" ]]; then
         log "[aur-deploy] Successfully deployed $deploy_name to AUR"
         log "[aur-deploy] Package has been committed to local AUR repository"
         # A stubbed deploy library may lack the sibling helper; the hint then names no package.

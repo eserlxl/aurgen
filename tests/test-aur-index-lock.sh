@@ -261,6 +261,28 @@ gitc revert --continue >/dev/null 2>&1 || fail "test setup: the revert sequence 
 
 # Completing the operations leaves a clone that deploys and pushes again.
 if op="$(aur_clone_operation "$clone")"; then fail "an aborted operation still reported $op"; fi
+
+# Finding 5: deploy, preflight and push refuse a detached HEAD without moving it.
+detached_head="$(git -C "$clone" rev-parse HEAD)"
+gitc checkout -q --detach HEAD
+if ( AUR_GIT_USER_NAME=t AUR_GIT_USER_EMAIL=t@example.com deploy_to_aur demo ) >"$tmp/detached.dep.out" 2>"$tmp/detached.dep.err"; then
+    fail "deploy ran on a detached HEAD"
+fi
+grep -Fq "has a detached HEAD; check out its branch first: git -C $clone switch master" "$tmp/detached.dep.err" \
+    || fail "deploy did not report detached HEAD" "$tmp/detached.dep.err"
+if ( aur_deploy_preflight demo "$PKGBUILD" ) >"$tmp/detached.pre.out" 2>"$tmp/detached.pre.err"; then
+    fail "aur_deploy_preflight passed on a detached HEAD"
+fi
+grep -Fq "has a detached HEAD" "$tmp/detached.pre.err" || fail "preflight did not report detached HEAD" "$tmp/detached.pre.err"
+for dry_run in 1 0; do
+    if ( push_to_aur demo ) >"$tmp/detached.push.out" 2>"$tmp/detached.push.err"; then
+        fail "push ran on a detached HEAD (dry_run=$dry_run)"
+    fi
+    grep -Fq "has a detached HEAD" "$tmp/detached.push.err" || fail "push did not report detached HEAD (dry_run=$dry_run)" "$tmp/detached.push.err"
+done
+[[ "$(git -C "$clone" rev-parse HEAD)" == "$detached_head" ]] || fail "detached HEAD check moved HEAD"
+gitc checkout -q master
+
 ( AUR_GIT_USER_NAME=t AUR_GIT_USER_EMAIL=t@example.com AUR_COMMIT_MESSAGE='Update to {version}' deploy_to_aur demo ) >"$tmp/deploy-ok.out" 2>"$tmp/deploy-ok.err" \
     || fail "deploy failed on an idle clone" "$tmp/deploy-ok.err"
 ( push_to_aur demo ) >"$tmp/push-ok.out" 2>"$tmp/push-ok.err" || fail "push failed on an idle clone" "$tmp/push-ok.err"

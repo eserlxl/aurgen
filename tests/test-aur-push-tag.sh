@@ -165,6 +165,53 @@ for push_env in "" 1; do
     grep -q '^release create v1.0.0 ' "$GH_LOG" || fail "default upload did not create the release" "$GH_LOG"
 done
 
+# 6. Finding 4: without --push-tag, a remote tag on another commit stops upload AND asset reuse;
+# when the remote cannot be asked, release mode keeps today's behavior.
+reset_remote || exit 1
+git -C "$repo" push -q "$bare" HEAD:refs/tags/v1.0.0 || exit 1
+mkdir -p "$GH_STATE/v1.0.0/assets" || exit 1
+echo false > "$GH_STATE/v1.0.0/draft"
+if run_upload; then
+    fail "default upload accepted a remote tag on another commit" "$tmp/upload.out"
+fi
+grep -F -q "Tag v1.0.0 on origin does not match the local commit" "$tmp/upload.err" \
+    || fail "default upload did not name the mismatched remote tag" "$tmp/upload.err"
+release_write_attempted && fail "default upload wrote assets despite mismatched remote tag" "$GH_LOG"
+
+cp "$asset_dir/demo-1.0.0.tar.gz" "$asset_dir/demo-1.0.0.tar.gz.sig" "$GH_STATE/v1.0.0/assets/" || exit 1
+if run_upload; then
+    fail "default reuse accepted a remote tag on another commit" "$tmp/upload.out"
+fi
+grep -F -q "Tag v1.0.0 on origin does not match the local commit" "$tmp/upload.err" \
+    || fail "default reuse did not name the mismatched remote tag" "$tmp/upload.err"
+
+# With --push-tag when assets already exist (reused): mismatched tag refuses, missing tag pushes,
+# unreachable remote fails with today's message.
+if AURGEN_PUSH_TAG_CLI=1 run_upload; then
+    fail "--push-tag reuse accepted a remote tag on another commit" "$tmp/upload.out"
+fi
+grep -F -q "Tag v1.0.0 on origin does not match the local commit" "$tmp/upload.err" \
+    || fail "--push-tag reuse did not name the mismatched remote tag" "$tmp/upload.err"
+
+reset_remote || exit 1
+mkdir -p "$GH_STATE/v1.0.0/assets" || exit 1
+echo false > "$GH_STATE/v1.0.0/draft"
+cp "$asset_dir/demo-1.0.0.tar.gz" "$asset_dir/demo-1.0.0.tar.gz.sig" "$GH_STATE/v1.0.0/assets/" || exit 1
+AURGEN_PUSH_TAG_CLI=1 run_upload || fail "--push-tag reuse failed to push a missing remote tag" "$tmp/upload.err"
+remote_has_tag "$bare" v1.0.0 || fail "--push-tag reuse did not push missing tag v1.0.0" "$tmp/upload.err"
+[[ "$(git -C "$bare" rev-parse refs/tags/v1.0.0)" == "$tag_oid" ]] \
+    || fail "--push-tag reuse pushed the wrong tag object"
+
+# Unreachable remote: default release mode keeps today's behavior; --push-tag reports the error.
+git -C "$repo" remote set-url origin "$tmp/no-such-remote.git" || exit 1
+run_upload || fail "default reuse failed when origin could not be asked" "$tmp/upload.err"
+if AURGEN_PUSH_TAG_CLI=1 run_upload; then
+    fail "--push-tag reuse succeeded when origin could not be asked" "$tmp/upload.out"
+fi
+grep -F -q "Could not check origin for tag v1.0.0" "$tmp/upload.err" \
+    || fail "--push-tag reuse did not keep the unreachable-remote message" "$tmp/upload.err"
+git -C "$repo" remote set-url origin "$bare" || exit 1
+
 # --- aur_check_push_tag and the release archive -----------------------------------
 
 # Run a lib/modes/aur.sh function in a child for $repo with dry_run=$DRY.

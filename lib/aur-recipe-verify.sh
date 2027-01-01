@@ -811,7 +811,6 @@ aur_check_make_targets() {
         return
     fi
     for ref in "refs/tags/v${PKGVER}" "refs/tags/${PKGVER}" HEAD; do
-        [[ "$ref" != HEAD || "${PKG_SOURCE:-release}" != archive ]] || break
         if git_ref=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"$AURGEN_ERROR_LOG"); then
             ref="${ref#refs/tags/}"
             _aur_check_make_commands "$body"

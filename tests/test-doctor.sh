@@ -78,7 +78,7 @@ grep -Fq 'must be sourced, not executed' "$tmp/guard.err" || fail "missing guard
 # Controlled PATH with minimal base tools + stubs (works on Arch and minimal CI).
 base_bin="$tmp/base-bin"
 mkdir -p "$base_bin"
-for tool in bash git getopt awk tr sed grep find basename dirname realpath mkdir rm cp mv cat chmod env cut sort tail head; do
+for tool in bash git getopt awk tr sed grep find basename dirname realpath mkdir rm cp mv cat chmod env cut sort tail head perl; do
     tool_path="$(command -v "$tool" || true)"
     [[ -n "$tool_path" ]] || fail "required host helper missing: $tool"
     ln -sf "$tool_path" "$base_bin/$tool"

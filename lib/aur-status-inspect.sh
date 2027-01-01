@@ -211,7 +211,24 @@ _aur_st_fetch_github() {
         fi
     fi
 
-    local tarball="${pkgname}-${pkgver}.tar.gz"
+    local src_tarball=""
+    src_tarball=$(awk -v tag="$tag" '
+        /^[[:space:]]*source(_[a-zA-Z0-9_]+)?[[:space:]]*=/ {
+            val = $0
+            sub(/^[^=]*=[[:space:]]*/, "", val)
+            sub(/^[^:]*::/, "", val)
+            needle = "/releases/download/" tag "/"
+            pos = index(val, needle)
+            if (pos > 0) {
+                file = substr(val, pos + length(needle))
+                if (file != "" && index(file, "/") == 0 && file !~ /\.(sig|asc)$/) {
+                    print file
+                    exit
+                }
+            }
+        }
+    ' "$SRCINFO" 2>/dev/null)
+    local tarball="${src_tarball:-${PKGNAME:-$pkgname}-${pkgver}.tar.gz}"
     local tarball_url="https://github.com/${gh_owner}/${gh_repo}/releases/download/${tag}/${tarball}"
     local sig_name="${tarball}${sig_ext}"
     local sig_url="${tarball_url}${sig_ext}"
@@ -236,6 +253,11 @@ _aur_st_fetch_github() {
     AUR_ST_GH_RELEASE="${tag} (tarball: ${AUR_ST_GH_TARBALL}, signature: ${AUR_ST_GH_SIGNATURE})"
 }
 
+_aur_same_file_and_mode() {
+    cmp -s -- "$1" "$2" || return 1
+    [[ ( -x "$1" && -x "$2" ) || ( ! -x "$1" && ! -x "$2" ) ]]
+}
+
 _aur_print_file_diff() {
     local label="$1" left="$2" right="$3"
     if ! _aur_safe_clone_artifact "$left"; then
@@ -251,7 +273,13 @@ _aur_print_file_diff() {
         echo "Diff ($label): missing generated artifact${right:+ ($right)}"
         return 0
     elif cmp -s -- "$left" "$right"; then
-        echo "Diff ($label): identical"
+        if [[ -x "$left" && ! -x "$right" ]]; then
+            echo "Diff ($label): mode differs (100755 -> 100644)"
+        elif [[ ! -x "$left" && -x "$right" ]]; then
+            echo "Diff ($label): mode differs (100644 -> 100755)"
+        else
+            echo "Diff ($label): identical"
+        fi
         return 0
     fi
     diff -u -- "$left" "$right" || true
@@ -327,12 +355,12 @@ _aur_st_inspect_deployment() {
         fi
         if [[ -n "${extra_names[$name]:-}" ]]; then
             # A version bump does not imply an extra file change, so name it even then.
-            [[ -f "$src" && -f "$dest" ]] && cmp -s -- "$src" "$dest" && continue
+            [[ -f "$src" && -f "$dest" ]] && _aur_same_file_and_mode "$src" "$dest" && continue
             details+="${details:+, }extra file $(printf '%q' "$name") differs or is missing"
             continue
         fi
         if [[ -f "$src" && -f "$dest" ]]; then
-            cmp -s -- "$src" "$dest" && continue
+            _aur_same_file_and_mode "$src" "$dest" && continue
             case "$name" in
                 PKGBUILD) changed="PKGBUILD differs" ;;
                 .SRCINFO) changed="${changed:-only metadata differs}" ;;

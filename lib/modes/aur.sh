@@ -36,18 +36,31 @@ fi
 . "$_aur_recipe_verify_dir/aur-recipe-verify.sh" || return 1
 unset _aur_recipe_verify_dir
 
-# Same pkgver keeps the published pkgrel and adds one. A new pkgver starts at 1.
+# Same epoch and pkgver keep the published pkgrel and add one. A new epoch or pkgver starts at 1.
+# Usage: aur_next_pkgrel <old_pkgver> <old_pkgrel> <new_pkgver> [old_epoch] [new_epoch]
 aur_next_pkgrel() {
     local old_pkgver="$1"
     local old_pkgrel="$2"
     local new_pkgver="$3"
+    local old_epoch="${4:-0}"
+    local new_epoch="${5:-0}"
+    [[ -n "$old_epoch" ]] || old_epoch=0
+    [[ -n "$new_epoch" ]] || new_epoch=0
     # pkgrel may be N or N.M (makepkg minor release). Only the matched integer reaches
     # arithmetic, so no PKGBUILD text is ever evaluated.
-    if [[ -n "$old_pkgver" && "$old_pkgver" == "$new_pkgver" && "$old_pkgrel" =~ ^([0-9]+)(\.[0-9]+)?$ ]]; then
+    if [[ -n "$old_pkgver" && "$old_epoch" == "$new_epoch" && "$old_pkgver" == "$new_pkgver" && "$old_pkgrel" =~ ^([0-9]+)(\.[0-9]+)?$ ]]; then
         printf '%s\n' "$((10#${BASH_REMATCH[1]} + 1))"
     else
         printf '%s\n' 1
     fi
+}
+
+# Read the first top-level epoch= value of a PKGBUILD; prints nothing when absent.
+_aur_pkgbuild_epoch() {
+    local line
+    line=$(awk '/^[[:space:]]*epoch[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$1") || return 1
+    [[ -n "$line" ]] || return 0
+    _pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$line")")"
 }
 
 # makepkg's pkgrel: N or N.M. Anything else could run as code once a PKGBUILD holding it is sourced.
@@ -88,18 +101,21 @@ aur_set_pkgrel() {
         mv "$1.tmp" "$1"
 }
 
-# The pkgver and pkgrel an AUR clone publishes, read from its .SRCINFO into <pkgver-var> and
-# <pkgrel-var> (empty when the field is missing). Sets nothing and returns 1 without that .SRCINFO,
-# or 2, after an error, when _aur_check_published_version refuses what it holds.
-# Usage: aur_clone_published_version <clone> <pkgver-var> <pkgrel-var>
+# The pkgver, pkgrel, and optional epoch an AUR clone publishes, read from its .SRCINFO into
+# <pkgver-var>, <pkgrel-var>, and [epoch-var] (empty when the field is missing). Sets nothing and
+# returns 1 without that .SRCINFO, or 2, after an error, when _aur_check_published_version refuses
+# what it holds.
+# Usage: aur_clone_published_version <clone> <pkgver-var> <pkgrel-var> [epoch-var]
 aur_clone_published_version() {
-    local _acpv_srcinfo="$1/.SRCINFO" _acpv_pkgver _acpv_pkgrel
+    local _acpv_srcinfo="$1/.SRCINFO" _acpv_pkgver _acpv_pkgrel _acpv_epoch=""
     [[ -f "$_acpv_srcinfo" ]] || return 1
     _acpv_pkgver=$(aur_srcinfo_field pkgver "$_acpv_srcinfo") || _acpv_pkgver=""
     _acpv_pkgrel=$(aur_srcinfo_field pkgrel "$_acpv_srcinfo") || _acpv_pkgrel=""
+    _acpv_epoch=$(aur_srcinfo_field epoch "$_acpv_srcinfo") || _acpv_epoch=""
     _aur_check_published_version "$_acpv_srcinfo" "$_acpv_pkgver" "$_acpv_pkgrel" || return 2
     printf -v "$2" '%s' "$_acpv_pkgver"
     printf -v "$3" '%s' "$_acpv_pkgrel"
+    [[ -z "${4:-}" ]] || printf -v "$4" '%s' "$_acpv_epoch"
 }
 
 # Hash by content so rotating PKGBUILD to PKGBUILD.prev preserves its digest.
@@ -355,6 +371,7 @@ aur_upload_assets() {
     set_signature_ext
     local sig_file="$TARBALL$SIGNATURE_EXT" release_info="" release_id="" existing_names sig_status=1 upload_choice=n
     local -a files=("$TARBALL" "$sig_file")
+    _aur_check_release_remote_tag "$RELEASE_TAG" || return 1
     release_state=existing
     if release_info=$(_aur_release_inventory "$repo"); then
         if [[ "${release_info%%$'\n'*}" == draft ]]; then
@@ -409,6 +426,9 @@ aur_upload_assets() {
             err "[aur] Release $RELEASE_TAG has $sig_file without $TARBALL. Rerun with --overwrite-assets to replace the pair."
             exit 1
         elif (( sig_status == 0 )); then
+            if [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+                AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
+            fi
             log "[aur] Skipped uploading; using existing asset."
             return 0
         else
@@ -592,9 +612,22 @@ _aur_recipe_names_repo() {
 _aur_tag_remote() {
     local -n _tag_remote="$1" _tag_remote_name="$2"
     local override_url="" names_rc=0
-    _aur_load_source_filter || return 1
-    override_url=$(aurgen_owner_override_url) || return 1
-    if [[ -n "$override_url" && "$(pkg_source_mode)" != release ]]; then
+    if declare -F aurgen_owner_override_url >/dev/null 2>&1; then
+        override_url=$(aurgen_owner_override_url) || return 1
+    else
+        # Source in a subshell so project-metadata.sh's set -u does not leak into callers.
+        override_url=$(
+            _meta_dir="${LIB_INSTALL_DIR:-}"
+            if [[ -z "$_meta_dir" || ! -f "$_meta_dir/project-metadata.sh" ]]; then
+                _meta_dir="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")"
+            fi
+            # shellcheck source=../project-metadata.sh
+            # shellcheck disable=SC1091
+            . "$_meta_dir/project-metadata.sh" || exit 1
+            aurgen_owner_override_url
+        ) || return 1
+    fi
+    if [[ -n "$override_url" && "${PKG_SOURCE:-release}" != release ]]; then
         _aur_recipe_names_repo "${PKGBUILD0:-}" "$override_url" || names_rc=$?
         (( names_rc != 1 )) || override_url=""
     fi
@@ -621,6 +654,26 @@ aur_check_push_tag() {
     if (( ${dry_run:-0} )); then
         _aur_tag_remote remote remote_name || return 1
         log "[aur] (dry run) Would push tag ${tag} to ${remote_name}"
+    fi
+}
+
+# Refuse when the local tag and the remote tag point to different commits.
+# Missing remote tags and unreachable remotes keep the existing release-mode behavior.
+# Usage: _aur_check_release_remote_tag <tag>
+_aur_check_release_remote_tag() {
+    local tag="$1" ref="refs/tags/$1" local_oid="" local_commit=""
+    local remote="" remote_name="" remote_oid="" remote_commit="" status=0
+    local_oid=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "$ref" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || return 0
+    [[ -n "$local_oid" ]] || return 0
+    if ! local_commit=$(git -C "$PROJECT_ROOT" rev-parse -q --verify "${local_oid}^{commit}" 2>>"${AURGEN_ERROR_LOG:-/dev/null}") || [[ -z "$local_commit" ]]; then
+        err "[aur] Local tag ${tag} does not point to a commit"
+        return 1
+    fi
+    _aur_tag_remote remote remote_name || return 1
+    _aur_read_remote_tag "$remote" "$ref" remote_oid remote_commit || status=$?
+    if (( status == 0 )) && [[ "$remote_commit" != "$local_commit" ]]; then
+        err "[aur] Tag ${tag} on ${remote_name} does not match the local commit (remote $remote_commit, local $local_commit)"
+        return 1
     fi
 }
 
@@ -1140,8 +1193,8 @@ _aur_fallback_is_aur_recipe() {
     return 1
 }
 
-# Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_PKGVER, OLD_PKGREL, aur_clone,
-# published_pkgbuild and the install baseline for a local fallback.
+# Dynamic scope contract with mode_aur: reads lock_fd, out; sets OLD_EPOCH, OLD_PKGVER, OLD_PKGREL,
+# aur_clone, published_pkgbuild and the install baseline for a local fallback.
 _aur_resolve_published_version() {
     local pkgrel_source="local fallback" published="" published_version="" aur_name="" rpc_name="" clone_rc=0
     if [[ -f "$LIB_INSTALL_DIR/aur-integration.sh" ]]; then
@@ -1182,7 +1235,7 @@ _aur_resolve_published_version() {
             if [[ -f "$aur_clone/.SRCINFO" ]]; then
                 log "[aur] (dry run, offline) AUR clone $aur_clone skipped for pkgrel."
             fi
-        elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL || clone_rc=$?; (( clone_rc != 1 )); then
+        elif aur_clone_published_version "$aur_clone" OLD_PKGVER OLD_PKGREL OLD_EPOCH || clone_rc=$?; (( clone_rc != 1 )); then
             (( clone_rc == 0 )) || { exec {lock_fd}>&-; return 1; }
             pkgrel_source="AUR clone $aur_clone/.SRCINFO"
             published_pkgbuild="$aur_clone/PKGBUILD"
@@ -1191,7 +1244,12 @@ _aur_resolve_published_version() {
         elif [[ "${dry_run:-0}" == 0 ]] && published_version=$(aur_rpc_version "$rpc_name"); then
             pkgrel_source="AUR RPC ($rpc_name)"
             if [[ -n "$published_version" ]]; then
-                published_version="${published_version#*:}"
+                if [[ "$published_version" == *:* ]]; then
+                    OLD_EPOCH="${published_version%%:*}"
+                    published_version="${published_version#*:}"
+                else
+                    OLD_EPOCH=""
+                fi
                 OLD_PKGVER="${published_version%-*}"
                 OLD_PKGREL="${published_version##*-}"
                 _aur_check_published_version "the $pkgrel_source" "$OLD_PKGVER" "$OLD_PKGREL" || { exec {lock_fd}>&-; return 1; }
@@ -1218,6 +1276,7 @@ _aur_resolve_published_version() {
             log "[aur] Ignoring $published for pkgrel: a local or git run left it, not an aur run of ${PKGNAME:-this package}."
         elif [[ -s "$published" ]]; then
             local old_pkgver_line old_pkgrel_line
+            OLD_EPOCH=$(_aur_pkgbuild_epoch "$published") || OLD_EPOCH=""
             old_pkgver_line=$(awk '/^[[:space:]]*pkgver[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
             OLD_PKGVER=$(_pkgbuild_trim_ws "$(_pkgbuild_unquote_pair "$(_pkgbuild_strip_comment "$old_pkgver_line")")")
             old_pkgrel_line=$(awk '/^[[:space:]]*pkgrel[[:space:]]*=/ { line=$0; sub(/^[^=]*=/, "", line); print line; exit }' "$published")
@@ -1325,9 +1384,15 @@ _aur_publish_release_assets() {
     else
         # gh is optional: it only uploads. An asset uploaded by hand is enough.
         : "${dry_run:=0}"
+        if (( ! dry_run )); then
+            _aur_check_release_remote_tag "$RELEASE_TAG" || return 1
+        fi
         if (( asset_status == 2 || offline_probe_skip )); then
             : # The warning above is the dry-run report. A real run already exited.
         elif (( asset_exists == 1 )); then
+            if (( ! dry_run )) && [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+                AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
+            fi
             log "[aur] Release asset found at $TARBALL_URL."
         elif (( dry_run )); then
             warn "[aur] (dry run) Release asset not found at $TARBALL_URL and GitHub CLI (gh) is not installed. A real run stops here until $TARBALL and $TARBALL$SIGNATURE_EXT are uploaded."
@@ -1417,6 +1482,87 @@ _aur_prepare_release_sources() {
     fi
 }
 
+# Symlink local sources from <src-dir> into <dst-dir> for archive checksum updates.
+_aur_stage_archive_local_sources() {
+    local out_abs="$1" src_tmp="$2" entries="" varname entry name
+    _link_local() {
+        local f="$1"
+        [[ -n "$f" && "$f" != /* && "$f" != .. && "$f" != ../* && "$f" != */../* && "$f" != */.. ]] || return 0
+        [[ -e "$out_abs/$f" && ! -e "$src_tmp/$f" ]] || return 0
+        if [[ "$f" == */* ]]; then
+            mkdir -p -- "$src_tmp/${f%/*}" || return 1
+        fi
+        ln -s -- "$out_abs/$f" "$src_tmp/$f" || return 1
+    }
+    for name in "${PKG_LOCAL_SOURCES[@]+"${PKG_LOCAL_SOURCES[@]}"}"; do
+        _link_local "$name" || return 1
+    done
+    # makepkg refuses a PKGBUILD whose install= file is not beside it.
+    for name in "$out_abs/${PKG_INSTALL:-}" "$out_abs"/*.install; do
+        [[ ! -f "$name" ]] || _link_local "${name##*/}" || return 1
+    done
+    if entries=$(_aur_pkgbuild_source_entries "$PKGBUILD" "${PKGNAME:-}" "${PKGVER:-}" 2>/dev/null); then
+        while IFS=$'\t' read -r varname entry; do
+            [[ -n "$varname" && "$varname" != url ]] || continue
+            [[ "$entry" != *://* && "$entry" != *lp:* ]] || continue
+            name="${entry%%::*}"
+            _link_local "$name" || return 1
+        done <<< "$entries"
+    else
+        # Fallback for recipes with syntax the static parser does not evaluate.
+        while IFS= read -r entry; do
+            [[ -n "$entry" && "$entry" != *://* && "$entry" != *lp:* ]] || continue
+            name="${entry%%::*}"
+            _link_local "$name" || return 1
+        done < <(
+            cd -- "$out_abs" 2>/dev/null && makepkg --printsrcinfo 2>/dev/null | awk '
+                /^[[:space:]]*source(_[a-zA-Z0-9_]+)?[[:space:]]*=/ {
+                    sub(/^[^=]*=[[:space:]]*/, "")
+                    print
+                }
+            '
+        )
+    fi
+}
+
+# Download archive sources in an isolated temp directory so neither a shared SRCDEST nor
+# stale tarballs left in aur/ can be reused, while symlinking local sources beside PKGBUILD
+# and leaving any user files in aur/ untouched.
+_aur_update_archive_checksums() {
+    if (( ${dry_run:-0} )); then
+        update_checksums
+        return $?
+    fi
+    local out_abs="$out"
+    [[ "$out_abs" == /* ]] || out_abs="$PWD/$out_abs"
+    (
+        # Wrap updpkgsums so update_checksums (and any test stub for it) still runs,
+        # while the real updpkgsums runs inside a fresh temp dir with an empty SRCDEST.
+        # shellcheck disable=SC2329 # Invoked indirectly by update_checksums
+        updpkgsums() {
+            local src_tmp="" status=0
+            src_tmp=$(mktemp -d "${TMPDIR:-/tmp}/aurgen-archive-sums.XXXXXX") || {
+                err "[aur] Could not create a temporary directory for archive checksums."
+                return 1
+            }
+            [[ "$src_tmp" == /* ]] || src_tmp="$PWD/$src_tmp"
+            (
+                trap 'rm -rf -- "$src_tmp"' EXIT
+                trap 'exit 129' HUP
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                _aur_stage_archive_local_sources "$out_abs" "$src_tmp" || exit 1
+                cp -pT -- "$PKGBUILD" "$src_tmp/PKGBUILD" || exit 1
+                (cd -- "$src_tmp" && SRCDEST="$src_tmp" command updpkgsums "$@") || exit 1
+                cp -T -- "$src_tmp/PKGBUILD" "$PKGBUILD" || exit 1
+            ) || status=$?
+            rm -rf -- "$src_tmp"
+            return "$status"
+        }
+        update_checksums
+    )
+}
+
 # mode_aur holds the output lock until the recipe is ready and publication succeeds.
 _aur_prepare_recipe() {
     : "${dry_run:=0}"
@@ -1433,14 +1579,12 @@ _aur_prepare_recipe() {
             pin_local_source_sums "$PKGBUILD" || return 1
         fi
         if [[ "$source_kind" == "archive" ]]; then
-            # A shared source cache can hold an older archive under the same name; hash the tag's.
-            local -x SRCDEST="$out"
-            update_checksums || return 1
+            _aur_update_archive_checksums || return 1
         fi
     fi
 
     # Keep the published pkgrel when only the proposed bump differs.
-    if [[ -n "$published_pkgbuild" && -f "$published_pkgbuild" && "$OLD_PKGVER" == "$PKGVER" && -n "$OLD_PKGREL" ]]; then
+    if [[ -n "$published_pkgbuild" && -f "$published_pkgbuild" && "${OLD_EPOCH:-0}" == "${NEW_EPOCH:-0}" && "$OLD_PKGVER" == "$PKGVER" && -n "$OLD_PKGREL" ]]; then
         if [[ "${AURGEN_BUMP_PKGREL:-0}" == 1 ]]; then
             log "[aur] AURGEN_BUMP_PKGREL=1: bumping pkgrel although the PKGBUILD may be unchanged"
         elif aur_pkgbuild_unchanged "$PKGBUILD" "$published_pkgbuild" "$OLD_PKGREL" "$published_install_baseline"; then
@@ -1459,12 +1603,18 @@ _aur_prepare_recipe() {
 # refusal leaves aur/ (built packages included) as it was. It writes nothing to the AUR clone.
 # Reads PKGBUILD0, PROJECT_ROOT, PKGNAME, deploy and dry_run; sets PKGVER.
 aur_strict_preflight() {
-    local file_ver="" aur_name="" hooks=""
+    local file_ver="" aur_name="" hooks="" local_tag=""
     extract_pkgbuild_data || return 1
-    if ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/v${PKGVER}" &&
-        ! git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/${PKGVER}"; then
+    if git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/v${PKGVER}"; then
+        local_tag="v${PKGVER}"
+    elif git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/tags/${PKGVER}"; then
+        local_tag="${PKGVER}"
+    else
         err "[aur] --strict: no local tag v${PKGVER} or ${PKGVER}; tag the release first: git tag -a v${PKGVER} -m 'v${PKGVER}'"
         return 1
+    fi
+    if (( ! ${dry_run:-0} )); then
+        _aur_check_release_remote_tag "$local_tag" || return 1
     fi
     if [[ -f "$PROJECT_ROOT/VERSION" ]]; then
         file_ver="$(tr -d '[:space:]' < "$PROJECT_ROOT/VERSION")" || return 1
@@ -1576,7 +1726,7 @@ mode_aur() {
 
     # Dynamic scope contract across _aur_* helpers and aur_upload_assets.
     # shellcheck disable=SC2034
-    local RELEASE_COMMIT="" TARBALL_URL="" OLD_PKGVER="" OLD_PKGREL="" aur_clone="" \
+    local RELEASE_COMMIT="" TARBALL_URL="" OLD_EPOCH="" OLD_PKGVER="" OLD_PKGREL="" NEW_EPOCH="" aur_clone="" \
         published_pkgbuild="" published_install_baseline="" asset_exists=0 assets_uploaded=0 release_state="none"
     # shellcheck disable=SC2034
     local -a uploaded_assets=()
@@ -1595,12 +1745,13 @@ mode_aur() {
     local NEW_PKGREL
     cp -f "$PKGBUILD0" "$PKGBUILD" || { exec {lock_fd}>&-; exit 1; }
     log "[aur] PKGBUILD.0 copied to PKGBUILD. (locked)"
-    NEW_PKGREL=$(aur_next_pkgrel "$OLD_PKGVER" "$OLD_PKGREL" "$PKGVER") || { exec {lock_fd}>&-; exit 1; }
+    NEW_EPOCH=$(_aur_pkgbuild_epoch "$PKGBUILD") || { exec {lock_fd}>&-; exit 1; }
+    NEW_PKGREL=$(aur_next_pkgrel "$OLD_PKGVER" "$OLD_PKGREL" "$PKGVER" "$OLD_EPOCH" "$NEW_EPOCH") || { exec {lock_fd}>&-; exit 1; }
     if [[ -n "$OLD_PKGVER" && -n "$OLD_PKGREL" ]]; then
-        if [[ "$OLD_PKGVER" == "$PKGVER" ]]; then
-            log "[aur] pkgver unchanged ($PKGVER), bumping pkgrel to $NEW_PKGREL. (locked)"
+        if [[ "${OLD_EPOCH:-0}" == "${NEW_EPOCH:-0}" && "$OLD_PKGVER" == "$PKGVER" ]]; then
+            log "[aur] pkgver unchanged (${NEW_EPOCH:+${NEW_EPOCH}:}$PKGVER), bumping pkgrel to $NEW_PKGREL. (locked)"
         else
-            log "[aur] pkgver changed ($OLD_PKGVER -> $PKGVER), setting pkgrel to 1. (locked)"
+            log "[aur] pkgver changed (${OLD_EPOCH:+${OLD_EPOCH}:}$OLD_PKGVER -> ${NEW_EPOCH:+${NEW_EPOCH}:}$PKGVER), setting pkgrel to 1. (locked)"
         fi
     else
         log "[aur] No published version found, setting pkgrel to 1. (locked)"

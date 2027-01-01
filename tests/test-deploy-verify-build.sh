@@ -72,6 +72,10 @@ case "${1:-}" in
             mkdir -p -- "$BUILDDIR/linux-tmpcleaner-git/pkg"
         fi
         [[ -z "${VB_EDIT_FILE:-}" ]] || printf 'edited during the build\n' >> "$VB_EDIT_FILE"
+        [[ -z "${VB_CHMOD_FILE:-}" ]] || chmod "${VB_CHMOD_MODE:--x}" "$VB_CHMOD_FILE"
+        [[ -z "${VB_CHECK_EXEC:-}" ]] || [[ -x "$VB_CHECK_EXEC" ]] || exit 5
+        [[ -z "${VB_CHECK_FILE:-}" ]] || [[ -f "$VB_CHECK_FILE" ]] || exit 6
+        [[ -z "${VB_CHECK_ABSENT:-}" ]] || [[ ! -e "$VB_CHECK_ABSENT" ]] || exit 7
         [[ "${VB_BUILD_FAIL:-0}" == 1 ]] && exit 4
         : > "${PKGDEST:-$PWD}/verify-demo-1-1-any.pkg.tar.zst"
         exit 0
@@ -349,6 +353,49 @@ run deploy-edited --verify-build aur-deploy || fail "--verify-build aur-deploy o
 cmp -s -- "$install_src" <(git -C "$clone" show "HEAD:$install_name") \
     || fail "the commit does not hold the install scriptlet that built" deploy-edited
 expect_no_leftovers deploy-edited
+: > "$build_log"
+
+# Finding 1: toggling +x on a tracked file is visible to --verify-build and committed as 100755;
+# changing its mode during the build stops the deploy before committing the untested mode.
+chmod +x "$repo/aur/verify-note.txt"
+VB_CHECK_EXEC=verify-note.txt run deploy-exec --verify-build aur-deploy \
+    || fail "--verify-build aur-deploy did not see +x on tracked verify-note.txt" deploy-exec
+[[ "$(git -C "$clone" ls-tree HEAD verify-note.txt)" == 100755* ]] \
+    || fail "--verify-build aur-deploy did not commit 100755 for verify-note.txt" deploy-exec
+expect_no_leftovers deploy-exec
+: > "$build_log"
+
+printf '# mode race\n' >> "$repo/aur/PKGBUILD"
+if VB_CHMOD_FILE="$repo/aur/verify-note.txt" VB_CHMOD_MODE=-x run deploy-mode-race --verify-build aur-deploy; then
+    fail "--verify-build aur-deploy committed after verify-note.txt lost +x during the build" deploy-mode-race
+fi
+grep -Fq "The verify-note.txt git staged in $clone differs from the file --verify-build built" "$tmp/deploy-mode-race.err" \
+    || fail "mode change during build was not reported" deploy-mode-race
+[[ "$(git -C "$clone" ls-tree HEAD verify-note.txt)" == 100755* ]] \
+    || fail "refused mode-race deploy changed HEAD's mode" deploy-mode-race
+expect_clone_unchanged deploy-mode-race 6
+expect_no_leftovers deploy-mode-race
+: > "$build_log"
+
+# Now built with -x as it sits, verify-note.txt commits as 100644.
+run deploy-noexec --verify-build aur-deploy || fail "--verify-build aur-deploy after chmod -x failed" deploy-noexec
+[[ "$(git -C "$clone" ls-tree HEAD verify-note.txt)" == 100644* ]] \
+    || fail "--verify-build aur-deploy did not commit 100644 for verify-note.txt" deploy-noexec
+expect_no_leftovers deploy-noexec
+: > "$build_log"
+
+# Finding 6: --verify-build builds HEAD minus stale files overlaid with stage_files, so a local
+# source tracked in the clone (not in aur/ or extra_files) is present and stale hooks are absent.
+printf 'patch bytes\n' > "$clone/tracked.patch"
+printf 'old hook\n' > "$clone/old-stale.install"
+git -C "$clone" add tracked.patch old-stale.install && git -C "$clone" commit -qm "add tracked source and stale hook" || exit 1
+printf '# tracked-source verify\n' >> "$repo/aur/PKGBUILD"
+VB_CHECK_FILE=tracked.patch VB_CHECK_ABSENT=old-stale.install run deploy-head-tree --verify-build aur-deploy \
+    || fail "--verify-build did not materialize tracked.patch from HEAD or kept stale old-stale.install" deploy-head-tree
+[[ "$(clone_commits)" == 9 ]] || fail "deploy-head-tree did not commit" deploy-head-tree
+git -C "$clone" cat-file -e HEAD:tracked.patch || fail "tracked.patch was lost from HEAD" deploy-head-tree
+! git -C "$clone" cat-file -e HEAD:old-stale.install 2>/dev/null || fail "old-stale.install was not removed from HEAD" deploy-head-tree
+expect_no_leftovers deploy-head-tree
 : > "$build_log"
 
 echo "test-deploy-verify-build: all checks passed"

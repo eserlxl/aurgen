@@ -639,6 +639,14 @@ PY
 install_curl_stub 'exit 1'
 
 # Change generated PKGBUILD and .SRCINFO, verify --diff shows diff -u and --json returns exit 3 pending
+# Finding 1: a mode-only (+x) change on a tracked file must also report deploy pending (exit 3) and mode diff.
+chmod +x "$diff_proj/aur/PKGBUILD"
+mode_rc=0
+(cd "$diff_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" -n --diff aur-status) >|"$tmp/diff-mode.out" 2>|"$tmp/diff-mode.err" || mode_rc=$?
+(( mode_rc == 3 )) || { echo "mode-only change exited $mode_rc instead of 3"; cat "$tmp/diff-mode.out" "$tmp/diff-mode.err"; exit 1; }
+grep -Fq 'Diff (PKGBUILD): mode differs (100644 -> 100755)' "$tmp/diff-mode.out" || { echo "--diff did not report PKGBUILD mode change"; cat "$tmp/diff-mode.out"; exit 1; }
+chmod -x "$diff_proj/aur/PKGBUILD"
+
 printf 'pkgname=diffpkg\npkgver=1.0.0\npkgrel=2\n' >| "$diff_proj/aur/PKGBUILD"
 printf 'pkgbase = diffpkg\n\tpkgver = 1.0.0\n\tpkgrel = 2\n' >| "$diff_proj/aur/.SRCINFO"
 diff_rc=0
@@ -1191,6 +1199,18 @@ install_gh_stub "printf '%s\n' \"\$*\" >> \"$tmp/gh-srctag.log\"; exit 1"
 : >| "$tmp/gh-srctag.log"
 (cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-srctag.out" 2>/dev/null || true
 grep -Fq 'GitHub release: rel-2.0.0 (' "$tmp/gh-srctag.out" || { echo "gh-srctag: the probe did not use the source URL tag"; cat "$tmp/gh-srctag.out"; exit 1; }
+cp "$tmp/gh-release.srcinfo" "$gh_proj/aur/.SRCINFO"
+
+# 6c. Finding 9: when pkgbase differs from pkgname, the probe uses the asset filename from
+# .SRCINFO's /releases/download/<tag>/<file> URL rather than pkgbase.
+printf 'pkgbase = ghbase\n\tpkgver = 2.0.0\n\tpkgrel = 1\n\tsource = https://github.com/example/ghpkg/releases/download/v2.0.0/ghpkg-2.0.0.tar.gz\n\tsource = https://github.com/example/ghpkg/releases/download/v2.0.0/ghpkg-2.0.0.tar.gz.sig\n\npkgname = ghpkg\n' >| "$gh_proj/aur/.SRCINFO"
+install_gh_stub 'printf "%s\n%s\n" "ghpkg-2.0.0.tar.gz" "ghpkg-2.0.0.tar.gz.sig"'
+(cd "$gh_proj" && PATH="$stub:$PATH" "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/gh-pkgbase.json" 2>/dev/null || true
+python3 - "$tmp/gh-pkgbase.json" <<'PY' || { echo "gh-pkgbase json invalid"; cat "$tmp/gh-pkgbase.json"; exit 1; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["github_release"] == {"tag": "v2.0.0", "tarball": "present", "signature": "present"}, d["github_release"]
+PY
 cp "$tmp/gh-release.srcinfo" "$gh_proj/aur/.SRCINFO"
 
 # 7. A gh that hangs is cut off, and the HEAD probe gets a time limit too.

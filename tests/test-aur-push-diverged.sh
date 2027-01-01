@@ -770,4 +770,32 @@ if [[ -f "$usage" ]]; then
     exercise_documented_rollback "$usage" "$rb_preview" "$rb_real"
 fi
 
+# Finding 10: an unborn AUR clone whose remote now has commits reports "behind origin"
+# rather than corrupt Git objects, in both fetch and read-only upstream checks.
+(
+    unborn_up="$tmp/unborn-up.git"
+    unborn_clone="$tmp/unborn-aur/demo"
+    unborn_other="$tmp/unborn-other"
+    git init -q --bare -b master "$unborn_up"
+    git clone -q "$unborn_up" "$unborn_clone" 2>/dev/null
+    git clone -q "$unborn_up" "$unborn_other" 2>/dev/null
+    printf 'pkgname=demo\n' > "$unborn_other/PKGBUILD"
+    git -C "$unborn_other" add PKGBUILD && commit_in "$unborn_other" "first upstream"
+    git -C "$unborn_other" push -q origin HEAD:master
+    # shellcheck source=../lib/aur-integration.sh
+    source "$ROOT/lib/aur-integration.sh"
+    # shellcheck disable=SC2034 # Read by _aur_check_deploy_upstream
+    AUR_REPO_DIR="$tmp/unborn-aur" AUR_AUTO_PUSH="false"
+    for mode in read-only fetch; do
+        if _aur_check_deploy_upstream "$unborn_clone" demo "$mode" >|"$tmp/unborn-$mode.out" 2>|"$tmp/unborn-$mode.err"; then
+            fail "unborn clone behind origin passed ($mode)"
+        fi
+        grep -Fq "AUR clone $unborn_clone is behind origin" "$tmp/unborn-$mode.err" \
+            || fail "unborn clone did not report behind origin ($mode)" "$tmp/unborn-$mode.err"
+        if grep -Fq "Cannot verify ancestry" "$tmp/unborn-$mode.err"; then
+            fail "unborn clone misreported corrupt Git objects ($mode)" "$tmp/unborn-$mode.err"
+        fi
+    done
+) || exit 1
+
 echo "PASS test-aur-push-diverged.sh"
