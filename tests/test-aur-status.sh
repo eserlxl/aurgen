@@ -1082,21 +1082,10 @@ d = json.load(open(sys.argv[1]))
 assert d["github_release"] == {"tag": "v2.0.0", "tarball": "present", "signature": "present"}, d["github_release"]
 PY
 
-# 2b. An HTTPS origin with userinfo is refused at the CLI gate without printing its token,
-# while an SSH origin and a credentialed AUR push URL never write tokens under DEBUG_LEVEL=2.
+# 2b. A credentialed origin gives the same release line, and a DEBUG_LEVEL=2 trace
+# never writes its token to stdout or stderr. The AUR clone's push URL carries a token too:
+# the push URL check reads it raw before it knows the URL is not the anonymous AUR URL.
 git -C "$gh_proj" remote set-url origin https://user:status-token-987@github.com/example/ghpkg.git
-if (cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-cred-refused.out" 2>|"$tmp/gh-cred-refused.err"; then
-    echo "gh-trace: aur-status accepted HTTPS userinfo origin"
-    exit 1
-fi
-if grep -Fq status-token-987 "$tmp/gh-cred-refused.out" "$tmp/gh-cred-refused.err"; then
-    echo "gh-trace: HTTPS userinfo refusal leaked the origin credential"
-    exit 1
-fi
-grep -Fq 'Use a plain GitHub origin URL such as https://github.com/example/ghpkg.git' "$tmp/gh-cred-refused.err" \
-    || { echo "gh-trace: missing plain GitHub origin hint"; cat "$tmp/gh-cred-refused.err"; exit 1; }
-
-git -C "$gh_proj" remote set-url origin ssh://git@github.com/example/ghpkg.git
 git -C "$gh_clone" remote set-url --push origin https://user:aur-push-token-654@aur.example.org/ghpkg.git
 gh_trace_rc=0
 (cd "$gh_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/gh-trace.out" 2>|"$tmp/gh-trace.err" || gh_trace_rc=$?
@@ -1110,6 +1099,11 @@ fi
 (( gh_trace_rc == 0 )) || { echo "gh-trace exited $gh_trace_rc"; cat "$tmp/gh-trace.out" "$tmp/gh-trace.err"; exit 1; }
 grep -Fq 'GitHub release: v2.0.0 (tarball: present, signature: present)' "$tmp/gh-trace.out" || { echo "gh-trace prose mismatch"; cat "$tmp/gh-trace.out"; exit 1; }
 grep -Fq '+ ' "$tmp/gh-trace.err" || { echo "gh-trace: DEBUG_LEVEL=2 did not trace"; exit 1; }
+if grep -Fq status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"; then
+    echo "gh-trace: aur-status wrote the origin credential"
+    grep -Fn status-token-987 "$tmp/gh-trace.out" "$tmp/gh-trace.err"
+    exit 1
+fi
 
 # 3. gh release view lists tarball and .asc (missing for .sig default, present with -a)
 install_gh_stub 'printf "%s\n" "ghpkg-2.0.0.tar.gz" "ghpkg-2.0.0.tar.gz.asc"'

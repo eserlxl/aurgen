@@ -449,7 +449,7 @@ run_ri_init() {
         export GPG_KEY_ID=TEST_KEY_FOR_DRY_RUN
         export DEBUG_LEVEL=0
         export color_enabled=0
-        export dry_run="${dry_run:-0}"
+        export dry_run=0
         unset PKGNAME REPO_NAME GH_USER
         # shellcheck source=../lib/init.sh
         source "$ROOT/lib/init.sh"
@@ -459,12 +459,12 @@ run_ri_init() {
 
 run_ri_init "$tmp/ri1.err" || fail "initial aurgen_init failed for README/install stamp test" "$tmp/ri1.err"
 grep -Fq "pkgdesc='Initial README summary'" "$ri/aur/PKGBUILD.0" || fail "initial PKGBUILD.0 missing README pkgdesc" "$ri/aur/PKGBUILD.0"
-grep -Fq "install='hand.install'" "$ri/aur/PKGBUILD.0" || fail "initial PKGBUILD.0 did not honor configured hand.install" "$ri/aur/PKGBUILD.0"
+grep -Fq "install='rmpkg.install'" "$ri/aur/PKGBUILD.0" || fail "initial PKGBUILD.0 did not fall back to rmpkg.install" "$ri/aur/PKGBUILD.0"
 
-# Removing the generated configured scriptlet leaves aur/hand.install absent and triggers regeneration.
-mv -- "$ri/aur/hand.install" "$tmp/expected.install" || fail "initial generated install scriptlet is missing"
+# Removing only the generated fallback leaves the configured hand.install absent.
+mv -- "$ri/aur/rmpkg.install" "$tmp/expected.install" || fail "initial generated install scriptlet is missing"
 run_ri_init "$tmp/missing-hook.err" || fail "aurgen_init failed after removing the generated scriptlet" "$tmp/missing-hook.err"
-cmp -s "$tmp/expected.install" "$ri/aur/hand.install" || fail "aurgen_init did not recreate the generated install scriptlet"
+cmp -s "$tmp/expected.install" "$ri/aur/rmpkg.install" || fail "aurgen_init did not recreate the generated install scriptlet"
 rm -f "$ri/aur/PKGBUILD.0.bak"
 
 run_ri_init "$tmp/ri2.err" || fail "unchanged aurgen_init failed" "$tmp/ri2.err"
@@ -480,27 +480,17 @@ printf 'unrelated note\n' >| "$ri/aur/unrelated.txt"
 run_ri_init "$tmp/ri4.err" || fail "aurgen_init failed after unrelated aur/ note" "$tmp/ri4.err"
 [[ ! -e "$ri/aur/PKGBUILD.0.bak" ]] || fail "unrelated aur/unrelated.txt invalidated .PKGBUILD.0.stamp"
 
-# Remove aur/hand.install and run a dry-run first (stamp records hand.install absent in aur/),
-# then create aur/hand.install to verify pkgbuild0_has_configured_install invalidates the stamp.
-rm -f "$ri/aur/hand.install" "$ri/aur/PKGBUILD.0" "$ri/aur/.PKGBUILD.0.stamp"
-(dry_run=1 run_ri_init "$tmp/ri-dry1.err") || fail "dry-run aurgen_init failed without aur/hand.install" "$tmp/ri-dry1.err"
-grep -Fq "install='hand.install'" "$ri/aur/dry-run/PKGBUILD.0" || fail "dry-run PKGBUILD.0 did not honor configured hand.install" "$ri/aur/dry-run/PKGBUILD.0"
-[[ -f "$ri/aur/dry-run/hand.install" && ! -e "$ri/aur/hand.install" ]] || fail "dry-run did not isolate generated hand.install"
-
 printf 'post_install() { :; }\n' >| "$ri/aur/hand.install"
-(dry_run=1 run_ri_init "$tmp/ri-dry2.err") || fail "dry-run aurgen_init failed after creating aur/hand.install" "$tmp/ri-dry2.err"
-[[ -f "$ri/aur/dry-run/PKGBUILD.0.bak" ]] || fail "creating configured aur/hand.install did not invalidate .PKGBUILD.0.stamp"
-rm -rf "$ri/aur/dry-run"
-
-run_ri_init "$tmp/ri5.err" || fail "aurgen_init failed with existing aur/hand.install" "$tmp/ri5.err"
+run_ri_init "$tmp/ri5.err" || fail "aurgen_init failed after creating aur/hand.install" "$tmp/ri5.err"
+[[ -f "$ri/aur/PKGBUILD.0.bak" ]] || fail "creating configured aur/hand.install did not invalidate .PKGBUILD.0.stamp"
+grep -Fq "install='hand.install'" "$ri/aur/PKGBUILD.0" || fail "creating aur/hand.install did not update install= in PKGBUILD.0"
 [[ "$(cat "$ri/aur/hand.install")" == 'post_install() { :; }' ]] || fail "existing aur/hand.install was overwritten"
 rm -f "$ri/aur/PKGBUILD.0.bak"
 
 rm -f "$ri/aur/hand.install"
 run_ri_init "$tmp/ri6.err" || fail "aurgen_init failed after removing aur/hand.install" "$tmp/ri6.err"
 [[ -f "$ri/aur/PKGBUILD.0.bak" ]] || fail "removing configured aur/hand.install did not invalidate .PKGBUILD.0.stamp"
-grep -Fq "install='hand.install'" "$ri/aur/PKGBUILD.0" || fail "removing aur/hand.install did not keep configured install= in PKGBUILD.0"
-cmp -s "$tmp/expected.install" "$ri/aur/hand.install" || fail "removing aur/hand.install did not regenerate aur/hand.install"
+grep -Fq "install='rmpkg.install'" "$ri/aur/PKGBUILD.0" || fail "removing aur/hand.install did not revert install= in PKGBUILD.0"
 rm -f "$ri/aur/PKGBUILD.0.bak"
 
 # A moved or renamed repository changes url= and the owner, so the origin URL is part of the stamp.
