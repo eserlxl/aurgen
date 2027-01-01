@@ -147,6 +147,17 @@ EOF
 run_detect "$repo"
 assert_deps "$(cat "$tmp/out")" "meson ninja "
 
+# One letter in a sentence is not a package.
+repo="$tmp/required-sentence"
+mkdir -p "$repo"
+cat > "$repo/README.md" <<'EOF'
+## Requirements
+Required: a C compiler, ninja
+EOF
+run_detect "$repo"
+[[ " $(cat "$tmp/out") " != *" "[a-z]" "* ]] || fail "one letter became a package: [$(cat "$tmp/out")]"
+grep -qw ninja "$tmp/out" || fail "a sentence hid the next name: [$(cat "$tmp/out")]"
+
 # Every backticked Required name counts. Optional names are not makedepends.
 repo="$tmp/required-backticks"
 mkdir -p "$repo"

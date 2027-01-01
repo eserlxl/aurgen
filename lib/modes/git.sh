@@ -755,13 +755,46 @@ _git_refresh_srcinfo() {
     _AURGEN_ARTIFACTS_COMMITTED=1
 }
 
-_git_restore_pkgbuild() {
-    local _git_backup="$1" _git_dest="$2"
-    if ! mv -fT -- "$_git_backup" "$_git_dest"; then
-        rm -f -- "$_git_backup"
-        err "[git] Failed to restore $_git_dest after build or metadata failure."
-        return 1
+# A killed build needs a complete pair for recover, even on the first run.
+_git_prepare_build_recovery() {
+    local name saved
+    if [[ -z "$build_recovery" ]]; then
+        build_recovery=$(mktemp -d -- "$out/.aurgen-recovery.XXXXXX") || return 1
     fi
+    [[ ! -f "$build_recovery/PKGBUILD" || ! -f "$build_recovery/.SRCINFO" ]] || return 0
+    for name in PKGBUILD .SRCINFO; do
+        [[ -f "$build_recovery/$name" ]] || continue
+        saved=$(aurgen_keep_copy "$build_recovery/$name" "$out/${name#.}.saved") || return 1
+        warn "[git] Saved the unpaired $name as $out/$saved."
+        rm -- "$build_recovery/$name" || return 1
+    done
+    _aurgen_replace_file_from "$PKGBUILD" "$build_recovery/PKGBUILD" "$out" &&
+        _aurgen_replace_file_from "$SRCINFO" "$build_recovery/.SRCINFO" "$out"
+}
+
+_git_finish_build() {
+    local status="$1" finished
+    trap '' HUP INT TERM
+    # generate_srcinfo publishes by rename. A signal after that rename already
+    # has a matching pair, even if the shell has not seen mv return yet.
+    if (( status )) && [[ "$SRCINFO" -ef "/dev/fd/$initial_metadata" ]]; then
+        if ! _aurgen_replace_file_from "$PKGBUILD_TEMPLATE" "$PKGBUILD"; then
+            _AURGEN_RECOVERY_DIR=""
+            err "[git] Failed to restore $PKGBUILD. Backups retained in $build_recovery. Run 'aurgen recover'."
+            exit "$status"
+        fi
+    fi
+    exec {initial_metadata}<&-
+    if (( _AURGEN_ARTIFACTS_COMMITTED )); then
+        # A kill during recursive deletion must not expose half a pair to recover.
+        _AURGEN_RECOVERY_DIR=""
+        finished=$(mktemp -d -- "$out/.aurgen-finished.XXXXXX") || exit 1
+        mv -fT -- "$build_recovery" "$finished" || exit 1
+        rm -rf -- "$finished" || exit 1
+    fi
+    (( ! status )) || exit "$status"
+    trap - HUP INT TERM
+    eval "$signal_traps"
 }
 
 # The value of the first top-level <key>= line of a PKGBUILD, unquoted; empty when absent.
@@ -930,14 +963,13 @@ mode_git() {
     log "[git] PKGBUILD.git generated and copied to PKGBUILD."
     _git_generate_srcinfo || { exec {lock_fd}>&-; exit 1; }
     if [[ "${build_only:-0}" == 1 && "${dry_run:-0}" == 0 ]]; then
-        local pkgbuild_dir saved_pkgbuild="" build_status=0 refresh_status=0
-        pkgbuild_dir=$(dirname -- "$PKGBUILD") || { exec {lock_fd}>&-; exit 1; }
-        saved_pkgbuild=$(mktemp -- "${pkgbuild_dir%/}/.aurgen-pkgbuild.XXXXXX") || { exec {lock_fd}>&-; exit 1; }
-        if ! cp -pT -- "$PKGBUILD" "$saved_pkgbuild"; then
-            rm -f -- "$saved_pkgbuild"
-            exec {lock_fd}>&-
-            exit 1
-        fi
+        local build_recovery="${_AURGEN_RECOVERY_DIR:-}" initial_metadata signal_traps build_status=0
+        _git_prepare_build_recovery || exit 1
+        exec {initial_metadata}<"$SRCINFO" || exit 1
+        signal_traps=$(trap -p HUP INT TERM)
+        trap '_git_finish_build 129' HUP
+        trap '_git_finish_build 130' INT
+        trap '_git_finish_build 143' TERM
         # Defer the deployment hint until .SRCINFO reflects makepkg's final pkgver.
         (
             exec {lock_fd}>&-
@@ -945,18 +977,10 @@ mode_git() {
             _install_pkg_next_command() { :; }
             install_pkg "git"
         ) || build_status=$?
-        if (( build_status != 0 )); then
-            _git_restore_pkgbuild "$saved_pkgbuild" "$PKGBUILD" || true
-            exec {lock_fd}>&-
-            exit "$build_status"
+        if (( build_status == 0 )); then
+            _git_refresh_srcinfo || build_status=$?
         fi
-        _git_refresh_srcinfo || refresh_status=$?
-        if (( refresh_status != 0 )); then
-            _git_restore_pkgbuild "$saved_pkgbuild" "$PKGBUILD" || true
-            exec {lock_fd}>&-
-            exit "$refresh_status"
-        fi
-        rm -f -- "$saved_pkgbuild"
+        _git_finish_build "$build_status"
         exec {lock_fd}>&-
         _install_pkg_next_command git
     else

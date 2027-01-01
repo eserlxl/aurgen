@@ -43,9 +43,17 @@ _import_recipe_unimported() {
 # committed blob. Read-only queries; outside a work tree the recipe is
 # unrecoverable.
 _import_recipe_in_git() {
+    local dir="$1"
+    local -a files=(PKGBUILD)
+    [[ ! -e "$dir/.SRCINFO" && ! -L "$dir/.SRCINFO" ]] || files+=(.SRCINFO)
+    _import_files_in_git "$dir" "${files[@]}"
+}
+
+_import_files_in_git() {
     local dir="$1" file entry blob have
-    for file in PKGBUILD .SRCINFO; do
-        [[ "$file" == PKGBUILD || -e "$dir/$file" || -L "$dir/$file" ]] || continue
+    local -x GIT_LITERAL_PATHSPECS=1
+    shift
+    for file in "$@"; do
         entry=$(GIT_OPTIONAL_LOCKS=0 git -C "$dir" ls-files -v --error-unmatch -- "$file" 2>/dev/null) || return 1
         [[ "$entry" == "H $file" ]] || return 1
         GIT_OPTIONAL_LOCKS=0 git -C "$dir" diff --quiet --no-ext-diff --no-textconv HEAD -- "$file" >/dev/null 2>&1 || return 1
@@ -816,21 +824,16 @@ _import_prepare_lines() {
     done < <(_import_fn_lines "$1")
 }
 
-# Commands in check(). A cd into the source root is dropped, also as a relative
-# first cd (cd "$pkgname-$pkgver"). A deeper cd is kept as cd <rest>, relative
-# to that root.
+# Generation already enters the source tree. Only the first command can
+# rely on that cd; a later one may return from a subdirectory.
 _import_check_command() {
     local LC_ALL=C
-    local line cmd="" extra place chained_place seen_cd=0
+    local line cmd="" extra place chained_place first=1
     local -a cmds=()
     while IFS= read -r line; do
-        if [[ "$line" == cd[[:space:]]* ]]; then
-            place="$line" chained_place="${line%%&&*}"
-            if (( ! seen_cd )); then
-                place="$(_import_first_cd_line "$place")"
-                chained_place="$(_import_first_cd_line "$chained_place")"
-            fi
-            seen_cd=1
+        if (( first )) && [[ "$line" == cd[[:space:]]* ]]; then
+            place="$(_import_first_cd_line "$line")"
+            chained_place="$(_import_first_cd_line "${line%%&&*}")"
             place="$(_import_named_cd_place "$place")"
             if [[ "$place" == other && "$line" == *'&&'* ]]; then
                 chained_place="$(_import_named_cd_place "$chained_place")"
@@ -840,10 +843,11 @@ _import_check_command() {
                 esac
             fi
             case "$place" in
-                root) continue ;;
+                root) first=0; continue ;;
                 sub[[:space:]]*) line="cd ${place#sub }" ;;
             esac
         fi
+        first=0
         cmds+=("$line")
     done < <(_import_fn_lines "$1")
     (( ${#cmds[@]} )) || return 0
@@ -881,7 +885,7 @@ _import_check_command() {
 # Check config_import's expanded sources against the shapes generation emits.
 # Only a release tarball can have a companion, its .sig or .asc at the same URL.
 _import_source_kind() {
-    local i item url name repo kind primary release_url="" signature=0 failed=0
+    local i item url name repo kind primary branch="" release_url="" signature=0 failed=0
     local upstream="${pkg_url%/}"
     local tarball="$pkg_name-$pkg_ver.tar.gz" repo_tarball="$archive_repo-$pkg_ver.tar.gz"
     local -A first=()
@@ -915,6 +919,13 @@ _import_source_kind() {
             git+*.git|git+*.git'#branch='*)
                 [[ "$item" == "$url" ]] || continue
                 repo="${url%%#*}"
+                if [[ "$url" == *'#branch='* ]]; then
+                    branch="${url#*#branch=}"
+                    if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+                        printf '[config] Cannot import %s: invalid Git branch in %s\n' "$pkgbuild" "$item" >&2
+                        return 1
+                    fi
+                fi
                 kind=release
                 ;;
             *) continue ;;
@@ -958,7 +969,7 @@ _import_source_kind() {
             "$repo" "$pkg_ver" "$repo" "$pkg_ver" "$repo" "$pkg_ver" "$tarball" "$repo" >&2
     fi
     (( ! failed )) || return 1
-    printf '%s\n' "$kind"
+    printf '%s\n' "$kind${branch:+ $branch}"
 }
 
 # makepkg starts build() in $srcdir. Compare the first cd by its destination
@@ -1143,7 +1154,7 @@ config_import() {
     local pkg_name="" pkg_ver="" pkg_desc="" pkg_url="" pkg_epoch="" pkg_install=""
     local package_fn="" check_fn="" prepare_fn="" build_fn="" check_cmd="" default_check=""
     local fn origin_url="" default_gh_url="" archive_repo
-    local source_kind="" runtime_deps="" dep="" doc="" block="" status=0
+    local source_kind="" git_branch="" runtime_deps="" dep="" doc="" block="" status=0
     local -a arch=() license=() depends=() optdepends=() makedepends=() checkdepends=()
     local -a conflicts=() groups=() provides=() replaces=() options=() backup=() sources=() source_keys=()
     local -a install_vars=() post_package=() prepare=() validpgpkeys=() kept=() detected_deps=()
@@ -1236,7 +1247,8 @@ config_import() {
             default_gh_url="https://github.com/${BASH_REMATCH[1]}/$archive_repo"
         fi
     fi
-    source_kind="$(_import_source_kind)" || return 1
+    output="$(_import_source_kind)" || return 1
+    read -r source_kind git_branch <<< "$output"
 
     if (( ${#helpers[@]} )); then
         _import_load_detector
@@ -1373,6 +1385,8 @@ config_import() {
         [[ -n "$block" ]] && doc+="$block"$'\n'
     fi
     block="$(_import_yaml_scalar source "$source_kind")"
+    [[ -n "$block" ]] && doc+="$block"$'\n'
+    block="$(_import_yaml_scalar git_branch "$git_branch")"
     [[ -n "$block" ]] && doc+="$block"$'\n'
     if (( ${#depends[@]} )); then
         block="$(_import_yaml_list depends "${depends[@]}")"

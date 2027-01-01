@@ -202,10 +202,9 @@ rm -rf -- "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/PKGBUILD.prev" "$AUR
 # mode_clean and bin/aurgen call cleanup inside an '|| exit 1' list, where errexit is off:
 # every removal that fails must still fail cleanup, so packaging and clean stop there.
 for blocked in PKGBUILD PKGBUILD.git .SRCINFO example-1.0-1-any.pkg.tar.zst \
-    keep-recipe:PKGBUILD.git dry-run:a-stale.install; do
-    blocked_out="$AUR_DIR" blocked_arg=""
+    dry-run:a-stale.install; do
+    blocked_out="$AUR_DIR"
     case "$blocked" in
-        keep-recipe:*) blocked_arg=keep-recipe ;;
         dry-run:*) blocked_out="$AUR_DIR/dry-run" ;;
     esac
     blocked_name="${blocked#*:}"
@@ -213,7 +212,7 @@ for blocked in PKGBUILD PKGBUILD.git .SRCINFO example-1.0-1-any.pkg.tar.zst \
     # A later scriptlet that does go must not hide the earlier failure.
     [[ "$blocked" != dry-run:* ]] || : >| "$blocked_out/z.install"
     blocked_status=0
-    ( set -e; OUT_DIR="$blocked_out" cleanup "" "$blocked_arg" || exit 1 ) >/dev/null 2>&1 || blocked_status=$?
+    ( set -e; OUT_DIR="$blocked_out" cleanup || exit 1 ) >/dev/null 2>&1 || blocked_status=$?
     if (( blocked_status == 0 )); then
         echo "cleanup succeeded when $blocked_out/$blocked_name could not be removed ($blocked)"
         exit 1
@@ -453,10 +452,22 @@ if ! grep -Fq "'aurgen config import'" "$tmp/clean-unimported.out"; then
     cat "$tmp/clean-unimported.out"
     exit 1
 fi
-if [[ -e "$AUR_DIR/example-1.0.0.tar.gz" || -e "$AUR_DIR/PKGBUILD.git" || -e "$AUR_DIR/dry-run/PKGBUILD" ]]; then
+if [[ -e "$AUR_DIR/example-1.0.0.tar.gz" || ! -e "$AUR_DIR/PKGBUILD.git" || -e "$AUR_DIR/dry-run/PKGBUILD" ]]; then
     echo "mode_clean kept generated output beside an unimported recipe"
     exit 1
 fi
+
+mv "$AUR_DIR/PKGBUILD" "$AUR_DIR/PKGBUILD.git"
+ln -s PKGBUILD.git "$AUR_DIR/PKGBUILD"
+mv "$AUR_DIR/.SRCINFO" "$AUR_DIR/example-1.0.tar.gz"
+ln -s example-1.0.tar.gz "$AUR_DIR/metadata.pkg.tar.zst"
+ln -s metadata.pkg.tar.zst "$AUR_DIR/.SRCINFO"
+( set -e; mode_clean ) >| "$tmp/clean-links.out" 2>&1 || { cat "$tmp/clean-links.out"; exit 1; }
+cmp -s "$AUR_DIR/PKGBUILD" <(printf 'hand pkgbuild\n') || { echo "clean broke the recipe link"; exit 1; }
+cmp -s "$AUR_DIR/.SRCINFO" <(printf 'hand srcinfo\n') || { echo "clean broke the metadata chain"; exit 1; }
+rm "$AUR_DIR/PKGBUILD" "$AUR_DIR/.SRCINFO" "$AUR_DIR/metadata.pkg.tar.zst"
+mv "$AUR_DIR/PKGBUILD.git" "$AUR_DIR/PKGBUILD"
+mv "$AUR_DIR/example-1.0.tar.gz" "$AUR_DIR/.SRCINFO"
 
 # Generation with an alternate config (aurgen -c ci/aurgen.install.yaml aur)
 # leaves aur/PKGBUILD.0 but no aur/aurgen.install.yaml: a bare clean still
@@ -514,6 +525,9 @@ printf 'package:\n  name: example\n' >| "$AUR_DIR/aurgen.install.yaml"
 ( set -e; mode_clean ) >| "$tmp/clean-imported.out" 2>&1 || { echo "mode_clean failed with a config"; cat "$tmp/clean-imported.out"; exit 1; }
 for f in PKGBUILD .SRCINFO PKGBUILD.prev .SRCINFO.prev; do
     [[ ! -e "$AUR_DIR/$f" ]] || { echo "mode_clean left $f behind with a config"; exit 1; }
+done
+for f in PKGBUILD .SRCINFO PKGBUILD.prev .SRCINFO.prev; do
+    grep -qs '^gen ' "$AUR_DIR/${f#.}.saved"* || { echo "clean lost the original $f"; exit 1; }
 done
 if grep -Fq 'config import' "$tmp/clean-imported.out"; then
     echo "mode_clean named config import although a config exists"

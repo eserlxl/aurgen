@@ -635,4 +635,14 @@ for link_kind in symlink hardlink; do
     cp -- aur/{PKGBUILD,.SRCINFO,demo.install} "$tmp/published/"
 done
 
+set_notice 'alternate message'
+mv aur/aurgen.install.yaml alternate.yaml
+printf 'package:\n  install: demo.install\n' > aur/aurgen.install.yaml
+printf 'post_install() { echo manual; }\n' >| "$scriptlet"
+run_git_mode || fail "could not select a maintained hook"
+if run_git_mode -c alternate.yaml || ! grep -Fq 'demo.install' "$tmp/recovery.log"; then
+    fail "alternate generation did not refuse the maintained hook"
+fi
+[[ "$(run_hook post_install)" == manual ]] || fail "alternate generation replaced the default hook"
+
 echo 'install scriptlet tests passed'

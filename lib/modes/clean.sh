@@ -56,23 +56,6 @@ _clean_test_report() {
     rm -f -- "$report"
 }
 
-# Replace a file via a fresh sibling so symlinks and hard links never route writes outside.
-_aurgen_replace_file_from() {
-    local src="$1" dest="$2" dir='.' name="$2" staged
-    [[ -n "$dest" ]] || return 1
-    if [[ "$dest" == */* ]]; then
-        dir="${dest%/*}"
-        name="${dest##*/}"
-        [[ -n "$dir" ]] || dir='/'
-    fi
-    [[ -n "$name" && "$name" != . && "$name" != .. ]] || return 1
-    staged=$(mktemp -- "${dir%/}/.${name#.}.XXXXXX") || return 1
-    if ! cp -pT -- "$src" "$staged" || ! mv -fT -- "$staged" "$dest"; then
-        rm -f -- "$staged"
-        return 1
-    fi
-}
-
 # Set the named array to the release tarballs and signatures in <dir> that aurgen
 # generates: <pkgname>-*.tar.gz and its .sig/.asc. package.local_sources and
 # aur_integration.extra_files are maintainer files kept in aur/ under names that
@@ -121,6 +104,17 @@ _clean_built_packages() {
     done
 }
 
+_clean_save_recipe() {
+    aurgen_keep_changed "$1" recipe "${2:-$1/}" PKGBUILD .SRCINFO PKGBUILD.git PKGBUILD.prev .SRCINFO.prev
+}
+
+_clean_protect_recipe() {
+    local -n files="$2"
+    # shellcheck disable=SC2034 # Output nameref.
+    files=([PKGBUILD]=1 [PKGBUILD.git]=1 [.SRCINFO]=1 [PKGBUILD.prev]=1 [.SRCINFO.prev]=1)
+    _aurgen_protect_symlink_chains "$1" "$2" clean
+}
+
 # --- Cleanup lingering lock and generated files at script start or before modes ---
 cleanup() {
     # Leave .aurgen.lock. Unlinking it lets a second run flock a new inode.
@@ -135,6 +129,12 @@ cleanup() {
     local -a release_files=() built_packages=()
     aurgen_release_files "$out" release_files || return 1
     _clean_built_packages "$out" built_packages || return 1
+    local -A kept_recipe=()
+    if [[ "$keep_recipe" == keep-recipe ]]; then
+        _clean_protect_recipe "$out" kept_recipe || return 1
+    elif [[ -z "$keep_recipe" ]]; then
+        _clean_save_recipe "$out" || return 1
+    fi
     # Older standalone callers use a dedicated directory for timestamped logs.
     # Only completed run manifests identify reports in the shared test root.
     if [[ "${AURGEN_KEEP_PREV:-}" != 1 && -d "$test_dir" && ! "$test_dir" -ef "$AUR_DIR/test" ]]; then
@@ -147,10 +147,8 @@ cleanup() {
             done
         fi
     fi
-    if [[ "$keep_recipe" == keep-recipe ]]; then
-        rm -f -- "$out/PKGBUILD.git" || return 1
-    else
-        if [[ "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
+    if [[ "$keep_recipe" != keep-recipe ]]; then
+        if [[ -z "$keep_recipe" && "${AURGEN_KEEP_PREV:-}" != 1 ]]; then
             if [[ -f "$out/PKGBUILD" ]]; then
                 _aurgen_replace_file_from "$out/PKGBUILD" "$out/PKGBUILD.prev" || return 1
             fi
@@ -160,14 +158,11 @@ cleanup() {
         fi
         rm -f -- "$out/PKGBUILD" "$out/PKGBUILD.git" "$out/.SRCINFO" || return 1
     fi
-    # Remove the generated tarballs and signatures; maintainer files of the same name stay.
-    if (( ${#release_files[@]} )); then
-        rm -f -- "${release_files[@]}" || return 1
-    fi
-    # Remove the built packages; maintainer files named like one stay.
-    if (( ${#built_packages[@]} )); then
-        rm -f -- "${built_packages[@]}" || return 1
-    fi
+    local file
+    for file in "${release_files[@]}" "${built_packages[@]}"; do
+        [[ -z "${kept_recipe[${file##*/}]:-}" ]] || continue
+        rm -f -- "$file" || return 1
+    done
     if [[ "$out" == "$AUR_DIR/dry-run" ]]; then
         # aurgen_init already wrote this run's scriptlet next to the dry-run PKGBUILD.0;
         # keep the one it names and drop only stale copies.
@@ -337,17 +332,34 @@ mode_clean() {
     local -a pending=()
     aurgen_release_files "$out" pending || exit 1
     _clean_built_packages "$out" pending || exit 1
+    if [[ -z "$keep_recipe" ]]; then
+        _clean_save_recipe "$out" || exit 1
+    else
+        local -A protected=()
+        _clean_protect_recipe "$out" protected || exit 1
+    fi
+    _clean_save_recipe "$dry" "$out/dry-run." || exit 1
+    aurgen_keep_changed "$dry" template "$out/dry-run." PKGBUILD.0.bak || exit 1
     warn "[clean] Removing generated files and directories..."
     _clean_build_dirs || exit 1
     _clean_test_reports "$test_dir" || exit 1
-    cleanup "$test_dir" "$keep_recipe" || exit 1
+    cleanup "$test_dir" "${keep_recipe:-clean}" || exit 1
     if [[ -n "$keep_recipe" ]]; then
         warn "[clean] Kept $AUR_DIR/PKGBUILD and .SRCINFO: aurgen has not imported them yet; run 'aurgen config import' to adopt the recipe."
     else
         rm -f "$out/PKGBUILD.prev" "$out/.SRCINFO.prev"
+        if aurgen_checksum_matches "$out/.aurgen-recipe.sha256" '# aurgen outputs'; then
+            rm -f -- "$out/.aurgen-recipe.sha256"
+        fi
     fi
     # Dry runs write under aur/dry-run/ (lib/init.sh). Only generated files go;
     # the directory is removed when nothing else is left in it.
+    local record
+    for record in "$dry/.aurgen-recipe.sha256" "$dry/.aurgen-template.sha256"; do
+        if aurgen_checksum_matches "$record" '# aurgen outputs'; then
+            rm -f -- "$record"
+        fi
+    done
     rm -f "$dry/PKGBUILD" "$dry/PKGBUILD.git" "$dry/PKGBUILD.prev" \
         "$dry/PKGBUILD.0" "$dry/PKGBUILD.0.bak" "$dry/.PKGBUILD.0.stamp" "$dry/PKGBUILD.HEADER" \
         "$dry/aurgen.install.yaml" "$dry/aurgen.install.yaml.example" \

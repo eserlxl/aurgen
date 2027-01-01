@@ -239,6 +239,10 @@ nocheck=1 AURGEN_MAKEPKG_FLAGS="--cleanbuild --noconfirm" run_local || fail "chr
 [[ "$(cat "$CHROOT_TRACE")" == $'<-c>\n<-r>\n<'"$AURGEN_CHROOT_DIR"$'>\n<-->\n<--nocheck>\n<--cleanbuild>\n<--noconfirm>' ]] || fail "chroot flags mismatch: $(cat "$CHROOT_TRACE")"
 
 reset_trace
+nocheck=1 AURGEN_MAKEPKG_FLAGS="--nodeps --check --chec" run_local || fail "conflicting makepkg flags failed"
+[[ "$(cat "$CHROOT_TRACE")" == $'<-c>\n<-r>\n<'"$AURGEN_CHROOT_DIR"$'>\n<-->\n<--nocheck>\n<--nodeps>' ]] || fail "environment overrode --nocheck"
+
+reset_trace
 nocheck=1 AURGEN_MAKEPKG_FLAGS="--nocheck --skipinteg --skipinteg" run_local || fail "chroot flag deduplication failed"
 [[ "$(cat "$CHROOT_TRACE")" == $'<-c>\n<-r>\n<'"$AURGEN_CHROOT_DIR"$'>\n<-->\n<--nocheck>\n<--skipinteg>' ]] || fail "duplicate flags not deduplicated: $(cat "$CHROOT_TRACE")"
 

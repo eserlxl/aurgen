@@ -582,6 +582,23 @@ _pkgbuild0_emit_header() {
     fi
 }
 
+# A real -c run shares its output directory with the default config.
+_pkgbuild0_check_hook() {
+    local dir="$1" hook="$PKGNAME.install" default="$AUR_DIR/aurgen.install.yaml" maintained
+    [[ -e "$dir/$hook" || -L "$dir/$hook" ]] || return 0
+    if [[ "$dir" == "$AUR_DIR" && -n "${AURGEN_CONFIG_FILE:-}" && -f "$default" && ! "$default" -ef "$AURGEN_CONFIG_FILE" ]]; then
+        if ! maintained=$(_init_config_hook "$default"); then
+            err "[gen-pkgbuild0] Cannot read package.install in $default. Refusing to replace $dir/$hook."
+            return 1
+        fi
+        if [[ "$maintained" == "$hook" || "$AUR_DIR/$maintained" -ef "$dir/$hook" ]]; then
+            err "[gen-pkgbuild0] Refusing to replace $dir/$hook. It is the package.install scriptlet in $default."
+            return 1
+        fi
+    fi
+    aurgen_keep_changed "$dir" template "$dir/" "$hook"
+}
+
 # Deduplicate dependency arrays and write depends/makedepends/metadata arrays, install=, source=, and b2sums=.
 _pkgbuild0_emit_depends_and_sources() {
     # install= is a filename, not a path the PKGBUILD looks up later.
@@ -963,24 +980,23 @@ EOB
 EOF
     fi
 
-    # PKG_CHECK=false skips tests. Any other command is used as written.
-    # true and empty follow the build system (default_check_command). A project
-    # whose check is not hermetic names a package target in package.check.
-    if [[ "${PKG_CHECK:-}" != "false" ]]; then
-        local check_cmd=""
-        if [[ -n "${PKG_CHECK:-}" && "${PKG_CHECK}" != "true" ]]; then
-            check_cmd="$PKG_CHECK"
-        else
-            check_cmd="$(default_check_command "$BUILDSYS" "$PROJECT_ROOT")"
-        fi
-        if [[ -n "$check_cmd" ]]; then
-            {
-                printf '\ncheck() {\n'
-                write_source_cd "$source_kind" "$archive_repo"
-                printf '    %s\n}\n' "$check_cmd"
-            } >> "$PKGBUILD0"
-        fi
+    local check_body
+    check_body=$(pkgbuild0_check_body "$BUILDSYS" "$source_kind" "$archive_repo") || return 1
+    if [[ -n "$check_body" ]]; then
+        printf '\ncheck() {\n%s\n}\n' "$check_body" >> "$PKGBUILD0"
     fi
+}
+
+# Doctor checks the same commands before the template exists.
+pkgbuild0_check_body() {
+    local check_cmd="${PKG_CHECK:-}"
+    case "$check_cmd" in
+        false) return 0 ;;
+        true|'') check_cmd=$(default_check_command "$1" "$PROJECT_ROOT") || return 1 ;;
+    esac
+    [[ -n "$check_cmd" ]] || return 0
+    write_source_cd "$2" "$3"
+    printf '    %s\n' "$check_cmd"
 }
 
 # Return 0 when rel is a root-level license file (standard or LICENSE-*/COPYING-*/LICENCE-*).
@@ -1563,7 +1579,7 @@ gen_pkgbuild0() {
 }
 
 _pkgbuild0_write_template() {
-    local template_dir="${1:-}"
+    local template_dir="${1:-}" template_backup="${2:-}"
     if [[ -z "$template_dir" ]]; then
         template_dir="$AUR_DIR"
         if (( ${dry_run:-0} == 1 )) && [[ -n "${OUT_DIR:-}" && "$OUT_DIR" != "$AUR_DIR" ]]; then
@@ -1612,15 +1628,22 @@ _pkgbuild0_write_template() {
             warn "[gen-pkgbuild0] $tree/ mirrors the system tree now, but the configuration still installs it below $dest. Set its destination to $fitting." >&2
     done
 
-    # Warn and remove existing PKGBUILD.0 if present
-    if [[ -f "$PKGBUILD0" ]]; then
-        echo -e "${YELLOW:-}[gen-pkgbuild0] Existing $PKGBUILD0 found. Deleting before regeneration.${RESET:-}" >&2
-        rm -f "$PKGBUILD0"
-    fi
-
     _pkgbuild0_resolve_metadata || return 1
     local gh_repo_url="https://github.com/${GH_USER:-}/${REPO_NAME:-$PKGNAME}"
 
+    local -a outputs=(PKGBUILD.0)
+    if ! pkgbuild0_has_configured_install && (( ${#scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
+        _pkgbuild0_check_hook "$template_dir" || return 1
+        outputs+=("$PKGNAME.install")
+    fi
+
+    if [[ -n "$template_backup" ]]; then
+        aurgen_keep_changed "$template_dir" template "$template_dir/" "$template_backup" PKGBUILD.0 || return 1
+        _aurgen_replace_file_from "$PKGBUILD0" "$template_dir/$template_backup" || return 1
+        outputs+=("$template_backup")
+    fi
+    # An interrupted write must never look like a hand-written template.
+    _aurgen_write_pkgbuild0_stamp "$template_dir" empty || return 1
     _pkgbuild0_emit_header || return 1
     _pkgbuild0_emit_depends_and_sources || return 1
     _pkgbuild0_emit_build_and_check || return 1
@@ -1631,6 +1654,7 @@ _pkgbuild0_write_template() {
     else
         log "${GREEN:-}[gen-pkgbuild0] Generated $PKGBUILD0 for $PKGNAME ($BUILDSYS)${RESET:-}"
     fi
+    aurgen_record_outputs "$template_dir" template "${outputs[@]}" || return 1
     # The stamp records the caller's owner override, as the next run's check sees it.
     GH_USER="$caller_gh_user" _aurgen_write_pkgbuild0_stamp "$template_dir" || return 1
 }

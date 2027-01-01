@@ -952,7 +952,7 @@ mode_config() {
                 local config_status
                 if ! config_status=$(git -C "$PROJECT_ROOT" status --porcelain -- "$config_file" 2>/dev/null) ||
                     [[ -n "$config_status" ]] ||
-                    ! git -C "$PROJECT_ROOT" ls-files --error-unmatch -- "$config_file" >/dev/null 2>&1; then
+                    ! _import_files_in_git "$(dirname -- "$config_file")" "${config_file##*/}"; then
                     echo -e "${RED}[config] Error: Cannot reset $config_file unless it is tracked and clean in a git work tree. Commit the file or delete it by hand.${RESET}" >&2
                     return 1
                 fi
@@ -989,12 +989,9 @@ mode_config() {
             fi
             local project_root="${PROJECT_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
             local aur_dir="${AUR_DIR:-$project_root/aur}"
-            local abs_cfg abs_default_cfg
-            abs_cfg="$(realpath -m -- "$config_file")"
-            abs_default_cfg="$(realpath -m -- "$aur_dir/aurgen.install.yaml")"
             # Import only a hand-written recipe; a PKGBUILD aurgen generated (it
             # sits beside PKGBUILD.0 or its stamp) gets a tailored starter config.
-            if [[ "$abs_cfg" == "$abs_default_cfg" ]] && _import_recipe_unimported "$config_file" "$aur_dir"; then
+            if _import_recipe_unimported "$config_file" "$aur_dir"; then
                 log "[config] Found existing $aur_dir/PKGBUILD; importing into $config_file"
                 if ! config_import "$aur_dir/PKGBUILD" "$config_file"; then
                     return 1

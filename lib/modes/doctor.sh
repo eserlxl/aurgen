@@ -41,7 +41,7 @@ _doctor_source_helpers() {
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/aur-integration.sh"
     fi
-    if ! declare -F detect_project_version >/dev/null 2>&1; then
+    if ! declare -F pkgbuild0_check_body >/dev/null 2>&1; then
         # shellcheck source=../gen-pkgbuild0.sh
         # shellcheck disable=SC1091
         . "$LIB_INSTALL_DIR/gen-pkgbuild0.sh"
@@ -356,8 +356,14 @@ _doctor_check_config() {
 
     # aur refuses a check() whose make target the release's Makefile lacks; say so up front.
     local pkgbuild0_file="${PKGBUILD0:-$AUR_DIR/PKGBUILD.0}" target_out="" target_rc=0
-    if [[ -n "$pkgver" && -f "$pkgbuild0_file" ]] && declare -F aur_check_make_targets >/dev/null 2>&1; then
-        target_out="$(PKGVER="$pkgver" PKGBUILD0="$pkgbuild0_file" color_enabled=0 aur_check_make_targets 2>&1)" || target_rc=$?
+    local buildsys=""
+    buildsys="$(detect_buildsys "$PROJECT_ROOT")"
+    if [[ -n "$pkgver" ]] && declare -F aur_check_make_targets >/dev/null 2>&1; then
+        local -a check_args=()
+        if [[ ! -f "$pkgbuild0_file" || -f "${pkgbuild0_file%/*}/.PKGBUILD.0.stamp" ]]; then
+            check_args=("" "" "$(pkgbuild0_check_body "$buildsys" "${PKG_SOURCE:-release}" "$REPO_NAME")")
+        fi
+        target_out="$(PKGVER="$pkgver" PKGBUILD0="$pkgbuild0_file" color_enabled=0 aur_check_make_targets "${check_args[@]}" 2>&1)" || target_rc=$?
         target_out="${target_out##*check() runs }"
         if (( target_rc != 0 )); then
             _doctor_emit FAIL "Check target" "check() runs ${target_out%%. Tag a release*}"
@@ -367,8 +373,6 @@ _doctor_check_config() {
         fi
     fi
 
-    local buildsys=""
-    buildsys="$(detect_buildsys "$PROJECT_ROOT")"
     if [[ -n "$buildsys" ]]; then
         _doctor_emit PASS "Build system" "$buildsys"
     else
@@ -901,7 +905,7 @@ _doctor_report() {
 }
 
 mode_doctor() {
-    local -x LC_ALL=C
+    local -x LC_ALL=C GIT_OPTIONAL_LOCKS=0
     local _had_e=0 _had_u=0 _had_pipefail=0
     [[ $- == *e* ]] && _had_e=1
     [[ $- == *u* ]] && _had_u=1

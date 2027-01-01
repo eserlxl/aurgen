@@ -146,6 +146,10 @@ prepare_repo() {
     grep -Fxq "  name: 'demo'" "$config" || { echo "retry lost the imported package"; exit 1; }
     [[ "$(stat -c %a "$config")" == 640 ]] || { echo "retry changed config permissions"; exit 1; }
 
+    # An alternate init must use the same import path as the default.
+    AURGEN_CONFIG_FILE="$tmp/trial.yaml" mode_config init 2>|"$tmp/init.err" || { cat "$tmp/init.err"; exit 1; }
+    grep -Fxq "  name: 'demo'" "$tmp/trial.yaml" || { echo "alternate init skipped the recipe"; exit 1; }
+
     # The existing AUR settings must also pass validation with the imported package.
     printf '%s\n' 'aur_integration:' '  auto_push: invalid' >| "$tmp/original.yaml" || exit 1
     cp "$tmp/original.yaml" "$config" || exit 1
@@ -155,6 +159,20 @@ prepare_repo() {
     fi
     grep -Fq 'Invalid configuration value for auto_push' "$tmp/publish.err" || { cat "$tmp/publish.err"; exit 1; }
     cmp "$tmp/original.yaml" "$config" || exit 1
+
+    _import_source_pkgbuild() {
+        printf 's pkgname %s\na source %s\n' "$(printf %s demo-git | base64)" \
+            "$(printf %s "git+https://github.com/example/demo.git#branch=$branch" | base64 -w0)"
+    }
+    branch=feature/next
+    config_import "$AUR_DIR/PKGBUILD" "$tmp/git.yaml" || exit 1
+    load_aurgen_config "$tmp/git.yaml" || exit 1
+    [[ "$PKG_GIT_BRANCH" == feature/next ]] || { echo "import lost the Git branch"; exit 1; }
+    branch=bad..branch
+    if config_import "$AUR_DIR/PKGBUILD" "$tmp/bad.yaml" || [[ -e "$tmp/bad.yaml" ]]; then
+        echo "import accepted a malformed branch"
+        exit 1
+    fi
 ) || exit 1
 
 # A PATH that offers every host tool except bwrap.
@@ -208,6 +226,15 @@ done
             [[ "$check_out" == ./run.sh ]] || { echo "check() $check_line gave: $check_out"; exit 1; }
         done
     done
+    check_out=$(_import_check_command 'check ()
+{
+    cd "$srcdir/$pkgname-$pkgver/tests";
+    make test;
+    cd "$srcdir/$pkgname-$pkgver";
+    make test
+}')
+    [[ "$check_out" == 'cd "tests"; make test; cd "$srcdir/$pkgname-$pkgver"; make test' ]] ||
+        { echo "check() did not return to the source root: $check_out"; exit 1; }
     # Generation enters the source directory before every prepare line, for each source kind.
     if _import_prepare_lines $'prepare ()\n{\n    ./gen.sh;\n    cd "$srcdir/$pkgname-$pkgver"\n}' PKGBUILD >/dev/null 2>|"$tmp/first-cd.err"; then
         echo "prepare() accepted a command before the source-root cd"
@@ -1762,8 +1789,7 @@ if ! (
     exit 1
 fi
 
-# A cd into $srcdir or $srcdir/<one component> is still dropped. A deeper cd
-# stays in check, relative to that source root (quoted $srcdir and ${srcdir}).
+# Each later absolute cd starts from $srcdir, even after entering a subdirectory.
 cddeep_repo="$tmp/repo-cddeep"
 mkdir -p "$cddeep_repo/hand" "$cddeep_repo/aur" || exit 1
 printf 'all:\n\t@true\ninstall:\n\t@true\n' >| "$cddeep_repo/Makefile" || exit 1
@@ -1802,12 +1828,14 @@ if ! (
     set -o noclobber
     mode_config import "$cddeep_repo/hand/PKGBUILD" || exit 1
     load_aurgen_config || exit 1
-    if ! grep -Fq "check: 'cd \"t\"; cd \"src\"; cd extra; bash smoke.sh'" "$cddeep_repo/aur/aurgen.install.yaml"; then
-        echo "deeper cd was not kept relative to the source root"
+    # shellcheck disable=SC2016 # These variables belong to makepkg.
+    expected='cd "${srcdir}/${pkgname}-${pkgver}"; cd "$srcdir/${pkgname}-${pkgver}/t"; cd "${srcdir}/${pkgname}-${pkgver}/src"; cd $srcdir/${pkgname}-${pkgver}/extra; bash smoke.sh'
+    if ! grep -Fq "check: '$expected'" "$cddeep_repo/aur/aurgen.install.yaml"; then
+        echo "import changed a later absolute cd"
         cat "$cddeep_repo/aur/aurgen.install.yaml"
         exit 1
     fi
-    if [[ "$PKG_CHECK" != 'cd "t"; cd "src"; cd extra; bash smoke.sh' ]]; then
+    if [[ "$PKG_CHECK" != "$expected" ]]; then
         echo "imported check: '$PKG_CHECK'"
         exit 1
     fi

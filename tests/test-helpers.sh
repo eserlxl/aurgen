@@ -182,6 +182,7 @@ fi
 pkg="$tmp/rollback/PKGBUILD"
 mkdir -p "$tmp/rollback/home"
 printf '%s\n' 'pkgname=demo' 'source=("https://example.com/old.tar.gz")' >| "$pkg"
+printf 'unpublished edits\n' > "$pkg.backup"
 cp "$pkg" "$pkg.original"
 (
     set +u
@@ -203,6 +204,8 @@ if ! cmp -s "$pkg.original" "$pkg"; then
     echo "update_source_array_in_pkgbuild should restore the original PKGBUILD when makepkg fails"
     exit 1
 fi
+
+cmp -s "$pkg.backup" <(printf 'unpublished edits\n') || { echo "source rewrite lost PKGBUILD.backup"; exit 1; }
 
 # A multi-line source array may close on its last element; the lines after it stay.
 pkg="$tmp/lastclose/PKGBUILD"

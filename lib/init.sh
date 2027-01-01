@@ -166,12 +166,7 @@ _init_import_preview() (
 
 # True when <file> is an import preview exactly as _init_import_preview wrote it.
 _init_is_import_preview() {
-    local file="$1" first sum
-    [[ -f "$file" && ! -L "$file" ]] || return 1
-    IFS= read -r first < "$file" || return 1
-    [[ "$first" == "$_INIT_IMPORT_PREVIEW_TAG "* ]] || return 1
-    sum=$(tail -n +2 -- "$file" | sha256sum) || return 1
-    [[ "${first#"$_INIT_IMPORT_PREVIEW_TAG "}" == "${sum%% *}" ]]
+    aurgen_checksum_matches "$1" "$_INIT_IMPORT_PREVIEW_TAG"
 }
 
 # True when <file> is byte for byte the default config a dry run without a
@@ -216,23 +211,6 @@ _init_pkgbuild0_current() {
     grep -q '^install=' "$dir/PKGBUILD.0" || return 0
     install_file=$(pkgbuild_install_file "$dir/PKGBUILD.0") || return 1
     [[ -z "$install_file" || ( "$install_file" != */* && "$install_file" != .* && -f "$dir/$install_file" && ! -L "$dir/$install_file" ) ]]
-}
-
-# Copy an invalid hand-written PKGBUILD.0 (<src>) into <dir> under a name template
-# regeneration never writes: PKGBUILD.0.handwritten, else the first free numbered one.
-# An existing copy is never overwritten; a byte-identical one is reused. Prints the name.
-_init_keep_handwritten_pkgbuild0() {
-    local src="$1" dir="$2" name="PKGBUILD.0.handwritten" n=0
-    while [[ -e "$dir/$name" || -L "$dir/$name" ]]; do
-        if [[ -f "$dir/$name" && ! -L "$dir/$name" ]] && cmp -s -- "$src" "$dir/$name"; then
-            printf '%s\n' "$name"
-            return 0
-        fi
-        n=$((n + 1))
-        name="PKGBUILD.0.handwritten.$n"
-    done
-    cp -p -- "$src" "$dir/$name" || return 1
-    printf '%s\n' "$name"
 }
 
 # Name the checks <file> failed, from check_pkgbuild0's warnings in <messages>.
@@ -376,6 +354,17 @@ aurgen_init() {
     declare -gr SRCINFO="$OUT_DIR/.SRCINFO"
     declare -gr GOLDEN_DIR
     export PKGBUILD0 PKGBUILD SRCINFO GOLDEN_DIR TEST_DIR AUR_DIR OUT_DIR
+
+    # A killed build may have changed pkgver without updating .SRCINFO.
+    if (( lock_output && ! ${dry_run:-0} )); then
+        local pending
+        for pending in "$out_dir"/.aurgen-recovery.*; do
+            if [[ -f "$pending/PKGBUILD" && -f "$pending/.SRCINFO" && ! -L "$pending" ]]; then
+                err "[aurgen] Interrupted run in $pending. Run '$(aurgen_next_cmd) recover' before using these packaging files."
+                exit 1
+            fi
+        done
+    fi
 
     # Let the CLI start recovery under the output lock before template generation can replace a hook.
     if (( lock_output )) && [[ -n "${1:-}" ]]; then
@@ -527,6 +516,8 @@ aurgen_init() {
             # The action may still change the config; mode_config refreshes after saving.
             aurgen_refresh_aur_gitignore "$config_file" ||
                 warn "[aurgen] Cannot update $ignore_file; config mode continues"
+        elif [[ -n "${AURGEN_CONFIG_FILE:-}" && -f "$AUR_DIR/aurgen.install.yaml" ]]; then
+            aurgen_refresh_aur_gitignore || exit 1
         else
             _init_update_aur_gitignore "$ignore_file" "${PKG_INSTALL:-}" || exit 1
         fi
@@ -590,7 +581,7 @@ aurgen_init() {
         fi
 
         if (( ! use_aur_pkgbuild0 )); then
-            local bak_label="PKGBUILD.0.bak" label_dir="" check_out kept_name
+            local bak_label="PKGBUILD.0.bak" label_dir="" check_out kept_name template_backup=""
             [[ "$target_dir" != "$AUR_DIR" ]] && label_dir="$target_dir/" && bak_label="$target_dir/PKGBUILD.0.bak"
             if ! check_out=$(check_pkgbuild0 "$PKGBUILD0" 2>&1); then
                 [[ -z "$check_out" ]] || printf '%s\n' "$check_out" >&2
@@ -600,13 +591,13 @@ aurgen_init() {
                 elif [[ -s "$PKGBUILD0" && ! -f "$target_dir/.PKGBUILD.0.stamp" ]]; then
                     # A hand-written file has no other copy: the next stamp-driven
                     # regeneration would overwrite PKGBUILD.0.bak with a generated one.
-                    kept_name=$(_init_keep_handwritten_pkgbuild0 "$PKGBUILD0" "$target_dir") || exit 1
+                    kept_name=$(aurgen_keep_copy "$PKGBUILD0" "$target_dir/PKGBUILD.0.handwritten") || exit 1
                     warn "[aurgen] The hand-written PKGBUILD.0 (no .PKGBUILD.0.stamp) failed validation ($(_init_pkgbuild0_failed_checks "$PKGBUILD0" "$check_out")) and will be replaced by a generated template. It has been saved as ${label_dir}${kept_name}, which aurgen never overwrites."
                 elif [[ -f "$PKGBUILD0" ]]; then
-                    cp -fT --remove-destination "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak" || exit 1
-                    warn "[aurgen] PKGBUILD.0 is invalid and will be regenerated. The previous file has been backed up as ${bak_label}."
+                    template_backup=PKGBUILD.0.bak
+                    warn "[aurgen] PKGBUILD.0 is invalid and will be backed up as ${bak_label} before regeneration."
                 fi
-                _pkgbuild0_write_template "$target_dir" || exit 1
+                _pkgbuild0_write_template "$target_dir" "$template_backup" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0." >&2
                     exit 1
@@ -614,9 +605,9 @@ aurgen_init() {
                     log "[aurgen] Created new PKGBUILD.0 in $PKGBUILD0"
                 fi
             elif ! _init_pkgbuild0_current "$target_dir" "$config_file" "$stamp_header"; then
-                cp -fT --remove-destination "$PKGBUILD0" "$target_dir/PKGBUILD.0.bak" || exit 1
-                warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the tool mapping, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file has been backed up as ${bak_label}."
-                _pkgbuild0_write_template "$target_dir" || exit 1
+                template_backup=PKGBUILD.0.bak
+                warn "[aurgen] aurgen.install.yaml, PKGBUILD.HEADER, VERSION, Makefile, README.md, the configured install file, scanned source files, the tool mapping, the latest tag or the aurgen version changed since PKGBUILD.0 was generated, or its install scriptlet is missing. The previous file will be backed up as ${bak_label}."
+                _pkgbuild0_write_template "$target_dir" "$template_backup" || exit 1
                 if ! check_pkgbuild0 "$PKGBUILD0"; then
                     err "[aurgen] ERROR: Failed to generate a valid PKGBUILD.0." >&2
                     exit 1

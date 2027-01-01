@@ -779,23 +779,29 @@ _aur_check_makefile_targets() {
     done
 }
 
+# Usage: aur_check_make_targets [ref commit [check-body]]
+# An empty ref means the version tag or HEAD. Without a body, check() is read from PKGBUILD0.
 aur_check_make_targets() {
     # The command and Makefile readers share this revision, including for subdirectories.
     local ref git_ref body
     # [a-z] in a Turkish locale does not match ASCII i.
     local LC_ALL=C
-    [[ -f "${PKGBUILD0:-}" ]] || return 0
-    # Let the shell tokenizer find the closing brace outside quotes and heredocs.
-    body=$(awk '
-        found { print; next }
-        /^[[:space:]]*check[[:space:]]*\([[:space:]]*\)[[:space:]]*(\{.*)?$/ {
-            check = 1; sub(/^[^{]*/, "")
-        }
-        check && /^[[:space:]]*\{/ { found = 1; print substr($0, index($0, "{") + 1) }
-    ' "$PKGBUILD0")
+    if (( $# > 2 )); then
+        body="$3"
+    else
+        [[ -f "${PKGBUILD0:-}" ]] || return 0
+        # Let the shell tokenizer find the closing brace outside quotes and heredocs.
+        body=$(awk '
+            found { print; next }
+            /^[[:space:]]*check[[:space:]]*\([[:space:]]*\)[[:space:]]*(\{.*)?$/ {
+                check = 1; sub(/^[^{]*/, "")
+            }
+            check && /^[[:space:]]*\{/ { found = 1; print substr($0, index($0, "{") + 1) }
+        ' "$PKGBUILD0")
+    fi
     [[ -n "$body" ]] || return 0
 
-    if (( $# )); then
+    if [[ -n "${1:-}" ]]; then
         ref="$1" git_ref="$2"
         if [[ -z "$git_ref" ]] || ! GIT_NO_LAZY_FETCH=1 git -C "$PROJECT_ROOT" cat-file -e "${git_ref}^{tree}" 2>>"$AURGEN_ERROR_LOG"; then
             warn "[aur] Cannot verify check() Make targets at $ref: the release tree is unavailable locally."

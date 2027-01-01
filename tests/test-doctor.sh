@@ -189,6 +189,30 @@ grep -Fxq "Next: aurgen -d local" "$tmp/ready.out" || fail "a configured ready r
 [[ ! -e "$ready_repo/aur/.gitignore" && ! -e "$ready_repo/aur/PKGBUILD.0" && ! -e "$ready_repo/aur/aurgen.install.yaml.example" ]] || fail "doctor mutated ready_repo/aur/"
 [[ -z "$(git -C "$ready_repo" status --porcelain)" ]] || fail "doctor dirtied ready_repo"
 
+(cd "$ready_repo" && unset AURGEN_LOG AURGEN_ERROR_LOG &&
+    XDG_STATE_HOME="$tmp/unused-state" PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/no-state.out" 2>&1 ||
+    fail "doctor needed a log directory" "$tmp/no-state.out"
+[[ ! -e "$tmp/unused-state" ]] || fail "doctor created a log directory"
+
+# Missing and stale generated templates use the current package.check in memory.
+ct="$tmp/config-target"
+cp -a "$ready_repo" "$ct"
+printf 'all:\n\t@true\n' > "$ct/Makefile"
+git -C "$ct" add Makefile
+git -C "$ct" commit -q -m makefile
+printf 'package:\n  source: archive\n  check: make test\n' > "$ct/aur/aurgen.install.yaml"
+if (cd "$ct" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/missing.out" 2>&1 ||
+    ! grep -Eq '\[FAIL\].*Check target:.*make test' "$tmp/missing.out"; then
+    fail "doctor missed package.check before generation" "$tmp/missing.out"
+fi
+[[ ! -e "$ct/aur/PKGBUILD.0" && ! -e "$ct/aur/.PKGBUILD.0.stamp" ]] || fail "doctor generated a template"
+printf 'check() {\n  cd "$srcdir/$pkgname-$pkgver"\n  make test\n}\n' > "$ct/aur/PKGBUILD.0"
+: > "$ct/aur/.PKGBUILD.0.stamp"
+sed -i 's/check: make test/check: false/' "$ct/aur/aurgen.install.yaml"
+(cd "$ct" && PATH="$base_bin" "$ROOT/bin/aurgen" -n doctor) >|"$tmp/stale.out" 2>&1 ||
+    fail "doctor checked a stale target after check: false" "$tmp/stale.out"
+grep -q 'make test' "$ct/aur/PKGBUILD.0" && [[ ! -s "$ct/aur/.PKGBUILD.0.stamp" ]] || fail "doctor refreshed the template"
+
 # Git's setup trace records the working directories doctor actually inspected.
 unrelated="$XDG_DATA_HOME/aurgen/unrelated"
 git init -q "$unrelated" || fail "could not create unrelated repository"
@@ -1713,6 +1737,8 @@ printf 'AC_INIT([demo], [1.0])\nAC_OUTPUT\n' > "$cc_repo/configure.ac"
 run_cc_doctor cc-untracked-ac || true
 grep -Eq '\[FAIL\][[:space:]]+Build system:[[:space:]]+unknown' "$tmp/cc-untracked-ac.out" || fail "doctor accepted an untracked configure.ac" "$tmp/cc-untracked-ac.out"
 git -C "$cc_repo" add configure.ac
+# The generated make check is verified against HEAD.
+git -C "$cc_repo" -c user.name=t -c user.email=t@example.com commit -q -m autotools
 run_cc_doctor cc-autotools || fail "doctor called an Autotools project not ready" "$tmp/cc-autotools.out"
 grep -Eq '\[PASS\][[:space:]]+Build system:[[:space:]]+autotools$' "$tmp/cc-autotools.out" || fail "doctor did not detect Autotools" "$tmp/cc-autotools.out"
 # The keys that replace the Autotools steps get the verdicts of an undetected build system.
@@ -1735,6 +1761,7 @@ grep -Eq '\[WARN\][[:space:]]+Build system:[[:space:]]+unknown \(no manifest or 
 # A check() make target the Makefile lacks fails doctor, as aurgen aur would refuse it.
 ct_repo="$tmp/check-target-repo"
 cp -a "$ready_repo" "$ct_repo"
+rm -f "$ct_repo/aur/.PKGBUILD.0.stamp" # This fixture supplies its own check().
 printf 'all:\n\t@true\n' > "$ct_repo/Makefile"
 git -C "$ct_repo" add Makefile
 git -C "$ct_repo" -c commit.gpgsign=false commit -q -m makefile

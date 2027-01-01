@@ -27,6 +27,10 @@ usage() {
 # Check if a mode is valid
 is_valid_mode() {
     local mode="$1"
+    # The CLI opens its logs before mode_doctor runs. Skip the default run directory.
+    if [[ "$mode" == doctor && "${MODE:-}" == doctor ]]; then
+        : "${AURGEN_LOG:=/dev/null}" "${AURGEN_ERROR_LOG:=/dev/null}"
+    fi
     for m in "${VALID_MODES[@]}"; do
         [[ "$m" == "$mode" ]] && return 0
     done

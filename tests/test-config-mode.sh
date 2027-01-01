@@ -206,6 +206,14 @@ for key in source name; do
     git -C "$gitrepo" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false \
         commit -q -m 'Add config fixture' || exit 1
 
+    for flag in skip-worktree assume-unchanged; do
+        git -C "$gitrepo" update-index "--$flag" aur/aurgen.install.yaml || exit 1
+        printf '# local edit\n' >> "$gitrepo/aur/aurgen.install.yaml"
+        assert_reset_refused "$gitrepo"
+        git -C "$gitrepo" update-index "--no-$flag" aur/aurgen.install.yaml || exit 1
+        git -C "$gitrepo" checkout -- aur/aurgen.install.yaml || exit 1
+    done
+
     if reset_config "$gitrepo" surplus >|"$tmp/reset-arity.out" 2>|"$tmp/reset-arity.err" ||
         ! grep -Fq "Unknown argument for 'reset': surplus" "$tmp/reset-arity.err" ||
         ! git -C "$gitrepo" diff --quiet -- aur/aurgen.install.yaml; then

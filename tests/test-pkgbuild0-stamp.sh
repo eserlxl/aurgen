@@ -118,6 +118,25 @@ write_config "$mapping" "changed"
 ROOT="$tmp/alternate" run_init "$mapping" edited || fail "legacy hand edit check failed" "$tmp/edited.err"
 grep -Fxq '# hand edit' "$mapping/aur/PKGBUILD.0" || fail "overwrote a hand edit to a legacy template"
 
+# Kill the writer just before it publishes the completed stamp.
+interrupted="$tmp/interrupted"
+prepare_repo "$interrupted"
+write_config "$interrupted" before
+(
+    mv() {
+        if [[ "${!#}" == */.PKGBUILD.0.stamp && -s "${*: -2:1}" ]]; then
+            kill -KILL "$BASHPID"
+        fi
+        command mv "$@"
+    }
+    run_init "$interrupted" stopped
+) && fail "missed the final stamp write"
+[[ -s "$interrupted/aur/PKGBUILD.0" && -f "$interrupted/aur/.PKGBUILD.0.stamp" && ! -s "$interrupted/aur/.PKGBUILD.0.stamp" ]] ||
+    fail "interruption left a generated template looking hand-written"
+write_config "$interrupted" after
+run_init "$interrupted" retry || fail "retry after interruption failed" "$tmp/retry.err"
+[[ "$(pkgdesc_of "$interrupted/aur/PKGBUILD.0")" == "pkgdesc='after'" ]] || fail "retry reused interrupted template"
+
 repo="$tmp/repo"
 prepare_repo "$repo"
 write_config "$repo" "alpha desc"
@@ -156,10 +175,13 @@ run_init "$repo" changed || fail "aurgen_init after description change failed" "
 grep -qF "pkgdesc='alpha desc'" "$repo/aur/PKGBUILD.0.bak" || fail "backup should keep the previous pkgdesc" "$repo/aur/PKGBUILD.0.bak"
 grep -qF "backed up as PKGBUILD.0.bak" "$tmp/changed.out" || fail "missing regeneration warning" "$tmp/changed.out"
 
+printf 'personal template backup\n' >| "$repo/aur/PKGBUILD.0.bak"
 printf '\n# stamp-header-marker\n' >> "$repo/aur/PKGBUILD.HEADER"
 run_init "$repo" header || fail "aurgen_init after header change failed" "$tmp/header.err"
 grep -qF 'stamp-header-marker' "$pkg" || fail "changed header should be copied into PKGBUILD.0" "$pkg"
 grep -qF "pkgdesc='beta desc'" "$repo/aur/PKGBUILD.0.bak" || fail "header change should back up the previous PKGBUILD.0" "$repo/aur/PKGBUILD.0.bak"
+
+grep -Fxq 'personal template backup' "$repo/aur/PKGBUILD.0.bak.saved.1" || fail "lost an edited template backup"
 
 # Adding a Makefile check target must invalidate the cache exactly once.
 printf '\ncheck:\n\t@true\n' >> "$repo/Makefile"

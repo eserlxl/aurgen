@@ -157,7 +157,8 @@ detect_readme_deps() {
     # Filter for valid package names and add to dependencies
     while IFS= read -r dep; do
         dep="${dep%.}"
-        if [[ "$dep" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ ]]; then
+        # One letter is a word of the sentence, as in "a C compiler".
+        if [[ "$dep" =~ ^[a-z0-9@_+][a-z0-9@._+-]*$ && ${#dep} -gt 1 ]]; then
             # Check if dependency is in exclusion list
             local should_exclude=false
             for exclude_word in "${exclude_words[@]}"; do

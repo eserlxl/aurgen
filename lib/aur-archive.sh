@@ -477,6 +477,10 @@ _aurgen_protect_symlink_chains() {
             base="${path##*/}"
             [[ -n "$base" && "$base" != . && "$base" != .. ]] || break
             parent=$(realpath -e -- "${path%/*}" 2>/dev/null) || break
+            if [[ "${3:-}" == clean && ( "$parent" == "$physical/"* || "$parent/$base" == "$physical/.aurgen.lock" ) ]]; then
+                err "[clean] Refusing to clean: $dir/$name links through $parent/$base."
+                return 1
+            fi
             if [[ "$parent" == "$physical" && -z "${_chain_maintainer[$base]:-}" ]]; then
                 _chain_maintainer[$base]="symlink:$name"
             fi

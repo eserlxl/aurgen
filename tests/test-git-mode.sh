@@ -39,6 +39,10 @@ cat > "$stub/makepkg" <<'EOF'
 case "$1" in
     -sf)
         sed -i "s/^pkgver=.*/pkgver=${BUILT_VERSION:?}/" PKGBUILD || exit 1
+        if [[ -n "${INTERRUPT_BUILD:-}" ]]; then
+            kill -s "$INTERRUPT_BUILD" "${TEST_CLI_PID:?}"
+            exit 1
+        fi
         (( ${FAIL_BUILD_STATUS:-0} == 0 )) || exit "$FAIL_BUILD_STATUS"
         : >| demo-git.pkg.tar.zst ;;
     --packagelist) printf '%s\n' "$PWD/demo-git.pkg.tar.zst" ;;
@@ -258,6 +262,24 @@ fi
             fail "$label left temporary backup or metadata files behind"
         fi
     }
+    # Interrupt after makepkg changes pkgver, with no earlier pair to restore.
+    for signal in INT KILL; do
+        rm -f aur/PKGBUILD aur/.SRCINFO
+        rc=0
+        env -i HOME="$HOME" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
+            BUILT_VERSION="$expect" INTERRUPT_BUILD="$signal" \
+            bash -c 'export TEST_CLI_PID=$$; exec "$@"' _ "$ROOT/bin/aurgen" -n --build-only git \
+            >| "$tmp/git.out" 2>| "$tmp/git.err" || rc=$?
+        if [[ "$signal" == KILL ]]; then
+            (( rc == 137 )) || fail "missed SIGKILL during build ($rc)"
+            printf 'manual edit\n' >| aur/.SRCINFO
+            "$ROOT/bin/aurgen" -n recover >| "$tmp/recover.out" 2>&1 || fail "recover after SIGKILL failed"
+            grep -Fxq 'manual edit' aur/.aurgen-recover-saved.*/.SRCINFO || fail "recover lost the metadata edit"
+        else
+            (( rc == 130 )) || fail "interrupted build exited $rc"
+        fi
+        assert_paired_vcs_files "$signal during first build" "$PKGBUILD" "$PWD/aur/.SRCINFO" 1.2.3
+    done
     git_cli || fail "git preparation failed"
     grep -Fxq $'\tpkgver = 1.2.3' aur/.SRCINFO || fail "prepared metadata has the wrong version"
     git_cli --build-only --dry-run || fail "git build-only dry run failed"

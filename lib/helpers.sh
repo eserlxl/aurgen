@@ -72,6 +72,90 @@ aurgen_read_records() {
     unset "_aurgen_records_out[$_aurgen_records_last]"
 }
 
+# Stage on the same filesystem, outside the recovery directory when making a backup.
+_aurgen_replace_file_from() {
+    local src="$1" dest="$2" dir='.' name="$2" staged
+    [[ -n "$dest" ]] || return 1
+    if [[ "$dest" == */* ]]; then
+        dir="${dest%/*}"
+        name="${dest##*/}"
+        [[ -n "$dir" ]] || dir='/'
+    fi
+    [[ -n "$name" && "$name" != . && "$name" != .. ]] || return 1
+    staged=$(mktemp -- "${3:-${dir%/}}/.${name#.}.XXXXXX") || return 1
+    if ! cp -pT -- "$src" "$staged" || ! mv -fT -- "$staged" "$dest"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+}
+
+# Never rotate a saved copy. Reuse an identical one on a retry.
+aurgen_keep_copy() {
+    local src="$1" dest="$2" n=0
+    [[ -f "$src" || -L "$src" ]] || return 1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+        if [[ -f "$dest" && ! -L "$dest" && ! -L "$src" ]] && cmp -s -- "$src" "$dest"; then
+            printf '%s\n' "${dest##*/}"
+            return 0
+        fi
+        n=$((n + 1))
+        dest="$2.$n"
+    done
+    if [[ -f "$src" ]]; then
+        cp -pT -- "$src" "$dest" || return 1
+    else
+        cp -pPT -- "$src" "$dest" || return 1
+    fi
+    printf '%s\n' "${dest##*/}"
+}
+
+# The first line holds the tag and the checksum of the remaining lines.
+aurgen_checksum_matches() {
+    local file="$1" tag="$2" first sum
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    IFS= read -r first < "$file" || return 1
+    [[ "$first" == "$tag "* ]] || return 1
+    sum=$(tail -n +2 -- "$file" | sha256sum) || return 1
+    [[ "${first#"$tag "}" == "${sum%% *}" ]]
+}
+
+# A name alone cannot distinguish generated files from local edits.
+aurgen_record_outputs() (
+    cd -- "$1" || return 1
+    local record=".aurgen-$2.sha256" staged hashes sum
+    shift 2
+    if [[ -e "$record" || -L "$record" ]] && ! aurgen_checksum_matches "$record" '# aurgen outputs'; then
+        warn "[aurgen] Leaving $PWD/$record untouched. Unrecognized outputs will be saved."
+        return 0
+    fi
+    hashes=$(sha256sum -- "$@") || return 1
+    sum=$(sha256sum <<< "$hashes") || return 1
+    staged=$(mktemp -- "$record.XXXXXX") || return 1
+    if ! printf '# aurgen outputs %s\n%s\n' "${sum%% *}" "$hashes" >| "$staged" ||
+        ! mv -fT -- "$staged" "$record"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+)
+
+aurgen_keep_changed() {
+    local dir="$1" record="$1/.aurgen-$2.sha256" prefix="$3" name sum saved
+    shift 3
+    aurgen_checksum_matches "$record" '# aurgen outputs' || record=""
+    for name in "$@"; do
+        [[ -e "$dir/$name" || -L "$dir/$name" ]] || continue
+        if [[ -n "$record" && -f "$dir/$name" && ! -L "$dir/$name" ]] &&
+            sum=$(cd -- "$dir" && sha256sum -- "$name") && grep -Fxq -- "$sum" "$record"; then
+            continue
+        fi
+        if ! saved=$(aurgen_keep_copy "$dir/$name" "$prefix${name#.}.saved"); then
+            err "[aurgen] Cannot save $dir/$name. Move it aside before retrying."
+            return 1
+        fi
+        warn "[aurgen] Saved $dir/$name as ${prefix%/*}/$saved."
+    done
+}
+
 # --- Tool Hint and Requirement Helpers ---
 hint() {
     local tool="$1"
@@ -869,6 +953,13 @@ generate_srcinfo() {
         rm -f -- "$_srcinfo_tmp"
         return 1
     fi
+    if [[ "${AURGEN_MODE:-}" == @(local|aur|git) && -n "${OUT_DIR:-}" && "$PKGBUILD" == "$OUT_DIR/PKGBUILD" ]]; then
+        local -a outputs=(PKGBUILD .SRCINFO)
+        [[ "$AURGEN_MODE" != git ]] || outputs+=(PKGBUILD.git)
+        [[ ! -f "$OUT_DIR/PKGBUILD.prev" || -L "$OUT_DIR/PKGBUILD.prev" ]] || outputs+=(PKGBUILD.prev)
+        [[ ! -f "$OUT_DIR/.SRCINFO.prev" || -L "$OUT_DIR/.SRCINFO.prev" ]] || outputs+=(.SRCINFO.prev)
+        aurgen_record_outputs "$OUT_DIR" recipe "${outputs[@]}" || warn "[aurgen] Could not record the generated recipe checksums."
+    fi
 }
 # E: lines fail the caller. W: lines are warnings only.
 # Appends namcap's output to TEST_LOG_FILE when that path is set.
@@ -953,6 +1044,10 @@ _validate_and_collect_makepkg_flags() {
         if [[ "${AURGEN_VERIFY_BUILD:-0}" == 1 ]] && _makepkg_flag_conflicts_with_build_only "$f"; then
             err "[install_pkg] --verify-build refuses AURGEN_MAKEPKG_FLAGS token: $f"
             return 1
+        fi
+        # makepkg accepts unambiguous prefixes of --check.
+        if [[ "${nocheck:-0}" == 1 && "$f" == --ch* && --check == "$f"* ]]; then
+            continue
         fi
         duplicate=0
         for existing in ${_target[@]+"${_target[@]}"}; do
@@ -1487,10 +1582,13 @@ update_source_array_in_pkgbuild() {
         local_entries+=" '$local_name'"
     done
     # Keep the original until makepkg accepts the rewritten source array.
-    cp "$pkgbuild_file" "$pkgbuild_file.backup" || return 1
+    local backup staged
+    backup=$(mktemp -- "$pkgbuild_file.backup.XXXXXX") || return 1
+    if ! cp -pT -- "$pkgbuild_file" "$backup" || ! staged=$(mktemp -- "$pkgbuild_file.XXXXXX"); then
+        rm -f -- "$backup"
+        return 1
+    fi
 
-    # Use a more robust awk script that properly handles both single-line and multi-line arrays.
-    # >| replaces a leftover .tmp; noclobber would otherwise keep the old source array.
     if ! awk -v newurl="$tarball_url" -v sigurl="$sig_url" -v locals="$local_entries" -v sq="'" "$_AWK_PKGBUILD_UNQUOTED"'
         BEGIN {
             in_source = 0
@@ -1521,17 +1619,12 @@ update_source_array_in_pkgbuild() {
             print $0
         }
         END { if (!replaced || in_source) exit 1 }
-    ' "$pkgbuild_file" >| "$pkgbuild_file.tmp"; then
-        mv "$pkgbuild_file.backup" "$pkgbuild_file"
-        err "Error: Failed to update source array in PKGBUILD. File restored from backup."
+    ' "$pkgbuild_file" >| "$staged" || ! chmod --reference="$backup" "$staged" || ! mv -fT -- "$staged" "$pkgbuild_file"; then
+        rm -f -- "$staged" "$backup"
+        err "Error: Failed to update source array in PKGBUILD."
         return 1
     fi
-    if ! mv "$pkgbuild_file.tmp" "$pkgbuild_file"; then
-        mv "$pkgbuild_file.backup" "$pkgbuild_file"
-        err "Error: Failed to update source array in PKGBUILD. File restored from backup."
-        return 1
-    fi
-    
+
     # Verify the file is still valid using makepkg --printsrcinfo
     local pkgbuild_dir
     local pkgbuild_name
@@ -1539,13 +1632,16 @@ update_source_array_in_pkgbuild() {
     pkgbuild_name=$(basename "$pkgbuild_file")
     if ! (cd "$pkgbuild_dir" && makepkg --printsrcinfo -p "$pkgbuild_name" &>/dev/null); then
         # Restore from backup if makepkg check fails
-        mv "$pkgbuild_file.backup" "$pkgbuild_file"
+        if ! mv -fT -- "$backup" "$pkgbuild_file"; then
+            err "Error: Failed to restore $pkgbuild_file. Backup kept at $backup."
+            return 1
+        fi
         err "Error: Failed to update source array in PKGBUILD (makepkg check failed). File restored from backup."
         return 1
     fi
     
     # Remove backup if successful
-    rm -f "$pkgbuild_file.backup"
+    rm -f -- "$backup"
 }
 
 # --- PKGBUILD Data Extraction Helper ---
