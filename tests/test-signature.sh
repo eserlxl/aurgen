@@ -999,16 +999,16 @@ GNUPGHOME="$gnupg_stub" gpg --batch --passphrase '' --quick-add-key "$stub_pfpr"
     || fail "could not add encryption subkey" "$tmp/gstub-add.out"
 stub_grp=$(GNUPGHOME="$gnupg_stub" gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="sec"{g=1;next} g&&$1=="grp"{print $10;exit}')
 rm -f "$gnupg_stub/private-keys-v1.d/${stub_grp}.key"
-if (
+if ! (
     export GNUPGHOME="$gnupg_stub" dry_run=0 AURGEN_MODE=aur
     unset GPG_KEY_ID PKG_GPG_KEY
+    st=""
     # shellcheck source=../lib/helpers.sh
     source "$ROOT/lib/helpers.sh"
-    aurgen_resolve_signing_key --release --check-keyring --no-dry-run st val && exit 0
-    [[ "$st" == "no-keys" ]] && exit 1
-    exit 2
+    aurgen_resolve_signing_key --release --check-keyring --no-dry-run st val && exit 1
+    [[ "$st" == "no-keys" ]]
 ); then
-    fail "offline sec# keyring without signing subkey was treated as usable"
+    fail "offline sec# keyring without signing subkey was not reported as no-keys"
 fi
 stop_gnupg_agent "$gnupg_stub"
 

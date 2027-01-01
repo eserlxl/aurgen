@@ -611,7 +611,7 @@ EOF
     fi
 
     # makepkg looks a local source up by its download alias, never by the path after "::".
-    printf 'pkgbase = pushpkg\n\tsource_x86_64 = alias.patch::real.patch\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
+    printf 'pkgbase = pushpkg\n\tsource_x86_64 = alias.patch::real.patch\n\tsha256sums_x86_64 = SKIP\npkgname = pushpkg\n' >| "$clone/.SRCINFO"
     commit_files 'Aliased patch' .SRCINFO
     expect_refused 'a missing source alias' '.SRCINFO names alias.patch,'
 
