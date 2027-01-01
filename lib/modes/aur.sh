@@ -431,9 +431,7 @@ aur_upload_assets() {
             err "[aur] Release $RELEASE_TAG has $sig_file without $TARBALL. Rerun with --overwrite-assets to replace the pair."
             exit 1
         elif (( sig_status == 0 )); then
-            if [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
-                AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
-            fi
+            # _aur_publish_release_assets pushes the tag once the reused pair and the recipe pass.
             log "[aur] Skipped uploading; using existing asset."
             return 0
         else
@@ -1395,9 +1393,6 @@ _aur_publish_release_assets() {
         if (( asset_status == 2 || offline_probe_skip )); then
             : # The warning above is the dry-run report. A real run already exited.
         elif (( asset_exists == 1 )); then
-            if (( ! dry_run )) && [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
-                AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
-            fi
             log "[aur] Release asset found at $TARBALL_URL."
         elif (( dry_run )); then
             warn "[aur] (dry run) Release asset not found at $TARBALL_URL and GitHub CLI (gh) is not installed. A real run stops here until $TARBALL and $TARBALL$SIGNATURE_EXT are uploaded."
@@ -1422,6 +1417,10 @@ _aur_publish_release_assets() {
             aur_verify_published_assets || return 1
         fi
         "$prepare_recipe" || return 1
+        # --push-tag with a reused pair: a failed check above leaves the remote untouched.
+        if (( asset_exists && ! dry_run )) && [[ "${AURGEN_PUSH_TAG_CLI:-0}" == 1 ]]; then
+            AURGEN_PUSH_TAG=1 aur_require_remote_tag "$RELEASE_TAG" || return 1
+        fi
     fi
 }
 
@@ -1506,6 +1505,15 @@ _aur_stage_archive_local_sources() {
     for name in "$out_abs/${PKG_INSTALL:-}" "$out_abs"/*.install; do
         [[ ! -f "$name" ]] || _link_local "${name##*/}" || return 1
     done
+    # The same holds for changelog= and for an install= file with another ending.
+    if grep -E '^[[:space:]]*(install|changelog)=' "$PKGBUILD" | grep -Eqv "\.install[\"']?[[:space:]]*(#.*)?\$"; then
+        while IFS= read -r name; do
+            _link_local "$name" || return 1
+        done < <(
+            cd -- "$out_abs" 2>/dev/null && _in_makepkg_env makepkg --printsrcinfo -p "${PKGBUILD##*/}" 2>/dev/null |
+                sed -nE 's/^[[:space:]]*(install|changelog) = //p'
+        )
+    fi
     if entries=$(_aur_pkgbuild_source_entries "$PKGBUILD" "${PKGNAME:-}" "${PKGVER:-}" 2>/dev/null); then
         while IFS=$'\t' read -r varname entry; do
             [[ -n "$varname" && "$varname" != url ]] || continue

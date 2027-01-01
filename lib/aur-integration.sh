@@ -998,7 +998,7 @@ aur_https_push_url() { _aur_untraced _aur_https_push_url "$@"; }
 _aur_https_push_url() {
     local push_url=""
     push_url="$(_aur_clone_git "$1" remote get-url --push origin 2>/dev/null || true)"
-    [[ "$push_url" =~ ^https?://aur\.archlinux\.org/ ]] || return 1
+    _aur_web_url_path "$push_url" >/dev/null || return 1
     _aur_display_push_url "$push_url"
 }
 

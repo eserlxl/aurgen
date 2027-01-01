@@ -111,7 +111,15 @@ run_upload() {
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
         failing_recipe() { echo "recipe check failed" >&2; return 1; }
-        aur_upload_assets demo "$recipe"
+        if [[ -z "${REUSE:-}" ]]; then
+            aur_upload_assets demo "$recipe"
+        else
+            # shellcheck disable=SC2034 # Read by _aur_publish_release_assets
+            repo_name=demo
+            asset_exists() { return 0; }
+            aur_verify_published_assets() { [[ "$REUSE" != differs ]]; }
+            _aur_publish_release_assets "$recipe"
+        fi
     ) > "$tmp/upload.out" 2> "$tmp/upload.err" < /dev/null
 }
 
@@ -197,7 +205,16 @@ reset_remote || exit 1
 mkdir -p "$GH_STATE/v1.0.0/assets" || exit 1
 echo false > "$GH_STATE/v1.0.0/draft"
 cp "$asset_dir/demo-1.0.0.tar.gz" "$asset_dir/demo-1.0.0.tar.gz.sig" "$GH_STATE/v1.0.0/assets/" || exit 1
-AURGEN_PUSH_TAG_CLI=1 run_upload || fail "--push-tag reuse failed to push a missing remote tag" "$tmp/upload.err"
+# A published pair that differs from the local one, or a failed recipe check, pushes nothing.
+if REUSE=differs AURGEN_PUSH_TAG_CLI=1 run_upload; then
+    fail "--push-tag reuse accepted a published pair that differs" "$tmp/upload.out"
+fi
+! remote_has_tag "$bare" v1.0.0 || fail "--push-tag pushed although the published pair differs" "$tmp/upload.err"
+if REUSE=1 RECIPE=failing_recipe AURGEN_PUSH_TAG_CLI=1 run_upload; then
+    fail "--push-tag reuse succeeded with a failing recipe check" "$tmp/upload.out"
+fi
+! remote_has_tag "$bare" v1.0.0 || fail "--push-tag reuse pushed although the recipe check failed" "$tmp/upload.err"
+REUSE=1 AURGEN_PUSH_TAG_CLI=1 run_upload || fail "--push-tag reuse failed to push a missing remote tag" "$tmp/upload.err"
 remote_has_tag "$bare" v1.0.0 || fail "--push-tag reuse did not push missing tag v1.0.0" "$tmp/upload.err"
 [[ "$(git -C "$bare" rev-parse refs/tags/v1.0.0)" == "$tag_oid" ]] \
     || fail "--push-tag reuse pushed the wrong tag object"
@@ -205,7 +222,7 @@ remote_has_tag "$bare" v1.0.0 || fail "--push-tag reuse did not push missing tag
 # Unreachable remote: default release mode keeps today's behavior; --push-tag reports the error.
 git -C "$repo" remote set-url origin "$tmp/no-such-remote.git" || exit 1
 run_upload || fail "default reuse failed when origin could not be asked" "$tmp/upload.err"
-if AURGEN_PUSH_TAG_CLI=1 run_upload; then
+if REUSE=1 AURGEN_PUSH_TAG_CLI=1 run_upload; then
     fail "--push-tag reuse succeeded when origin could not be asked" "$tmp/upload.out"
 fi
 grep -F -q "Could not check origin for tag v1.0.0" "$tmp/upload.err" \

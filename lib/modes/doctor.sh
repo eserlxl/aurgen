@@ -256,8 +256,13 @@ _doctor_check_config() {
             _doctor_emit FAIL "Install scriptlet" "package.install must be a filename in aur/: $PKG_INSTALL"
         elif [[ ! -e "$AUR_DIR/$PKG_INSTALL" && ! -L "$AUR_DIR/$PKG_INSTALL" ]]; then
             local -a _doc_scan_lines=()
+            local _doc_template="${PKGBUILD0:-$AUR_DIR/PKGBUILD.0}"
             mapfile -t _doc_scan_lines < <(detect_runtime_deps --units 2>/dev/null || true)
-            if (( ${#_doc_scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
+            # A run keeps a valid PKGBUILD.0 without a stamp, so it generates no scriptlet either.
+            if [[ -f "$_doc_template" && ! -f "${_doc_template%/*}/.PKGBUILD.0.stamp" ]] &&
+                check_pkgbuild0 "$_doc_template" >/dev/null 2>&1; then
+                _doctor_emit FAIL "Install scriptlet" "file not found: $AUR_DIR/$PKG_INSTALL"
+            elif (( ${#_doc_scan_lines[@]} > 1 || ${PKG_INSTALL_MESSAGES:-0} )); then
                 _doctor_emit PASS "Install scriptlet" "$AUR_DIR/$PKG_INSTALL is missing; aurgen generates $PKGNAME.install"
             else
                 _doctor_emit FAIL "Install scriptlet" "file not found: $AUR_DIR/$PKG_INSTALL"

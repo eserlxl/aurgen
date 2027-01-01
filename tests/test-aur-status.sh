@@ -1402,7 +1402,8 @@ assert d["https_push_url"] == "https://aur.archlinux.org/relpkg.git", d["https_p
 assert "git_operation" in d and d["git_operation"] is None, d.get("git_operation", "missing")
 PY
 # Query and fragment tokens on an https AUR push URL are redacted in text, --json, logs, and DEBUG_LEVEL=2 traces.
-git -C "$rel_clone" remote set-url --push origin "https://aur.archlinux.org/relpkg.git?token=query-secret-42#frag-secret-42"
+# A login before the host neither hides the https URL nor appears in the output.
+git -C "$rel_clone" remote set-url --push origin "https://user:login-secret-42@aur.archlinux.org/relpkg.git?token=query-secret-42#frag-secret-42"
 (cd "$ver_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" aur-status) >|"$tmp/qpush.out" 2>|"$tmp/qpush.err" || true
 (cd "$ver_proj" && PATH="$stub:$PATH" DEBUG_LEVEL=2 "$ROOT/bin/aurgen" --json aur-status) >|"$tmp/qpush.json" 2>|"$tmp/qpush-json.err" || true
 grep -Fq 'Push URL: https://aur.archlinux.org/relpkg.git does not accept pushes' "$tmp/qpush.out" || { echo "redacted https push URL missing in prose"; cat "$tmp/qpush.out"; exit 1; }
@@ -1411,7 +1412,7 @@ import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["https_push_url"] == "https://aur.archlinux.org/relpkg.git", d["https_push_url"]
 PY
-if grep -rFq -e 'query-secret-42' -e 'frag-secret-42' "$tmp/qpush.out" "$tmp/qpush.err" "$tmp/qpush.json" "$tmp/qpush-json.err" "$XDG_STATE_HOME/aurgen"; then
+if grep -rFq -e 'login-secret-42' -e 'query-secret-42' -e 'frag-secret-42' "$tmp/qpush.out" "$tmp/qpush.err" "$tmp/qpush.json" "$tmp/qpush-json.err" "$XDG_STATE_HOME/aurgen"; then
     echo "aur-status leaked https_push_url query or fragment secret"
     exit 1
 fi

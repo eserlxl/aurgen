@@ -92,8 +92,9 @@ cat > "$stub/updpkgsums" <<'EOF'
 printf 'called\n' >> "$UPD_LOG"
 [[ -f PKGBUILD ]] || exit 1
 source ./PKGBUILD || exit 1
-# makepkg checks install= before it hashes anything.
+# makepkg checks install= and changelog= before it hashes anything.
 [[ -z "${install:-}" || -f "$install" ]] || { echo "install file ($install) does not exist" >&2; exit 1; }
+[[ -z "${changelog:-}" || -f "$changelog" ]] || { echo "changelog file ($changelog) does not exist" >&2; exit 1; }
 sums=()
 for entry in "${source[@]}"; do
     name="${entry%%::*}"
@@ -222,6 +223,7 @@ run_aur() {
         source "$ROOT/lib/gen-pkgbuild0.sh"
         load_aurgen_config || exit 1
         gen_pkgbuild0 || exit 1
+        [[ -z "${TEMPLATE_LINE:-}" ]] || printf '%s\n' "$TEMPLATE_LINE" >> "$PKGBUILD0"
         # shellcheck source=../lib/modes/aur.sh
         source "$ROOT/lib/modes/aur.sh"
         mode_aur
@@ -340,6 +342,10 @@ grep -Eq "^b2sums=\('[0-9a-f]{128}' '$patch_sum'\)$" "$pkg" \
     || fail "archive did not pin downloaded archive and local fix.patch b2sums" "$pkg"
 [[ "$(cat "$repo/aur/testpkg-1.0.0.tar.gz")" == "stale-v0-bytes" ]] \
     || fail "archive deleted or overwrote the user's aur/testpkg-1.0.0.tar.gz"
+# A hand-written template may name a changelog, which makepkg also needs beside the recipe.
+printf '1.0.0 first release\n' > "$repo/aur/ChangeLog"
+TEMPLATE_LINE='changelog=ChangeLog' run_aur "$repo" 0 || fail "archive with changelog= failed" aur
+grep -Eq "^b2sums=\('[0-9a-f]{128}' '$patch_sum'\)$" "$pkg" || fail "archive with changelog= did not pin its b2sums" "$pkg"
 
 # A missing or escaping local source stops generation before PKGBUILD.0 is left behind.
 repo="$(new_repo refuse)"

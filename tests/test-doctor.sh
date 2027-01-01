@@ -454,6 +454,25 @@ if ! (cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01
 fi
 grep -Fq "aur/custom.install is missing; aurgen generates ready-demo.install" "$tmp/geninst.out" \
     || fail "doctor did not name the scriptlet aurgen generates" "$tmp/geninst.out"
+# A run keeps a valid hand-written PKGBUILD.0, so nothing generates the missing scriptlet.
+[[ ! -e "$ready_repo/aur/PKGBUILD.0" && ! -e "$ready_repo/aur/.PKGBUILD.0.stamp" ]] || fail "the ready project already has a template"
+cat > "$ready_repo/aur/PKGBUILD.0" <<'EOF'
+pkgname=ready-demo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Hand-written template'
+arch=('any')
+url="https://github.com/example/ready-demo"
+license=('MIT')
+source=()
+package() { :; }
+EOF
+if (cd "$ready_repo" && DOCTOR_TEST_GPG_FPR=0123456789ABCDEF0123456789ABCDEF01234567 PATH="$base_bin" "$ROOT/bin/aurgen" -n -c "$gen_inst" doctor) >|"$tmp/handinst.out" 2>|"$tmp/handinst.err"; then
+    fail "doctor accepted a missing package.install beside a hand-written PKGBUILD.0" "$tmp/handinst.out"
+fi
+grep -Eq '\[FAIL\] Install scriptlet: +file not found:' "$tmp/handinst.out" \
+    || fail "doctor promised a scriptlet that a hand-written PKGBUILD.0 prevents" "$tmp/handinst.out"
+rm -f -- "$ready_repo/aur/PKGBUILD.0"
 
 # aur-deploy resolves the scriptlet and refuses one outside the project, so doctor must too.
 # A regular scriptlet and a symlink to a file inside the project still pass.
